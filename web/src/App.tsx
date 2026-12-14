@@ -47,6 +47,7 @@ export default function App() {
   }, []);
 
   const localReady = setup?.local_ready ?? overview?.engine.status === 'ready';
+  const localStandby = !localReady && overview?.engine.status === 'idle_unloaded';
   const installing = setup?.install_job.state === 'running';
 
   return (
@@ -90,12 +91,16 @@ export default function App() {
             onClick={() => setTab('ais')}
             title="Clique para gerenciar sua IA local"
           >
-            <span className={`eq-dot ${localReady ? 'green' : installing ? 'amber' : 'gray'}`} />
+            <span
+              className={`eq-dot ${localReady || localStandby ? 'green' : installing ? 'amber' : 'gray'}`}
+            />
             {localReady
-              ? 'IA Local pronta'
-              : installing
-                ? 'Baixando IA…'
-                : 'Ativar IA Local'}
+              ? 'IA Local ativa'
+              : localStandby
+                ? 'IA Local pronta'
+                : installing
+                  ? 'Baixando IA…'
+                  : 'Ativar IA Local'}
           </button>
         </div>
       </header>

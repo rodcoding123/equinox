@@ -36,13 +36,15 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
   const topPick = catalog?.models.find((m) => m.recommended) ?? null;
   const hasStrongLocalActive = Boolean(catalog?.models.some((m) => m.active));
 
+  const localAvailable = setup.local_ready || overview.engine.status === 'idle_unloaded' || hasStrongLocalActive;
+
   const connectedCount =
     (setup.claude_connected ? 1 : 0) +
     (setup.codex_connected ? 1 : 0) +
     (setup.gemini_connected ? 1 : 0) +
-    (setup.local_ready ? 1 : 0);
+    (localAvailable ? 1 : 0);
 
-  const allReady = setup.claude_connected && setup.codex_connected && setup.local_ready;
+  const allReady = setup.claude_connected && setup.codex_connected && localAvailable;
 
   async function handleConnect(provider: 'claude' | 'codex' | 'gemini') {
     setConnecting(provider);

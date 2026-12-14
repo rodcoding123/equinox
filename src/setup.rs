@@ -998,41 +998,61 @@ pub async fn test_local_engine(
 }
 
 async fn detect_ollama_models() -> Vec<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(900))
-        .build();
-    if let Ok(c) = client {
-        if let Ok(resp) = c.get("http://127.0.0.1:11434/api/tags").send().await {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
-                    let names: Vec<String> = arr
-                        .iter()
-                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
-                        .collect();
-                    if !names.is_empty() {
-                        return names;
+    let mut found: Vec<String> = Vec::new();
+
+    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests/registry.ollama.ai/library/<name>/<tag>
+    // Works reliably even when `ollama serve` is not currently running.
+    if let Some(home) = dirs::home_dir() {
+        let lib_dir = home
+            .join(".ollama")
+            .join("models")
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library");
+        if let Ok(models) = std::fs::read_dir(&lib_dir) {
+            for model_entry in models.flatten() {
+                if !model_entry.path().is_dir() {
+                    continue;
+                }
+                let model_name = model_entry.file_name().to_string_lossy().to_string();
+                if let Ok(tags) = std::fs::read_dir(model_entry.path()) {
+                    for tag_entry in tags.flatten() {
+                        if tag_entry.path().is_file() {
+                            let tag = tag_entry.file_name().to_string_lossy().to_string();
+                            let full = format!("{model_name}:{tag}");
+                            if !found.contains(&full) {
+                                found.push(full);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    // Fallback quick CLI read if ollama daemon isn't running yet
-    if let Some(bin) = which_binary("ollama") {
-        if let Ok(Ok(out)) =
-            tokio::time::timeout(Duration::from_secs(3), Command::new(bin).arg("list").output())
-                .await
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                return text
-                    .lines()
-                    .skip(1)
-                    .filter_map(|l| l.split_whitespace().next().map(String::from))
-                    .collect();
+
+    // 2. Also merge live Ollama HTTP /api/tags if daemon is running (catches custom OLLAMA_MODELS paths)
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(600))
+        .build();
+    if let Ok(c) = client {
+        if let Ok(resp) = c.get("http://127.0.0.1:11434/api/tags").send().await {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                    for m in arr {
+                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                            let s = name.to_string();
+                            if !found.contains(&s) {
+                                found.push(s);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    vec![]
+
+    found.sort();
+    found
 }
 
 fn check_claude_connected(home: &PathBuf) -> bool {
