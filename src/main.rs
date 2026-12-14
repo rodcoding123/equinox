@@ -4,6 +4,7 @@ mod brain;
 mod catalog;
 mod config;
 mod db;
+mod hooks;
 mod llm;
 mod mcp;
 mod notify;
@@ -58,11 +59,26 @@ enum Commands {
     BootstrapQwen4,
     /// Create a silent Desktop & Start Menu app shortcut (zero black terminal window)
     InstallShortcut,
+    /// Fast deterministic PreToolUse / SessionStart / UserPromptSubmit hook enforcer for Antigravity, Claude Code, and Codex
+    Hook {
+        /// Hook lifecycle event: pre-tool | session-start | user-prompt
+        event: String,
+        /// Calling AI client: gemini | claude | codex
+        #[arg(long, default_value = "gemini")]
+        provider: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Fast path for deterministic CLI hooks: ZERO tracing output, fails open on any error.
+    if let Some(Commands::Hook { event, provider }) = cli.command {
+        let code = hooks::run_hook_cli(&event, &provider);
+        std::process::exit(code);
+    }
+
     let mut cfg = EquinoxConfig::load_or_init()?;
 
     match cli.command.unwrap_or(Commands::Serve {
@@ -101,6 +117,11 @@ async fn main() -> Result<()> {
 
             let db = Db::open(&EquinoxConfig::db_path())?;
             brain::seed_defaults_if_empty(&db)?;
+            if let Ok(reaped) = db.reap_orphaned_work_orders() {
+                if reaped > 0 {
+                    tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
+                }
+            }
             let engine = LocalEngineManager::new(&cfg.local_engine);
             let (tx, _) = broadcast::channel::<String>(128);
             let cfg_lock = Arc::new(RwLock::new(cfg.clone()));
@@ -197,6 +218,12 @@ async fn main() -> Result<()> {
             println!("[{}] Codex MCP          : {}", if st.codex_connected { "OK" } else { "--" }, if st.codex_connected { "conectado" } else { "não conectado" });
             println!("[{}] Antigravity/Gemini : {}", if st.gemini_connected { "OK" } else { "--" }, if st.gemini_connected { "conectado" } else { "não conectado" });
             println!("[{}] Regras de delegação: {}", if st.protocols_synced { "OK" } else { "--" }, if st.protocols_synced { "ativas" } else { "desativadas" });
+            println!(
+                "[{}] Hooks PreToolUse   : {} ({})",
+                if st.enforce_hooks && st.hooks_installed { "OK" } else { "--" },
+                if st.enforce_hooks && st.hooks_installed { "ativos" } else { "inativos" },
+                if st.hooks_providers.is_empty() { "nenhum".to_string() } else { st.hooks_providers.join(", ") }
+            );
             println!("[{}] Iniciar c/ sistema : {}", if st.autostart_enabled { "OK" } else { "--" }, if st.autostart_enabled { "ativo" } else { "desativado" });
             println!("[{}] IA Local           : {} ({})", if st.local_ready { "OK" } else { "--" }, st.active_local_model, st.active_local_endpoint);
             println!("[{}] llama-server CUDA  : {}", if st.llama_server_installed { "OK" } else { "--" }, if st.llama_server_installed { "instalado" } else { "não instalado" });
@@ -205,6 +232,7 @@ async fn main() -> Result<()> {
             let msg = setup::install_app_shortcut()?;
             println!("{msg}");
         }
+        Commands::Hook { .. } => unreachable!(),
         Commands::ImportTasks => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let summary = scheduler::import_external_tasks(&db)?;

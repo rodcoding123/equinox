@@ -1436,6 +1436,92 @@ impl Db {
         let changed = conn.execute("DELETE FROM session_handoffs WHERE id = ?1", [id])?;
         Ok(changed > 0)
     }
+
+    pub fn count_ready_handoffs(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM session_handoffs WHERE status = 'ready'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Called on daemon startup to clean up Work Orders left stuck in `running`/`queued`
+    /// by a previous Equinox process restart/crash so waiting sessions unblock immediately.
+    pub fn reap_orphaned_work_orders(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE work_orders
+             SET status = 'failed',
+                 error = COALESCE(error, 'Equinox daemon foi reiniciado enquanto este Work Order aguardava — reenvie ou continue direto.'),
+                 finished_at = ?1
+             WHERE status IN ('running', 'queued')",
+            [now],
+        )?;
+        Ok(changed)
+    }
+
+    /// Anti-deadlock check for PreToolUse hooks: returns true if a local Work Order
+    /// failed within `window_secs` on the same repository or targeting any of `target_paths`.
+    pub fn has_recent_failed_work_order(
+        &self,
+        cwd: Option<&str>,
+        target_paths: &[String],
+        window_secs: i64,
+    ) -> Result<bool> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(window_secs)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT repo_path, files_hint, spec FROM work_orders
+             WHERE status = 'failed' AND COALESCE(finished_at, created_at) >= ?1
+             ORDER BY created_at DESC LIMIT 20",
+        )?;
+        let rows = stmt.query_map([cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+
+        let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        let cwd_norm = cwd.map(norm);
+        let targets_norm: Vec<String> = target_paths.iter().map(|p| norm(p)).collect();
+        let basenames: Vec<String> = targets_norm
+            .iter()
+            .filter_map(|p| p.rsplit('/').next().map(|b| b.to_string()))
+            .filter(|b| b.len() >= 4)
+            .collect();
+
+        for row in rows {
+            let (repo_path, files_hint, spec) = row?;
+            let repo_norm = norm(&repo_path);
+            if !repo_norm.is_empty() {
+                if let Some(ref c) = cwd_norm {
+                    if c == &repo_norm || c.starts_with(&format!("{repo_norm}/")) || repo_norm.starts_with(&format!("{c}/")) {
+                        return Ok(true);
+                    }
+                }
+                if targets_norm
+                    .iter()
+                    .any(|t| t.starts_with(&format!("{repo_norm}/")) || t == &repo_norm)
+                {
+                    return Ok(true);
+                }
+            }
+            let files_lower = files_hint.to_ascii_lowercase();
+            let spec_lower = spec.to_ascii_lowercase();
+            if basenames
+                .iter()
+                .any(|b| files_lower.contains(b) || spec_lower.contains(b))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {
@@ -1581,6 +1667,42 @@ mod tests {
         let hits = db.search_memories("worktree isolate", Some("equinox"), 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, mem.id);
+
+        // Orphaned Work Order reaper marks stale running/queued rows failed on daemon startup
+        let now = Utc::now().to_rfc3339();
+        let stale = WorkOrder {
+            id: "wo_stale_test".into(),
+            title: "Stale job".into(),
+            spec: "test".into(),
+            repo_path: ".".into(),
+            files_hint: vec![],
+            verify_cmd: None,
+            use_worktree: false,
+            worktree_path: None,
+            branch_name: None,
+            requested_by: "gemini".into(),
+            assigned_engine: "local".into(),
+            escalate_to: None,
+            status: "running".into(),
+            max_steps: 4,
+            steps_taken: 0,
+            local_tokens_in: 0,
+            local_tokens_out: 0,
+            frontier_tokens_saved: 0,
+            verify_passed: None,
+            verify_output: None,
+            git_diff: None,
+            summary: None,
+            error: None,
+            created_at: now.clone(),
+            started_at: Some(now),
+            finished_at: None,
+        };
+        db.insert_work_order(&stale).unwrap();
+        assert_eq!(db.reap_orphaned_work_orders().unwrap(), 1);
+        let after = db.get_work_order("wo_stale_test").unwrap().unwrap();
+        assert_eq!(after.status, "failed");
+        assert!(after.finished_at.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -43,6 +43,9 @@ pub struct SetupStatus {
     pub protocols_synced: bool,
     pub offload_mode: String,
     pub offload_skill_installed: bool,
+    pub enforce_hooks: bool,
+    pub hooks_installed: bool,
+    pub hooks_providers: Vec<String>,
     pub autostart_enabled: bool,
     pub ollama_installed: bool,
     pub ollama_models: Vec<String>,
@@ -86,6 +89,8 @@ pub async fn get_setup_status(
         .map(|p| check_json_has_equinox(p))
         .unwrap_or(false);
 
+    let (hooks_installed, hooks_providers) = check_hooks_status();
+
     SetupStatus {
         claude_installed: which_binary(&cfg.providers.claude_bin).is_some(),
         claude_connected,
@@ -96,6 +101,9 @@ pub async fn get_setup_status(
         protocols_synced: check_protocols_synced(),
         offload_mode: cfg.routing.offload_mode.clone(),
         offload_skill_installed: check_offload_skill_installed(),
+        enforce_hooks: cfg.routing.enforce_hooks,
+        hooks_installed,
+        hooks_providers,
         autostart_enabled: is_autostart_enabled(),
         ollama_installed,
         ollama_models,
@@ -1165,7 +1173,7 @@ Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex
 
 1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
 2. **REGRA ESTRITA DE ECONOMIA MÁXIMA (`equinox_offload_task`):**
-   - **DEVE delegar pro PC local:** TODA criação ou edição de código, testes (`*.test.*`, `*.spec.*`, `*_test.*`), i18n, mocks, componentes, rotas, scripts e refatorações — quebre em Work Orders de 1–3 arquivos (caminhos exatos, faixas de linha e `verify_cmd`) e dispare 2–3 `equinox_offload_task(..., wait=false)` em paralelo na GPU local em vez de abrir subagentes frontier pagos.
+   - **DEVE delegar pro PC local:** TODA criação ou edição de código, testes (`*.test.*`, `*.spec.*`, `*_test.*`), i18n, mocks, componentes, rotas, scripts e refatorações — quebre em Work Orders enxutos de 1–3 arquivos (caminhos exatos, faixas de linha e `verify_cmd`) e mantenha no máximo **1–2 Work Orders por sessão** na fila local para evitar gargalo entre Claude, Codex e Gemini.
    - **NÃO use `write_file`/`edit_file` diretamente** no frontier, exceto se o worker local falhar 2 vezes na mesma fatia ou para ajustes triviais de menos de 10 linhas.
    - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
    - Acompanhe Work Orders em andamento com `equinox_work_order_status` e revise o diff antes de aprovar.
@@ -1178,7 +1186,7 @@ Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex
 
 1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
 2. **Regra obrigatória de offload (`equinox_offload_task`):**
-   - **DEVE delegar pro PC local:** (a) criação ou atualização de testes (`*.test.*`, `*.spec.*`, `*_test.*`); (b) edições em **3+ arquivos**, i18n, mocks, wiring de rotas/componentes, scripts de auditoria ou refatorações mecânicas; (c) frentes paralelas independentes — dispare 2–3 `equinox_offload_task(..., wait=false)` em paralelo na GPU local em vez de abrir múltiplos subagentes frontier pagos.
+   - **DEVE delegar pro PC local:** (a) criação ou atualização de testes (`*.test.*`, `*.spec.*`, `*_test.*`); (b) edições em **3+ arquivos**, i18n, mocks, wiring de rotas/componentes, scripts de auditoria ou refatorações mecânicas; (c) frentes independentes — envie **1–2 Work Orders enxutos por vez** na fila local em vez de abrir múltiplos subagentes frontier pagos.
    - **Edite direto no frontier apenas:** arquitetura inicial / migrations SQL críticas, ajustes triviais (< 30 linhas em 1 arquivo) ou revisão/polimento final do diff local.
    - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
    - Envie Work Orders objetivos (1–3 arquivos, caminhos exatos, faixas de linha e `verify_cmd`). Se retornar em andamento, acompanhe via `equinox_work_order_status`.
@@ -1354,6 +1362,391 @@ pub async fn set_offload_mode(
         "mode": normalized,
         "message": friendly,
         "detail": sync_msg
+    }))
+}
+
+fn format_hook_command(exe: &str, event: &str, provider: &str) -> String {
+    let clean = exe.replace('\\', "/");
+    let exe_part = if clean.contains(' ') {
+        format!("\"{clean}\"")
+    } else {
+        clean
+    };
+    format!("{exe_part} hook {event} --provider {provider}")
+}
+
+fn is_equinox_hook_entry(val: &Value) -> bool {
+    if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+        let lower = cmd.to_ascii_lowercase();
+        if lower.contains("equinox") && lower.contains(" hook ") {
+            return true;
+        }
+    }
+    if let Some(hooks) = val.get("hooks").and_then(|v| v.as_array()) {
+        return hooks.iter().any(is_equinox_hook_entry);
+    }
+    false
+}
+
+fn backup_file_once(path: &std::path::Path) {
+    if path.is_file() {
+        let mut bak_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        bak_name.push(".equinox.bak");
+        let bak = path.with_file_name(bak_name);
+        if !bak.exists() {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let _ = std::fs::write(&bak, raw);
+            }
+        }
+    }
+}
+
+fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Result<bool> {
+    if !enabled && !path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    backup_file_once(path);
+
+    let mut root: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let obj = root.as_object_mut().unwrap();
+    if enabled {
+        obj.insert(
+            "equinox-offload-guard".to_string(),
+            json!({
+                "enabled": true,
+                "PreToolUse": [
+                    {
+                        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": format_hook_command(exe, "pre-tool", "gemini"),
+                                "timeout": 5
+                            }
+                        ]
+                    }
+                ],
+                "SessionStart": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "session-start", "gemini"),
+                        "timeout": 5
+                    }
+                ]
+            }),
+        );
+    } else {
+        obj.remove("equinox-offload-guard");
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(true)
+}
+
+fn merge_hook_event_group(
+    hooks_obj: &mut serde_json::Map<String, Value>,
+    event_key: &str,
+    new_group: Option<Value>,
+) {
+    let mut list: Vec<Value> = hooks_obj
+        .get(event_key)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !is_equinox_hook_entry(entry))
+        .collect();
+
+    if let Some(group) = new_group {
+        list.push(group);
+    }
+
+    if list.is_empty() {
+        hooks_obj.remove(event_key);
+    } else {
+        hooks_obj.insert(event_key.to_string(), Value::Array(list));
+    }
+}
+
+fn sync_claude_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Result<bool> {
+    if !enabled && !path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    backup_file_once(path);
+
+    let mut root: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).context("JSON inválido em ~/.claude/settings.json")?
+    } else {
+        json!({})
+    };
+    if !root.is_object() {
+        return Err(anyhow!("~/.claude/settings.json não é um objeto JSON."));
+    }
+
+    let root_obj = root.as_object_mut().unwrap();
+    if !root_obj.get("hooks").map(|v| v.is_object()).unwrap_or(false) {
+        if !enabled {
+            return Ok(false);
+        }
+        root_obj.insert("hooks".to_string(), json!({}));
+    }
+    let hooks_obj = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()).unwrap();
+
+    merge_hook_event_group(
+        hooks_obj,
+        "PreToolUse",
+        enabled.then(|| {
+            json!({
+                "matcher": "Write|Edit|MultiEdit",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "pre-tool", "claude"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+    merge_hook_event_group(
+        hooks_obj,
+        "SessionStart",
+        enabled.then(|| {
+            json!({
+                "matcher": "startup|resume|compact",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "session-start", "claude"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+    merge_hook_event_group(
+        hooks_obj,
+        "UserPromptSubmit",
+        enabled.then(|| {
+            json!({
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "user-prompt", "claude"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+
+    if hooks_obj.is_empty() {
+        root_obj.remove("hooks");
+    }
+
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(true)
+}
+
+fn sync_codex_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Result<bool> {
+    if !enabled && !path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    backup_file_once(path);
+
+    let mut root: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "hooks": {} }))
+    } else {
+        json!({ "hooks": {} })
+    };
+    if !root.is_object() {
+        root = json!({ "hooks": {} });
+    }
+    let root_obj = root.as_object_mut().unwrap();
+    if !root_obj.get("hooks").map(|v| v.is_object()).unwrap_or(false) {
+        root_obj.insert("hooks".to_string(), json!({}));
+    }
+    let hooks_obj = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()).unwrap();
+
+    merge_hook_event_group(
+        hooks_obj,
+        "PreToolUse",
+        enabled.then(|| {
+            json!({
+                "matcher": "Bash|apply_patch|Write|Edit|MultiEdit|write_file|edit_file",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "pre-tool", "codex"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+    merge_hook_event_group(
+        hooks_obj,
+        "SessionStart",
+        enabled.then(|| {
+            json!({
+                "matcher": "startup|resume",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "session-start", "codex"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+    merge_hook_event_group(
+        hooks_obj,
+        "UserPromptSubmit",
+        enabled.then(|| {
+            json!({
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "user-prompt", "codex"),
+                        "timeout": 5
+                    }
+                ]
+            })
+        }),
+    );
+
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(true)
+}
+
+pub fn check_hooks_status() -> (bool, Vec<String>) {
+    let Some(home) = dirs::home_dir() else {
+        return (false, vec![]);
+    };
+    let mut active = Vec::new();
+
+    let gemini_path = home.join(".gemini").join("config").join("hooks.json");
+    if std::fs::read_to_string(&gemini_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("equinox-offload-guard").cloned())
+        .map(|g| g.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true))
+        .unwrap_or(false)
+    {
+        active.push("gemini".to_string());
+    }
+
+    let claude_path = home.join(".claude").join("settings.json");
+    if std::fs::read_to_string(&claude_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.pointer("/hooks/PreToolUse").cloned())
+        .and_then(|arr| arr.as_array().cloned())
+        .map(|arr| arr.iter().any(is_equinox_hook_entry))
+        .unwrap_or(false)
+    {
+        active.push("claude".to_string());
+    }
+
+    let codex_path = home.join(".codex").join("hooks.json");
+    if std::fs::read_to_string(&codex_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.pointer("/hooks/PreToolUse").cloned())
+        .and_then(|arr| arr.as_array().cloned())
+        .map(|arr| arr.iter().any(is_equinox_hook_entry))
+        .unwrap_or(false)
+    {
+        active.push("codex".to_string());
+    }
+
+    let installed = !active.is_empty();
+    (installed, active)
+}
+
+pub async fn set_hooks_enforcement(
+    enabled: bool,
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<Value> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Pasta do usuário não encontrada"))?;
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "equinox".to_string());
+
+    {
+        let mut cfg = cfg_lock.write().await;
+        cfg.routing.enforce_hooks = enabled;
+        cfg.save()?;
+    }
+
+    let mut synced: Vec<&str> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    match sync_gemini_hooks_at(&home.join(".gemini").join("config").join("hooks.json"), enabled, &exe) {
+        Ok(true) => synced.push("Antigravity/Gemini"),
+        Ok(false) => {}
+        Err(e) => errors.push(format!("Gemini: {e}")),
+    }
+    match sync_claude_hooks_at(&home.join(".claude").join("settings.json"), enabled, &exe) {
+        Ok(true) => synced.push("Claude Code"),
+        Ok(false) => {}
+        Err(e) => errors.push(format!("Claude: {e}")),
+    }
+    match sync_codex_hooks_at(&home.join(".codex").join("hooks.json"), enabled, &exe) {
+        Ok(true) => synced.push("Codex"),
+        Ok(false) => {}
+        Err(e) => errors.push(format!("Codex: {e}")),
+    }
+
+    if !errors.is_empty() && synced.is_empty() {
+        return Err(anyhow!("Falha ao configurar hooks: {}", errors.join(" | ")));
+    }
+
+    let (hooks_installed, hooks_providers) = check_hooks_status();
+    let msg = if enabled {
+        format!(
+            "Hooks PreToolUse ativos em {} ({} IAs). Edições de código ≥ 12 linhas agora redirecionam automaticamente para sua IA local!",
+            synced.join(", "),
+            hooks_providers.len()
+        )
+    } else {
+        "Hooks PreToolUse removidos de Claude, Codex e Antigravity (backups preservados).".to_string()
+    };
+
+    let _ = db.log_event("hook", "equinox", "Hooks PreToolUse atualizados", &msg, 0, 0);
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"enforce_hooks": enabled, "hooks_providers": hooks_providers}}).to_string());
+
+    Ok(json!({
+        "ok": true,
+        "enabled": enabled,
+        "hooks_installed": hooks_installed,
+        "hooks_providers": hooks_providers,
+        "message": msg,
+        "warnings": errors
     }))
 }
 
@@ -1592,5 +1985,53 @@ mod tests {
         assert!(balanced.contains("equinox_apply_work_order"));
         assert!(max.contains("MODO ECONOMIA MÁXIMA"));
         assert!(OFFLOAD_SKILL_MD.contains("name: offload"));
+    }
+
+    #[test]
+    fn hooks_sync_merges_and_removes_cleanly_across_all_three_providers() {
+        let dir = std::env::temp_dir().join(format!("equinox_hooks_sync_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = "D:/Dev/outfight/Equinox/target/release/equinox.exe";
+
+        // 1. Antigravity: preserves user's other named hooks
+        let gemini_path = dir.join("gemini_hooks.json");
+        std::fs::write(&gemini_path, r#"{"my-custom-hook":{"enabled":true}}"#).unwrap();
+        sync_gemini_hooks_at(&gemini_path, true, exe).unwrap();
+        let g_val: Value = serde_json::from_str(&std::fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert!(g_val.get("my-custom-hook").is_some());
+        assert!(g_val["equinox-offload-guard"]["PreToolUse"][0]["matcher"].as_str().unwrap().contains("write_file|edit_file"));
+        assert!(g_val["equinox-offload-guard"]["SessionStart"].is_array());
+        sync_gemini_hooks_at(&gemini_path, false, exe).unwrap();
+        let g_off: Value = serde_json::from_str(&std::fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert!(g_off.get("my-custom-hook").is_some());
+        assert!(g_off.get("equinox-offload-guard").is_none());
+
+        // 2. Claude Code: preserves existing permissions, env, plugins, and custom hooks
+        let claude_path = dir.join("claude_settings.json");
+        std::fs::write(
+            &claude_path,
+            r#"{"env":{"FOO":"1"},"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo user"}]}]}}"#,
+        )
+        .unwrap();
+        sync_claude_hooks_at(&claude_path, true, exe).unwrap();
+        // Idempotent second call must not duplicate
+        sync_claude_hooks_at(&claude_path, true, exe).unwrap();
+        let c_val: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(c_val["env"]["FOO"], "1");
+        assert_eq!(c_val["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        sync_claude_hooks_at(&claude_path, false, exe).unwrap();
+        let c_off: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(c_off["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(c_off["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+
+        // 3. Codex: creates valid hooks.json and cleans up without error
+        let codex_path = dir.join("codex_hooks.json");
+        sync_codex_hooks_at(&codex_path, true, exe).unwrap();
+        let o_val: Value = serde_json::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
+        assert!(o_val["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap().contains("apply_patch"));
+        assert!(o_val["hooks"]["SessionStart"].is_array());
+        assert!(o_val["hooks"]["UserPromptSubmit"].is_array());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

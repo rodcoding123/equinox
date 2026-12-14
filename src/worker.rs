@@ -104,13 +104,20 @@ pub async fn queue_status(cfg: &EquinoxConfig, engine: &LocalEngineManager) -> Q
     let running_count = running_ids.len();
     let queued_count = queued_ids.len();
     let max_concurrent = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
-    let min_free = cfg.routing.min_free_ram_mb.max(1024);
+    let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+    let ram_spill_mb = cfg.estimated_ram_spill_mb(vram_total);
+    let min_free = cfg.effective_min_free_ram_mb(vram_total);
 
     let (pressure, summary_pt) = if !engine_loaded && hw.ram_available_mb < min_free {
+        let tip = if ram_spill_mb > 0 {
+            " (modelo híbrido GPU+RAM — troque para um modelo 100% VRAM como Qwen 3.5 9B ou GPT-OSS 20B em Minhas IAs para usar 0 GB de RAM)"
+        } else {
+            ""
+        };
         (
             "protected".to_string(),
             format!(
-                "Proteção anti-travamento ativa ({:.1} GB RAM livre < {:.1} GB mínimo) — fila aguarda folga.",
+                "Proteção anti-travamento ativa ({:.1} GB RAM livre < {:.1} GB seguros){tip}.",
                 hw.ram_available_mb as f64 / 1024.0,
                 min_free as f64 / 1024.0
             ),
@@ -220,15 +227,35 @@ async fn acquire_local_queue_slot(
     }
 
     // Memory/VRAM anti-crash admission guard before cold-loading heavy local weights
-    let min_ram = cfg.routing.min_free_ram_mb.max(1024);
     let eng_st = engine.status(&cfg.local_engine).await;
     let already_loaded = eng_st.status == "ready" || eng_st.managed_pid.is_some();
     if !already_loaded {
         let mut waited_checks = 0u8;
         loop {
             let hw = crate::config::detect_hardware();
+            let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+            let min_ram = cfg.effective_min_free_ram_mb(vram_total);
+            let spill_mb = cfg.estimated_ram_spill_mb(vram_total);
             if hw.ram_available_mb >= min_ram {
                 break;
+            }
+            // Fail fast when RAM deficit is large (> 2 GB short) so agents never stall for 25s+ and PC never freezes!
+            let deficit_mb = min_ram.saturating_sub(hw.ram_available_mb);
+            if deficit_mb > 2048 || waited_checks >= 6 {
+                let advice = if spill_mb > 0 {
+                    format!(
+                        "O modelo atual `{}` é híbrido (usa ~{:.1} GB de RAM além da GPU). Troque em Minhas IAs para um modelo 100% VRAM (Qwen 3.5 9B ou GPT-OSS 20B) para rodar sem consumir RAM, ou conclua esta fatia direto.",
+                        cfg.local_engine.model,
+                        spill_mb as f64 / 1024.0
+                    )
+                } else {
+                    "Feche processos pesados (ex: múltiplos Vitest em paralelo) ou conclua esta fatia direto.".to_string()
+                };
+                return Err(anyhow!(
+                    "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB) para carregar o modelo local sem travar o PC. {advice}",
+                    hw.ram_available_mb as f64 / 1024.0,
+                    min_ram as f64 / 1024.0
+                ));
             }
             if waited_checks == 0 {
                 let _ = db.add_work_order_step(
@@ -236,19 +263,12 @@ async fn acquire_local_queue_slot(
                     0,
                     "guard",
                     Some("memory_guard"),
-                    &format!("RAM livre baixa ({:.1} GB < {:.1} GB)", hw.ram_available_mb as f64 / 1024.0, min_ram as f64 / 1024.0),
-                    "Aguardando até 25s por folga de memória antes de subir o modelo local (proteção anti-crash).",
+                    &format!("RAM livre justa ({:.1} GB < {:.1} GB)", hw.ram_available_mb as f64 / 1024.0, min_ram as f64 / 1024.0),
+                    "Aguardando até 15s por folga de memória antes de subir o modelo local (proteção anti-crash).",
                     0,
                 );
             }
             waited_checks += 1;
-            if waited_checks >= 10 {
-                return Err(anyhow!(
-                    "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do limite seguro ({:.1} GB) para carregar o modelo local. Feche apps pesados ou troque para um modelo leve em Minhas IAs.",
-                    hw.ram_available_mb as f64 / 1024.0,
-                    min_ram as f64 / 1024.0
-                ));
-            }
             tokio::time::sleep(Duration::from_millis(2500)).await;
         }
     }
@@ -1242,20 +1262,86 @@ pub fn run_shell_in_dir_with_repo(
         c
     };
     cmd.current_dir(dir);
+    // Cap JS/Node test runner worker pools so parallel verify commands never spawn 15+ forks and OOM the host PC
+    cmd.env("VITEST_MAX_WORKERS", "2");
+    cmd.env("VITEST_MIN_WORKERS", "1");
+    cmd.env("JEST_WORKERS", "2");
+    cmd.env("UV_THREADPOOL_SIZE", "2");
+    if std::env::var_os("NODE_OPTIONS").is_none() {
+        cmd.env("NODE_OPTIONS", "--max-old-space-size=2048");
+    }
     // Share main repo's Cargo target cache automatically when verifying inside a Rust git worktree
     if let Some(root) = repo_root {
         if root != dir && root.join("Cargo.toml").is_file() && std::env::var_os("CARGO_TARGET_DIR").is_none() {
             cmd.env("CARGO_TARGET_DIR", root.join("target"));
         }
     }
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
     let started = Instant::now();
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, format!("Command execution error: {e}")),
+    };
+    let pid = child.id();
+    let timeout = Duration::from_secs(90);
+
+    // Drain stdout and stderr concurrently on background threads so large test outputs never block on OS pipe buffers!
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    // Poll cleanly with hard 90s timeout + full Windows process-tree kill so child Vitest/Node workers never leak RAM!
+    let mut timed_out = false;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_process_tree(pid, &mut child);
+                    break Err(format!(
+                        "verify_cmd timed out after {}s and its process tree was terminated to protect host RAM.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                kill_process_tree(pid, &mut child);
+                break Err(format!("Command wait error: {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    if timed_out {
+        return (false, exit_status.unwrap_err());
+    }
+    match exit_status {
+        Ok(status) => {
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let combined = format!(
                 "exit={} ({:.1}s)\n{}{}",
-                out.status.code().unwrap_or(-1),
+                status.code().unwrap_or(-1),
                 started.elapsed().as_secs_f32(),
                 stdout,
                 if stderr.trim().is_empty() {
@@ -1264,10 +1350,23 @@ pub fn run_shell_in_dir_with_repo(
                     format!("\n--- STDERR ---\n{stderr}")
                 }
             );
-            (out.status.success(), truncate(&combined, 12000))
+            (status.success(), truncate(&combined, 12000))
         }
-        Err(e) => (false, format!("Command execution error: {e}")),
+        Err(msg) => (false, msg),
     }
+}
+
+fn kill_process_tree(pid: u32, child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn resolve_safe_path(workspace: &Path, rel: &str, allow_new: bool) -> Result<PathBuf> {

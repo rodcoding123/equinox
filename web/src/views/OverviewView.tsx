@@ -401,6 +401,11 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="eq-row-name">Modo de economia (Delegação automática)</span>
+                  {setup.enforce_hooks && setup.hooks_installed && (
+                    <span className="eq-pill green" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                      Hooks ativos ({setup.hooks_providers.length} IAs)
+                    </span>
+                  )}
                   {setup.offload_skill_installed && (
                     <span className="eq-pill blue" style={{ fontSize: 11.5, padding: '2px 8px' }}>
                       /offload pronto

@@ -232,6 +232,9 @@ export interface SetupStatus {
   protocols_synced: boolean;
   offload_mode: 'balanced' | 'maximum' | string;
   offload_skill_installed: boolean;
+  enforce_hooks: boolean;
+  hooks_installed: boolean;
+  hooks_providers: string[];
   autostart_enabled: boolean;
   ollama_installed: boolean;
   ollama_models: string[];
@@ -531,6 +534,17 @@ export const api = {
     req<{ ok: boolean; mode: string; message: string }>('/api/setup/offload-mode', {
       method: 'POST',
       body: JSON.stringify({ mode }),
+    }),
+  setupHooks: (enabled: boolean) =>
+    req<{
+      ok: boolean;
+      enabled: boolean;
+      hooks_installed: boolean;
+      hooks_providers: string[];
+      message: string;
+    }>('/api/setup/hooks', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
     }),
   setupAutostart: (enabled: boolean) =>
     req<{ ok: boolean; message: string }>('/api/setup/autostart', {

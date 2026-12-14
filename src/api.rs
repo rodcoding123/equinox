@@ -90,6 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/connect", post(connect_provider_oneclick))
         .route("/api/setup/protocols", post(toggle_protocols))
         .route("/api/setup/offload-mode", post(set_offload_mode))
+        .route("/api/setup/hooks", post(toggle_hooks))
         .route("/api/setup/autostart", post(toggle_autostart))
         .route("/api/setup/shortcut", post(create_shortcut))
         .route("/api/setup/activate-ollama", post(activate_ollama_oneclick))
@@ -254,6 +255,16 @@ async fn set_offload_mode(
     Json(body): Json<OffloadModeBody>,
 ) -> impl IntoResponse {
     match setup::set_offload_mode(&body.mode, &state.cfg, &state.db, &state.tx).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn toggle_hooks(
+    State(state): State<AppState>,
+    Json(body): Json<ToggleBoolBody>,
+) -> impl IntoResponse {
+    match setup::set_hooks_enforcement(body.enabled, &state.cfg, &state.db, &state.tx).await {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }

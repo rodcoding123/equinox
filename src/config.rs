@@ -52,6 +52,9 @@ pub struct RoutingConfig {
     /// Minimum free system RAM (MiB) required before cold-launching a heavy local model
     #[serde(default = "default_min_free_ram_mb")]
     pub min_free_ram_mb: u64,
+    /// When true, PreToolUse & SessionStart hooks actively redirect code/test edits to the local GPU
+    #[serde(default = "default_enforce_hooks")]
+    pub enforce_hooks: bool,
 }
 
 fn default_offload_mode() -> String {
@@ -64,6 +67,10 @@ fn default_max_concurrent_local_jobs() -> usize {
 
 fn default_min_free_ram_mb() -> u64 {
     3072
+}
+
+fn default_enforce_hooks() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +111,7 @@ impl Default for EquinoxConfig {
                 offload_mode: default_offload_mode(),
                 max_concurrent_local_jobs: default_max_concurrent_local_jobs(),
                 min_free_ram_mb: default_min_free_ram_mb(),
+                enforce_hooks: default_enforce_hooks(),
             },
             providers: ProvidersConfig {
                 claude_bin: "claude".to_string(),
@@ -165,6 +173,43 @@ impl EquinoxConfig {
 
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.server.host, self.server.port)
+    }
+
+    /// Estimates how many MiB of system RAM this local model will spill outside GPU VRAM.
+    /// 100%-VRAM models (e.g. 6–13 GB on a 16 GB GPU) return 0 MiB spill, while hybrid
+    /// CPU+GPU models (e.g. Qwen4-35B GGUF + PLE table = ~29 GB on 16 GB VRAM) return
+    /// the real overflow so the RAM guard protects Windows from hitting 100% RAM / swap freeze.
+    pub fn estimated_ram_spill_mb(&self, vram_total_mb: Option<u64>) -> u64 {
+        let mut weights_bytes = 0u64;
+        if let Some(p) = self.local_engine.model_path.as_deref() {
+            if let Ok(meta) = std::fs::metadata(p) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
+        }
+        if let Some(p) = self.local_engine.ple_path.as_deref() {
+            if let Ok(meta) = std::fs::metadata(p) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
+        }
+        if weights_bytes == 0 || self.local_engine.mode != "managed_llama_server" {
+            return 0;
+        }
+        let weights_mb = weights_bytes / (1024 * 1024);
+        // Reserve ~1.5 GiB of VRAM for KV cache + Windows desktop compositor
+        let usable_vram_mb = vram_total_mb.unwrap_or(0).saturating_sub(1536);
+        weights_mb.saturating_sub(usable_vram_mb)
+    }
+
+    /// Effective minimum free system RAM (MiB) required to safely cold-start the configured local model.
+    pub fn effective_min_free_ram_mb(&self, vram_total_mb: Option<u64>) -> u64 {
+        let base = self.routing.min_free_ram_mb.max(1024);
+        let spill = self.estimated_ram_spill_mb(vram_total_mb);
+        if spill > 0 {
+            // Hybrid GPU+RAM model needs the spill size + 2 GiB OS breathing room
+            base.max(spill.saturating_add(2048))
+        } else {
+            base
+        }
     }
 }
 

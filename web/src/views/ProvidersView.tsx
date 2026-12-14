@@ -682,6 +682,45 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
 
           <div className="eq-settings-row">
             <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className="eq-row-name">
+                  Forçar delegação com Hooks (Claude, Codex e Antigravity)
+                </span>
+                {setup?.enforce_hooks && setup?.hooks_installed && (
+                  <span className="eq-pill green" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                    {setup.hooks_providers.length} IAs protegidas
+                  </span>
+                )}
+              </div>
+              <div className="eq-row-hint">
+                Intercepta criações e edições de código (≥ 12 linhas) antes de gastarem tokens na
+                nuvem e redireciona automaticamente para sua IA local. Libera sozinho em ajustes
+                pequenos ou se a IA local falhar. (No Codex, aprove 1 vez com <code>/hooks</code>.)
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`eq-switch ${setup?.enforce_hooks && setup?.hooks_installed ? 'on' : ''}`}
+              disabled={busy === 'hooks'}
+              onClick={async () => {
+                setBusy('hooks');
+                try {
+                  const next = !(setup?.enforce_hooks && setup?.hooks_installed);
+                  const res = await api.setupHooks(next);
+                  onToast(res.message);
+                  onRefresh();
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : 'Erro ao atualizar hooks.');
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              aria-label="Forçar delegação com Hooks"
+            />
+          </div>
+
+          <div className="eq-settings-row">
+            <div>
               <div className="eq-row-name">Abrir silenciosamente junto com o computador</div>
               <div className="eq-row-hint">
                 Mantém o Equinox pronto em segundo plano usando ~25 MB de RAM (sem janela de

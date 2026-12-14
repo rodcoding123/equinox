@@ -1,0 +1,1148 @@
+use crate::config::EquinoxConfig;
+use crate::db::Db;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::Duration;
+use sysinfo::System;
+
+const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+const SMALL_EDIT_MAX_LINES_MAXIMUM: usize = 12;
+const SMALL_EDIT_MAX_LINES_BALANCED_TEST: usize = 12;
+const SMALL_CREATE_MAX_LINES_BALANCED: usize = 35;
+const FAILED_WO_COOLDOWN_SECS: i64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookProvider {
+    Gemini,
+    Claude,
+    Codex,
+}
+
+impl HookProvider {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Self::Claude,
+            "codex" | "openai" => Self::Codex,
+            _ => Self::Gemini,
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Gemini => "Antigravity / Gemini",
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolInspection {
+    pub tool_name: String,
+    pub cwd: Option<String>,
+    pub target_paths: Vec<String>,
+    pub changed_lines: usize,
+    pub is_create_or_overwrite: bool,
+    pub is_edit_tool: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreToolDecision {
+    Allow,
+    Deny {
+        reason: String,
+        primary_file: String,
+        changed_lines: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HookEnvSnapshot {
+    pub local_endpoint_online: bool,
+    pub local_model_on_disk: bool,
+    pub available_ram_mb: u64,
+    pub required_free_ram_mb: u64,
+    pub recent_failed_wo: bool,
+}
+
+/// Top-level CLI entrypoint for `equinox hook <event> --provider <gemini|claude|codex>`.
+/// Always fails open (exit 0) on unexpected errors so it can NEVER lock the user out.
+pub fn run_hook_cli(event: &str, provider_raw: &str) -> i32 {
+    let provider = HookProvider::parse(provider_raw);
+    let stdin_text = read_stdin_capped(MAX_STDIN_BYTES);
+    let payload: Value = serde_json::from_str(&stdin_text).unwrap_or(Value::Null);
+    let cfg = match EquinoxConfig::load_or_init() {
+        Ok(c) => c,
+        Err(_) => return emit_allow(&provider, event),
+    };
+
+    match event.trim().to_ascii_lowercase().as_str() {
+        "pre-tool" | "pretooluse" | "pre_tool_use" => handle_pre_tool(&cfg, &provider, &payload),
+        "session-start" | "sessionstart" | "session_start" => {
+            handle_session_start(&cfg, &provider)
+        }
+        "user-prompt" | "userpromptsubmit" | "user_prompt_submit" => {
+            handle_user_prompt(&cfg, &provider, &payload)
+        }
+        _ => emit_allow(&provider, event),
+    }
+}
+
+fn read_stdin_capped(limit: usize) -> String {
+    let mut buf = Vec::new();
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock().take(limit as u64);
+    let _ = handle.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value) -> i32 {
+    let inspection = parse_tool_inspection(provider, payload);
+    if !inspection.is_edit_tool {
+        return emit_allow(provider, "pre-tool");
+    }
+
+    let db = Db::open(&EquinoxConfig::db_path()).ok();
+    let env = probe_hook_env(cfg, db.as_ref(), &inspection);
+    let decision = evaluate_pre_tool(cfg, provider, &inspection, &env);
+
+    match decision {
+        PreToolDecision::Allow => emit_allow(provider, "pre-tool"),
+        PreToolDecision::Deny {
+            reason,
+            primary_file,
+            changed_lines,
+        } => {
+            if let Some(db) = db.as_ref() {
+                let basename = Path::new(&primary_file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&primary_file);
+                let mode_label = if cfg.routing.offload_mode == "maximum" {
+                    "Economia Máxima"
+                } else {
+                    "Equilibrado"
+                };
+                let _ = db.log_event(
+                    "hook",
+                    provider.id(),
+                    &format!(
+                        "Hook redirecionou {} ({} linhas) → PC local",
+                        basename, changed_lines
+                    ),
+                    &format!(
+                        "{} tentou chamar `{}` em `{}` ({mode_label}). Redirecionado para `equinox_offload_task`.",
+                        provider.label(),
+                        inspection.tool_name,
+                        primary_file
+                    ),
+                    0,
+                    0,
+                );
+            }
+            emit_deny(provider, &reason)
+        }
+    }
+}
+
+fn handle_session_start(cfg: &EquinoxConfig, provider: &HookProvider) -> i32 {
+    if !cfg.routing.enforce_hooks {
+        return 0;
+    }
+    let ready_handoffs = Db::open(&EquinoxConfig::db_path())
+        .ok()
+        .and_then(|db| db.count_ready_handoffs().ok())
+        .unwrap_or(0);
+
+    let msg = build_session_start_message(cfg, ready_handoffs);
+    match provider {
+        HookProvider::Gemini => {
+            println!(
+                "{}",
+                json!({
+                    "injectSteps": [
+                        { "systemMessage": { "systemMessage": msg } }
+                    ]
+                })
+            );
+        }
+        HookProvider::Claude | HookProvider::Codex => {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": msg
+                    }
+                })
+            );
+        }
+    }
+    0
+}
+
+fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value) -> i32 {
+    if !cfg.routing.enforce_hooks || cfg.routing.offload_mode != "maximum" {
+        return 0;
+    }
+    let prompt_text = payload
+        .get("prompt")
+        .or_else(|| payload.get("user_prompt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    // Skip tiny greetings / trivial acknowledgements
+    if prompt_text.trim().len() < 20 {
+        return 0;
+    }
+    let msg = "[Equinox Hook — Economia Máxima ativo] Para criar ou editar código/testes (>=12 linhas), delegue para a GPU local gratuita via `equinox_offload_task` (omita `use_worktree`).";
+    match provider {
+        HookProvider::Gemini => {
+            // Antigravity uses SessionStart + PreToolUse; keep noop here
+        }
+        HookProvider::Claude | HookProvider::Codex => {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": msg
+                    }
+                })
+            );
+        }
+    }
+    0
+}
+
+pub fn build_session_start_message(cfg: &EquinoxConfig, ready_handoffs: usize) -> String {
+    let mode_desc = if cfg.routing.offload_mode == "maximum" {
+        "Modo Economia Máxima (PreToolUse bloqueia edições diretas >=12 linhas em código/testes e redireciona para `equinox_offload_task`)"
+    } else {
+        "Modo Equilibrado (PreToolUse redireciona testes >=12 linhas e criações >=35 linhas para `equinox_offload_task`)"
+    };
+    let handoff_note = if ready_handoffs > 0 {
+        format!(
+            " Há {} passagem(ns) de bastão pendente(s) de outra IA — chame `equinox_resume_handoff` ou `equinox_get_context` no Turno 1.",
+            ready_handoffs
+        )
+    } else {
+        " Chame `equinox_get_context` no Turno 1 para herdar memória e decisões compartilhadas."
+            .to_string()
+    };
+    format!(
+        "[Equinox Hub Ativo] {mode_desc}. Modelo local configurado: `{}`.{handoff_note}",
+        cfg.local_engine.model
+    )
+}
+
+fn emit_allow(provider: &HookProvider, event: &str) -> i32 {
+    if event.starts_with("pre") {
+        match provider {
+            HookProvider::Gemini => {
+                println!("{}", json!({ "decision": "allow" }));
+            }
+            HookProvider::Claude => {
+                println!("{{}}");
+            }
+            HookProvider::Codex => {
+                // Empty stdout + exit 0 allows cleanly in Codex
+            }
+        }
+    }
+    0
+}
+
+fn emit_deny(provider: &HookProvider, reason: &str) -> i32 {
+    match provider {
+        HookProvider::Gemini => {
+            // Strict Antigravity protojson schema — only recognized keys!
+            println!(
+                "{}",
+                json!({
+                    "decision": "deny",
+                    "reason": reason
+                })
+            );
+            0
+        }
+        HookProvider::Claude => {
+            // Official Claude Code PreToolUse structured deny (exit 0 + hookSpecificOutput)
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason
+                    }
+                })
+            );
+            0
+        }
+        HookProvider::Codex => {
+            // Codex universal hard-block: exit 2 with actionable guidance on stderr
+            eprintln!("{reason}");
+            2
+        }
+    }
+}
+
+/// Parses stdin JSON payload across Antigravity (`toolCall`), Claude Code (`tool_name`/`tool_input`),
+/// and Codex (`tool_name`/`tool_input`, including `apply_patch` and `Bash` inline file writes).
+pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolInspection {
+    let cwd = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("workspacePaths")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+
+    // Antigravity sends camelCase `toolCall: { name, args }`; Claude & Codex send `tool_name` + `tool_input`
+    let (tool_name, args) = if let Some(tc) = payload.get("toolCall") {
+        (
+            tc.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tc.get("args").unwrap_or(&Value::Null),
+        )
+    } else {
+        (
+            payload
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            payload.get("tool_input").unwrap_or(&Value::Null),
+        )
+    };
+
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let mut out = ToolInspection {
+        tool_name: tool_name.clone(),
+        cwd,
+        target_paths: Vec::new(),
+        changed_lines: 0,
+        is_create_or_overwrite: false,
+        is_edit_tool: false,
+    };
+
+    match lower.as_str() {
+        // Antigravity write_file / write_to_file / Claude Write / Codex Write
+        "write_file" | "write_to_file" | "write" | "create_file" => {
+            out.is_edit_tool = true;
+            out.is_create_or_overwrite = true;
+            if let Some(p) = first_str(args, &["Path", "file_path", "path", "TargetFile"]) {
+                out.target_paths.push(p.to_string());
+            }
+            if let Some(content) = first_str(args, &["Content", "content", "CodeContent"]) {
+                out.changed_lines = count_lines(content);
+            }
+        }
+        // Antigravity edit_file / Claude Edit / MultiEdit
+        "edit_file" | "edit" | "multiedit" | "multi_edit" | "replace_file_content"
+        | "multi_replace_file_content" => {
+            out.is_edit_tool = true;
+            if let Some(p) = first_str(args, &["Path", "file_path", "path", "TargetFile"]) {
+                out.target_paths.push(p.to_string());
+            }
+            // Single edit pair
+            let target = first_str(args, &["Target", "old_string", "TargetContent"]);
+            let replacement =
+                first_str(args, &["Replacement", "new_string", "ReplacementContent"]);
+            if target.is_some() || replacement.is_some() {
+                let t_lines = target.map(count_lines).unwrap_or(0);
+                let r_lines = replacement.map(count_lines).unwrap_or(0);
+                out.changed_lines += t_lines.max(r_lines);
+            }
+            // Batch edits (`Edits` in Antigravity, `edits` in Claude MultiEdit, `ReplacementChunks`)
+            for key in ["Edits", "edits", "ReplacementChunks"] {
+                if let Some(arr) = args.get(key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let t_lines = first_str(item, &["Target", "old_string", "TargetContent"])
+                            .map(count_lines)
+                            .unwrap_or(0);
+                        let r_lines = first_str(
+                            item,
+                            &["Replacement", "new_string", "ReplacementContent"],
+                        )
+                        .map(count_lines)
+                        .unwrap_or(0);
+                        out.changed_lines += t_lines.max(r_lines);
+                    }
+                }
+            }
+        }
+        // Codex `apply_patch`
+        "apply_patch" | "applypatch" => {
+            out.is_edit_tool = true;
+            let patch_text = if let Some(s) = args.as_str() {
+                Some(s)
+            } else {
+                first_str(args, &["patch", "input", "raw", "diff", "content"])
+            };
+            if let Some(patch) = patch_text {
+                parse_apply_patch_into(patch, &mut out);
+            }
+        }
+        // Codex `Bash` / `exec_command` / `shell_command`: ONLY intercept clear inline file writes!
+        "bash" | "exec_command" | "shell_command" | "exec" if *provider == HookProvider::Codex => {
+            let cmd = if let Some(s) = args.as_str() {
+                Some(s)
+            } else {
+                first_str(args, &["command", "cmd", "script"])
+            };
+            if let Some(cmd_str) = cmd {
+                inspect_codex_bash_write(cmd_str, &mut out);
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+fn parse_apply_patch_into(patch: &str, out: &mut ToolInspection) {
+    let mut changed = 0usize;
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("*** Add File:") {
+            let path = rest.trim();
+            if !path.is_empty() {
+                out.target_paths.push(path.to_string());
+                out.is_create_or_overwrite = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("*** Update File:") {
+            let path = rest.trim();
+            if !path.is_empty() {
+                out.target_paths.push(path.to_string());
+            }
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            changed += 1;
+        }
+    }
+    out.changed_lines = changed;
+}
+
+/// Detects only unmistakable large inline code file writes run via Codex shell/Bash
+/// (e.g., `apply_patch << 'EOF'`, `cat << 'EOF' > src/foo.ts`, or PowerShell `Set-Content`).
+/// Normal shell commands (`git`, `npm test`, `cargo test`, `ls`, `rg`) stay untouched (`is_edit_tool = false`).
+fn inspect_codex_bash_write(cmd: &str, out: &mut ToolInspection) {
+    if cmd.contains("*** Add File:") || cmd.contains("*** Update File:") {
+        out.is_edit_tool = true;
+        parse_apply_patch_into(cmd, out);
+        return;
+    }
+
+    let line_count = cmd.lines().count();
+    if line_count < SMALL_EDIT_MAX_LINES_MAXIMUM {
+        return;
+    }
+
+    // Check for heredoc or PowerShell Set-Content/Out-File redirection into a path
+    let has_write_op = cmd.contains("<<")
+        || cmd.contains("Set-Content")
+        || cmd.contains("Out-File")
+        || cmd.contains("WriteAllText");
+    if !has_write_op {
+        return;
+    }
+
+    // Extract candidate file tokens that look like code/test file paths
+    for token in cmd.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | ')' | '('))
+    {
+        let clean = token.trim_start_matches('>').trim();
+        if clean.len() < 4 || clean.starts_with('-') || clean.contains("://") {
+            continue;
+        }
+        if is_code_or_test_path(clean, line_count) {
+            out.is_edit_tool = true;
+            out.is_create_or_overwrite = true;
+            out.target_paths.push(clean.to_string());
+            out.changed_lines = line_count.saturating_sub(2);
+            break;
+        }
+    }
+}
+
+pub fn evaluate_pre_tool(
+    cfg: &EquinoxConfig,
+    provider: &HookProvider,
+    inspection: &ToolInspection,
+    env: &HookEnvSnapshot,
+) -> PreToolDecision {
+    if !cfg.routing.enforce_hooks || !inspection.is_edit_tool {
+        return PreToolDecision::Allow;
+    }
+
+    let mode = cfg.routing.offload_mode.trim().to_ascii_lowercase();
+    if mode != "maximum" && mode != "balanced" {
+        return PreToolDecision::Allow;
+    }
+
+    if inspection.target_paths.is_empty() {
+        return PreToolDecision::Allow;
+    }
+
+    // Filter to offloadable code/test targets (always allow docs, configs, SQL migrations, agent metadata)
+    let mut code_targets: Vec<&String> = Vec::new();
+    let mut any_test_file = false;
+    for path in &inspection.target_paths {
+        if is_protected_or_non_code_path(path) {
+            continue;
+        }
+        if is_test_file(path) {
+            any_test_file = true;
+            code_targets.push(path);
+        } else if is_code_or_test_path(path, inspection.changed_lines) {
+            code_targets.push(path);
+        }
+    }
+
+    if code_targets.is_empty() {
+        return PreToolDecision::Allow;
+    }
+
+    // Threshold gate: tiny surgical edits always stay instant
+    let should_offload = if mode == "maximum" {
+        inspection.changed_lines >= SMALL_EDIT_MAX_LINES_MAXIMUM
+    } else {
+        // Balanced mode: enforce on tests (>= 12 lines), large file creations (>= 35 lines), or multi-file batches (>= 3 files & >= 25 lines)
+        (any_test_file && inspection.changed_lines >= SMALL_EDIT_MAX_LINES_BALANCED_TEST)
+            || (inspection.is_create_or_overwrite
+                && inspection.changed_lines >= SMALL_CREATE_MAX_LINES_BALANCED)
+            || (code_targets.len() >= 3 && inspection.changed_lines >= 25)
+    };
+
+    if !should_offload {
+        return PreToolDecision::Allow;
+    }
+
+    // Safety Guard 1: Never block if no local model/engine is available
+    if !env.local_endpoint_online && !env.local_model_on_disk {
+        return PreToolDecision::Allow;
+    }
+
+    // Safety Guard 2: Anti-crash RAM floor (including hybrid GPU+RAM spill!) if a cold launch is needed
+    if !env.local_endpoint_online
+        && env.available_ram_mb > 0
+        && env.available_ram_mb < env.required_free_ram_mb
+    {
+        return PreToolDecision::Allow;
+    }
+
+    // Safety Guard 3: Anti-deadlock cooldown — if a local Work Order failed recently on this repo/file, allow direct edit!
+    if env.recent_failed_wo {
+        return PreToolDecision::Allow;
+    }
+
+    let primary_file = code_targets[0].clone();
+    let basename = Path::new(&primary_file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&primary_file);
+    let mode_title = if mode == "maximum" {
+        "Modo Economia Máxima"
+    } else {
+        "Modo Equilibrado"
+    };
+    let repo_hint = inspection
+        .cwd
+        .as_deref()
+        .unwrap_or("<caminho_do_repositorio>");
+    let files_hint_json = serde_json::to_string(&code_targets).unwrap_or_else(|_| "[]".into());
+
+    let reason = format!(
+        "[Equinox Hook — {mode_title}] Edição direta em `{basename}` (~{} linhas via {}) redirecionada para poupar tokens da sua assinatura.\n\
+         AÇÃO OBRIGATÓRIA: delegue esta implementação para a GPU local gratuita (`{}`) usando a ferramenta MCP `equinox_offload_task` com:\n\
+         - `repo_path`: \"{repo_hint}\"\n\
+         - `files_hint`: {files_hint_json}\n\
+         - `spec`: instruções exatas (linhas, assinaturas e critérios de aceitação) + `verify_cmd`\n\
+         - omita `use_worktree` (detecção automática).\n\
+         Se `equinox_offload_task` falhar nesta fatia, este hook libera edição direta automaticamente por 10 min. Ajustes cirúrgicos (< {SMALL_EDIT_MAX_LINES_MAXIMUM} linhas) continuam liberados.",
+        inspection.changed_lines,
+        provider.label(),
+        cfg.local_engine.model
+    );
+
+    PreToolDecision::Deny {
+        reason,
+        primary_file,
+        changed_lines: inspection.changed_lines,
+    }
+}
+
+fn probe_hook_env(
+    cfg: &EquinoxConfig,
+    db: Option<&Db>,
+    inspection: &ToolInspection,
+) -> HookEnvSnapshot {
+    let local_endpoint_online = if cfg.local_engine.mode == "managed_llama_server" {
+        is_endpoint_reachable(&cfg.local_engine.endpoint)
+    } else {
+        is_endpoint_reachable(&cfg.local_engine.endpoint)
+            || is_endpoint_reachable("http://127.0.0.1:11434/v1")
+    };
+    let local_model_on_disk = cfg
+        .local_engine
+        .model_path
+        .as_deref()
+        .map(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        .unwrap_or(false);
+
+    let (available_ram_mb, required_free_ram_mb) = if !local_endpoint_online {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        let avail = sys.available_memory() / (1024 * 1024);
+        // Fast check: only probe nvidia-smi if managed_llama_server has weights on disk; otherwise base floor applies
+        let vram_total = if local_model_on_disk && cfg.local_engine.mode == "managed_llama_server" {
+            crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb)
+        } else {
+            None
+        };
+        (avail, cfg.effective_min_free_ram_mb(vram_total))
+    } else {
+        (0, cfg.routing.min_free_ram_mb.max(1024))
+    };
+
+    let recent_failed_wo = db
+        .and_then(|d| {
+            d.has_recent_failed_work_order(
+                inspection.cwd.as_deref(),
+                &inspection.target_paths,
+                FAILED_WO_COOLDOWN_SECS,
+            )
+            .ok()
+        })
+        .unwrap_or(false);
+
+    HookEnvSnapshot {
+        local_endpoint_online,
+        local_model_on_disk,
+        available_ram_mb,
+        required_free_ram_mb,
+        recent_failed_wo,
+    }
+}
+
+fn is_endpoint_reachable(endpoint: &str) -> bool {
+    let trimmed = endpoint
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    let normalized = if host_port.starts_with("localhost:") {
+        host_port.replacen("localhost:", "127.0.0.1:", 1)
+    } else {
+        host_port.to_string()
+    };
+    let Ok(addr) = normalized.parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+pub fn is_protected_or_non_code_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    let blocked_segments = [
+        "/.gemini/",
+        "/.claude/",
+        "/.codex/",
+        "/.equinox/",
+        "/.agents/",
+        "/brain/",
+        "/scratch/",
+        "/node_modules/",
+        "/target/",
+        "/vendor/",
+        "/.git/",
+    ];
+    if blocked_segments.iter().any(|seg| norm.contains(seg)) {
+        return true;
+    }
+
+    let file_name = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    // Always allow core config & lock files
+    if matches!(
+        file_name,
+        "package.json"
+            | "package-lock.json"
+            | "tsconfig.json"
+            | "settings.json"
+            | "hooks.json"
+            | "mcp_config.json"
+            | "claude_desktop_config.json"
+            | "composer.json"
+            | "composer.lock"
+            | "manifest.json"
+            | "vercel.json"
+            | "wrangler.json"
+            | "cargo.toml"
+            | "cargo.lock"
+            | ".gitignore"
+            | ".dockerignore"
+            | ".env"
+            | ".env.example"
+            | ".env.local"
+    ) || file_name.starts_with("tsconfig.")
+        || file_name.starts_with(".eslintrc")
+        || file_name.starts_with(".prettierrc")
+        || file_name.starts_with(".env.")
+    {
+        return true;
+    }
+
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    matches!(
+        ext,
+        "md" | "mdx"
+            | "txt"
+            | "rst"
+            | "sql"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "lock"
+            | "log"
+            | "csv"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "ico"
+            | "pdf"
+    )
+}
+
+pub fn is_test_file(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    let file_name = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains("_test.")
+        || file_name.ends_with("test.php")
+        || file_name.ends_with("tests.php")
+        || norm.contains("/__tests__/")
+        || norm.contains("/tests/")
+        || norm.contains("/spec/")
+}
+
+pub fn is_code_or_test_path(raw: &str, changed_lines: usize) -> bool {
+    if is_protected_or_non_code_path(raw) {
+        return false;
+    }
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    if ext == "json" {
+        // Only offload substantial non-config JSON files (e.g., i18n locale dictionaries / fixtures)
+        return changed_lines >= 25;
+    }
+
+    matches!(
+        ext,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "vue"
+            | "svelte"
+            | "php"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "swift"
+            | "dart"
+            | "cs"
+            | "cpp"
+            | "cc"
+            | "c"
+            | "h"
+            | "hpp"
+            | "rb"
+            | "ex"
+            | "exs"
+            | "scala"
+            | "zig"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "sh"
+            | "ps1"
+    )
+}
+
+fn first_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.lines().count().max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::WorkOrder;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    fn test_cfg(mode: &str) -> EquinoxConfig {
+        let mut cfg = EquinoxConfig::default();
+        cfg.routing.offload_mode = mode.to_string();
+        cfg.routing.enforce_hooks = true;
+        cfg
+    }
+
+    fn ready_env() -> HookEnvSnapshot {
+        HookEnvSnapshot {
+            local_endpoint_online: true,
+            local_model_on_disk: true,
+            available_ram_mb: 16384,
+            required_free_ram_mb: 3072,
+            recent_failed_wo: false,
+        }
+    }
+
+    fn sample_code(lines: usize) -> String {
+        (0..lines)
+            .map(|i| format!("export const line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn antigravity_write_file_blocks_large_code_in_maximum_mode() {
+        let payload = json!({
+            "hookEventName": "PreToolUse",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "toolCall": {
+                "id": "call_1",
+                "name": "write_file",
+                "args": {
+                    "Path": "D:/Dev/runelabs/ParadiseHMS/web/src/stores/booking.ts",
+                    "Content": sample_code(28)
+                }
+            }
+        });
+        let insp = parse_tool_inspection(&HookProvider::Gemini, &payload);
+        assert!(insp.is_edit_tool);
+        assert_eq!(insp.changed_lines, 28);
+
+        let dec = evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Gemini, &insp, &ready_env());
+        match dec {
+            PreToolDecision::Deny {
+                reason,
+                primary_file,
+                changed_lines,
+            } => {
+                assert!(primary_file.ends_with("booking.ts"));
+                assert_eq!(changed_lines, 28);
+                assert!(reason.contains("equinox_offload_task"));
+                assert!(reason.contains("Modo Economia Máxima"));
+            }
+            PreToolDecision::Allow => panic!("expected Deny for 28-line ts file in maximum mode"),
+        }
+    }
+
+    #[test]
+    fn claude_edit_allows_small_surgical_fix_and_blocks_large_multiedit() {
+        let small = json!({
+            "tool_name": "Edit",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "tool_input": {
+                "file_path": "D:/Dev/runelabs/ParadiseHMS/app/Services/RateService.php",
+                "old_string": "$a = 1;\n$b = 2;",
+                "new_string": "$a = 2;\n$b = 3;"
+            }
+        });
+        let small_insp = parse_tool_inspection(&HookProvider::Claude, &small);
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &small_insp, &ready_env()),
+            PreToolDecision::Allow
+        );
+
+        let multi = json!({
+            "tool_name": "MultiEdit",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "tool_input": {
+                "file_path": "D:/Dev/runelabs/ParadiseHMS/app/Services/RateService.php",
+                "edits": [
+                    { "old_string": "a", "new_string": sample_code(8) },
+                    { "old_string": "b", "new_string": sample_code(9) }
+                ]
+            }
+        });
+        let multi_insp = parse_tool_inspection(&HookProvider::Claude, &multi);
+        assert_eq!(multi_insp.changed_lines, 17);
+        assert!(matches!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &multi_insp, &ready_env()),
+            PreToolDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn codex_apply_patch_and_bash_write_are_intercepted_while_normal_bash_is_allowed() {
+        let patch_lines: String = (0..18)
+            .map(|i| format!("+export function fn_{i}() {{ return {i}; }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: src/utils/billing.ts\n{patch_lines}\n*** End Patch"
+        );
+        let payload = json!({
+            "tool_name": "apply_patch",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "tool_input": { "patch": patch }
+        });
+        let insp = parse_tool_inspection(&HookProvider::Codex, &payload);
+        assert_eq!(insp.target_paths, vec!["src/utils/billing.ts"]);
+        assert_eq!(insp.changed_lines, 18);
+        assert!(matches!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Codex, &insp, &ready_env()),
+            PreToolDecision::Deny { .. }
+        ));
+
+        // Normal Bash command (git status / cargo test) must NEVER be blocked
+        let normal_bash = json!({
+            "tool_name": "Bash",
+            "cwd": "D:/Dev/outfight/Equinox",
+            "tool_input": { "command": "git status --short && cargo test" }
+        });
+        let bash_insp = parse_tool_inspection(&HookProvider::Codex, &normal_bash);
+        assert!(!bash_insp.is_edit_tool);
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Codex, &bash_insp, &ready_env()),
+            PreToolDecision::Allow
+        );
+
+        // Large heredoc writing a .ts file via Bash in Codex IS intercepted
+        let heredoc = format!(
+            "cat << 'EOF' > src/utils/rates.ts\n{}\nEOF",
+            sample_code(20)
+        );
+        let write_bash = json!({
+            "tool_name": "Bash",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "tool_input": { "command": heredoc }
+        });
+        let write_insp = parse_tool_inspection(&HookProvider::Codex, &write_bash);
+        assert!(write_insp.is_edit_tool);
+        assert!(matches!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Codex, &write_insp, &ready_env()),
+            PreToolDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn non_code_files_and_balanced_mode_rules_are_respected() {
+        // Markdown & SQL always allowed even in maximum mode
+        for path in [
+            "D:/Dev/runelabs/ParadiseHMS/docs/PLAN.md",
+            "D:/Dev/runelabs/ParadiseHMS/database/migrations/2026_add_folios.sql",
+            "C:/Users/Specter/.claude/settings.json",
+            "D:/Dev/runelabs/ParadiseHMS/package.json",
+        ] {
+            let p = json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": path, "content": sample_code(60) }
+            });
+            let insp = parse_tool_inspection(&HookProvider::Claude, &p);
+            assert_eq!(
+                evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &ready_env()),
+                PreToolDecision::Allow,
+                "expected Allow for {path}"
+            );
+        }
+
+        // Balanced mode: allows 20-line edit in regular source file, denies 20-line edit in test file
+        let src_edit = json!({
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": "src/service.ts",
+                "old_string": "x",
+                "new_string": sample_code(20)
+            }
+        });
+        let test_edit = json!({
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": "src/service.spec.ts",
+                "old_string": "x",
+                "new_string": sample_code(20)
+            }
+        });
+        assert_eq!(
+            evaluate_pre_tool(
+                &test_cfg("balanced"),
+                &HookProvider::Claude,
+                &parse_tool_inspection(&HookProvider::Claude, &src_edit),
+                &ready_env()
+            ),
+            PreToolDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_pre_tool(
+                &test_cfg("balanced"),
+                &HookProvider::Claude,
+                &parse_tool_inspection(&HookProvider::Claude, &test_edit),
+                &ready_env()
+            ),
+            PreToolDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn safety_guards_prevent_deadlocks_and_oom() {
+        let payload = json!({
+            "tool_name": "Write",
+            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "tool_input": {
+                "file_path": "D:/Dev/runelabs/ParadiseHMS/src/foo.ts",
+                "content": sample_code(30)
+            }
+        });
+        let insp = parse_tool_inspection(&HookProvider::Claude, &payload);
+
+        // 1. Recent failed Work Order -> automatic unblock!
+        let mut failed_env = ready_env();
+        failed_env.recent_failed_wo = true;
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &failed_env),
+            PreToolDecision::Allow
+        );
+
+        // 2. No local engine/model available -> automatic unblock!
+        let no_local = HookEnvSnapshot {
+            local_endpoint_online: false,
+            local_model_on_disk: false,
+            available_ram_mb: 16384,
+            required_free_ram_mb: 3072,
+            recent_failed_wo: false,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &no_local),
+            PreToolDecision::Allow
+        );
+
+        // 3. Low RAM on cold hybrid model (e.g. Qwen4-35B needing ~15 GB free RAM while PC has 6 GB free) -> automatic unblock!
+        let mut managed_cfg = test_cfg("maximum");
+        managed_cfg.local_engine.mode = "managed_llama_server".to_string();
+        managed_cfg.routing.min_free_ram_mb = 3072;
+        let low_ram = HookEnvSnapshot {
+            local_endpoint_online: false,
+            local_model_on_disk: true,
+            available_ram_mb: 6000,
+            required_free_ram_mb: 15000,
+            recent_failed_wo: false,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&managed_cfg, &HookProvider::Claude, &insp, &low_ram),
+            PreToolDecision::Allow
+        );
+
+        // 4. DB recent failed Work Order query works end-to-end
+        let dir = std::env::temp_dir().join(format!("equinox_hook_db_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut wo = WorkOrder {
+            id: format!("wo_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            title: "Test slice".into(),
+            spec: "Edit foo.ts".into(),
+            repo_path: "D:/Dev/runelabs/ParadiseHMS".into(),
+            files_hint: vec!["src/foo.ts".into()],
+            verify_cmd: None,
+            use_worktree: false,
+            worktree_path: None,
+            branch_name: None,
+            requested_by: "claude".into(),
+            assigned_engine: "local".into(),
+            escalate_to: None,
+            status: "running".into(),
+            max_steps: 8,
+            steps_taken: 0,
+            local_tokens_in: 0,
+            local_tokens_out: 0,
+            frontier_tokens_saved: 0,
+            verify_passed: None,
+            verify_output: None,
+            git_diff: None,
+            summary: None,
+            error: None,
+            created_at: now.clone(),
+            started_at: Some(now.clone()),
+            finished_at: None,
+        };
+        db.insert_work_order(&wo).unwrap();
+        assert!(!db
+            .has_recent_failed_work_order(
+                Some("D:/Dev/runelabs/ParadiseHMS"),
+                &["D:/Dev/runelabs/ParadiseHMS/src/foo.ts".into()],
+                600
+            )
+            .unwrap());
+        wo.status = "failed".into();
+        wo.error = Some("local error".into());
+        wo.finished_at = Some(Utc::now().to_rfc3339());
+        db.update_work_order(&wo).unwrap();
+        assert!(db
+            .has_recent_failed_work_order(
+                Some("D:/Dev/runelabs/ParadiseHMS"),
+                &["D:/Dev/runelabs/ParadiseHMS/src/foo.ts".into()],
+                600
+            )
+            .unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

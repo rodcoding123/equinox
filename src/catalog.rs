@@ -107,7 +107,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             min_ram_gb: 28.0,
             best_for: vec!["coding".into()],
             speed_hint: "~30–50 tok/s".into(),
-            highlights: vec!["Destilado p/ Código".into(), "llama-server CUDA".into(), "PLE na RAM/SSD".into()],
+            highlights: vec!["Destilado p/ Código".into(), "Híbrido GPU + RAM".into(), "Precisa ~15 GB RAM livre".into()],
             benchmarks: vec![
                 bm("Agentes", "Base DeepSWE + LoRA Fable-5", 64.0, "61.8%+"),
                 bm("Código", "Base LiveCode v6 + LoRA", 78.0, "76.0%+"),
@@ -128,7 +128,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             min_ram_gb: 16.0,
             best_for: vec!["coding".into(), "balanced".into()],
             speed_hint: "~45–70 tok/s".into(),
-            highlights: vec!["OpenAI Open".into(), "Ótimo p/ Agentes".into(), "Sobra VRAM".into()],
+            highlights: vec!["100% VRAM · 0 GB RAM".into(), "Ótimo p/ Multitarefa".into(), "OpenAI Open".into()],
             benchmarks: vec![
                 bm("Agentes", "SWE-bench Verified", 60.7, "60.7%"),
                 bm("Código", "LiveCodeBench (high)", 70.0, "70.0%"),
@@ -227,7 +227,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             min_ram_gb: 12.0,
             best_for: vec!["fast".into(), "coding".into()],
             speed_hint: "~70–110 tok/s".into(),
-            highlights: vec!["Super leve".into(), "Ótimo p/ 8 GB".into()],
+            highlights: vec!["100% VRAM · 0 GB RAM".into(), "Ideal c/ 3 IAs em paralelo".into()],
             benchmarks: vec![
                 bm("Agentes", "SWE-bench Verified", 51.2, "51.2%"),
                 bm("Código", "LiveCodeBench v6", 69.8, "69.8%"),
