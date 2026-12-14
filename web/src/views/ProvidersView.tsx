@@ -153,7 +153,57 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
   const gpu = data.hardware.gpu;
   const localReady = setup?.local_ready ?? data.engine.status === 'ready';
   const job = setup?.install_job;
+
+  // Build unified "Installed on this PC" list so downloaded models NEVER disappear when switching filters
+  const installedList: {
+    id: string;
+    name: string;
+    engineLabel: string;
+    active: boolean;
+  }[] = [];
+
+  for (const m of catalog.models) {
+    if (m.already_installed || m.active) {
+      installedList.push({
+        id: m.id,
+        name: m.name,
+        engineLabel: m.install_method === 'llama_server_qwen4' ? 'llama-server CUDA (sob demanda)' : 'Ollama',
+        active: m.active,
+      });
+    }
+  }
+  for (const om of setup?.ollama_models ?? []) {
+    const alreadyInCatalog = installedList.some(
+      (x) => x.id === om || om.startsWith(`${x.id}:`)
+    );
+    if (!alreadyInCatalog) {
+      const isActive =
+        data.local_engine_config.endpoint.includes('11434') &&
+        (data.engine.active_model === om || data.local_engine_config.model === om);
+      installedList.push({
+        id: om,
+        name: om,
+        engineLabel: 'Ollama (já instalado neste PC)',
+        active: isActive,
+      });
+    }
+  }
+
   const visibleModels = showAllModels ? catalog.models : catalog.models.slice(0, 4);
+
+  async function handleSelectInstalled(id: string, name: string) {
+    setBusy(id);
+    try {
+      const res = await api.setupInstallModel(id);
+      onToast(res.message || `${name} ativado!`);
+      onRefresh();
+      await load(useCase);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Não foi possível ativar o modelo.');
+    } finally {
+      setBusy(null);
+    }
+  }
 
   return (
     <div>
@@ -200,6 +250,51 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
             )}
           </div>
         </div>
+
+        {/* Always-visible Installed Models section */}
+        {installedList.length > 0 && (
+          <div style={{ marginBottom: 20 }}>
+            <div
+              style={{
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: 'var(--eq-ink-2)',
+                marginBottom: 8,
+              }}
+            >
+              Instalados no seu PC ({installedList.length})
+            </div>
+            <div className="eq-settings-group">
+              {installedList.map((inst) => (
+                <div
+                  key={inst.id}
+                  className="eq-settings-row"
+                  style={inst.active ? { background: 'rgba(30, 142, 62, 0.045)' } : undefined}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="eq-row-name">{inst.name}</span>
+                      <span className="eq-pill gray">{inst.engineLabel}</span>
+                    </div>
+                  </div>
+                  {inst.active ? (
+                    <span className="eq-pill green">
+                      <Check size={14} /> Em uso
+                    </span>
+                  ) : (
+                    <button
+                      className="eq-btn primary sm"
+                      disabled={busy !== null}
+                      onClick={() => handleSelectInstalled(inst.id, inst.name)}
+                    >
+                      {busy === inst.id ? 'Trocando…' : 'Usar este'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Use-case goal selector */}
         <div

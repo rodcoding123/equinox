@@ -346,12 +346,89 @@ pub async fn install_or_activate_model(
     db: Db,
     tx: broadcast::Sender<String>,
 ) -> Result<InstallJobState> {
-    let spec = catalog::all_models()
+    // Allow instant switching to ANY already-installed Ollama model (even if not in the curated 9-model catalog, e.g. qwen2.5:1.5b)
+    let catalog_spec = catalog::all_models()
         .into_iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| anyhow!("Modelo `{model_id}` não encontrado no catálogo."))?;
+        .find(|m| m.id == model_id);
+
+    if catalog_spec.is_none() {
+        let bin = which_binary("ollama").ok_or_else(|| {
+            anyhow!("Modelo `{model_id}` não encontrado no catálogo e Ollama não está instalado.")
+        })?;
+        ensure_ollama_running(&bin).await?;
+        let existing = detect_ollama_models().await;
+        if let Some(matched) = existing.iter().find(|im| im.as_str() == model_id) {
+            // Stop managed llama-server if running so VRAM is free for Ollama
+            let _ = engine.unload_managed().await;
+            {
+                let mut cfg = cfg_lock.write().await;
+                cfg.local_engine.mode = "auto".to_string();
+                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                cfg.local_engine.model = matched.clone();
+                cfg.save()?;
+            }
+            let done = InstallJobState {
+                state: "done".to_string(),
+                percent: 100,
+                step: "Ativado!".to_string(),
+                message: format!("{matched} agora é sua IA local ativa (via Ollama)."),
+            };
+            *job.write().await = done.clone();
+            let _ = db.log_event("engine", "local", &format!("Modelo ativo: {matched}"), "Ollama", 0, 0);
+            let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+            return Ok(done);
+        }
+        return Err(anyhow!("Modelo `{model_id}` não encontrado no catálogo nem no Ollama."));
+    }
+
+    let spec = catalog_spec.unwrap();
 
     if spec.install_method == "llama_server_qwen4" {
+        // If Qwen4 Fable-5 files + llama-server are ALREADY installed on disk, just switch active config immediately!
+        if has_qwen4_fable_files() {
+            let cfg_snap = cfg_lock.read().await.clone();
+            if let Some(llama_bin) = find_llama_server_bin(&cfg_snap) {
+                let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+                let mut model_gguf: Option<String> = None;
+                let mut ple_gguf: Option<String> = None;
+                for e in walkdir::WalkDir::new(&models_dir).into_iter().flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if name.contains("engram") || name.contains("ple") {
+                            ple_gguf = Some(p.to_string_lossy().replace('\\', "/"));
+                        } else {
+                            model_gguf = Some(p.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+                if let Some(mpath) = model_gguf {
+                    {
+                        let mut cfg = cfg_lock.write().await;
+                        cfg.local_engine.mode = "managed_llama_server".to_string();
+                        cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                        cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                        cfg.local_engine.llama_server_bin = Some(llama_bin.to_string_lossy().replace('\\', "/"));
+                        cfg.local_engine.model_path = Some(mpath);
+                        cfg.local_engine.ple_path = ple_gguf;
+                        cfg.local_engine.gpu_layers = -1;
+                        cfg.local_engine.lazy_mode = "on".to_string();
+                        cfg.local_engine.extra_args = vec![];
+                        cfg.save()?;
+                    }
+                    let done = InstallJobState {
+                        state: "done".to_string(),
+                        percent: 100,
+                        step: "Ativado!".to_string(),
+                        message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda na GPU).".to_string(),
+                    };
+                    *job.write().await = done.clone();
+                    let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server CUDA", 0, 0);
+                    let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+                    return Ok(done);
+                }
+            }
+        }
         return start_qwen4_install(cfg_lock, engine, job, db, tx).await;
     }
 
