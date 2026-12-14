@@ -714,19 +714,34 @@ Rules:
     wo.frontier_tokens_saved = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
 
     if wo.error.is_none() {
-        let passed = wo.verify_passed.unwrap_or(true);
-        wo.status = if passed {
-            "succeeded".to_string()
+        let diff_empty = wo.git_diff.as_deref().unwrap_or("").trim().is_empty();
+        let expected_edits = !wo.files_hint.is_empty();
+        if expected_edits && touched_files.is_empty() && diff_empty {
+            wo.status = "failed".to_string();
+            wo.error = Some(
+                "Worker local encerrou sem alterar nenhum arquivo (git_diff vazio).".to_string(),
+            );
+            wo.summary = finished_summary.or_else(|| wo.error.clone());
+            // Clean up untouched temporary worktree so ~/.equinox/worktrees never accumulates empty branches
+            if let Some(wt_str) = wo.worktree_path.take() {
+                cleanup_git_worktree(git_root.as_deref().unwrap_or(&repo), Path::new(&wt_str), wo.branch_name.as_deref());
+                wo.branch_name = None;
+            }
         } else {
-            "failed".to_string()
-        };
-        wo.summary = finished_summary.or_else(|| {
-            Some(if passed {
-                "Local worker completed work order.".to_string()
+            let passed = wo.verify_passed.unwrap_or(true);
+            wo.status = if passed {
+                "succeeded".to_string()
             } else {
-                "Local worker finished steps, but verification failed.".to_string()
-            })
-        });
+                "failed".to_string()
+            };
+            wo.summary = finished_summary.or_else(|| {
+                Some(if passed {
+                    "Local worker completed work order.".to_string()
+                } else {
+                    "Local worker finished steps, but verification failed.".to_string()
+                })
+            });
+        }
     }
 
     wo.finished_at = Some(Utc::now().to_rfc3339());

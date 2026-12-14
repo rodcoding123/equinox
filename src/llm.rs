@@ -171,11 +171,7 @@ impl LocalEngineManager {
         if let Some(online) = any_online {
             st.status = "ready".to_string();
             st.active_endpoint = online.endpoint.clone();
-            if let Some(first_model) = online.models.first() {
-                if !first_model.is_empty() {
-                    st.active_model = first_model.clone();
-                }
-            }
+            st.active_model = pick_preferred_model(&online.models, &cfg.model);
         } else if st.managed.is_none() && st.status != "loading" {
             st.status = if cfg.model_path.is_some() {
                 "idle_unloaded".to_string()
@@ -388,12 +384,7 @@ impl LocalEngineManager {
         let backends = self.probe_backends(cfg).await;
         // Prefer configured endpoint if online
         if let Some(b) = backends.iter().find(|b| b.name == "configured" && b.online) {
-            let model = b
-                .models
-                .first()
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| cfg.model.clone());
+            let model = pick_preferred_model(&b.models, &cfg.model);
             let mut st = self.inner.write().await;
             st.last_used = Some(Instant::now());
             st.status = "ready".to_string();
@@ -419,12 +410,7 @@ impl LocalEngineManager {
         // Fallback to any discovered local OpenAI-compatible engine (LM Studio, llama-server, Ollama)
         if cfg.mode == "auto" {
             if let Some(b) = backends.into_iter().find(|b| b.online) {
-                let model = b
-                    .models
-                    .first()
-                    .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| cfg.model.clone());
+                let model = pick_preferred_model(&b.models, &cfg.model);
                 let mut st = self.inner.write().await;
                 st.last_used = Some(Instant::now());
                 st.status = "ready".to_string();
@@ -451,20 +437,49 @@ impl LocalEngineManager {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(self.in_flight.clone());
         let (endpoint, model) = self.ensure_ready(cfg).await?;
-        let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+        let is_ollama = endpoint.contains(":11434");
 
-        let mut payload = json!({
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        });
-        if let Some(t) = tools {
-            if !t.is_empty() {
-                payload["tools"] = Value::Array(t.to_vec());
-                payload["tool_choice"] = json!("auto");
+        let (url, payload) = if is_ollama {
+            // Use Ollama's native /api/chat so we reliably apply 16K context (`num_ctx`)
+            // and `think: false` for thinking models like qwen3.5:9b (30x faster, stays 100% GPU).
+            let base = endpoint
+                .trim_end_matches('/')
+                .trim_end_matches("/v1");
+            let url = format!("{base}/api/chat");
+            let num_ctx = cfg.ctx_size.clamp(8192, 16384);
+            let mut p = json!({
+                "model": model,
+                "messages": normalize_messages_for_ollama(messages),
+                "stream": false,
+                "think": false,
+                "options": {
+                    "num_ctx": num_ctx,
+                    "temperature": temperature,
+                    "num_predict": max_tokens,
+                }
+            });
+            if let Some(t) = tools {
+                if !t.is_empty() {
+                    p["tools"] = Value::Array(t.to_vec());
+                }
             }
-        }
+            (url, p)
+        } else {
+            let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+            let mut p = json!({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            });
+            if let Some(t) = tools {
+                if !t.is_empty() {
+                    p["tools"] = Value::Array(t.to_vec());
+                    p["tool_choice"] = json!("auto");
+                }
+            }
+            (url, p)
+        };
 
         let mut req = self.client.post(&url).json(&payload);
         if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -492,8 +507,9 @@ impl LocalEngineManager {
 
         let msg = val
             .pointer("/choices/0/message")
+            .or_else(|| val.get("message"))
             .cloned()
-            .ok_or_else(|| anyhow!("Missing choices[0].message in local LLM response"))?;
+            .ok_or_else(|| anyhow!("Missing message in local LLM response"))?;
 
         let content = msg
             .get("content")
@@ -536,10 +552,12 @@ impl LocalEngineManager {
 
         let prompt_tokens = val
             .pointer("/usage/prompt_tokens")
+            .or_else(|| val.get("prompt_eval_count"))
             .and_then(|v| v.as_i64())
             .unwrap_or((serde_json::to_string(messages).unwrap_or_default().len() / 4) as i64);
         let completion_tokens = val
             .pointer("/usage/completion_tokens")
+            .or_else(|| val.get("eval_count"))
             .and_then(|v| v.as_i64())
             .unwrap_or((content.len() / 4) as i64);
 
@@ -568,6 +586,49 @@ pub struct ChatCompletion {
     pub tool_calls: Vec<ParsedToolCall>,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+}
+
+fn pick_preferred_model(available: &[String], configured: &str) -> String {
+    let want = configured.trim();
+    if !want.is_empty() {
+        if let Some(exact) = available.iter().find(|m| m.eq_ignore_ascii_case(want)) {
+            return exact.clone();
+        }
+        let prefix = format!("{want}:");
+        if let Some(pref) = available
+            .iter()
+            .find(|m| m.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+        {
+            return pref.clone();
+        }
+    }
+    available
+        .first()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| configured.to_string())
+}
+
+/// Ollama's native `/api/chat` expects `tool_calls[].function.arguments` as a JSON object
+/// (rather than OpenAI's stringified JSON), so convert string arguments seamlessly.
+fn normalize_messages_for_ollama(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut cloned = m.clone();
+            if let Some(arr) = cloned.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for tc in arr.iter_mut() {
+                    if let Some(func) = tc.get_mut("function").and_then(|v| v.as_object_mut()) {
+                        if let Some(Value::String(s)) = func.get("arguments").cloned() {
+                            let parsed = serde_json::from_str::<Value>(&s).unwrap_or(json!({}));
+                            func.insert("arguments".to_string(), parsed);
+                        }
+                    }
+                }
+            }
+            cloned
+        })
+        .collect()
 }
 
 fn parse_port_from_url(url: &str) -> Option<u16> {
@@ -614,5 +675,24 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn prefers_configured_ollama_model_and_normalizes_tool_args() {
+        let models = vec!["qwen2.5:1.5b".to_string(), "qwen3.5:9b".to_string()];
+        assert_eq!(pick_preferred_model(&models, "qwen3.5:9b"), "qwen3.5:9b");
+        assert_eq!(pick_preferred_model(&models, "qwen3.5"), "qwen3.5:9b");
+
+        let msgs = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+            }]
+        })];
+        let norm = normalize_messages_for_ollama(&msgs);
+        assert_eq!(norm[0]["tool_calls"][0]["function"]["arguments"]["path"], "a.rs");
     }
 }

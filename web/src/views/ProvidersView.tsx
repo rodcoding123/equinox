@@ -695,7 +695,8 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
               <div className="eq-row-hint">
                 Intercepta criações e edições de código (≥ 12 linhas) antes de gastarem tokens na
                 nuvem e redireciona automaticamente para sua IA local. Libera sozinho em ajustes
-                pequenos ou se a IA local falhar. (No Codex, aprove 1 vez com <code>/hooks</code>.)
+                pequenos ou se a IA local falhar. (No Codex Desktop, ative 1 vez em Configurações →
+                Hooks; no terminal CLI, use <code>/hooks</code>.)
               </div>
             </div>
             <button
