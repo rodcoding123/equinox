@@ -216,49 +216,66 @@ async fn dispatch_tool_call(
                     .map(String::from),
             };
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+            let wait_timeout_secs = args
+                .get("wait_timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(5, 180);
             let wo = worker::create_work_order(db, &cfg, req)
                 .map_err(|e| (-32000, e.to_string()))?;
 
-            if wait {
-                let completed = worker::execute_work_order(
-                    db.clone(),
-                    cfg,
-                    engine.clone(),
-                    tx.clone(),
-                    wo.id.clone(),
-                )
-                .await
-                .map_err(|e| (-32000, e.to_string()))?;
+            let db_c = db.clone();
+            let eng_c = engine.clone();
+            let tx_c = tx.clone();
+            let id_c = wo.id.clone();
+            let handle = tokio::spawn(async move {
+                worker::execute_work_order(db_c, cfg, eng_c, tx_c, id_c).await
+            });
 
-                let report = format!(
-                    "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Est. frontier tokens saved: {}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
-                    completed.id,
-                    completed.status,
-                    completed.assigned_engine,
-                    completed.steps_taken,
-                    completed.max_steps,
-                    completed.worktree_path.as_deref().unwrap_or("in-place"),
-                    completed.branch_name.as_deref().unwrap_or("none"),
-                    completed.verify_passed,
-                    completed.local_tokens_in + completed.local_tokens_out,
-                    completed.frontier_tokens_saved,
-                    completed
-                        .summary
-                        .as_deref()
-                        .or(completed.error.as_deref())
-                        .unwrap_or("(none)"),
-                    completed.verify_output.as_deref().unwrap_or("(none)"),
-                    completed.git_diff.as_deref().unwrap_or("(no diff)")
-                );
-                Ok(tool_text_ok(&report))
+            if wait {
+                // Bounded wait so MCP clients never hit hard RPC timeouts on cold GPU loads or multi-step runs
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout_secs);
+                while !handle.is_finished() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
+                if handle.is_finished() {
+                    let completed = handle
+                        .await
+                        .map_err(|e| (-32000, e.to_string()))?
+                        .map_err(|e| (-32000, e.to_string()))?;
+
+                    let report = format!(
+                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Est. frontier tokens saved: {}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
+                        completed.id,
+                        completed.status,
+                        completed.assigned_engine,
+                        completed.steps_taken,
+                        completed.max_steps,
+                        completed.worktree_path.as_deref().unwrap_or("in-place"),
+                        completed.branch_name.as_deref().unwrap_or("none"),
+                        completed.verify_passed,
+                        completed.local_tokens_in + completed.local_tokens_out,
+                        completed.frontier_tokens_saved,
+                        completed
+                            .summary
+                            .as_deref()
+                            .or(completed.error.as_deref())
+                            .unwrap_or("(none)"),
+                        completed.verify_output.as_deref().unwrap_or("(none)"),
+                        completed.git_diff.as_deref().unwrap_or("(no diff)")
+                    );
+                    Ok(tool_text_ok(&report))
+                } else {
+                    let cur = db.get_work_order(&wo.id).ok().flatten();
+                    let step_info = cur
+                        .map(|w| format!("status={}, steps={}/{}", w.status, w.steps_taken, w.max_steps))
+                        .unwrap_or_else(|| "status=running".into());
+                    Ok(tool_text_ok(&format!(
+                        "Work Order `{}` is still running locally ({step_info}) after {wait_timeout_secs}s. Call `equinox_work_order_status(work_order_id=\"{}\")` in ~15-30s to retrieve its final summary and unified diff without timing out.",
+                        wo.id, wo.id
+                    )))
+                }
             } else {
-                let db_c = db.clone();
-                let eng_c = engine.clone();
-                let tx_c = tx.clone();
-                let id_c = wo.id.clone();
-                tokio::spawn(async move {
-                    let _ = worker::execute_work_order(db_c, cfg, eng_c, tx_c, id_c).await;
-                });
                 Ok(tool_text_ok(&format!(
                     "Queued Work Order `{}` asynchronously. Poll via equinox_work_order_status.",
                     wo.id
@@ -389,7 +406,8 @@ fn mcp_tool_definitions() -> Value {
                     "use_worktree": { "type": "boolean", "description": "Isolate edits in a git worktree (default true)" },
                     "requested_by": { "type": "string", "description": "Calling provider (claude | codex | gemini)" },
                     "max_steps": { "type": "integer" },
-                    "wait": { "type": "boolean", "description": "Wait synchronously for diff & test output (default true)" }
+                    "wait": { "type": "boolean", "description": "Wait up to wait_timeout_secs before returning async handle (default true)" },
+                    "wait_timeout_secs": { "type": "integer", "description": "Max seconds to wait synchronously before returning work_order_id for polling (default 50)" }
                 },
                 "required": ["title", "spec", "repo_path"]
             }

@@ -193,7 +193,7 @@ Rules:
     for step in 1..=wo.max_steps {
         let t0 = Instant::now();
         let resp = match engine
-            .chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 4096)
+            .chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 6144)
             .await
         {
             Ok(r) => r,
@@ -264,6 +264,7 @@ Rules:
             let input_preview = truncate(&tc.arguments.to_string(), 240);
             let (ok, output) = execute_worker_tool(
                 &workspace_dir,
+                &repo,
                 &tc.name,
                 &tc.arguments,
                 wo.verify_cmd.as_deref(),
@@ -300,7 +301,7 @@ Rules:
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": tc.id,
-                "content": truncate(&output, 8000)
+                "content": truncate(&output, 14000)
             }));
         }
 
@@ -316,12 +317,27 @@ Rules:
         }
     }
 
+    // If the step limit was reached without calling `finish`, request one concise wrap-up summary (no tools)
+    if finished_summary.is_none() && wo.error.is_none() {
+        messages.push(json!({
+            "role": "user",
+            "content": "You reached the step limit. Do not call any tools. Provide a concise 2-4 sentence summary of what you inspected, changed, and verified."
+        }));
+        if let Ok(wrap) = engine.chat(&cfg.local_engine, &messages, None, 0.15, 512).await {
+            wo.local_tokens_in += wrap.prompt_tokens;
+            wo.local_tokens_out += wrap.completion_tokens;
+            if !wrap.content.trim().is_empty() {
+                finished_summary = Some(wrap.content.trim().to_string());
+            }
+        }
+    }
+
     // Final verification gate if verify_cmd exists and edits happened since last run
     if wo.error.is_none() {
         if let Some(vcmd) = wo.verify_cmd.as_deref() {
             if last_verify_passed.is_none() || edited_since_verify {
                 let vt0 = Instant::now();
-                let (ok, out) = run_shell_in_dir(&workspace_dir, vcmd);
+                let (ok, out) = run_shell_in_dir_with_repo(&workspace_dir, Some(&repo), vcmd);
                 last_verify_passed = Some(ok);
                 last_verify_output = Some(out.clone());
                 let _ = db.add_work_order_step(
@@ -530,6 +546,9 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         return Err(anyhow!("git apply failed: {stderr}"));
     }
 
+    // Clean up temporary worktree & branch after clean apply so .equinox-worktrees never piles up
+    cleanup_git_worktree(repo, wt, wo.branch_name.as_deref());
+    wo.worktree_path = None;
     wo.status = "applied".to_string();
     db.update_work_order(&wo)?;
     let _ = db.log_event(
@@ -654,6 +673,7 @@ fn worker_tool_schemas() -> Vec<Value> {
 
 fn execute_worker_tool(
     workspace: &Path,
+    repo_root: &Path,
     name: &str,
     args: &Value,
     default_verify_cmd: Option<&str>,
@@ -734,7 +754,10 @@ fn execute_worker_tool(
             }
         }
         "read_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if rel.is_empty() {
+                return (false, "Missing required argument `path`".to_string());
+            }
             let path = match resolve_safe_path(workspace, rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
@@ -753,7 +776,7 @@ fn execute_worker_tool(
                 .get("end_line")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
-                .unwrap_or((start + 249).min(lines.len()))
+                .unwrap_or((start + 349).min(lines.len()))
                 .min(lines.len());
             if start > lines.len() {
                 return (true, "(empty or beyond EOF)".to_string());
@@ -766,9 +789,15 @@ fn execute_worker_tool(
             (true, out.join("\n"))
         }
         "patch_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
             let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() || old_text.is_empty() {
+                return (
+                    false,
+                    "Missing required arguments `path` and non-empty `old_text`".to_string(),
+                );
+            }
             let path = match resolve_safe_path(workspace, rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
@@ -777,7 +806,12 @@ fn execute_worker_tool(
                 Ok(c) => c,
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
-            let count = content.matches(old_text).count();
+            // Normalize CRLF -> LF for matching so Windows git checkouts never break LF patches from LLMs
+            let uses_crlf = content.contains("\r\n");
+            let norm_content = content.replace("\r\n", "\n");
+            let norm_old = old_text.replace("\r\n", "\n");
+            let norm_new = new_text.replace("\r\n", "\n");
+            let count = norm_content.matches(&norm_old).count();
             if count == 0 {
                 return (false, format!("old_text not found in {rel}"));
             }
@@ -787,15 +821,21 @@ fn execute_worker_tool(
                     format!("old_text matched {count} times in {rel}; supply more context"),
                 );
             }
-            let updated = content.replacen(old_text, new_text, 1);
+            let mut updated = norm_content.replacen(&norm_old, &norm_new, 1);
+            if uses_crlf {
+                updated = updated.replace('\n', "\r\n");
+            }
             match std::fs::write(&path, updated) {
                 Ok(_) => (true, format!("Patched {rel} successfully")),
                 Err(e) => (false, format!("Failed to write {rel}: {e}")),
             }
         }
         "write_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() {
+                return (false, "Missing required argument `path`".to_string());
+            }
             let path = match resolve_safe_path(workspace, rel, true) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
@@ -815,7 +855,7 @@ fn execute_worker_tool(
                 .filter(|s| !s.trim().is_empty())
                 .or(default_verify_cmd);
             match cmd {
-                Some(c) => run_shell_in_dir(workspace, c),
+                Some(c) => run_shell_in_dir_with_repo(workspace, Some(repo_root), c),
                 None => (false, "No verification command configured".to_string()),
             }
         }
@@ -831,6 +871,14 @@ fn execute_worker_tool(
 }
 
 pub fn run_shell_in_dir(dir: &Path, command: &str) -> (bool, String) {
+    run_shell_in_dir_with_repo(dir, None, command)
+}
+
+pub fn run_shell_in_dir_with_repo(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    command: &str,
+) -> (bool, String) {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -841,6 +889,12 @@ pub fn run_shell_in_dir(dir: &Path, command: &str) -> (bool, String) {
         c
     };
     cmd.current_dir(dir);
+    // Share main repo's Cargo target cache automatically when verifying inside a Rust git worktree
+    if let Some(root) = repo_root {
+        if root != dir && root.join("Cargo.toml").is_file() && std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            cmd.env("CARGO_TARGET_DIR", root.join("target"));
+        }
+    }
     let started = Instant::now();
     match cmd.output() {
         Ok(out) => {
@@ -932,6 +986,22 @@ fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
     Ok((wt_path, branch))
 }
 
+fn cleanup_git_worktree(repo: &Path, wt: &Path, branch: Option<&str>) {
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(wt)
+        .output();
+    if let Some(b) = branch {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["branch", "-D", b])
+            .output();
+    }
+}
+
 fn capture_git_diff(dir: &Path) -> Result<String> {
     // Include untracked files in diff via temporary intent-to-add (`git add -N .`) inside isolated worktree
     let _ = Command::new("git")
@@ -976,10 +1046,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("hello.txt"), "alpha\nbeta\ngamma\n").unwrap();
 
-        let (ok, _) = execute_worker_tool(&dir, "read_file", &json!({"path": "../secret.txt"}), None);
+        let (ok, _) = execute_worker_tool(&dir, &dir, "read_file", &json!({"path": "../secret.txt"}), None);
         assert!(!ok);
 
+        // Verify CRLF Windows files patch cleanly when LLM emits LF old_text
+        std::fs::write(dir.join("crlf.txt"), "line1\r\nline2\r\nline3\r\n").unwrap();
         let (ok, _) = execute_worker_tool(
+            &dir,
+            &dir,
+            "patch_file",
+            &json!({"path": "crlf.txt", "old_text": "line1\nline2", "new_text": "line1\nLINE2_FIXED"}),
+            None,
+        );
+        assert!(ok);
+        let crlf_after = std::fs::read_to_string(dir.join("crlf.txt")).unwrap();
+        assert!(crlf_after.contains("LINE2_FIXED\r\n"));
+
+        let (ok, _) = execute_worker_tool(
+            &dir,
             &dir,
             "patch_file",
             &json!({"path": "hello.txt", "old_text": "beta", "new_text": "BETA_PATCHED"}),

@@ -1093,7 +1093,7 @@ const EQUINOX_PROTOCOL_BLOCK: &str = r#"<!-- EQUINOX:BEGIN -->
 ## Equinox Shared Hub & Local Offload (Harness²)
 Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e o motor local do usuário:
 1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no início de tarefas relevantes para herdar preferências do usuário, decisões de projeto e handoffs recentes das outras IAs sem gastar tokens redescobrindo tudo.
-2. **Delegue execução granular pro PC local:** Depois de planejar, envie implementações bem especificadas, refatorações, criação de testes e loops de verificação para `equinox_offload_task` (roda localmente em git worktree isolado) e revise o diff retornado — economizando 80–95% da cota frontier.
+2. **Delegue execução granular pro PC local:** Depois de planejar, envie implementações bem especificadas (1–3 arquivos por Work Order, citando caminhos exatos, faixas de linha aproximadas e comando `verify_cmd`) para `equinox_offload_task` (roda localmente em git worktree isolado). Se retornar ainda em andamento, acompanhe via `equinox_work_order_status` e revise o diff retornado — economizando 80–95% da cota frontier.
 3. **Feche com um handoff curto:** Ao concluir mudanças importantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, status dos testes e próximo passo) para que as demais IAs saibam exatamente onde você parou.
 <!-- EQUINOX:END -->"#;
 
