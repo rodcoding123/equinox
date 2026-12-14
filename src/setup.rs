@@ -593,6 +593,200 @@ pub async fn install_or_activate_model(
     Ok(initial)
 }
 
+/// Permanently removes an installed local model (Ollama model or managed Qwen4 Fable-5 folder)
+/// to reclaim SSD space, unloading it first if active and safely switching to another installed model.
+pub async fn uninstall_model(
+    model_id: &str,
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    db: Db,
+    tx: broadcast::Sender<String>,
+) -> Result<Value> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Informe qual modelo deseja remover."));
+    }
+
+    let catalog_spec = catalog::all_models()
+        .into_iter()
+        .find(|m| m.id == trimmed || m.source_ref == trimmed);
+
+    let is_qwen4_managed = trimmed.eq_ignore_ascii_case("qwen4-fable5")
+        || trimmed.to_ascii_lowercase().contains("fable-5")
+        || catalog_spec
+            .as_ref()
+            .map(|s| s.install_method == "llama_server_qwen4")
+            .unwrap_or(false);
+
+    let (removed_label, freed_gb) = if is_qwen4_managed {
+        let _ = engine.unload_managed().await;
+        let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+        let bytes = dir_size_bytes(&models_dir);
+        if models_dir.exists() {
+            std::fs::remove_dir_all(&models_dir)
+                .with_context(|| format!("Não foi possível remover {}", models_dir.display()))?;
+        }
+        {
+            let mut cfg = cfg_lock.write().await;
+            let was_active = cfg
+                .local_engine
+                .model_path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().contains("qwen4-fable5"))
+                .unwrap_or(false)
+                || cfg.local_engine.model.to_ascii_lowercase().contains("fable-5");
+            cfg.local_engine.model_path = None;
+            cfg.local_engine.ple_path = None;
+            if was_active {
+                cfg.local_engine.mode = "auto".to_string();
+                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                cfg.local_engine.model.clear();
+            }
+            cfg.save()?;
+        }
+        (
+            "Qwen4 35B Coding (Fable-5)".to_string(),
+            (bytes as f64 / 1e9 * 10.0).round() / 10.0,
+        )
+    } else {
+        let bin = which_binary("ollama")
+            .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
+        ensure_ollama_running(&bin).await?;
+
+        let existing = detect_ollama_models().await;
+        let target_ref = catalog_spec
+            .as_ref()
+            .map(|s| s.source_ref.as_str())
+            .unwrap_or(trimmed);
+        let exact_tag = existing
+            .iter()
+            .find(|im| {
+                im.eq_ignore_ascii_case(trimmed)
+                    || im.eq_ignore_ascii_case(target_ref)
+                    || im
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}:", target_ref.to_ascii_lowercase()))
+            })
+            .cloned()
+            .unwrap_or_else(|| target_ref.to_string());
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .build()?;
+        let del_resp = client
+            .delete("http://127.0.0.1:11434/api/delete")
+            .json(&json!({ "name": exact_tag }))
+            .send()
+            .await;
+
+        let api_ok = del_resp.as_ref().map(|r| r.status().is_success()).unwrap_or(false);
+        if !api_ok {
+            let out = Command::new(&bin)
+                .args(["rm", &exact_tag])
+                .output()
+                .await
+                .context("Falha ao executar `ollama rm`")?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow!(
+                    "Não foi possível desinstalar `{exact_tag}` no Ollama: {}",
+                    stderr.trim()
+                ));
+            }
+        }
+
+        let est_gb = catalog_spec.as_ref().map(|s| s.size_gb as f64).unwrap_or(0.0);
+        let friendly = catalog_spec
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| exact_tag.clone());
+
+        {
+            let mut cfg = cfg_lock.write().await;
+            let was_active = cfg.local_engine.model.eq_ignore_ascii_case(&exact_tag)
+                || cfg.local_engine.model.eq_ignore_ascii_case(trimmed)
+                || cfg.local_engine.model.eq_ignore_ascii_case(target_ref);
+            if was_active {
+                cfg.local_engine.model.clear();
+            }
+            cfg.save()?;
+        }
+        (friendly, (est_gb * 10.0).round() / 10.0)
+    };
+
+    // If active model was cleared, fall back smoothly to the best remaining installed model
+    let remaining_ollama = if which_binary("ollama").is_some() {
+        detect_ollama_models().await
+    } else {
+        vec![]
+    };
+    let next_active = {
+        let mut cfg = cfg_lock.write().await;
+        if cfg.local_engine.model.trim().is_empty() {
+            if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
+                cfg.local_engine.mode = "auto".to_string();
+                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                cfg.local_engine.model = best;
+            } else if has_qwen4_fable_files() {
+                cfg.local_engine.mode = "managed_llama_server".to_string();
+                cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+            }
+            let _ = cfg.save();
+        }
+        cfg.local_engine.model.clone()
+    };
+
+    let space_note = if freed_gb > 0.1 {
+        format!(" (~{freed_gb:.1} GB liberados)")
+    } else {
+        String::new()
+    };
+    let switch_note = if !next_active.trim().is_empty() {
+        format!(" Modelo ativo agora: {next_active}.")
+    } else {
+        " Nenhum modelo local ativo no momento.".to_string()
+    };
+    let msg = format!("{removed_label} desinstalado com sucesso{space_note}.{switch_note}");
+    let _ = db.log_event("engine", "local", &format!("Modelo removido: {removed_label}"), &msg, 0, 0);
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"removed": trimmed, "active_model": next_active}}).to_string());
+
+    Ok(json!({
+        "ok": true,
+        "removed": trimmed,
+        "freed_gb": freed_gb,
+        "active_model": next_active,
+        "message": msg
+    }))
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    walkdir::WalkDir::new(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn select_fallback_model_after_uninstall(ollama_models: &[String]) -> Option<String> {
+    // Prefer stronger coding models over tiny 1.5B/3B fallbacks
+    let preferred_prefixes = ["gpt-oss", "qwen4", "qwen3-coder", "devstral", "qwen3.5", "gemma4:12b", "gemma4:26b"];
+    for pref in preferred_prefixes {
+        if let Some(m) = ollama_models
+            .iter()
+            .find(|im| im.to_ascii_lowercase().starts_with(pref))
+        {
+            return Some(m.clone());
+        }
+    }
+    ollama_models.first().cloned()
+}
+
 async fn ensure_ollama_running(bin: &PathBuf) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -2033,5 +2227,20 @@ mod tests {
         assert!(o_val["hooks"]["UserPromptSubmit"].is_array());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_model_after_uninstall_prefers_coding_models_over_tiny() {
+        let installed = vec!["qwen2.5:1.5b".to_string(), "gpt-oss:20b".to_string(), "qwen3.5:9b".to_string()];
+        assert_eq!(
+            select_fallback_model_after_uninstall(&installed).as_deref(),
+            Some("gpt-oss:20b")
+        );
+        let only_small = vec!["qwen2.5:1.5b".to_string()];
+        assert_eq!(
+            select_fallback_model_after_uninstall(&only_small).as_deref(),
+            Some("qwen2.5:1.5b")
+        );
+        assert_eq!(select_fallback_model_after_uninstall(&[]), None);
     }
 }

@@ -9,6 +9,7 @@ import {
   Power,
   Sparkles,
   Star,
+  Trash2,
 } from 'lucide-react';
 import {
   api,
@@ -42,6 +43,7 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
   const [testReply, setTestReply] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showAllModels, setShowAllModels] = useState(false);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   async function load(uc = useCase) {
     try {
@@ -159,6 +161,7 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
     id: string;
     name: string;
     engineLabel: string;
+    sizeGb?: number;
     active: boolean;
   }[] = [];
 
@@ -168,6 +171,7 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
         id: m.id,
         name: m.name,
         engineLabel: m.install_method === 'llama_server_qwen4' ? 'llama-server CUDA (sob demanda)' : 'Ollama',
+        sizeGb: m.size_gb,
         active: m.active,
       });
     }
@@ -193,6 +197,7 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
 
   async function handleSelectInstalled(id: string, name: string) {
     setBusy(id);
+    setConfirmRemoveId(null);
     try {
       const res = await api.setupInstallModel(id);
       onToast(res.message || `${name} ativado!`);
@@ -200,6 +205,21 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
       await load(useCase);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Não foi possível ativar o modelo.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleUninstallInstalled(id: string, name: string) {
+    setBusy(`rm:${id}`);
+    setConfirmRemoveId(null);
+    try {
+      const res = await api.setupUninstallModel(id);
+      onToast(res.message || `${name} desinstalado.`);
+      onRefresh();
+      await load(useCase);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Não foi possível desinstalar o modelo.');
     } finally {
       setBusy(null);
     }
@@ -275,21 +295,68 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span className="eq-row-name">{inst.name}</span>
                       <span className="eq-pill gray">{inst.engineLabel}</span>
+                      {inst.sizeGb ? (
+                        <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                          ~{inst.sizeGb.toFixed(0)} GB
+                        </span>
+                      ) : null}
                     </div>
                   </div>
-                  {inst.active ? (
-                    <span className="eq-pill green">
-                      <Check size={14} /> Em uso
-                    </span>
-                  ) : (
-                    <button
-                      className="eq-btn primary sm"
-                      disabled={busy !== null}
-                      onClick={() => handleSelectInstalled(inst.id, inst.name)}
-                    >
-                      {busy === inst.id ? 'Trocando…' : 'Usar este'}
-                    </button>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    {confirmRemoveId === inst.id ? (
+                      <>
+                        <span style={{ fontSize: 12, color: 'var(--eq-red)', fontWeight: 500 }}>
+                          Apagar do disco?
+                        </span>
+                        <button
+                          className="eq-btn sm"
+                          style={{
+                            background: 'var(--eq-red)',
+                            color: '#fff',
+                            borderColor: 'var(--eq-red)',
+                          }}
+                          disabled={busy !== null}
+                          onClick={() => handleUninstallInstalled(inst.id, inst.name)}
+                        >
+                          {busy === `rm:${inst.id}` ? 'Removendo…' : 'Confirmar'}
+                        </button>
+                        <button
+                          className="eq-btn soft sm"
+                          disabled={busy !== null}
+                          onClick={() => setConfirmRemoveId(null)}
+                        >
+                          Cancelar
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {inst.active ? (
+                          <span className="eq-pill green">
+                            <Check size={14} /> Em uso
+                          </span>
+                        ) : (
+                          <button
+                            className="eq-btn primary sm"
+                            disabled={busy !== null}
+                            onClick={() => handleSelectInstalled(inst.id, inst.name)}
+                          >
+                            {busy === inst.id ? 'Trocando…' : 'Usar este'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="eq-btn soft sm"
+                          disabled={busy !== null || job?.state === 'running'}
+                          onClick={() => setConfirmRemoveId(inst.id)}
+                          title={`Desinstalar ${inst.name} do disco`}
+                          style={{ color: 'var(--eq-ink-2)' }}
+                        >
+                          <Trash2 size={13} />
+                          Remover
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

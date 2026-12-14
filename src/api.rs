@@ -96,6 +96,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/activate-ollama", post(activate_ollama_oneclick))
         .route("/api/setup/install-qwen4", post(install_qwen4_oneclick))
         .route("/api/setup/install-model", post(install_model_oneclick))
+        .route("/api/setup/uninstall-model", post(uninstall_model_oneclick))
         .route("/api/setup/test-local", post(test_local_oneclick))
         .route("/api/models/recommend", get(recommend_models))
         .route("/api/providers", get(get_providers))
@@ -788,6 +789,24 @@ async fn install_model_oneclick(
     .await
     {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn uninstall_model_oneclick(
+    State(state): State<AppState>,
+    Json(body): Json<InstallModelBody>,
+) -> impl IntoResponse {
+    match setup::uninstall_model(
+        &body.model_id,
+        state.cfg.clone(),
+        state.engine.clone(),
+        state.db.clone(),
+        state.tx.clone(),
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

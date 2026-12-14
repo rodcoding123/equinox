@@ -514,6 +514,7 @@ Rules:
     let mut last_verify_output: Option<String> = None;
     let mut edited_since_verify = false;
     let mut touched_files: HashSet<String> = HashSet::new();
+    let mut nudged_to_edit = false;
 
     for step in 1..=wo.max_steps {
         let t0 = Instant::now();
@@ -656,6 +657,24 @@ Rules:
 
         if stop_loop {
             break;
+        }
+
+        // Anti-wander nudge: if local model spends 5+ steps inspecting without editing any target file,
+        // steer it firmly back to calling patch_file / write_file on files_hint.
+        if !nudged_to_edit
+            && !wo.files_hint.is_empty()
+            && touched_files.is_empty()
+            && step >= 5
+            && step + 2 < wo.max_steps
+        {
+            nudged_to_edit = true;
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "FOCUS CHECK: You have spent {step} steps reading/searching without editing any file yet. Stop exploring unrelated files and immediately call `patch_file` or `write_file` on the target file(s) ({}), then call `run_verify` and `finish`.",
+                    wo.files_hint.join(", ")
+                )
+            }));
         }
     }
 
@@ -1054,7 +1073,7 @@ fn execute_worker_tool(
                 .unwrap_or(80)
                 .min(250) as usize;
             let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-            let root = match resolve_safe_path(workspace, rel, false) {
+            let root = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
@@ -1090,7 +1109,7 @@ fn execute_worker_tool(
                 Err(e) => return (false, format!("Invalid regex: {e}")),
             };
             let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-            let root = match resolve_safe_path(workspace, rel, false) {
+            let root = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
@@ -1137,7 +1156,7 @@ fn execute_worker_tool(
             if rel.is_empty() {
                 return (false, "Missing required argument `path`".to_string());
             }
-            let path = match resolve_safe_path(workspace, rel, false) {
+            let path = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
@@ -1177,7 +1196,7 @@ fn execute_worker_tool(
                     "Missing required arguments `path` and non-empty `old_text`".to_string(),
                 );
             }
-            let path = match resolve_safe_path(workspace, rel, false) {
+            let path = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
@@ -1215,7 +1234,7 @@ fn execute_worker_tool(
             if rel.is_empty() {
                 return (false, "Missing required argument `path`".to_string());
             }
-            let path = match resolve_safe_path(workspace, rel, true) {
+            let path = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, true) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
@@ -1384,14 +1403,25 @@ fn kill_process_tree(pid: u32, child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn resolve_safe_path(workspace: &Path, rel: &str, allow_new: bool) -> Result<PathBuf> {
+/// Resolves a file path strictly inside `workspace`. If the local LLM passes an absolute path
+/// pointing inside `workspace` or the original `repo_root` (common when specs cite full paths),
+/// strips that prefix cleanly instead of rejecting and wasting agent steps, while still blocking
+/// any path outside the sandbox or containing `..`.
+fn resolve_safe_path_with_repo(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    rel: &str,
+    allow_new: bool,
+) -> Result<PathBuf> {
     let canon_root = std::fs::canonicalize(workspace)
         .with_context(|| format!("Workspace not readable: {}", workspace.display()))?;
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Ok(canon_root);
     }
-    let rel_path = Path::new(trimmed);
+
+    let normalized_rel = strip_allowed_abs_prefix(trimmed, workspace, &canon_root, repo_root);
+    let rel_path = Path::new(&normalized_rel);
     if rel_path.is_absolute() {
         return Err(anyhow!("Absolute paths are forbidden inside worker sandbox"));
     }
@@ -1409,6 +1439,56 @@ fn resolve_safe_path(workspace: &Path, rel: &str, allow_new: bool) -> Result<Pat
         return Ok(canon);
     }
     Ok(joined)
+}
+
+fn strip_allowed_abs_prefix(
+    raw: &str,
+    workspace: &Path,
+    canon_ws: &Path,
+    repo_root: Option<&Path>,
+) -> String {
+    let norm = |s: &str| {
+        s.replace('\\', "/")
+            .trim_start_matches("//?/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let candidate = norm(raw);
+    let cand_cmp = if cfg!(windows) {
+        candidate.to_ascii_lowercase()
+    } else {
+        candidate.clone()
+    };
+
+    let mut bases: Vec<String> = vec![
+        norm(&workspace.to_string_lossy()),
+        norm(&canon_ws.to_string_lossy()),
+    ];
+    if let Some(rr) = repo_root {
+        bases.push(norm(&rr.to_string_lossy()));
+        if let Ok(crr) = std::fs::canonicalize(rr) {
+            bases.push(norm(&crr.to_string_lossy()));
+        }
+    }
+
+    for base in bases {
+        if base.is_empty() {
+            continue;
+        }
+        let base_cmp = if cfg!(windows) {
+            base.to_ascii_lowercase()
+        } else {
+            base.clone()
+        };
+        if cand_cmp == base_cmp {
+            return ".".to_string();
+        }
+        let prefix_cmp = format!("{base_cmp}/");
+        if cand_cmp.starts_with(&prefix_cmp) {
+            return candidate[base.len() + 1..].to_string();
+        }
+    }
+    raw.to_string()
 }
 
 fn is_ignored_entry(name: &str) -> bool {
@@ -1707,6 +1787,15 @@ mod tests {
         let (ok_chain, out_chain) = run_shell_in_dir(&dir, "echo first && echo second");
         assert!(ok_chain, "chained verify failed: {out_chain}");
         assert!(out_chain.contains("first") && out_chain.contains("second"));
+
+        // Verify absolute path inside workspace resolves cleanly, while outside absolute path stays blocked
+        let abs_inside = dir.join("hello.txt").to_string_lossy().to_string();
+        let (ok_abs, out_abs) = execute_worker_tool(&dir, &dir, "read_file", &json!({"path": abs_inside}), None);
+        assert!(ok_abs, "expected in-workspace absolute path to resolve: {out_abs}");
+        assert!(out_abs.contains("BETA_PATCHED"));
+        let outside = std::env::temp_dir().join("outside_sandbox_should_fail.txt").to_string_lossy().to_string();
+        let (ok_out, _) = execute_worker_tool(&dir, &dir, "read_file", &json!({"path": outside}), None);
+        assert!(!ok_out, "outside absolute path must remain blocked");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

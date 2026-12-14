@@ -440,24 +440,36 @@ impl LocalEngineManager {
         let is_ollama = endpoint.contains(":11434");
 
         let (url, payload) = if is_ollama {
-            // Use Ollama's native /api/chat so we reliably apply 16K context (`num_ctx`)
-            // and `think: false` for thinking models like qwen3.5:9b (30x faster, stays 100% GPU).
+            // Use Ollama's native /api/chat for 16K context (`num_ctx`) and adaptive reasoning:
+            // - Quick non-tool calls (test-local, tiny chat, wrap-ups): `think: false` for ~1s speed.
+            // - Harness² coding Work Orders (tools present): allow reasoning so models like gpt-oss:20b
+            //   ("low" reasoning effort) and qwen3.5:9b maintain strong multi-file coding precision.
             let base = endpoint
                 .trim_end_matches('/')
                 .trim_end_matches("/v1");
             let url = format!("{base}/api/chat");
             let num_ctx = cfg.ctx_size.clamp(8192, 16384);
+            let is_coding_agent = tools.map(|t| !t.is_empty()).unwrap_or(false);
+            let model_lower = model.to_ascii_lowercase();
             let mut p = json!({
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
                 "stream": false,
-                "think": false,
                 "options": {
                     "num_ctx": num_ctx,
                     "temperature": temperature,
                     "num_predict": max_tokens,
                 }
             });
+            if !is_coding_agent && max_tokens <= 512 {
+                if model_lower.contains("gpt-oss") {
+                    p["think"] = json!("low");
+                } else {
+                    p["think"] = json!(false);
+                }
+            } else if model_lower.contains("gpt-oss") {
+                p["think"] = json!("low");
+            }
             if let Some(t) = tools {
                 if !t.is_empty() {
                     p["tools"] = Value::Array(t.to_vec());
@@ -511,7 +523,7 @@ impl LocalEngineManager {
             .cloned()
             .ok_or_else(|| anyhow!("Missing message in local LLM response"))?;
 
-        let content = msg
+        let mut content = msg
             .get("content")
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -548,6 +560,16 @@ impl LocalEngineManager {
         // Fallback parser for Qwen/local XML <tool_call>{...}</tool_call> when server lacks --jinja
         if tool_calls.is_empty() && content.contains("<tool_call>") {
             tool_calls = parse_xml_tool_calls(&content);
+        }
+        // Last-resort fallback: if a reasoning model spent its entire budget in thinking/reasoning with no tool call
+        if content.trim().is_empty() && tool_calls.is_empty() {
+            if let Some(t) = msg
+                .get("thinking")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(|v| v.as_str())
+            {
+                content = t.trim().to_string();
+            }
         }
 
         let prompt_tokens = val

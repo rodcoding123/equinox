@@ -577,6 +577,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model_id }),
     }),
+  setupUninstallModel: (model_id: string) =>
+    req<{
+      ok: boolean;
+      removed: string;
+      freed_gb: number;
+      active_model: string;
+      message: string;
+    }>('/api/setup/uninstall-model', {
+      method: 'POST',
+      body: JSON.stringify({ model_id }),
+    }),
   modelsRecommend: (use_case: 'coding' | 'balanced' | 'fast' = 'coding') =>
     req<CatalogResponse>(`/api/models/recommend?use_case=${use_case}`),
   setupTestLocal: () =>
