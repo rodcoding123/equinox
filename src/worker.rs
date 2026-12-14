@@ -25,24 +25,36 @@ pub struct DispatchWorkOrderReq {
     #[serde(default)]
     pub files_hint: Vec<String>,
     pub verify_cmd: Option<String>,
-    #[serde(default = "default_true")]
-    pub use_worktree: bool,
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
     #[serde(default = "default_requester")]
     pub requested_by: String,
     pub max_steps: Option<i64>,
     pub escalate_to: Option<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
 fn default_requester() -> String {
     "dashboard".to_string()
+}
+
+/// Smart worktree auto-selection when `use_worktree` is omitted:
+/// - If `repo` is ALREADY inside a linked git worktree (`<git_root>/.git` is a file),
+///   run in-place with scoped diff so the worker sees uncommitted feature files directly.
+/// - Otherwise (normal main checkout where `<git_root>/.git` is a directory), isolate edits
+///   inside `~/.equinox/worktrees/<wo_id>` so dirty main branches stay untouched until applied.
+pub fn should_isolate_worktree(repo: &Path) -> bool {
+    let Some(root) = git_toplevel(repo) else {
+        return false;
+    };
+    !root.join(".git").is_file()
 }
 
 pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq) -> Result<WorkOrder> {
     let now = Utc::now().to_rfc3339();
     let id = format!("wo_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let resolved_use_worktree = req
+        .use_worktree
+        .unwrap_or_else(|| should_isolate_worktree(Path::new(&req.repo_path)));
     let wo = WorkOrder {
         id,
         title: req.title,
@@ -50,7 +62,7 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         repo_path: req.repo_path,
         files_hint: req.files_hint,
         verify_cmd: req.verify_cmd.filter(|s| !s.trim().is_empty()),
-        use_worktree: req.use_worktree,
+        use_worktree: resolved_use_worktree,
         worktree_path: None,
         branch_name: None,
         requested_by: req.requested_by,
@@ -160,6 +172,22 @@ pub async fn execute_work_order(
             repo.clone()
         }
     } else {
+        if let Some(ref root) = git_root {
+            let reason = if root.join(".git").is_file() {
+                "Auto in-place inside linked feature worktree (sees uncommitted files; scoped diff)"
+            } else {
+                "In-place execution requested (scoped diff)"
+            };
+            let _ = db.add_work_order_step(
+                &wo.id,
+                0,
+                "harness",
+                Some("workspace_mode"),
+                reason,
+                &format!("Workspace: {}", repo.display()),
+                0,
+            );
+        }
         repo.clone()
     };
     let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
@@ -929,9 +957,18 @@ pub fn run_shell_in_dir_with_repo(
     command: &str,
 ) -> (bool, String) {
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        c
+        // Windows PowerShell 5.1 rejects `&&` command chaining, which LLMs emit constantly
+        // in verify_cmd (e.g. `node --check a.js && node --check b.js`). Prefer PowerShell 7
+        // (`pwsh`) when installed, otherwise fall back to `cmd /C` (both support `&&` natively).
+        if let Some(pwsh) = crate::config::which_binary("pwsh") {
+            let mut c = Command::new(pwsh);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        } else {
+            let mut c = Command::new("cmd");
+            c.args(["/C", command]);
+            c
+        }
     } else {
         let mut c = Command::new("sh");
         c.args(["-lc", command]);
@@ -1038,7 +1075,9 @@ fn is_git_repo(dir: &Path) -> bool {
 }
 
 fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
-    let wt_root = repo.join(".equinox-worktrees");
+    // Store temporary worktrees under ~/.equinox/worktrees/<wo_id> so we never leave
+    // untracked `.equinox-worktrees/` folders inside user repositories.
+    let wt_root = crate::config::EquinoxConfig::home_dir().join("worktrees");
     std::fs::create_dir_all(&wt_root)?;
     let wt_path = wt_root.join(wo_id);
     let branch = format!("equinox/{wo_id}");
@@ -1182,7 +1221,37 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
         cmd.arg(p);
     }
     let out = cmd.output()?;
-    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
+
+    // Also include newly created untracked files in the scoped diff without touching git index
+    for p in &sorted {
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["ls-files", "--error-unmatch", "--", p])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !tracked {
+            let full = dir.join(p);
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let lines: Vec<&str> = content.lines().collect();
+                if !diff.is_empty() && !diff.ends_with('\n') {
+                    diff.push('\n');
+                }
+                diff.push_str(&format!(
+                    "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                    lines.len()
+                ));
+                for line in lines {
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+            }
+        }
+    }
+
     Ok(truncate(&diff, 32_000))
 }
 
@@ -1253,6 +1322,52 @@ mod tests {
         assert!(!listed.contains("stale.txt"));
         assert!(!listed.contains("lib.php"));
 
+        // Verify `&&` chained verification commands work on Windows (PowerShell 5.1 rejects `&&`)
+        let (ok_chain, out_chain) = run_shell_in_dir(&dir, "echo first && echo second");
+        assert!(ok_chain, "chained verify failed: {out_chain}");
+        assert!(out_chain.contains("first") && out_chain.contains("second"));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_worktree_auto_mode_isolates_main_repo_and_runs_in_place_on_linked_worktree() {
+        let base = std::env::temp_dir().join(format!("equinox_wt_auto_{}", Uuid::new_v4()));
+        let main_repo = base.join("main_repo");
+        let linked_wt = base.join("linked_wt");
+        std::fs::create_dir_all(&main_repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&main_repo, &["init"]);
+        run_git(&main_repo, &["config", "user.email", "test@equinox.local"]);
+        run_git(&main_repo, &["config", "user.name", "Equinox Test"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&main_repo, &["add", "."]);
+        run_git(&main_repo, &["commit", "-m", "init"]);
+
+        // Main checkout has .git directory -> should isolate
+        assert!(should_isolate_worktree(&main_repo));
+
+        // Linked worktree has .git file -> should auto-run in-place with scoped diff
+        run_git(
+            &main_repo,
+            &["worktree", "add", linked_wt.to_str().unwrap(), "-b", "feat/test"],
+        );
+        assert!(!should_isolate_worktree(&linked_wt));
+
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&main_repo)
+            .args(["worktree", "remove", "--force", linked_wt.to_str().unwrap()])
+            .output();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

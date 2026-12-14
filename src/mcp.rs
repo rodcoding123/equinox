@@ -37,7 +37,7 @@ pub async fn handle_rpc(
                 "name": "equinox",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Equinox is the user's shared cross-provider AI hub & local Harness² worker. Call equinox_get_context first to inherit shared user/project context across Claude/Codex/Gemini. Offload well-specified granular implementation/test tasks via equinox_offload_task to the local LLM worker to save frontier tokens. Save concise cross-provider handoffs with equinox_memory_save."
+            "instructions": "Equinox is the user's shared cross-provider AI hub & free local GPU Harness² worker. 1) Call equinox_get_context first to inherit shared context across Claude/Codex/Gemini. 2) Offload tests (*.test.*/*.spec.*), 3+ file batches, i18n/mocks/wiring, and parallel slices via equinox_offload_task (omit use_worktree for smart auto-mode; use wait=false for parallel GPU execution; call equinox_apply_work_order to apply isolated diffs in 1 step). 3) Save concise handoffs via equinox_memory_save."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -93,6 +93,36 @@ async fn dispatch_tool_call(
                 .unwrap_or(4000) as usize;
             let digest = brain::build_compact_digest(db, scope, caller, max_chars)
                 .map_err(|e| (-32000, e.to_string()))?;
+            let mut markdown = digest.markdown.clone();
+            // Inject live Local GPU Offload directive directly into every frontier session's
+            // Turn-1 context so Claude/Codex/Gemini always offload automatically without user nudging.
+            if caller != "local" {
+                let has_local = cfg
+                    .local_engine
+                    .model_path
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || !cfg.local_engine.endpoint.trim().is_empty();
+                if has_local {
+                    let model_label = if cfg.local_engine.model.trim().is_empty() {
+                        "local GPU model".to_string()
+                    } else {
+                        cfg.local_engine.model.clone()
+                    };
+                    let directive = format!(
+                        "\n\n## Local GPU Offload Engine (ACTIVE — $0 Frontier Cost)\n\
+                        - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
+                        - **MANDATORY Offload Split:** You are the architect & reviewer. MUST delegate via `equinox_offload_task`:\n\
+                          1. Writing or updating tests (`*.test.*`, `*.spec.*`, `*_test.*`, unit/integration suites).\n\
+                          2. Multi-file edits (3+ files), i18n, mocks, CRUD/UI wiring, audit scripts, or mechanical refactors.\n\
+                          3. Parallel independent slices — dispatch 2–3 `equinox_offload_task(..., wait=false)` in parallel on the free local GPU instead of burning quota on frontier subagents.\n\
+                        - **Direct frontier edits only for:** initial architecture/SQL DDL, tiny 1-file tweaks (< 30 lines), or reviewing/polishing worker diffs.\n\
+                        - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-detects linked feature worktrees and edits directly in-place with scoped diffs, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
+                    );
+                    markdown.push_str(&directive);
+                }
+            }
             let _ = db.log_event(
                 "mcp_call",
                 caller,
@@ -102,7 +132,7 @@ async fn dispatch_tool_call(
                 1500,
             );
             let _ = tx.send(json!({"type": "event_logged", "data": {"kind": "mcp_call"}}).to_string());
-            Ok(tool_text_ok(&digest.markdown))
+            Ok(tool_text_ok(&markdown))
         }
         "equinox_memory_search" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -200,10 +230,7 @@ async fn dispatch_tool_call(
                     .get("verify_cmd")
                     .and_then(|v| v.as_str())
                     .map(String::from),
-                use_worktree: args
-                    .get("use_worktree")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
+                use_worktree: args.get("use_worktree").and_then(|v| v.as_bool()),
                 requested_by: args
                     .get("requested_by")
                     .and_then(|v| v.as_str())
@@ -244,8 +271,17 @@ async fn dispatch_tool_call(
                         .map_err(|e| (-32000, e.to_string()))?
                         .map_err(|e| (-32000, e.to_string()))?;
 
+                    let apply_hint = if completed.worktree_path.is_some() {
+                        format!(
+                            "\n- **Next step:** Review the diff below, then call `equinox_apply_work_order(work_order_id=\"{}\")` to apply cleanly and remove the temp worktree.",
+                            completed.id
+                        )
+                    } else {
+                        "\n- **Mode:** Applied directly in-place inside your workspace (no extra apply step needed).".to_string()
+                    };
+
                     let report = format!(
-                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Est. frontier tokens saved: {}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
+                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Est. frontier tokens saved: {}{}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
                         completed.id,
                         completed.status,
                         completed.assigned_engine,
@@ -256,6 +292,7 @@ async fn dispatch_tool_call(
                         completed.verify_passed,
                         completed.local_tokens_in + completed.local_tokens_out,
                         completed.frontier_tokens_saved,
+                        apply_hint,
                         completed
                             .summary
                             .as_deref()
@@ -297,6 +334,32 @@ async fn dispatch_tool_call(
             Ok(tool_text_ok(
                 &serde_json::to_string_pretty(&json!({"work_order": wo, "steps": steps})).unwrap(),
             ))
+        }
+        "equinox_apply_work_order" => {
+            let id = args
+                .get("work_order_id")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `work_order_id`".to_string()))?;
+            let existing = db
+                .get_work_order(id)
+                .map_err(|e| (-32000, e.to_string()))?
+                .ok_or((-32000, format!("Work order `{id}` not found")))?;
+            if existing.worktree_path.is_none() {
+                return Ok(tool_text_ok(&format!(
+                    "Work Order `{id}` already executed in-place inside `{}` (status: {}). Its edits are already on disk — no separate apply step is required.",
+                    existing.repo_path, existing.status
+                )));
+            }
+            let applied = worker::apply_worktree_to_repo(db, id)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let _ = tx.send(
+                json!({"type": "work_order_updated", "data": {"id": applied.id, "status": applied.status}})
+                    .to_string(),
+            );
+            Ok(tool_text_ok(&format!(
+                "Applied Work Order `{}` cleanly to `{}` and removed its temporary worktree/branch.",
+                applied.id, applied.repo_path
+            )))
         }
         "equinox_ask_peer" => {
             let target = args
@@ -394,19 +457,19 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_offload_task",
-            "description": "Harness² Offload: dispatch a well-specified granular implementation/refactoring/test Work Order to Equinox's local LLM worker inside an isolated git worktree. Returns a compact execution summary, verification output, and unified git diff.",
+            "description": "Harness² Local GPU Offload ($0 frontier cost): dispatch granular implementation, tests, i18n, mocks, UI/API wiring, or refactoring Work Orders (1-3 files each) to the user's local LLM worker. Supports parallel fan-out via wait=false. Omit use_worktree for smart auto-mode (in-place scoped diff inside linked feature worktrees; isolated ~/.equinox/worktrees on main repos, apply in 1 call via equinox_apply_work_order).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "spec": { "type": "string", "description": "Detailed step-by-step specification for the local coding model" },
-                    "repo_path": { "type": "string", "description": "Absolute path to target repository" },
+                    "spec": { "type": "string", "description": "Detailed step-by-step specification with exact file paths, approximate line ranges, and acceptance criteria" },
+                    "repo_path": { "type": "string", "description": "Absolute path to target repository, linked worktree, or subdirectory (e.g. repo/web)" },
                     "files_hint": { "type": "array", "items": { "type": "string" } },
                     "verify_cmd": { "type": "string", "description": "Test/lint/build command to validate edits" },
-                    "use_worktree": { "type": "boolean", "description": "Isolate edits in a git worktree (default true)" },
+                    "use_worktree": { "type": "boolean", "description": "Optional. Omit for smart auto-mode (in-place when already inside a linked feature worktree; isolated worktree on main checkouts). Set false to edit uncommitted files directly, true to force isolation." },
                     "requested_by": { "type": "string", "description": "Calling provider (claude | codex | gemini)" },
                     "max_steps": { "type": "integer" },
-                    "wait": { "type": "boolean", "description": "Wait up to wait_timeout_secs before returning async handle (default true)" },
+                    "wait": { "type": "boolean", "description": "Wait up to wait_timeout_secs before returning async handle (default true; set false to launch 2-3 Work Orders in parallel on the local GPU)" },
                     "wait_timeout_secs": { "type": "integer", "description": "Max seconds to wait synchronously before returning work_order_id for polling (default 50)" }
                 },
                 "required": ["title", "spec", "repo_path"]
@@ -415,6 +478,17 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "equinox_work_order_status",
             "description": "Inspect status, step trace, verification output, and unified git diff of an Equinox Work Order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "work_order_id": { "type": "string" }
+                },
+                "required": ["work_order_id"]
+            }
+        },
+        {
+            "name": "equinox_apply_work_order",
+            "description": "Apply the reviewed git diff of an isolated Equinox Work Order cleanly onto the target repository and delete its temporary worktree/branch in one call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -558,7 +632,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tools["result"]["tools"].as_array().unwrap().len() >= 8);
+        assert!(tools["result"]["tools"].as_array().unwrap().len() >= 9);
 
         let _ = handle_rpc(
             json!({
@@ -600,6 +674,8 @@ mod tests {
         .unwrap();
         let md = ctx["result"]["content"][0]["text"].as_str().unwrap();
         assert!(md.contains("Codex refactored parser"));
+        assert!(md.contains("Local GPU Offload Engine"));
+        assert!(md.contains("equinox_apply_work_order"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

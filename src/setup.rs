@@ -1090,11 +1090,16 @@ const PROTOCOL_BEGIN: &str = "<!-- EQUINOX:BEGIN -->";
 const PROTOCOL_END: &str = "<!-- EQUINOX:END -->";
 
 const EQUINOX_PROTOCOL_BLOCK: &str = r#"<!-- EQUINOX:BEGIN -->
-## Equinox Shared Hub & Local Offload (Harness²)
-Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e o motor local do usuário:
-1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no início de tarefas relevantes para herdar preferências do usuário, decisões de projeto e handoffs recentes das outras IAs sem gastar tokens redescobrindo tudo.
-2. **Delegue execução granular pro PC local:** Depois de planejar, envie implementações bem especificadas (1–3 arquivos por Work Order, citando caminhos exatos, faixas de linha aproximadas e comando `verify_cmd`) para `equinox_offload_task` (roda localmente em git worktree isolado). Se retornar ainda em andamento, acompanhe via `equinox_work_order_status` e revise o diff retornado — economizando 80–95% da cota frontier.
-3. **Feche com um handoff curto:** Ao concluir mudanças importantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, status dos testes e próximo passo) para que as demais IAs saibam exatamente onde você parou.
+## Equinox Shared Hub & Local GPU Offload (Harness² — Obrigatório)
+Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e a GPU local gratuita do usuário. Seu papel principal é ser **Arquiteto, Orquestrador e Revisor** — nunca queime cota frontier em código braçal que o modelo local executa de graça:
+
+1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
+2. **Regra obrigatória de offload (`equinox_offload_task`):**
+   - **DEVE delegar pro PC local:** (a) criação ou atualização de testes (`*.test.*`, `*.spec.*`, `*_test.*`); (b) edições em **3+ arquivos**, i18n, mocks, wiring de rotas/componentes, scripts de auditoria ou refatorações mecânicas; (c) frentes paralelas independentes — dispare 2–3 `equinox_offload_task(..., wait=false)` em paralelo na GPU local em vez de abrir múltiplos subagentes frontier pagos.
+   - **Edite direto no frontier apenas:** arquitetura inicial / migrations SQL críticas, ajustes triviais (< 30 linhas em 1 arquivo) ou revisão/polimento final do diff local.
+   - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
+   - Envie Work Orders objetivos (1–3 arquivos, caminhos exatos, faixas de linha e `verify_cmd`). Se retornar em andamento, acompanhe via `equinox_work_order_status`.
+3. **Feche com um handoff curto:** Ao concluir entregas relevantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex e Gemini continuem exatamente daqui.
 <!-- EQUINOX:END -->"#;
 
 fn protocol_target_files() -> Vec<PathBuf> {
