@@ -1,0 +1,1301 @@
+use crate::catalog;
+use crate::config::{self, EquinoxConfig, which_binary};
+use crate::db::Db;
+use crate::llm::LocalEngineManager;
+use crate::notify;
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::{RwLock, broadcast};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallJobState {
+    pub state: String, // "idle" | "running" | "done" | "error"
+    pub percent: u8,
+    pub step: String,
+    pub message: String,
+}
+
+impl Default for InstallJobState {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            percent: 0,
+            step: String::new(),
+            message: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupStatus {
+    pub claude_installed: bool,
+    pub claude_connected: bool,
+    pub codex_installed: bool,
+    pub codex_connected: bool,
+    pub gemini_available: bool,
+    pub gemini_connected: bool,
+    pub protocols_synced: bool,
+    pub autostart_enabled: bool,
+    pub ollama_installed: bool,
+    pub ollama_models: Vec<String>,
+    pub lmstudio_installed: bool,
+    pub llama_server_installed: bool,
+    pub local_ready: bool,
+    pub active_local_model: String,
+    pub active_local_endpoint: String,
+    pub install_job: InstallJobState,
+}
+
+pub async fn get_setup_status(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    job: &Arc<RwLock<InstallJobState>>,
+) -> SetupStatus {
+    let eng_status = engine.status(&cfg.local_engine).await;
+    let ollama_installed = which_binary("ollama").is_some();
+    let ollama_models = if ollama_installed {
+        detect_ollama_models().await
+    } else {
+        vec![]
+    };
+
+    let home = dirs::home_dir();
+    let claude_connected = home
+        .as_ref()
+        .map(|h| check_claude_connected(h))
+        .unwrap_or(false);
+    let codex_connected = home
+        .as_ref()
+        .map(|h| check_codex_connected(h))
+        .unwrap_or(false);
+    let gemini_mcp_path = home
+        .as_ref()
+        .map(|h| h.join(".gemini").join("antigravity").join("mcp_config.json"));
+    let gemini_available = which_binary(&cfg.providers.gemini_bin).is_some()
+        || gemini_mcp_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let gemini_connected = gemini_mcp_path
+        .as_ref()
+        .map(|p| check_json_has_equinox(p))
+        .unwrap_or(false);
+
+    SetupStatus {
+        claude_installed: which_binary(&cfg.providers.claude_bin).is_some(),
+        claude_connected,
+        codex_installed: which_binary(&cfg.providers.codex_bin).is_some(),
+        codex_connected,
+        gemini_available,
+        gemini_connected,
+        protocols_synced: check_protocols_synced(),
+        autostart_enabled: is_autostart_enabled(),
+        ollama_installed,
+        ollama_models,
+        lmstudio_installed: which_binary("lms").is_some(),
+        llama_server_installed: find_llama_server_bin(cfg).is_some(),
+        local_ready: eng_status.status == "ready",
+        active_local_model: eng_status.active_model,
+        active_local_endpoint: eng_status.active_endpoint,
+        install_job: job.read().await.clone(),
+    }
+}
+
+pub async fn connect_provider(
+    provider: &str,
+    cfg: &EquinoxConfig,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "equinox".to_string());
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Pasta do usuário não encontrada"))?;
+
+    let msg = match provider {
+        "claude" => {
+            let bin = which_binary(&cfg.providers.claude_bin)
+                .ok_or_else(|| anyhow!("Claude Code não encontrado neste computador."))?;
+            let http_url = format!("{}/mcp", cfg.base_url());
+            // Remove existing entry silently if present, then add cleanly at user scope
+            let _ = Command::new(&bin)
+                .args(["mcp", "remove", "equinox", "-s", "user"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await;
+
+            let out = tokio::time::timeout(
+                Duration::from_secs(15),
+                Command::new(&bin)
+                    .args([
+                        "mcp",
+                        "add",
+                        "-s",
+                        "user",
+                        "--transport",
+                        "http",
+                        "equinox",
+                        &http_url,
+                    ])
+                    .output(),
+            )
+            .await
+            .map_err(|_| anyhow!("Tempo esgotado ao configurar o Claude Code."))?
+            .context("Falha ao executar claude mcp add")?;
+
+            if !out.status.success() {
+                // Fallback to stdio registration directly in ~/.claude.json
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let out2 = Command::new(&bin)
+                    .args(["mcp", "add", "-s", "user", "equinox", "--", &exe, "mcp"])
+                    .output()
+                    .await
+                    .context("Falha no fallback stdio do Claude Code")?;
+                if !out2.status.success() {
+                    return Err(anyhow!(
+                        "Não foi possível conectar o Claude automaticamente: {}",
+                        stderr.trim()
+                    ));
+                }
+            }
+            "Claude conectado ao Equinox com sucesso! Reinicie uma conversa do Claude para usar."
+                .to_string()
+        }
+        "codex" => {
+            let codex_dir = home.join(".codex");
+            std::fs::create_dir_all(&codex_dir)?;
+            let path = codex_dir.join("config.toml");
+            let existing = if path.exists() {
+                let raw = std::fs::read_to_string(&path)?;
+                let _ = std::fs::write(codex_dir.join("config.toml.equinox.bak"), &raw);
+                raw
+            } else {
+                String::new()
+            };
+
+            if !existing.contains("[mcp_servers.equinox]") {
+                let block = format!(
+                    "\n# Conectado automaticamente pelo Equinox\n[mcp_servers.equinox]\ncommand = \"{exe}\"\nargs = [\"mcp\"]\n"
+                );
+                let updated = format!("{}{}", existing.trim_end(), block);
+                std::fs::write(&path, updated)?;
+            }
+            "Codex conectado ao Equinox com sucesso! (Backup salvo em config.toml.equinox.bak)"
+                .to_string()
+        }
+        "gemini" => {
+            let agy_dir = home.join(".gemini").join("antigravity");
+            std::fs::create_dir_all(&agy_dir)?;
+            let path = agy_dir.join("mcp_config.json");
+            let mut root: Value = if path.exists() {
+                let raw = std::fs::read_to_string(&path)?;
+                let _ = std::fs::write(agy_dir.join("mcp_config.json.equinox.bak"), &raw);
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "mcpServers": {} }))
+            } else {
+                json!({ "mcpServers": {} })
+            };
+            if !root.is_object() {
+                root = json!({ "mcpServers": {} });
+            }
+            if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
+                root["mcpServers"] = json!({});
+            }
+            root["mcpServers"]["equinox"] = json!({
+                "command": exe,
+                "args": ["mcp"]
+            });
+            std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
+            "Antigravity / Gemini conectado ao Equinox com sucesso!".to_string()
+        }
+        other => return Err(anyhow!("Provedor desconhecido: {other}")),
+    };
+
+    let _ = db.log_event("mcp_call", provider, &format!("{provider} conectado ao Equinox"), &msg, 0, 0);
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"provider": provider}}).to_string());
+    Ok(msg)
+}
+
+/// Instant 1-click local AI activation using already-installed Ollama (starts daemon if needed).
+pub async fn activate_ollama_quick(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<Value> {
+    let bin = which_binary("ollama")
+        .ok_or_else(|| anyhow!("Ollama não está instalado neste computador."))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let tags_url = "http://127.0.0.1:11434/api/tags";
+
+    // Start `ollama serve` detached if not already responding
+    if client.get(tags_url).send().await.is_err() {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.spawn();
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if client.get(tags_url).send().await.is_ok() {
+                break;
+            }
+        }
+    }
+
+    let models = detect_ollama_models().await;
+    let chosen_model = models
+        .first()
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!("Ollama iniciou, mas ainda não há nenhum modelo baixado nele. Rode `ollama pull qwen2.5:7b` ou instale o Qwen4.")
+        })?;
+
+    {
+        let mut cfg = cfg_lock.write().await;
+        cfg.local_engine.mode = "auto".to_string();
+        cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+        cfg.local_engine.model = chosen_model.clone();
+        cfg.save()?;
+    }
+
+    let cfg_now = cfg_lock.read().await.clone();
+    let st = engine.status(&cfg_now.local_engine).await;
+    let _ = db.log_event(
+        "engine",
+        "local",
+        "IA Local ativada via Ollama",
+        &format!("Modelo ativo: {chosen_model} (custo zero)"),
+        0,
+        0,
+    );
+    let _ = tx.send(json!({"type": "engine_updated", "data": {"status": st.status}}).to_string());
+
+    Ok(json!({
+        "ok": true,
+        "model": chosen_model,
+        "endpoint": "http://127.0.0.1:11434/v1",
+        "status": st.status,
+    }))
+}
+
+pub fn find_llama_server_bin(cfg: &EquinoxConfig) -> Option<PathBuf> {
+    let local_bin = EquinoxConfig::home_dir()
+        .join("bin")
+        .join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
+    which_binary(
+        cfg.local_engine
+            .llama_server_bin
+            .as_deref()
+            .unwrap_or("llama-server"),
+    )
+}
+
+pub fn has_qwen4_fable_files() -> bool {
+    let dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.to_ascii_lowercase().contains("fable-5") && n.ends_with(".gguf"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub async fn recommend_catalog(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    use_case: &str,
+) -> catalog::CatalogResponse {
+    let hw = config::detect_hardware();
+    let eng_st = engine.status(&cfg.local_engine).await;
+    let ollama_models = if which_binary("ollama").is_some() {
+        detect_ollama_models().await
+    } else {
+        vec![]
+    };
+    catalog::recommend_for_hardware(
+        &hw,
+        use_case,
+        &ollama_models,
+        &eng_st.active_model,
+        has_qwen4_fable_files(),
+    )
+}
+
+/// Unified 1-click installer/activator for ANY catalog model (Ollama streaming pull OR auto llama-server CUDA + Qwen4 Fable-5 + PLE).
+pub async fn install_or_activate_model(
+    model_id: &str,
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    job: Arc<RwLock<InstallJobState>>,
+    db: Db,
+    tx: broadcast::Sender<String>,
+) -> Result<InstallJobState> {
+    let spec = catalog::all_models()
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| anyhow!("Modelo `{model_id}` não encontrado no catálogo."))?;
+
+    if spec.install_method == "llama_server_qwen4" {
+        return start_qwen4_install(cfg_lock, engine, job, db, tx).await;
+    }
+
+    // Ollama model path
+    let bin = which_binary("ollama").ok_or_else(|| {
+        anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
+    })?;
+
+    ensure_ollama_running(&bin).await?;
+
+    // Check if already installed -> activate instantaneously!
+    let existing = detect_ollama_models().await;
+    if let Some(matched) = existing.iter().find(|im| {
+        im.as_str() == spec.source_ref || im.starts_with(&format!("{}:", spec.source_ref))
+    }) {
+        {
+            let mut cfg = cfg_lock.write().await;
+            cfg.local_engine.mode = "auto".to_string();
+            cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+            cfg.local_engine.model = matched.clone();
+            cfg.save()?;
+        }
+        let done = InstallJobState {
+            state: "done".to_string(),
+            percent: 100,
+            step: "Ativado!".to_string(),
+            message: format!("{} já estava baixado e agora é sua IA local ativa.", spec.name),
+        };
+        *job.write().await = done.clone();
+        let _ = db.log_event("engine", "local", &format!("Modelo ativo: {}", spec.name), matched, 0, 0);
+        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+        return Ok(done);
+    }
+
+    {
+        let cur = job.read().await;
+        if cur.state == "running" {
+            return Ok(cur.clone());
+        }
+    }
+
+    let initial = InstallJobState {
+        state: "running".to_string(),
+        percent: 2,
+        step: format!("Iniciando download de {}…", spec.name),
+        message: format!("Baixando via Ollama (~{:.0} GB). Você pode continuar usando o app.", spec.size_gb),
+    };
+    *job.write().await = initial.clone();
+    let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
+
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder().build().unwrap();
+        let mut resp = match client
+            .post("http://127.0.0.1:11434/api/pull")
+            .json(&json!({ "name": spec.source_ref, "stream": true }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                set_job_error(&job, &tx, format!("Ollama recusou o download (HTTP {}).", r.status())).await;
+                return;
+            }
+            Err(e) => {
+                set_job_error(&job, &tx, format!("Falha ao conectar no Ollama: {e}")).await;
+                return;
+            }
+        };
+
+        let mut buf = String::new();
+        let mut last_emit = Instant::now();
+
+        while let Ok(Some(bytes)) = resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf = buf[nl + 1..].to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                        set_job_error(&job, &tx, format!("Erro no Ollama: {err}")).await;
+                        return;
+                    }
+                    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("Baixando…");
+                    let total = v.get("total").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let completed = v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let pct = if total > 0 {
+                        ((completed as f64 / total as f64) * 95.0).clamp(3.0, 96.0) as u8
+                    } else if status == "success" {
+                        99
+                    } else {
+                        5
+                    };
+                    if last_emit.elapsed() > Duration::from_millis(650) || status == "success" {
+                        last_emit = Instant::now();
+                        let msg = if total > 0 {
+                            format!(
+                                "{:.1} GB de {:.1} GB — {}",
+                                completed as f64 / 1e9,
+                                total as f64 / 1e9,
+                                status
+                            )
+                        } else {
+                            status.to_string()
+                        };
+                        set_job_progress(&job, &tx, pct, &format!("Baixando {}…", spec.name), &msg).await;
+                    }
+                }
+            }
+        }
+
+        // Activate freshly pulled model!
+        {
+            let mut cfg = cfg_lock.write().await;
+            cfg.local_engine.mode = "auto".to_string();
+            cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+            cfg.local_engine.model = spec.source_ref.clone();
+            let _ = cfg.save();
+        }
+        let cfg_now = cfg_lock.read().await.clone();
+        let _ = engine.status(&cfg_now.local_engine).await;
+
+        let done = InstallJobState {
+            state: "done".to_string(),
+            percent: 100,
+            step: "Pronto!".to_string(),
+            message: format!("{} instalado e ativado como sua IA local gratuita!", spec.name),
+        };
+        *job.write().await = done.clone();
+        let _ = db.log_event("engine", "local", &format!("{} instalado e ativo", spec.name), &spec.source_ref, 0, 0);
+        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+        notify::send_desktop_notification(
+            "Equinox — IA Local pronta!",
+            &format!("{} instalado e pronto para uso gratuito.", spec.name),
+        );
+    });
+
+    Ok(initial)
+}
+
+async fn ensure_ollama_running(bin: &PathBuf) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let tags_url = "http://127.0.0.1:11434/api/tags";
+    if client.get(tags_url).send().await.is_err() {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.spawn();
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if client.get(tags_url).send().await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Downloads official llama-server binary (CUDA + cudart on NVIDIA Windows, or macOS arm64 / CPU),
+/// downloads Qwen4-35B-A3B-Fable-5-Coding-Distilled IQ4_XS + exact unsloth PLE engram file,
+/// renames `.gguf_file` -> `.gguf`, writes config.toml and starts llama-server automatically.
+pub async fn start_qwen4_install(
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    job: Arc<RwLock<InstallJobState>>,
+    db: Db,
+    tx: broadcast::Sender<String>,
+) -> Result<InstallJobState> {
+    {
+        let cur = job.read().await;
+        if cur.state == "running" {
+            return Ok(cur.clone());
+        }
+    }
+
+    let uvx = which_binary("uvx").or_else(|| which_binary("hf")).ok_or_else(|| {
+        anyhow!("Não encontrei `uvx` nem `hf` para baixar do Hugging Face. Instale `uv` ou escolha Qwen 4 via Ollama.")
+    })?;
+
+    let initial = InstallJobState {
+        state: "running".to_string(),
+        percent: 5,
+        step: "Preparando motor CUDA e modelo Qwen4-35B…".to_string(),
+        message: "Tudo será instalado dentro de ~/.equinox sem alterar seu sistema.".to_string(),
+    };
+    *job.write().await = initial.clone();
+    let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
+
+    tokio::spawn(async move {
+        let hw = config::detect_hardware();
+        let cfg_snapshot = cfg_lock.read().await.clone();
+
+        // Step 1: Ensure llama-server binary exists (auto-download official release if missing!)
+        let mut llama_bin = find_llama_server_bin(&cfg_snapshot);
+        if llama_bin.is_none() {
+            set_job_progress(
+                &job,
+                &tx,
+                12,
+                "Baixando motor oficial llama-server (CUDA)…",
+                "Obtendo última versão oficial de ggml-org/llama.cpp para sua placa de vídeo.",
+            )
+            .await;
+            match auto_install_llama_server(&hw).await {
+                Ok(p) => llama_bin = Some(p),
+                Err(e) => {
+                    set_job_error(
+                        &job,
+                        &tx,
+                        format!("Falha ao baixar llama-server automático: {e}. Dica: use o Qwen 4 via Ollama (1 clique)!"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+        if let Err(e) = std::fs::create_dir_all(&models_dir) {
+            set_job_error(&job, &tx, format!("Erro ao criar pasta: {e}")).await;
+            return;
+        }
+        let dir_str = models_dir.to_string_lossy().to_string();
+        let is_uvx = uvx
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase().contains("uvx"))
+            .unwrap_or(false);
+
+        // Step 2: Fine-tune GGUF
+        set_job_progress(
+            &job,
+            &tx,
+            30,
+            "Baixando Qwen4-35B Coding (Fable-5 IQ4_XS)…",
+            "Arquivo principal (~14 GB). Você pode minimizar ou continuar usando o Equinox.",
+        )
+        .await;
+
+        let mut cmd1 = Command::new(&uvx);
+        if is_uvx {
+            cmd1.args(["--from", "huggingface_hub", "hf"]);
+        }
+        cmd1.args([
+            "download",
+            "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF",
+            "--include",
+            "*IQ4_XS*",
+            "--local-dir",
+            &dir_str,
+        ]);
+        match cmd1.output().await {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                set_job_error(
+                    &job,
+                    &tx,
+                    format!("Falha ao baixar Qwen4 GGUF: {}", err.chars().take(260).collect::<String>()),
+                )
+                .await;
+                return;
+            }
+            Err(e) => {
+                set_job_error(&job, &tx, format!("Erro ao executar downloader: {e}")).await;
+                return;
+            }
+        }
+
+        // Step 3: Exact Unsloth Engram/PLE table matched to system RAM
+        let engram_rel = if hw.ram_total_mb >= 48_000 {
+            "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+        } else {
+            "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        };
+        set_job_progress(
+            &job,
+            &tx,
+            65,
+            "Baixando tabela Engram/PLE do Qwen4…",
+            &format!("Baixando {engram_rel} (fica na RAM/SSD para poupar VRAM)."),
+        )
+        .await;
+
+        let mut cmd2 = Command::new(&uvx);
+        if is_uvx {
+            cmd2.args(["--from", "huggingface_hub", "hf"]);
+        }
+        cmd2.args([
+            "download",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            engram_rel,
+            "--local-dir",
+            &dir_str,
+        ]);
+        let _ = cmd2.output().await;
+
+        // Rename .gguf_file -> .gguf so llama-server accepts it cleanly
+        let downloaded_engram = models_dir.join(engram_rel);
+        let renamed_engram = models_dir.join(engram_rel.trim_end_matches("_file"));
+        if downloaded_engram.is_file() && !renamed_engram.is_file() {
+            let _ = std::fs::rename(&downloaded_engram, &renamed_engram);
+        }
+
+        let mut model_gguf: Option<String> = None;
+        for e in walkdir::WalkDir::new(&models_dir).into_iter().flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !name.contains("engram") && !name.contains("ple") {
+                    model_gguf = Some(p.to_string_lossy().replace('\\', "/"));
+                    break;
+                }
+            }
+        }
+
+        let ple_gguf = if renamed_engram.is_file() {
+            Some(renamed_engram.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        };
+
+        if let Some(mpath) = model_gguf {
+            {
+                let mut cfg = cfg_lock.write().await;
+                cfg.local_engine.mode = "managed_llama_server".to_string();
+                cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                cfg.local_engine.llama_server_bin =
+                    llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
+                cfg.local_engine.model_path = Some(mpath);
+                cfg.local_engine.ple_path = ple_gguf;
+                cfg.local_engine.gpu_layers = -1; // smart --fit on (prevents OOM on 8/12/16GB GPUs)
+                cfg.local_engine.lazy_mode = "on".to_string();
+                cfg.local_engine.extra_args = vec![];
+                let _ = cfg.save();
+            }
+
+            set_job_progress(
+                &job,
+                &tx,
+                92,
+                "Iniciando Qwen4-35B na sua placa de vídeo…",
+                "Carregando pesos na GPU com tabela PLE na RAM.",
+            )
+            .await;
+
+            let cfg_now = cfg_lock.read().await.clone();
+            let _ = engine.start_managed(&cfg_now.local_engine).await;
+
+            let done = InstallJobState {
+                state: "done".to_string(),
+                percent: 100,
+                step: "Pronto!".to_string(),
+                message: "Qwen4-35B Coding (Fable-5) instalado e rodando na sua GPU!".to_string(),
+            };
+            *job.write().await = done.clone();
+            let _ = db.log_event("engine", "local", "Qwen4-35B Coding (Fable-5) pronto", &done.message, 0, 0);
+            let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+            notify::send_desktop_notification(
+                "Equinox — Qwen4-35B pronto!",
+                "Qwen4-35B Coding (Fable-5) instalado e pronto na sua GPU.",
+            );
+        } else {
+            set_job_error(
+                &job,
+                &tx,
+                "Download concluído, mas nenhum arquivo .gguf foi encontrado na pasta.".to_string(),
+            )
+            .await;
+        }
+    });
+
+    Ok(initial)
+}
+
+async fn auto_install_llama_server(hw: &config::HardwareProfile) -> Result<PathBuf> {
+    let bin_dir = EquinoxConfig::home_dir().join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("Equinox-Hub/0.1")
+        .timeout(Duration::from_secs(300))
+        .build()?;
+
+    // Query recent releases (not /latest, because source-only tags like v1.1.1 have zero binary assets)
+    let releases: Value = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let rel_list = releases
+        .as_array()
+        .ok_or_else(|| anyhow!("Resposta inesperada da API do GitHub ao buscar llama.cpp"))?;
+
+    let mut urls: Vec<(String, String)> = Vec::new();
+    for rel in rel_list {
+        let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        if assets.is_empty() {
+            continue;
+        }
+        urls = select_llama_assets_for_platform(assets, hw.gpu.is_some());
+        if !urls.is_empty() {
+            break;
+        }
+    }
+
+    if urls.is_empty() {
+        return Err(anyhow!(
+            "Nenhum pacote pré-compilado compatível encontrado nos últimos releases do llama.cpp."
+        ));
+    }
+
+    for (fname, url) in urls {
+        let zip_path = bin_dir.join(&fname);
+        let bytes = client.get(&url).send().await?.bytes().await?;
+        std::fs::write(&zip_path, &bytes)?;
+        let out = Command::new("tar")
+            .arg("-xf")
+            .arg(&zip_path)
+            .arg("-C")
+            .arg(&bin_dir)
+            .output()
+            .await
+            .context("Falha ao extrair pacote com tar")?;
+        let _ = std::fs::remove_file(&zip_path);
+        if !out.status.success() {
+            return Err(anyhow!("Erro ao extrair {fname}"));
+        }
+    }
+
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    for entry in walkdir::WalkDir::new(&bin_dir).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(exe_name)
+        {
+            return Ok(entry.path().to_path_buf());
+        }
+    }
+    Err(anyhow!(
+        "Arquivo `{exe_name}` não encontrado após extrair llama.cpp."
+    ))
+}
+
+fn select_llama_assets_for_platform(assets: &[Value], has_nvidia: bool) -> Vec<(String, String)> {
+    let mut urls: Vec<(String, String)> = Vec::new();
+    let get_pair = |a: &Value| -> Option<(String, String)> {
+        Some((
+            a.get("name")?.as_str()?.to_string(),
+            a.get("browser_download_url")?.as_str()?.to_string(),
+        ))
+    };
+
+    if cfg!(windows) {
+        if has_nvidia {
+            // Prefer CUDA 12.4 x64 (broadest driver compatibility on 12.x & 13.x drivers), else any CUDA x64
+            let cuda_bin = assets
+                .iter()
+                .find(|a| {
+                    let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                    n.contains("bin-win-cuda-12.4-x64.zip") && !n.starts_with("cudart")
+                })
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                        n.contains("bin-win-cuda-")
+                            && n.ends_with("-x64.zip")
+                            && !n.starts_with("cudart")
+                    })
+                });
+            if let Some(a) = cuda_bin {
+                if let Some((name, url)) = get_pair(a) {
+                    let cuda_ver = name
+                        .split("bin-win-")
+                        .nth(1)
+                        .and_then(|s| s.strip_suffix("-x64.zip"))
+                        .unwrap_or("cuda-12.4")
+                        .to_string();
+                    urls.push((name, url));
+                    if let Some(rt) = assets.iter().find(|a| {
+                        let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                        n.starts_with("cudart-llama-bin-win-")
+                            && n.contains(&cuda_ver)
+                            && n.ends_with("-x64.zip")
+                    }) {
+                        if let Some(p) = get_pair(rt) {
+                            urls.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if urls.is_empty() {
+            if let Some(a) = assets
+                .iter()
+                .find(|a| {
+                    let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                    n.contains("bin-win-vulkan-x64.zip") && !n.starts_with("cudart")
+                })
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                        n.contains("bin-win-cpu-x64.zip") && !n.starts_with("cudart")
+                    })
+                })
+            {
+                if let Some(p) = get_pair(a) {
+                    urls.push(p);
+                }
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(a) = assets.iter().find(|a| {
+            let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            n.contains("bin-macos-arm64") && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
+        }) {
+            if let Some(p) = get_pair(a) {
+                urls.push(p);
+            }
+        }
+    } else if let Some(a) = assets.iter().find(|a| {
+        let n = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+        n.contains("bin-ubuntu-x64") && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
+    }) {
+        if let Some(p) = get_pair(a) {
+            urls.push(p);
+        }
+    }
+
+    urls
+}
+
+pub async fn test_local_engine(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> Result<Value> {
+    let t0 = Instant::now();
+    let msgs = vec![
+        json!({"role": "system", "content": "Responda em português em apenas 1 frase curta e amigável confirmando que você está online localmente."}),
+        json!({"role": "user", "content": "Oi Equinox, você está funcionando?"}),
+    ];
+    let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 120).await?;
+    Ok(json!({
+        "ok": true,
+        "model": resp.model,
+        "reply": resp.content.trim(),
+        "latency_ms": t0.elapsed().as_millis() as u64,
+    }))
+}
+
+async fn detect_ollama_models() -> Vec<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build();
+    if let Ok(c) = client {
+        if let Ok(resp) = c.get("http://127.0.0.1:11434/api/tags").send().await {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                    let names: Vec<String> = arr
+                        .iter()
+                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+                        .collect();
+                    if !names.is_empty() {
+                        return names;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback quick CLI read if ollama daemon isn't running yet
+    if let Some(bin) = which_binary("ollama") {
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(Duration::from_secs(3), Command::new(bin).arg("list").output())
+                .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return text
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_whitespace().next().map(String::from))
+                    .collect();
+            }
+        }
+    }
+    vec![]
+}
+
+fn check_claude_connected(home: &PathBuf) -> bool {
+    let candidates = [
+        home.join(".claude.json"),
+        home.join(".claude").join("settings.json"),
+    ];
+    for p in candidates {
+        if check_json_has_equinox(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_codex_connected(home: &PathBuf) -> bool {
+    let p = home.join(".codex").join("config.toml");
+    std::fs::read_to_string(p)
+        .map(|s| s.contains("[mcp_servers.equinox]"))
+        .unwrap_or(false)
+}
+
+fn check_json_has_equinox(path: &PathBuf) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| {
+            v.pointer("/mcpServers/equinox").is_some()
+                || v.to_string().contains("\"equinox\"")
+        })
+        .unwrap_or(false)
+}
+
+const PROTOCOL_BEGIN: &str = "<!-- EQUINOX:BEGIN -->";
+const PROTOCOL_END: &str = "<!-- EQUINOX:END -->";
+
+const EQUINOX_PROTOCOL_BLOCK: &str = r#"<!-- EQUINOX:BEGIN -->
+## Equinox Shared Hub & Local Offload (Harness²)
+Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e o motor local do usuário:
+1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no início de tarefas relevantes para herdar preferências do usuário, decisões de projeto e handoffs recentes das outras IAs sem gastar tokens redescobrindo tudo.
+2. **Delegue execução granular pro PC local:** Depois de planejar, envie implementações bem especificadas, refatorações, criação de testes e loops de verificação para `equinox_offload_task` (roda localmente em git worktree isolado) e revise o diff retornado — economizando 80–95% da cota frontier.
+3. **Feche com um handoff curto:** Ao concluir mudanças importantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, status dos testes e próximo passo) para que as demais IAs saibam exatamente onde você parou.
+<!-- EQUINOX:END -->"#;
+
+fn protocol_target_files() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return vec![];
+    };
+    vec![
+        home.join(".claude").join("CLAUDE.md"),
+        home.join(".codex").join("AGENTS.md"),
+        home.join(".gemini").join("GEMINI.md"),
+    ]
+}
+
+pub fn check_protocols_synced() -> bool {
+    let files = protocol_target_files();
+    !files.is_empty()
+        && files.iter().any(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.contains(PROTOCOL_BEGIN))
+                .unwrap_or(false)
+        })
+}
+
+pub fn set_provider_protocols(
+    enabled: bool,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<String> {
+    let mut touched = 0usize;
+    for path in protocol_target_files() {
+        if let Some(parent) = path.parent() {
+            if !enabled && !path.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(parent)?;
+        }
+        let existing = if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            let bak = path.with_extension("md.equinox.bak");
+            if !bak.exists() {
+                let _ = std::fs::write(&bak, &raw);
+            }
+            raw
+        } else {
+            String::new()
+        };
+
+        let cleaned = strip_fenced_block(&existing);
+        let updated = if enabled {
+            if cleaned.trim().is_empty() {
+                format!("{EQUINOX_PROTOCOL_BLOCK}\n")
+            } else {
+                format!("{}\n\n{}\n", cleaned.trim_end(), EQUINOX_PROTOCOL_BLOCK)
+            }
+        } else if cleaned.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", cleaned.trim_end())
+        };
+
+        std::fs::write(&path, updated)?;
+        touched += 1;
+    }
+
+    let msg = if enabled {
+        format!("Instruções do Equinox ativadas em {touched} arquivos (Claude, Codex e Gemini).")
+    } else {
+        "Instruções automáticas do Equinox removidas dos arquivos das IAs.".to_string()
+    };
+    let _ = db.log_event("mcp_call", "equinox", "Protocolo de delegação atualizado", &msg, 0, 0);
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"protocols": enabled}}).to_string());
+    Ok(msg)
+}
+
+fn strip_fenced_block(raw: &str) -> String {
+    if let (Some(start), Some(end)) = (raw.find(PROTOCOL_BEGIN), raw.find(PROTOCOL_END)) {
+        if end >= start {
+            let before = raw[..start].trim_end();
+            let after = raw[end + PROTOCOL_END.len()..].trim_start();
+            return match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => after.to_string(),
+                (false, true) => before.to_string(),
+                (false, false) => format!("{before}\n\n{after}"),
+            };
+        }
+    }
+    raw.to_string()
+}
+
+pub fn is_autostart_enabled() -> bool {
+    if cfg!(windows) {
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Equinox",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else if cfg!(target_os = "macos") {
+        dirs::home_dir()
+            .map(|h| h.join("Library/LaunchAgents/studio.outfight.equinox.plist").exists())
+            .unwrap_or(false)
+    } else {
+        dirs::home_dir()
+            .map(|h| h.join(".config/autostart/equinox.desktop").exists())
+            .unwrap_or(false)
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> Result<String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "equinox".to_string());
+
+    if cfg!(windows) {
+        if enabled {
+            // Create silent VBS launcher so Windows never flashes a black console window on boot
+            let vbs_path = create_windows_silent_launcher(&exe, false)?;
+            let cmd_val = format!("wscript.exe \"{}\"", vbs_path.to_string_lossy());
+            let out = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Equinox",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &cmd_val,
+                    "/f",
+                ])
+                .output()?;
+            if !out.status.success() {
+                return Err(anyhow!("Falha ao registrar inicialização no Windows."));
+            }
+            Ok("Equinox vai abrir silenciosamente (sem janela de terminal) junto com o Windows!".to_string())
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Equinox",
+                    "/f",
+                ])
+                .output();
+            Ok("Inicialização automática com o Windows desativada.".to_string())
+        }
+    } else if cfg!(target_os = "macos") {
+        let home = dirs::home_dir().ok_or_else(|| anyhow!("Home não encontrada"))?;
+        let plist = home.join("Library/LaunchAgents/studio.outfight.equinox.plist");
+        if enabled {
+            if let Some(p) = plist.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>studio.outfight.equinox</string>
+  <key>ProgramArguments</key><array><string>{exe}</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>"#
+            );
+            std::fs::write(&plist, xml)?;
+            Ok("Equinox configurado para abrir ao iniciar o macOS!".to_string())
+        } else {
+            let _ = std::fs::remove_file(&plist);
+            Ok("Inicialização automática desativada.".to_string())
+        }
+    } else {
+        let home = dirs::home_dir().ok_or_else(|| anyhow!("Home não encontrada"))?;
+        let desktop = home.join(".config/autostart/equinox.desktop");
+        if enabled {
+            if let Some(p) = desktop.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Equinox\nExec=\"{exe}\" serve\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
+            );
+            std::fs::write(&desktop, content)?;
+            Ok("Equinox configurado para iniciar junto com o Linux!".to_string())
+        } else {
+            let _ = std::fs::remove_file(&desktop);
+            Ok("Inicialização automática desativada.".to_string())
+        }
+    }
+}
+
+async fn set_job_progress(
+    job: &Arc<RwLock<InstallJobState>>,
+    tx: &broadcast::Sender<String>,
+    percent: u8,
+    step: &str,
+    message: &str,
+) {
+    let st = InstallJobState {
+        state: "running".to_string(),
+        percent,
+        step: step.to_string(),
+        message: message.to_string(),
+    };
+    *job.write().await = st.clone();
+    let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+}
+
+async fn set_job_error(
+    job: &Arc<RwLock<InstallJobState>>,
+    tx: &broadcast::Sender<String>,
+    message: String,
+) {
+    let st = InstallJobState {
+        state: "error".to_string(),
+        percent: 0,
+        step: "Erro na instalação".to_string(),
+        message,
+    };
+    *job.write().await = st.clone();
+    let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+}
+
+fn create_windows_silent_launcher(exe: &str, open_browser: bool) -> Result<PathBuf> {
+    let dir = EquinoxConfig::home_dir();
+    std::fs::create_dir_all(&dir)?;
+    let fname = if open_browser {
+        "launch-equinox-app.vbs"
+    } else {
+        "start-equinox-silent.vbs"
+    };
+    let vbs_path = dir.join(fname);
+    let flag = if open_browser { "serve --open" } else { "serve" };
+    let script = format!(
+        "Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"{exe}\"\" {flag}\", 0, False\r\n"
+    );
+    std::fs::write(&vbs_path, script)?;
+    Ok(vbs_path)
+}
+
+/// Installs a zero-terminal app shortcut in the user's Start Menu / Desktop (Windows) or Applications (Linux).
+pub fn install_app_shortcut() -> Result<String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "equinox".to_string());
+
+    if cfg!(windows) {
+        let vbs = create_windows_silent_launcher(&exe, true)?;
+        let vbs_str = vbs.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            r#"$ws = New-Object -ComObject WScript.Shell;
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Equinox.lnk';
+$desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Equinox.lnk';
+foreach ($lnkPath in @($startMenu, $desktop)) {{
+  $s = $ws.CreateShortcut($lnkPath);
+  $s.TargetPath = 'wscript.exe';
+  $s.Arguments = '"{vbs_str}"';
+  $s.Description = 'Equinox — Suas IAs trabalhando juntas';
+  $s.Save();
+}}"#
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "Não foi possível criar atalho: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok("Atalho do Equinox criado na Área de Trabalho e no Menu Iniciar (abre sem janela preta)!".to_string())
+    } else {
+        Ok(format!("Use `{exe} serve --open` para iniciar e abrir o Equinox no navegador."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_windows_cuda_and_cudart_assets_from_real_release_names() {
+        let assets = vec![
+            json!({"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example/cudart124.zip"}),
+            json!({"name": "cudart-llama-bin-win-cuda-13.5-x64.zip", "browser_download_url": "https://example/cudart135.zip"}),
+            json!({"name": "llama-b13267-bin-win-cpu-x64.zip", "browser_download_url": "https://example/cpu.zip"}),
+            json!({"name": "llama-b13267-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example/cuda124.zip"}),
+            json!({"name": "llama-b13267-bin-win-cuda-13.5-x64.zip", "browser_download_url": "https://example/cuda135.zip"}),
+        ];
+        if cfg!(windows) {
+            let picked = select_llama_assets_for_platform(&assets, true);
+            assert_eq!(picked.len(), 2);
+            assert_eq!(picked[0].0, "llama-b13267-bin-win-cuda-12.4-x64.zip");
+            assert_eq!(picked[1].0, "cudart-llama-bin-win-cuda-12.4-x64.zip");
+        }
+    }
+}

@@ -1,0 +1,149 @@
+use crate::db::{Db, MemoryItem, NewMemory, TransitEvent};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextDigest {
+    pub scope: String,
+    pub caller_provider: String,
+    pub markdown: String,
+    pub included_memories: usize,
+    pub recent_events: usize,
+    pub approx_tokens: usize,
+}
+
+pub fn seed_defaults_if_empty(db: &Db) -> Result<()> {
+    if db.memory_count()? > 0 {
+        return Ok(());
+    }
+    db.insert_memory(NewMemory {
+        kind: "user_profile".into(),
+        scope: "global".into(),
+        title: "Perfil de trabalho e política de economia".into(),
+        content: "Usuário avançado com múltiplas IAs (Claude, Codex, Gemini + GPU local). Prefere planejar arquitetura nos modelos frontier e delegar implementação granular, testes e triagens rotineiras para o modelo local do Equinox.".into(),
+        source_provider: "equinox".into(),
+        tags: vec!["perfil".into(), "economia".into()],
+        pinned: true,
+    })?;
+    db.insert_memory(NewMemory {
+        kind: "preference".into(),
+        scope: "global".into(),
+        title: "Continuidade entre IAs (Handoff)".into(),
+        content: "Ao terminar mudanças importantes, salvar um resumo curto via equinox_memory_save (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex, Gemini e a IA local continuem sem retrabalho.".into(),
+        source_provider: "equinox".into(),
+        tags: vec!["handoff".into(), "tokens".into()],
+        pinned: true,
+    })?;
+    Ok(())
+}
+
+pub fn build_compact_digest(
+    db: &Db,
+    scope: Option<&str>,
+    caller_provider: &str,
+    max_chars: usize,
+) -> Result<ContextDigest> {
+    let effective_scope = scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global");
+
+    let memories: Vec<MemoryItem> = db.list_memories(Some(effective_scope), None, 24)?;
+    let events: Vec<TransitEvent> = db.list_events(12)?;
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# Equinox Shared Context (scope: `{}` | caller: `{}`)\n\n",
+        effective_scope, caller_provider
+    ));
+
+    let profiles: Vec<&MemoryItem> = memories
+        .iter()
+        .filter(|m| m.kind == "user_profile" || m.kind == "preference")
+        .collect();
+    if !profiles.is_empty() {
+        md.push_str("## Operator Profile & Preferences\n");
+        for m in profiles.iter().take(6) {
+            md.push_str(&format!("- **{}**: {}\n", m.title, compact_line(&m.content, 240)));
+        }
+        md.push('\n');
+    }
+
+    let project_notes: Vec<&MemoryItem> = memories
+        .iter()
+        .filter(|m| m.kind == "project" || m.kind == "decision")
+        .collect();
+    if !project_notes.is_empty() {
+        md.push_str("## Active Project Context & Decisions\n");
+        for m in project_notes.iter().take(8) {
+            md.push_str(&format!(
+                "- [{} | via {}] **{}**: {}\n",
+                m.scope,
+                m.source_provider,
+                m.title,
+                compact_line(&m.content, 260)
+            ));
+        }
+        md.push('\n');
+    }
+
+    let handoffs: Vec<&MemoryItem> = memories
+        .iter()
+        .filter(|m| m.kind == "handoff" || m.kind == "timeline")
+        .collect();
+    if !handoffs.is_empty() {
+        md.push_str("## Recent Cross-Provider Handoffs\n");
+        for m in handoffs.iter().take(6) {
+            md.push_str(&format!(
+                "- ({} @ {}) **{}**: {}\n",
+                m.source_provider,
+                &m.updated_at[..m.updated_at.len().min(16)],
+                m.title,
+                compact_line(&m.content, 220)
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !events.is_empty() {
+        md.push_str("## Live Cross-Provider Transit Bus\n");
+        for e in events.iter().take(8) {
+            md.push_str(&format!(
+                "- [{} | {}] {} — {}\n",
+                e.provider,
+                e.kind,
+                e.title,
+                compact_line(&e.detail, 140)
+            ));
+        }
+    }
+
+    if md.len() > max_chars {
+        let mut end = max_chars;
+        while !md.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        md.truncate(end);
+        md.push_str("\n…(truncated; use equinox_memory_search for deeper lookup)\n");
+    }
+
+    let approx_tokens = (md.len() / 4).max(1);
+    Ok(ContextDigest {
+        scope: effective_scope.to_string(),
+        caller_provider: caller_provider.to_string(),
+        markdown: md,
+        included_memories: memories.len(),
+        recent_events: events.len().min(8),
+        approx_tokens,
+    })
+}
+
+fn compact_line(text: &str, max_len: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_len {
+        one_line
+    } else {
+        let truncated: String = one_line.chars().take(max_len).collect();
+        format!("{truncated}…")
+    }
+}

@@ -1,0 +1,605 @@
+use crate::config::LocalEngineConfig;
+use anyhow::{Context, Result, anyhow};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredBackend {
+    pub name: String,
+    pub endpoint: String,
+    pub online: bool,
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineRuntimeStatus {
+    pub status: String, // "ready" | "loading" | "idle_unloaded" | "offline"
+    pub mode: String,
+    pub active_endpoint: String,
+    pub active_model: String,
+    pub managed_pid: Option<u32>,
+    pub idle_seconds: Option<u64>,
+    pub idle_unload_secs: u64,
+    pub ple_configured: bool,
+    pub discovered_backends: Vec<DiscoveredBackend>,
+    pub last_error: Option<String>,
+}
+
+struct ManagedProcess {
+    child: Child,
+    pid: Option<u32>,
+}
+
+struct InnerState {
+    managed: Option<ManagedProcess>,
+    last_used: Option<Instant>,
+    status: String,
+    active_endpoint: String,
+    active_model: String,
+    last_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct LocalEngineManager {
+    client: Client,
+    inner: Arc<RwLock<InnerState>>,
+}
+
+impl LocalEngineManager {
+    pub fn new(cfg: &LocalEngineConfig) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .expect("reqwest client");
+        Self {
+            client,
+            inner: Arc::new(RwLock::new(InnerState {
+                managed: None,
+                last_used: None,
+                status: "idle_unloaded".to_string(),
+                active_endpoint: cfg.endpoint.clone(),
+                active_model: cfg.model.clone(),
+                last_error: None,
+            })),
+        }
+    }
+
+    pub async fn probe_backends(&self, cfg: &LocalEngineConfig) -> Vec<DiscoveredBackend> {
+        let mut candidates = vec![
+            ("configured".to_string(), cfg.endpoint.trim_end_matches('/').to_string()),
+            ("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()),
+            ("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()),
+            ("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()),
+        ];
+        // Deduplicate by endpoint keeping first label
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|(_, ep)| seen.insert(ep.clone()));
+
+        let probe_client = Client::builder()
+            .timeout(Duration::from_millis(900))
+            .build()
+            .unwrap_or_else(|_| self.client.clone());
+
+        let mut handles = Vec::new();
+        for (name, ep) in candidates {
+            let c = probe_client.clone();
+            handles.push(tokio::spawn(async move {
+                let t0 = Instant::now();
+                let url = format!("{}/models", ep.trim_end_matches('/'));
+                match c.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        let models = body
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        DiscoveredBackend {
+                            name,
+                            endpoint: ep,
+                            online: true,
+                            models,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                        }
+                    }
+                    _ => DiscoveredBackend {
+                        name,
+                        endpoint: ep,
+                        online: false,
+                        models: vec![],
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                    },
+                }
+            }));
+        }
+
+        let mut out = Vec::new();
+        for h in handles {
+            if let Ok(b) = h.await {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    pub async fn status(&self, cfg: &LocalEngineConfig) -> EngineRuntimeStatus {
+        let backends = self.probe_backends(cfg).await;
+        let mut st = self.inner.write().await;
+
+        // Clean up exited managed process if any
+        if let Some(m) = st.managed.as_mut() {
+            if let Ok(Some(_)) = m.child.try_wait() {
+                st.managed = None;
+                st.status = "idle_unloaded".to_string();
+            }
+        }
+
+        let configured_ep = cfg.endpoint.trim_end_matches('/');
+        let any_online = backends
+            .iter()
+            .find(|b| b.online && b.endpoint.trim_end_matches('/') == configured_ep)
+            .or_else(|| {
+                if cfg.mode == "managed_llama_server" {
+                    None
+                } else {
+                    backends.iter().find(|b| b.online)
+                }
+            });
+        if let Some(online) = any_online {
+            st.status = "ready".to_string();
+            st.active_endpoint = online.endpoint.clone();
+            if let Some(first_model) = online.models.first() {
+                if !first_model.is_empty() {
+                    st.active_model = first_model.clone();
+                }
+            }
+        } else if st.managed.is_none() && st.status != "loading" {
+            st.status = if cfg.model_path.is_some() {
+                "idle_unloaded".to_string()
+            } else {
+                "offline".to_string()
+            };
+        }
+
+        EngineRuntimeStatus {
+            status: st.status.clone(),
+            mode: cfg.mode.clone(),
+            active_endpoint: st.active_endpoint.clone(),
+            active_model: st.active_model.clone(),
+            managed_pid: st.managed.as_ref().and_then(|m| m.pid),
+            idle_seconds: st.last_used.map(|t| t.elapsed().as_secs()),
+            idle_unload_secs: cfg.idle_unload_secs,
+            ple_configured: cfg
+                .ple_path
+                .as_ref()
+                .map(|p| !p.trim().is_empty())
+                .unwrap_or(false),
+            discovered_backends: backends,
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    pub async fn start_managed(&self, cfg: &LocalEngineConfig) -> Result<EngineRuntimeStatus> {
+        let model_path = cfg
+            .model_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "model_path is not configured. Set local_engine.model_path in ~/.equinox/config.toml or use the Qwen4 Bootstrap wizard."
+                )
+            })?;
+        let local_default_bin = crate::config::EquinoxConfig::home_dir()
+            .join("bin")
+            .join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+        let bin_owned = cfg
+            .llama_server_bin
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if local_default_bin.is_file() {
+                    local_default_bin.to_string_lossy().to_string()
+                } else {
+                    "llama-server".to_string()
+                }
+            });
+        let bin = if bin_owned == "llama-server" && local_default_bin.is_file() {
+            local_default_bin.to_string_lossy().to_string()
+        } else {
+            bin_owned
+        };
+
+        let port = parse_port_from_url(&cfg.endpoint).unwrap_or(8080);
+
+        {
+            let mut st = self.inner.write().await;
+            if st.managed.is_some() {
+                return Ok(EngineRuntimeStatus {
+                    status: st.status.clone(),
+                    mode: cfg.mode.clone(),
+                    active_endpoint: st.active_endpoint.clone(),
+                    active_model: st.active_model.clone(),
+                    managed_pid: st.managed.as_ref().and_then(|m| m.pid),
+                    idle_seconds: st.last_used.map(|t| t.elapsed().as_secs()),
+                    idle_unload_secs: cfg.idle_unload_secs,
+                    ple_configured: cfg.ple_path.is_some(),
+                    discovered_backends: vec![],
+                    last_error: None,
+                });
+            }
+            st.status = "loading".to_string();
+            st.last_error = None;
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-m")
+            .arg(model_path)
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("-ctk")
+            .arg(&cfg.kv_cache_type)
+            .arg("-ctv")
+            .arg(&cfg.kv_cache_type)
+            .arg("--jinja");
+
+        // When gpu_layers < 0 (smart auto-fit), let llama-server --fit on automatically
+        // pack maximum MoE layers into available VRAM without OOM on 8/12/16/24GB GPUs.
+        if cfg.gpu_layers < 0 {
+            cmd.arg("-fit")
+                .arg("on")
+                .arg("-fitt")
+                .arg("2048")
+                .arg("-fitc")
+                .arg(cfg.ctx_size.to_string());
+        } else {
+            cmd.arg("-c")
+                .arg(cfg.ctx_size.to_string())
+                .arg("-ngl")
+                .arg(cfg.gpu_layers.to_string());
+        }
+
+        if let Some(ple) = cfg.ple_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--ple").arg(ple);
+            if !cfg.lazy_mode.trim().is_empty() {
+                cmd.arg("--lazy-mode").arg(&cfg.lazy_mode);
+            }
+        }
+        if cfg.spec_mtp {
+            cmd.arg("--spec-type").arg("draft-mtp");
+        }
+        for arg in &cfg.extra_args {
+            cmd.arg(arg);
+        }
+
+        let log_path = crate::config::EquinoxConfig::home_dir().join("llama-server.log");
+        let stderr_cfg = std::fs::File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        cmd.stdout(Stdio::null()).stderr(stderr_cfg).kill_on_drop(true);
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let mut st = self.inner.write().await;
+                st.status = "offline".to_string();
+                st.last_error = Some(format!("Failed to spawn {bin}: {e}"));
+                return Err(anyhow!("Failed to spawn {bin}: {e}"));
+            }
+        };
+        let pid = child.id();
+        let endpoint = format!("http://127.0.0.1:{port}/v1");
+
+        {
+            let mut st = self.inner.write().await;
+            st.managed = Some(ManagedProcess { child, pid });
+            st.active_endpoint = endpoint.clone();
+            st.active_model = cfg.model.clone();
+            st.last_used = Some(Instant::now());
+        }
+
+        // Wait up to 120s for llama-server /v1/models readiness (large 18GB+ MoE load)
+        let models_url = format!("{endpoint}/models");
+        let probe = Client::builder().timeout(Duration::from_secs(2)).build()?;
+        for _ in 0..120 {
+            {
+                let mut st = self.inner.write().await;
+                if let Some(m) = st.managed.as_mut() {
+                    if let Ok(Some(exit)) = m.child.try_wait() {
+                        st.managed = None;
+                        st.status = "offline".to_string();
+                        st.last_error = Some(format!("llama-server exited early ({exit}). Check ~/.equinox/llama-server.log"));
+                        break;
+                    }
+                }
+            }
+            if let Ok(resp) = probe.get(&models_url).send().await {
+                if resp.status().is_success() {
+                    let mut st = self.inner.write().await;
+                    st.status = "ready".to_string();
+                    st.last_used = Some(Instant::now());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        Ok(self.status(cfg).await)
+    }
+
+    pub async fn unload_managed(&self) -> Result<bool> {
+        let mut st = self.inner.write().await;
+        if let Some(mut m) = st.managed.take() {
+            let _ = m.child.kill().await;
+            st.status = "idle_unloaded".to_string();
+            st.last_used = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub async fn maybe_unload_if_idle(&self, idle_unload_secs: u64) -> bool {
+        if idle_unload_secs == 0 {
+            return false;
+        }
+        let should_unload = {
+            let st = self.inner.read().await;
+            st.managed.is_some()
+                && st
+                    .last_used
+                    .map(|t| t.elapsed().as_secs() >= idle_unload_secs)
+                    .unwrap_or(false)
+        };
+        if should_unload {
+            return self.unload_managed().await.unwrap_or(false);
+        }
+        false
+    }
+
+    /// Resolves an active (endpoint, model) — starting managed llama-server on demand if configured.
+    pub async fn ensure_ready(&self, cfg: &LocalEngineConfig) -> Result<(String, String)> {
+        let backends = self.probe_backends(cfg).await;
+        // Prefer configured endpoint if online
+        if let Some(b) = backends.iter().find(|b| b.name == "configured" && b.online) {
+            let model = b
+                .models
+                .first()
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.model.clone());
+            let mut st = self.inner.write().await;
+            st.last_used = Some(Instant::now());
+            st.status = "ready".to_string();
+            st.active_endpoint = b.endpoint.clone();
+            st.active_model = model.clone();
+            return Ok((b.endpoint.clone(), model));
+        }
+
+        // If managed model_path is configured, start llama-server on demand
+        if (cfg.mode == "managed_llama_server" || cfg.mode == "auto")
+            && cfg
+                .model_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            let status = self.start_managed(cfg).await?;
+            if status.status == "ready" {
+                return Ok((status.active_endpoint, status.active_model));
+            }
+        }
+
+        // Fallback to any discovered local OpenAI-compatible engine (LM Studio, llama-server, Ollama)
+        if cfg.mode == "auto" {
+            if let Some(b) = backends.into_iter().find(|b| b.online) {
+                let model = b
+                    .models
+                    .first()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| cfg.model.clone());
+                let mut st = self.inner.write().await;
+                st.last_used = Some(Instant::now());
+                st.status = "ready".to_string();
+                st.active_endpoint = b.endpoint.clone();
+                st.active_model = model.clone();
+                return Ok((b.endpoint, model));
+            }
+        }
+
+        Err(anyhow!(
+            "No local LLM engine reachable (probed {}, :8080, :1234, :11434). Start llama-server / LM Studio / Ollama or configure model_path for on-demand launch.",
+            cfg.endpoint
+        ))
+    }
+
+    pub async fn chat(
+        &self,
+        cfg: &LocalEngineConfig,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<ChatCompletion> {
+        let (endpoint, model) = self.ensure_ready(cfg).await?;
+        let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+
+        let mut payload = json!({
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        });
+        if let Some(t) = tools {
+            if !t.is_empty() {
+                payload["tools"] = Value::Array(t.to_vec());
+                payload["tool_choice"] = json!("auto");
+            }
+        }
+
+        let mut req = self.client.post(&url).json(&payload);
+        if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Failed calling local LLM at {url}"))?;
+        let status = resp.status();
+        let body_text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Local LLM error HTTP {}: {}",
+                status,
+                &body_text[..body_text.len().min(400)]
+            ));
+        }
+
+        {
+            let mut st = self.inner.write().await;
+            st.last_used = Some(Instant::now());
+        }
+
+        let val: Value = serde_json::from_str(&body_text)
+            .with_context(|| "Invalid JSON returned from local LLM")?;
+
+        let msg = val
+            .pointer("/choices/0/message")
+            .cloned()
+            .ok_or_else(|| anyhow!("Missing choices[0].message in local LLM response"))?;
+
+        let content = msg
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            for (idx, tc) in arr.iter().enumerate() {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args_val = match tc.pointer("/function/arguments") {
+                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(json!({})),
+                    Some(v) => v.clone(),
+                    None => json!({}),
+                };
+                if !name.is_empty() {
+                    tool_calls.push(ParsedToolCall {
+                        id,
+                        name,
+                        arguments: args_val,
+                    });
+                }
+            }
+        }
+
+        // Fallback parser for Qwen/local XML <tool_call>{...}</tool_call> when server lacks --jinja
+        if tool_calls.is_empty() && content.contains("<tool_call>") {
+            tool_calls = parse_xml_tool_calls(&content);
+        }
+
+        let prompt_tokens = val
+            .pointer("/usage/prompt_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or((serde_json::to_string(messages).unwrap_or_default().len() / 4) as i64);
+        let completion_tokens = val
+            .pointer("/usage/completion_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or((content.len() / 4) as i64);
+
+        Ok(ChatCompletion {
+            model,
+            content,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatCompletion {
+    #[allow(dead_code)]
+    pub model: String,
+    pub content: String,
+    pub tool_calls: Vec<ParsedToolCall>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+}
+
+fn parse_port_from_url(url: &str) -> Option<u16> {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host_port = without_scheme.split('/').next()?;
+    let port_str = host_port.rsplit(':').next()?;
+    port_str.parse().ok()
+}
+
+fn parse_xml_tool_calls(content: &str) -> Vec<ParsedToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = content;
+    let mut idx = 0;
+    while let Some(start) = rest.find("<tool_call>") {
+        let after_start = &rest[start + 11..];
+        let Some(end) = after_start.find("</tool_call>") else {
+            break;
+        };
+        let block = after_start[..end].trim();
+        if let Ok(v) = serde_json::from_str::<Value>(block) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let arguments = v.get("arguments").cloned().unwrap_or(json!({}));
+                calls.push(ParsedToolCall {
+                    id: format!("xml_call_{idx}"),
+                    name: name.to_string(),
+                    arguments,
+                });
+                idx += 1;
+            }
+        }
+        rest = &after_start[end + 12..];
+    }
+    calls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_qwen_xml_tool_calls() {
+        let sample = "Let me check.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}</tool_call>";
+        let calls = parse_xml_tool_calls(sample);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+}

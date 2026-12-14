@@ -1,0 +1,1218 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryItem {
+    pub id: String,
+    pub kind: String,
+    pub scope: String,
+    pub title: String,
+    pub content: String,
+    pub source_provider: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewMemory {
+    pub kind: String,
+    pub scope: String,
+    pub title: String,
+    pub content: String,
+    pub source_provider: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkOrder {
+    pub id: String,
+    pub title: String,
+    pub spec: String,
+    pub repo_path: String,
+    pub files_hint: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub use_worktree: bool,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub requested_by: String,
+    pub assigned_engine: String,
+    pub escalate_to: Option<String>,
+    pub status: String,
+    pub max_steps: i64,
+    pub steps_taken: i64,
+    pub local_tokens_in: i64,
+    pub local_tokens_out: i64,
+    pub frontier_tokens_saved: i64,
+    pub verify_passed: Option<bool>,
+    pub verify_output: Option<String>,
+    pub git_diff: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkOrderStep {
+    pub id: i64,
+    pub work_order_id: String,
+    pub step_no: i64,
+    pub actor: String,
+    pub tool_name: Option<String>,
+    pub input_summary: String,
+    pub output_summary: String,
+    pub duration_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub source_path: Option<String>,
+    pub tier: String,
+    pub provider: String,
+    pub escalate_provider: Option<String>,
+    pub schedule: String,
+    pub rrule_raw: Option<String>,
+    pub enabled: bool,
+    pub notify_policy: String,
+    pub command: Option<String>,
+    pub prompt: Option<String>,
+    pub repo_path: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRun {
+    pub id: String,
+    pub task_id: String,
+    pub tier_used: String,
+    pub provider_used: String,
+    pub status: String,
+    pub escalated: bool,
+    pub silent: bool,
+    pub output: String,
+    pub local_tokens: i64,
+    pub frontier_tokens_saved: i64,
+    pub duration_ms: i64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitEvent {
+    pub id: i64,
+    pub kind: String,
+    pub provider: String,
+    pub title: String,
+    pub detail: String,
+    pub tokens_local: i64,
+    pub tokens_saved: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub role: String, // "user" | "assistant"
+    pub mode_requested: String,
+    pub provider_used: String,
+    pub route_reason: String,
+    pub content: String,
+    pub local_tokens: i64,
+    pub frontier_tokens_saved: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeridianStats {
+    pub total_work_orders: i64,
+    pub local_succeeded: i64,
+    pub escalated_count: i64,
+    pub total_task_runs: i64,
+    pub t0_t1_runs: i64,
+    pub t2_t3_runs: i64,
+    pub local_tokens_used: i64,
+    pub frontier_tokens_saved: i64,
+    pub memory_count: i64,
+    pub active_tasks: i64,
+    pub local_offload_ratio: f64,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite DB {}", path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source_provider TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                id UNINDEXED,
+                title,
+                content,
+                scope,
+                tags
+            );
+
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(id, title, content, scope, tags)
+                VALUES (new.id, new.title, new.content, new.scope, new.tags);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                DELETE FROM memories_fts WHERE id = old.id;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                DELETE FROM memories_fts WHERE id = old.id;
+                INSERT INTO memories_fts(id, title, content, scope, tags)
+                VALUES (new.id, new.title, new.content, new.scope, new.tags);
+            END;
+
+            CREATE TABLE IF NOT EXISTS work_orders (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                files_hint TEXT NOT NULL DEFAULT '[]',
+                verify_cmd TEXT,
+                use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT,
+                branch_name TEXT,
+                requested_by TEXT NOT NULL,
+                assigned_engine TEXT NOT NULL,
+                escalate_to TEXT,
+                status TEXT NOT NULL,
+                max_steps INTEGER NOT NULL DEFAULT 16,
+                steps_taken INTEGER NOT NULL DEFAULT 0,
+                local_tokens_in INTEGER NOT NULL DEFAULT 0,
+                local_tokens_out INTEGER NOT NULL DEFAULT 0,
+                frontier_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                verify_passed INTEGER,
+                verify_output TEXT,
+                git_diff TEXT,
+                summary TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS work_order_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+                step_no INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                tool_name TEXT,
+                input_summary TEXT NOT NULL,
+                output_summary TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                source TEXT NOT NULL,
+                source_path TEXT,
+                tier TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                escalate_provider TEXT,
+                schedule TEXT NOT NULL,
+                rrule_raw TEXT,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                notify_policy TEXT NOT NULL DEFAULT 'always',
+                command TEXT,
+                prompt TEXT,
+                repo_path TEXT,
+                last_run_at TEXT,
+                last_status TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_runs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+                tier_used TEXT NOT NULL,
+                provider_used TEXT NOT NULL,
+                status TEXT NOT NULL,
+                escalated INTEGER NOT NULL DEFAULT 0,
+                silent INTEGER NOT NULL DEFAULT 0,
+                output TEXT NOT NULL,
+                local_tokens INTEGER NOT NULL DEFAULT 0,
+                frontier_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                tokens_local INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                mode_requested TEXT NOT NULL,
+                provider_used TEXT NOT NULL,
+                route_reason TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                local_tokens INTEGER NOT NULL DEFAULT 0,
+                frontier_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
+            CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    // ---------- MEMORIES ----------
+
+    pub fn insert_memory(&self, item: NewMemory) -> Result<MemoryItem> {
+        let now = Utc::now().to_rfc3339();
+        let id = format!("mem_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let tags_json = serde_json::to_string(&item.tags)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, kind, scope, title, content, source_provider, tags, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                item.kind,
+                item.scope,
+                item.title,
+                item.content,
+                item.source_provider,
+                tags_json,
+                if item.pinned { 1 } else { 0 },
+                now,
+                now
+            ],
+        )?;
+        Ok(MemoryItem {
+            id,
+            kind: item.kind,
+            scope: item.scope,
+            title: item.title,
+            content: item.content,
+            source_provider: item.source_provider,
+            tags: item.tags,
+            pinned: item.pinned,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_memories(
+        &self,
+        scope: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, kind, scope, title, content, source_provider, tags, pinned, created_at, updated_at FROM memories WHERE 1=1",
+        );
+        let mut bind_vals: Vec<String> = Vec::new();
+        if let Some(s) = scope.filter(|s| !s.trim().is_empty()) {
+            sql.push_str(" AND (scope = ? OR scope = 'global')");
+            bind_vals.push(s.to_string());
+        }
+        if let Some(k) = kind.filter(|k| !k.trim().is_empty()) {
+            sql.push_str(" AND kind = ?");
+            bind_vals.push(k.to_string());
+        }
+        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = match bind_vals.len() {
+            0 => stmt.query_map(params![limit as i64], map_memory_row)?,
+            1 => stmt.query_map(params![bind_vals[0], limit as i64], map_memory_row)?,
+            _ => stmt.query_map(
+                params![bind_vals[0], bind_vals[1], limit as i64],
+                map_memory_row,
+            )?,
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_memories(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>> {
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"*", w.replace('"', "")))
+            .collect();
+        if tokens.is_empty() {
+            return self.list_memories(scope, None, limit);
+        }
+        let fts_expr = tokens.join(" OR ");
+        let conn = self.conn.lock().unwrap();
+        let sql = if scope.is_some() {
+            "SELECT m.id, m.kind, m.scope, m.title, m.content, m.source_provider, m.tags, m.pinned, m.created_at, m.updated_at
+             FROM memories_fts f
+             JOIN memories m ON m.id = f.id
+             WHERE memories_fts MATCH ?1 AND (m.scope = ?2 OR m.scope = 'global')
+             ORDER BY m.pinned DESC, bm25(memories_fts)
+             LIMIT ?3"
+        } else {
+            "SELECT m.id, m.kind, m.scope, m.title, m.content, m.source_provider, m.tags, m.pinned, m.created_at, m.updated_at
+             FROM memories_fts f
+             JOIN memories m ON m.id = f.id
+             WHERE memories_fts MATCH ?1
+             ORDER BY m.pinned DESC, bm25(memories_fts)
+             LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = if let Some(sc) = scope {
+            stmt.query_map(params![fts_expr, sc, limit as i64], map_memory_row)?
+        } else {
+            stmt.query_map(params![fts_expr, limit as i64], map_memory_row)?
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_memory_pin(&self, id: &str, pinned: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE memories SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if pinned { 1 } else { 0 }, now, id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn memory_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let c: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
+        Ok(c)
+    }
+
+    // ---------- WORK ORDERS ----------
+
+    pub fn insert_work_order(&self, wo: &WorkOrder) -> Result<()> {
+        let files_json = serde_json::to_string(&wo.files_hint)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO work_orders (
+                id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
+                worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
+                status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
+                frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                created_at, started_at, finished_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+            params![
+                wo.id,
+                wo.title,
+                wo.spec,
+                wo.repo_path,
+                files_json,
+                wo.verify_cmd,
+                if wo.use_worktree { 1 } else { 0 },
+                wo.worktree_path,
+                wo.branch_name,
+                wo.requested_by,
+                wo.assigned_engine,
+                wo.escalate_to,
+                wo.status,
+                wo.max_steps,
+                wo.steps_taken,
+                wo.local_tokens_in,
+                wo.local_tokens_out,
+                wo.frontier_tokens_saved,
+                wo.verify_passed.map(|b| if b { 1 } else { 0 }),
+                wo.verify_output,
+                wo.git_diff,
+                wo.summary,
+                wo.error,
+                wo.created_at,
+                wo.started_at,
+                wo.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_work_order(&self, wo: &WorkOrder) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE work_orders SET
+                worktree_path = ?2, branch_name = ?3, assigned_engine = ?4, status = ?5,
+                steps_taken = ?6, local_tokens_in = ?7, local_tokens_out = ?8,
+                frontier_tokens_saved = ?9, verify_passed = ?10, verify_output = ?11,
+                git_diff = ?12, summary = ?13, error = ?14, started_at = ?15, finished_at = ?16
+             WHERE id = ?1",
+            params![
+                wo.id,
+                wo.worktree_path,
+                wo.branch_name,
+                wo.assigned_engine,
+                wo.status,
+                wo.steps_taken,
+                wo.local_tokens_in,
+                wo.local_tokens_out,
+                wo.frontier_tokens_saved,
+                wo.verify_passed.map(|b| if b { 1 } else { 0 }),
+                wo.verify_output,
+                wo.git_diff,
+                wo.summary,
+                wo.error,
+                wo.started_at,
+                wo.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_work_order(&self, id: &str) -> Result<Option<WorkOrder>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
+                    worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
+                    status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
+                    frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    created_at, started_at, finished_at
+             FROM work_orders WHERE id = ?1",
+            params![id],
+            map_work_order_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_work_orders(&self, limit: usize) -> Result<Vec<WorkOrder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
+                    worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
+                    status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
+                    frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    created_at, started_at, finished_at
+             FROM work_orders ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_work_order_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_work_order_step(
+        &self,
+        work_order_id: &str,
+        step_no: i64,
+        actor: &str,
+        tool_name: Option<&str>,
+        input_summary: &str,
+        output_summary: &str,
+        duration_ms: i64,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO work_order_steps (work_order_id, step_no, actor, tool_name, input_summary, output_summary, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                work_order_id,
+                step_no,
+                actor,
+                tool_name,
+                input_summary,
+                output_summary,
+                duration_ms,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_work_order_steps(&self, work_order_id: &str) -> Result<Vec<WorkOrderStep>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, work_order_id, step_no, actor, tool_name, input_summary, output_summary, duration_ms, created_at
+             FROM work_order_steps WHERE work_order_id = ?1 ORDER BY step_no ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![work_order_id], |r| {
+            Ok(WorkOrderStep {
+                id: r.get(0)?,
+                work_order_id: r.get(1)?,
+                step_no: r.get(2)?,
+                actor: r.get(3)?,
+                tool_name: r.get(4)?,
+                input_summary: r.get(5)?,
+                output_summary: r.get(6)?,
+                duration_ms: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- SCHEDULED TASKS ----------
+
+    pub fn upsert_task(&self, task: &ScheduledTask) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_tasks (
+                id, name, description, source, source_path, tier, provider, escalate_provider,
+                schedule, rrule_raw, enabled, notify_policy, command, prompt, repo_path,
+                last_run_at, last_status, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                tier = excluded.tier,
+                provider = excluded.provider,
+                escalate_provider = excluded.escalate_provider,
+                schedule = excluded.schedule,
+                enabled = excluded.enabled,
+                notify_policy = excluded.notify_policy,
+                command = excluded.command,
+                prompt = excluded.prompt,
+                repo_path = excluded.repo_path,
+                updated_at = excluded.updated_at",
+            params![
+                task.id,
+                task.name,
+                task.description,
+                task.source,
+                task.source_path,
+                task.tier,
+                task.provider,
+                task.escalate_provider,
+                task.schedule,
+                task.rrule_raw,
+                if task.enabled { 1 } else { 0 },
+                task.notify_policy,
+                task.command,
+                task.prompt,
+                task.repo_path,
+                task.last_run_at,
+                task.last_status,
+                task.created_at,
+                task.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<ScheduledTask>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, source, source_path, tier, provider, escalate_provider,
+                    schedule, rrule_raw, enabled, notify_policy, command, prompt, repo_path,
+                    last_run_at, last_status, created_at, updated_at
+             FROM scheduled_tasks ORDER BY enabled DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_task_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<ScheduledTask>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, description, source, source_path, tier, provider, escalate_provider,
+                    schedule, rrule_raw, enabled, notify_policy, command, prompt, repo_path,
+                    last_run_at, last_status, created_at, updated_at
+             FROM scheduled_tasks WHERE id = ?1",
+            params![id],
+            map_task_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_task_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE scheduled_tasks SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_task_tier(
+        &self,
+        id: &str,
+        tier: &str,
+        provider: &str,
+        escalate_provider: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE scheduled_tasks SET tier = ?1, provider = ?2, escalate_provider = ?3, updated_at = ?4 WHERE id = ?5",
+            params![tier, provider, escalate_provider, now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_task_details(
+        &self,
+        id: &str,
+        name: &str,
+        schedule: &str,
+        notify_policy: &str,
+        tier: &str,
+        provider: &str,
+        escalate_provider: Option<&str>,
+        command: Option<&str>,
+        prompt: Option<&str>,
+        repo_path: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE scheduled_tasks SET
+                name = ?1, schedule = ?2, notify_policy = ?3, tier = ?4, provider = ?5,
+                escalate_provider = ?6, command = ?7, prompt = ?8, repo_path = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                name,
+                schedule,
+                notify_policy,
+                tier,
+                provider,
+                escalate_provider,
+                command,
+                prompt,
+                repo_path,
+                now,
+                id
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_task(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_task_run_result(&self, task_id: &str, status: &str, at: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE scheduled_tasks SET last_run_at = ?1, last_status = ?2, updated_at = ?1 WHERE id = ?3",
+            params![at, status, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_task_run(&self, run: &TaskRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO task_runs (id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                run.id,
+                run.task_id,
+                run.tier_used,
+                run.provider_used,
+                run.status,
+                if run.escalated { 1 } else { 0 },
+                if run.silent { 1 } else { 0 },
+                run.output,
+                run.local_tokens,
+                run.frontier_tokens_saved,
+                run.duration_ms,
+                run.started_at,
+                run.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_run(&self, run: &TaskRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE task_runs SET tier_used = ?2, provider_used = ?3, status = ?4, escalated = ?5,
+                silent = ?6, output = ?7, local_tokens = ?8, frontier_tokens_saved = ?9,
+                duration_ms = ?10, finished_at = ?11
+             WHERE id = ?1",
+            params![
+                run.id,
+                run.tier_used,
+                run.provider_used,
+                run.status,
+                if run.escalated { 1 } else { 0 },
+                if run.silent { 1 } else { 0 },
+                run.output,
+                run.local_tokens,
+                run.frontier_tokens_saved,
+                run.duration_ms,
+                run.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_task_runs(&self, task_id: Option<&str>, limit: usize) -> Result<Vec<TaskRun>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if task_id.is_some() {
+            "SELECT id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at
+             FROM task_runs WHERE task_id = ?1 ORDER BY started_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at
+             FROM task_runs ORDER BY started_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = if let Some(tid) = task_id {
+            stmt.query_map(params![tid, limit as i64], map_task_run_row)?
+        } else {
+            stmt.query_map(params![limit as i64], map_task_run_row)?
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- HUB CHAT ----------
+
+    pub fn insert_chat_message(
+        &self,
+        role: &str,
+        mode_requested: &str,
+        provider_used: &str,
+        route_reason: &str,
+        content: &str,
+        local_tokens: i64,
+        frontier_tokens_saved: i64,
+    ) -> Result<ChatMessage> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_messages (role, mode_requested, provider_used, route_reason, content, local_tokens, frontier_tokens_saved, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                role,
+                mode_requested,
+                provider_used,
+                route_reason,
+                content,
+                local_tokens,
+                frontier_tokens_saved,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ChatMessage {
+            id,
+            role: role.to_string(),
+            mode_requested: mode_requested.to_string(),
+            provider_used: provider_used.to_string(),
+            route_reason: route_reason.to_string(),
+            content: content.to_string(),
+            local_tokens,
+            frontier_tokens_saved,
+            created_at: now,
+        })
+    }
+
+    pub fn list_chat_messages(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, role, mode_requested, provider_used, route_reason, content, local_tokens, frontier_tokens_saved, created_at
+             FROM chat_messages ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                mode_requested: r.get(2)?,
+                provider_used: r.get(3)?,
+                route_reason: r.get(4)?,
+                content: r.get(5)?,
+                local_tokens: r.get(6)?,
+                frontier_tokens_saved: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn clear_chat_messages(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM chat_messages", [])?;
+        Ok(())
+    }
+
+    pub fn upsert_project_memory(&self, scope: &str, title: &str, content: &str, tags: Vec<String>) -> Result<MemoryItem> {
+        let now = Utc::now().to_rfc3339();
+        let tags_json = serde_json::to_string(&tags)?;
+        let existing_id: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM memories WHERE kind = 'project' AND scope = ?1 LIMIT 1",
+                params![scope],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(id) = existing_id {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE memories SET title = ?1, content = ?2, tags = ?3, updated_at = ?4 WHERE id = ?5",
+                params![title, content, tags_json, now, id],
+            )?;
+            Ok(MemoryItem {
+                id,
+                kind: "project".into(),
+                scope: scope.into(),
+                title: title.into(),
+                content: content.into(),
+                source_provider: "equinox".into(),
+                tags,
+                pinned: false,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+        } else {
+            self.insert_memory(NewMemory {
+                kind: "project".into(),
+                scope: scope.into(),
+                title: title.into(),
+                content: content.into(),
+                source_provider: "equinox".into(),
+                tags,
+                pinned: false,
+            })
+        }
+    }
+
+    // ---------- EVENTS & TELEMETRY ----------
+
+    pub fn log_event(
+        &self,
+        kind: &str,
+        provider: &str,
+        title: &str,
+        detail: &str,
+        tokens_local: i64,
+        tokens_saved: i64,
+    ) -> Result<TransitEvent> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO events (kind, provider, title, detail, tokens_local, tokens_saved, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![kind, provider, title, detail, tokens_local, tokens_saved, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(TransitEvent {
+            id,
+            kind: kind.to_string(),
+            provider: provider.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            tokens_local,
+            tokens_saved,
+            created_at: now,
+        })
+    }
+
+    pub fn list_events(&self, limit: usize) -> Result<Vec<TransitEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, provider, title, detail, tokens_local, tokens_saved, created_at
+             FROM events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(TransitEvent {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                provider: r.get(2)?,
+                title: r.get(3)?,
+                detail: r.get(4)?,
+                tokens_local: r.get(5)?,
+                tokens_saved: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn meridian_stats(&self) -> Result<MeridianStats> {
+        let conn = self.conn.lock().unwrap();
+        let (total_wo, local_ok, escalated, wo_local_tok, wo_saved_tok): (i64, i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'escalated' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(local_tokens_in + local_tokens_out), 0),
+                    COALESCE(SUM(frontier_tokens_saved), 0)
+                 FROM work_orders",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let (total_runs, t0_t1, t2_t3, run_local_tok, run_saved_tok): (i64, i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN tier_used IN ('t0_script', 't1_local') AND escalated = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN tier_used IN ('t2_hybrid', 't3_frontier') OR escalated = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(local_tokens), 0),
+                    COALESCE(SUM(frontier_tokens_saved), 0)
+                 FROM task_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let memory_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
+        let active_tasks: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_tasks WHERE enabled = 1",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let total_units = total_wo + total_runs;
+        let local_units = local_ok + t0_t1;
+        let ratio = if total_units > 0 {
+            (local_units as f64) / (total_units as f64)
+        } else {
+            1.0
+        };
+
+        Ok(MeridianStats {
+            total_work_orders: total_wo,
+            local_succeeded: local_ok,
+            escalated_count: escalated,
+            total_task_runs: total_runs,
+            t0_t1_runs: t0_t1,
+            t2_t3_runs: t2_t3,
+            local_tokens_used: wo_local_tok + run_local_tok,
+            frontier_tokens_saved: wo_saved_tok + run_saved_tok,
+            memory_count,
+            active_tasks,
+            local_offload_ratio: (ratio * 1000.0).round() / 1000.0,
+        })
+    }
+}
+
+fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
+    let tags_raw: String = r.get(6)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    Ok(MemoryItem {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        scope: r.get(2)?,
+        title: r.get(3)?,
+        content: r.get(4)?,
+        source_provider: r.get(5)?,
+        tags,
+        pinned: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
+    let files_raw: String = r.get(4)?;
+    let files_hint: Vec<String> = serde_json::from_str(&files_raw).unwrap_or_default();
+    Ok(WorkOrder {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        spec: r.get(2)?,
+        repo_path: r.get(3)?,
+        files_hint,
+        verify_cmd: r.get(5)?,
+        use_worktree: r.get::<_, i64>(6)? != 0,
+        worktree_path: r.get(7)?,
+        branch_name: r.get(8)?,
+        requested_by: r.get(9)?,
+        assigned_engine: r.get(10)?,
+        escalate_to: r.get(11)?,
+        status: r.get(12)?,
+        max_steps: r.get(13)?,
+        steps_taken: r.get(14)?,
+        local_tokens_in: r.get(15)?,
+        local_tokens_out: r.get(16)?,
+        frontier_tokens_saved: r.get(17)?,
+        verify_passed: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
+        verify_output: r.get(19)?,
+        git_diff: r.get(20)?,
+        summary: r.get(21)?,
+        error: r.get(22)?,
+        created_at: r.get(23)?,
+        started_at: r.get(24)?,
+        finished_at: r.get(25)?,
+    })
+}
+
+fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
+    Ok(ScheduledTask {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        source: r.get(3)?,
+        source_path: r.get(4)?,
+        tier: r.get(5)?,
+        provider: r.get(6)?,
+        escalate_provider: r.get(7)?,
+        schedule: r.get(8)?,
+        rrule_raw: r.get(9)?,
+        enabled: r.get::<_, i64>(10)? != 0,
+        notify_policy: r.get(11)?,
+        command: r.get(12)?,
+        prompt: r.get(13)?,
+        repo_path: r.get(14)?,
+        last_run_at: r.get(15)?,
+        last_status: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+    })
+}
+
+fn map_task_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
+    Ok(TaskRun {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        tier_used: r.get(2)?,
+        provider_used: r.get(3)?,
+        status: r.get(4)?,
+        escalated: r.get::<_, i64>(5)? != 0,
+        silent: r.get::<_, i64>(6)? != 0,
+        output: r.get(7)?,
+        local_tokens: r.get(8)?,
+        frontier_tokens_saved: r.get(9)?,
+        duration_ms: r.get(10)?,
+        started_at: r.get(11)?,
+        finished_at: r.get(12)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_fts_and_work_order_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("equinox_test_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mem = db
+            .insert_memory(NewMemory {
+                kind: "decision".into(),
+                scope: "equinox".into(),
+                title: "Use git worktree for local offload".into(),
+                content: "Always isolate local model edits in .equinox-worktrees so main stays clean.".into(),
+                source_provider: "claude".into(),
+                tags: vec!["git".into(), "safety".into()],
+                pinned: true,
+            })
+            .unwrap();
+        assert!(mem.pinned);
+
+        let hits = db.search_memories("worktree isolate", Some("equinox"), 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, mem.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

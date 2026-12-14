@@ -1,0 +1,994 @@
+use crate::brain;
+use crate::config::EquinoxConfig;
+use crate::db::{Db, NewMemory, WorkOrder};
+use crate::llm::LocalEngineManager;
+use crate::notify;
+use crate::providers;
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DispatchWorkOrderReq {
+    pub title: String,
+    pub spec: String,
+    pub repo_path: String,
+    #[serde(default)]
+    pub files_hint: Vec<String>,
+    pub verify_cmd: Option<String>,
+    #[serde(default = "default_true")]
+    pub use_worktree: bool,
+    #[serde(default = "default_requester")]
+    pub requested_by: String,
+    pub max_steps: Option<i64>,
+    pub escalate_to: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_requester() -> String {
+    "dashboard".to_string()
+}
+
+pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq) -> Result<WorkOrder> {
+    let now = Utc::now().to_rfc3339();
+    let id = format!("wo_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let wo = WorkOrder {
+        id,
+        title: req.title,
+        spec: req.spec,
+        repo_path: req.repo_path,
+        files_hint: req.files_hint,
+        verify_cmd: req.verify_cmd.filter(|s| !s.trim().is_empty()),
+        use_worktree: req.use_worktree,
+        worktree_path: None,
+        branch_name: None,
+        requested_by: req.requested_by,
+        assigned_engine: "local".to_string(),
+        escalate_to: req
+            .escalate_to
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(cfg.routing.default_escalate_provider.clone())),
+        status: "queued".to_string(),
+        max_steps: req
+            .max_steps
+            .unwrap_or(cfg.routing.default_worker_max_steps as i64)
+            .clamp(2, 40),
+        steps_taken: 0,
+        local_tokens_in: 0,
+        local_tokens_out: 0,
+        frontier_tokens_saved: 0,
+        verify_passed: None,
+        verify_output: None,
+        git_diff: None,
+        summary: None,
+        error: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    db.insert_work_order(&wo)?;
+    Ok(wo)
+}
+
+pub async fn execute_work_order(
+    db: Db,
+    cfg: EquinoxConfig,
+    engine: LocalEngineManager,
+    tx: broadcast::Sender<String>,
+    wo_id: String,
+) -> Result<WorkOrder> {
+    let mut wo = db
+        .get_work_order(&wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+
+    wo.status = "running".to_string();
+    wo.started_at = Some(Utc::now().to_rfc3339());
+    db.update_work_order(&wo)?;
+    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
+
+    let repo = PathBuf::from(&wo.repo_path);
+    if !repo.exists() {
+        wo.status = "failed".to_string();
+        wo.error = Some(format!("Repository path does not exist: {}", wo.repo_path));
+        wo.finished_at = Some(Utc::now().to_rfc3339());
+        db.update_work_order(&wo)?;
+        emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+        return Ok(wo);
+    }
+
+    // Prepare workspace (isolated git worktree when inside a git repo and requested)
+    let is_git = is_git_repo(&repo);
+    let workspace_dir = if wo.use_worktree && is_git {
+        match create_git_worktree(&repo, &wo.id) {
+            Ok((wt_path, branch)) => {
+                wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
+                wo.branch_name = Some(branch.clone());
+                db.update_work_order(&wo)?;
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    0,
+                    "harness",
+                    Some("git_worktree"),
+                    &format!("Isolate worktree on branch {branch}"),
+                    &format!("Worktree ready at {}", wt_path.display()),
+                    0,
+                );
+                wt_path
+            }
+            Err(e) => {
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    0,
+                    "harness",
+                    Some("git_worktree"),
+                    "Attempted isolated git worktree",
+                    &format!("Worktree skipped (fallback to repo dir): {e}"),
+                    0,
+                );
+                repo.clone()
+            }
+        }
+    } else {
+        repo.clone()
+    };
+
+    let scope = repo
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("global");
+    let digest = brain::build_compact_digest(&db, Some(scope), "local", 2400)
+        .map(|d| d.markdown)
+        .unwrap_or_default();
+
+    let system_prompt = format!(
+        r#"You are the Equinox Local Execution Harness (Harness² Worker).
+A frontier planner (or operator) has already designed the specification below. Your job is to execute it faithfully, cleanly, and with minimal wasted steps inside the workspace.
+
+Rules:
+1. Always inspect existing files with `read_file` or `search_text` before editing.
+2. Prefer `patch_file` (exact replacement) for modifying existing files and `write_file` for new files.
+3. Never touch files outside the workspace. Never invent tests or skip requirements.
+4. When a verification command is provided, run `run_verify` after your edits and fix any failures before calling `finish`.
+5. When done, call `finish` with a concise, accurate summary of what changed and verification status.
+
+{digest}"#
+    );
+
+    let files_hint_str = if wo.files_hint.is_empty() {
+        "None specified (discover via list_files/search_text)".to_string()
+    } else {
+        wo.files_hint.join(", ")
+    };
+    let verify_hint = wo
+        .verify_cmd
+        .clone()
+        .unwrap_or_else(|| "None specified".to_string());
+
+    let user_prompt = format!(
+        "## Work Order: {}\n\n### Specification\n{}\n\n### Target Files Hint\n{}\n\n### Verification Command\n{}\n\nExecute this specification inside the workspace now.",
+        wo.title, wo.spec, files_hint_str, verify_hint
+    );
+
+    let mut messages = vec![
+        json!({"role": "system", "content": system_prompt}),
+        json!({"role": "user", "content": user_prompt}),
+    ];
+    let tools = worker_tool_schemas();
+
+    let mut finished_summary: Option<String> = None;
+    let mut last_verify_passed: Option<bool> = None;
+    let mut last_verify_output: Option<String> = None;
+    let mut edited_since_verify = false;
+
+    for step in 1..=wo.max_steps {
+        let t0 = Instant::now();
+        let resp = match engine
+            .chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 4096)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                wo.error = Some(e.to_string());
+                wo.status = "failed".to_string();
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    step,
+                    "local_llm",
+                    None,
+                    "Invoke local model",
+                    &format!("ERROR: {e}"),
+                    t0.elapsed().as_millis() as i64,
+                );
+                break;
+            }
+        };
+
+        wo.steps_taken = step;
+        wo.local_tokens_in += resp.prompt_tokens;
+        wo.local_tokens_out += resp.completion_tokens;
+
+        if resp.tool_calls.is_empty() {
+            // Model replied with plain text (no tool calls) — treat as final summary
+            let summary = if resp.content.trim().is_empty() {
+                "Local worker ended turn without tool calls.".to_string()
+            } else {
+                resp.content.clone()
+            };
+            let _ = db.add_work_order_step(
+                &wo.id,
+                step,
+                "local_llm",
+                Some("final_message"),
+                "Model response",
+                &truncate(&summary, 500),
+                t0.elapsed().as_millis() as i64,
+            );
+            finished_summary = Some(summary);
+            break;
+        }
+
+        // Append assistant message with tool_calls
+        let tc_json: Vec<Value> = resp
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into())
+                    }
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": resp.content,
+            "tool_calls": tc_json
+        }));
+
+        let mut stop_loop = false;
+        for tc in &resp.tool_calls {
+            let tool_t0 = Instant::now();
+            let input_preview = truncate(&tc.arguments.to_string(), 240);
+            let (ok, output) = execute_worker_tool(
+                &workspace_dir,
+                &tc.name,
+                &tc.arguments,
+                wo.verify_cmd.as_deref(),
+            );
+
+            if tc.name == "write_file" || tc.name == "patch_file" {
+                edited_since_verify = true;
+            }
+            if tc.name == "run_verify" {
+                last_verify_passed = Some(ok);
+                last_verify_output = Some(output.clone());
+                edited_since_verify = false;
+            }
+            if tc.name == "finish" {
+                finished_summary = tc
+                    .arguments
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| Some(output.clone()));
+                stop_loop = true;
+            }
+
+            let _ = db.add_work_order_step(
+                &wo.id,
+                step,
+                "tool",
+                Some(&tc.name),
+                &input_preview,
+                &truncate(&output, 600),
+                tool_t0.elapsed().as_millis() as i64,
+            );
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": truncate(&output, 8000)
+            }));
+        }
+
+        db.update_work_order(&wo)?;
+        emit(
+            &tx,
+            "work_order_step",
+            json!({"id": wo.id, "step": step, "tokens": wo.local_tokens_in + wo.local_tokens_out}),
+        );
+
+        if stop_loop {
+            break;
+        }
+    }
+
+    // Final verification gate if verify_cmd exists and edits happened since last run
+    if wo.error.is_none() {
+        if let Some(vcmd) = wo.verify_cmd.as_deref() {
+            if last_verify_passed.is_none() || edited_since_verify {
+                let vt0 = Instant::now();
+                let (ok, out) = run_shell_in_dir(&workspace_dir, vcmd);
+                last_verify_passed = Some(ok);
+                last_verify_output = Some(out.clone());
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    wo.steps_taken + 1,
+                    "verifier",
+                    Some("final_verify"),
+                    vcmd,
+                    &truncate(&out, 800),
+                    vt0.elapsed().as_millis() as i64,
+                );
+            }
+        }
+    }
+
+    wo.verify_passed = last_verify_passed;
+    wo.verify_output = last_verify_output;
+
+    if is_git {
+        wo.git_diff = capture_git_diff(&workspace_dir).ok();
+    }
+
+    let step_savings =
+        wo.steps_taken.max(1) * (cfg.routing.estimated_frontier_tokens_per_step as i64);
+    wo.frontier_tokens_saved = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
+
+    if wo.error.is_none() {
+        let passed = wo.verify_passed.unwrap_or(true);
+        wo.status = if passed {
+            "succeeded".to_string()
+        } else {
+            "failed".to_string()
+        };
+        wo.summary = finished_summary.or_else(|| {
+            Some(if passed {
+                "Local worker completed work order.".to_string()
+            } else {
+                "Local worker finished steps, but verification failed.".to_string()
+            })
+        });
+    }
+
+    wo.finished_at = Some(Utc::now().to_rfc3339());
+    db.update_work_order(&wo)?;
+
+    // Auto-escalate if configured and local execution failed
+    if wo.status == "failed" && cfg.routing.auto_escalate_on_fail {
+        if let Some(target) = wo.escalate_to.clone() {
+            if let Ok(esc) = escalate_work_order(&db, &cfg, &tx, &wo.id, &target).await {
+                return Ok(esc);
+            }
+        }
+    }
+
+    // Record handoff into Shared Brain + Transit Event
+    let _ = db.insert_memory(NewMemory {
+        kind: "handoff".into(),
+        scope: scope.to_string(),
+        title: format!("Work Order {}: {}", wo.status, wo.title),
+        content: format!(
+            "Requested by {}. Engine: {}. Steps: {}. Branch: {}. Verify: {:?}. Summary: {}",
+            wo.requested_by,
+            wo.assigned_engine,
+            wo.steps_taken,
+            wo.branch_name.as_deref().unwrap_or("in-place"),
+            wo.verify_passed,
+            wo.summary
+                .as_deref()
+                .or(wo.error.as_deref())
+                .unwrap_or("n/a")
+        ),
+        source_provider: wo.assigned_engine.clone(),
+        tags: vec!["work-order".into(), wo.status.clone()],
+        pinned: false,
+    });
+    let _ = db.log_event(
+        "offload",
+        &wo.assigned_engine,
+        &format!("Work Order {} ({})", wo.title, wo.status),
+        wo.summary
+            .as_deref()
+            .or(wo.error.as_deref())
+            .unwrap_or("completed"),
+        wo.local_tokens_in + wo.local_tokens_out,
+        wo.frontier_tokens_saved,
+    );
+
+    notify::send_desktop_notification(
+        &format!("Equinox — Tarefa {}: {}", wo.status, wo.title),
+        wo.summary
+            .as_deref()
+            .or(wo.error.as_deref())
+            .unwrap_or("Execução concluída."),
+    );
+
+    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
+    Ok(wo)
+}
+
+pub async fn escalate_work_order(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    tx: &broadcast::Sender<String>,
+    wo_id: &str,
+    target_provider: &str,
+) -> Result<WorkOrder> {
+    let mut wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+
+    let target_dir = wo
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&wo.repo_path)
+        .to_string();
+
+    let prompt = format!(
+        "An Equinox local worker attempted this Work Order and needs frontier escalation.\n\n\
+        ## Title\n{}\n\n\
+        ## Original Specification\n{}\n\n\
+        ## Workspace Directory\n{}\n\n\
+        ## Local Error / Summary\n{}\n\n\
+        ## Verification Output\n{}\n\n\
+        ## Current Diff\n```diff\n{}\n```\n\n\
+        Please resolve the remaining issue cleanly, verify, and summarize what you fixed.",
+        wo.title,
+        wo.spec,
+        target_dir,
+        wo.error
+            .as_deref()
+            .or(wo.summary.as_deref())
+            .unwrap_or("none"),
+        truncate(wo.verify_output.as_deref().unwrap_or("none"), 2000),
+        truncate(wo.git_diff.as_deref().unwrap_or("(no diff)"), 4000)
+    );
+
+    let t0 = Instant::now();
+    let res = providers::run_subscription_cli(cfg, target_provider, &prompt, Some(&target_dir)).await;
+    match res {
+        Ok(out) => {
+            wo.assigned_engine = target_provider.to_string();
+            wo.status = "escalated".to_string();
+            wo.summary = Some(truncate(&out, 4000));
+            wo.error = None;
+            if is_git_repo(Path::new(&target_dir)) {
+                wo.git_diff = capture_git_diff(Path::new(&target_dir)).ok();
+            }
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            let _ = db.add_work_order_step(
+                &wo.id,
+                wo.steps_taken + 1,
+                "escalator",
+                Some(target_provider),
+                "Escalated to subscription frontier CLI",
+                &truncate(&out, 700),
+                t0.elapsed().as_millis() as i64,
+            );
+            let _ = db.log_event(
+                "escalation",
+                target_provider,
+                &format!("Escalated Work Order {}", wo.title),
+                &truncate(&out, 240),
+                0,
+                0,
+            );
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "escalated"}));
+            Ok(wo)
+        }
+        Err(e) => Err(anyhow!("Escalation to {target_provider} failed: {e}")),
+    }
+}
+
+pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
+    let mut wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    let wt_str = wo
+        .worktree_path
+        .clone()
+        .ok_or_else(|| anyhow!("Work order has no isolated worktree to apply"))?;
+    let wt = Path::new(&wt_str);
+    let repo = Path::new(&wo.repo_path);
+
+    // Stage and commit inside worktree so we can merge cleanly or export patch
+    let diff = capture_git_diff(wt)?;
+    if diff.trim().is_empty() {
+        return Err(anyhow!("Worktree has no changes to apply"));
+    }
+
+    let patch_file = std::env::temp_dir().join(format!("{}.patch", wo.id));
+    std::fs::write(&patch_file, &diff)?;
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .arg("apply")
+        .arg("--whitespace=nowarn")
+        .arg(&patch_file)
+        .output()
+        .context("Failed executing git apply")?;
+    let _ = std::fs::remove_file(&patch_file);
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("git apply failed: {stderr}"));
+    }
+
+    wo.status = "applied".to_string();
+    db.update_work_order(&wo)?;
+    let _ = db.log_event(
+        "offload",
+        "equinox",
+        &format!("Applied worktree diff: {}", wo.title),
+        &format!("Applied cleanly to {}", wo.repo_path),
+        0,
+        0,
+    );
+    Ok(wo)
+}
+
+fn worker_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files inside the workspace directory (ignoring .git, node_modules, target).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Optional relative subdirectory"},
+                        "max_entries": {"type": "integer", "description": "Max files to return (default 80)"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_text",
+                "description": "Search regex pattern across text files in the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string", "description": "Optional relative subdirectory"}
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file with line numbers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "patch_file",
+                "description": "Replace an exact unique substring in an existing file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"}
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a file inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_verify",
+                "description": "Run the work order's verification command (or a test/build/lint command) inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Optional override command"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "finish",
+                "description": "Finish the work order and return a concise summary of changes and verification results.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string"},
+                        "ready_for_review": {"type": "boolean"}
+                    },
+                    "required": ["summary"]
+                }
+            }
+        }),
+    ]
+}
+
+fn execute_worker_tool(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    default_verify_cmd: Option<&str>,
+) -> (bool, String) {
+    match name {
+        "list_files" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let max_entries = args
+                .get("max_entries")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80)
+                .min(250) as usize;
+            let root = match resolve_safe_path(workspace, rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            let mut items = Vec::new();
+            for entry in WalkDir::new(&root)
+                .into_iter()
+                .filter_entry(|e| !is_ignored_entry(e.file_name().to_string_lossy().as_ref()))
+                .flatten()
+            {
+                if entry.file_type().is_file() {
+                    if let Ok(stripped) = entry.path().strip_prefix(workspace) {
+                        items.push(stripped.to_string_lossy().replace('\\', "/"));
+                    }
+                    if items.len() >= max_entries {
+                        break;
+                    }
+                }
+            }
+            (true, items.join("\n"))
+        }
+        "search_text" => {
+            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let re = match Regex::new(pattern) {
+                Ok(r) => r,
+                Err(e) => return (false, format!("Invalid regex: {e}")),
+            };
+            let root = match resolve_safe_path(workspace, rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            let mut hits = Vec::new();
+            for entry in WalkDir::new(&root)
+                .into_iter()
+                .filter_entry(|e| !is_ignored_entry(e.file_name().to_string_lossy().as_ref()))
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if entry.metadata().map(|m| m.len() > 512_000).unwrap_or(true) {
+                    continue;
+                }
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    let rel_file = entry
+                        .path()
+                        .strip_prefix(workspace)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    for (idx, line) in content.lines().enumerate() {
+                        if re.is_match(line) {
+                            hits.push(format!("{}:{}: {}", rel_file, idx + 1, truncate(line.trim(), 160)));
+                            if hits.len() >= 40 {
+                                return (true, hits.join("\n"));
+                            }
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                (true, "(no matches)".to_string())
+            } else {
+                (true, hits.join("\n"))
+            }
+        }
+        "read_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match resolve_safe_path(workspace, rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => return (false, format!("Failed to read {rel}: {e}")),
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let start = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or((start + 249).min(lines.len()))
+                .min(lines.len());
+            if start > lines.len() {
+                return (true, "(empty or beyond EOF)".to_string());
+            }
+            let out: Vec<String> = lines[start - 1..end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{}: {}", start + i, l))
+                .collect();
+            (true, out.join("\n"))
+        }
+        "patch_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
+            let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match resolve_safe_path(workspace, rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => return (false, format!("Failed to read {rel}: {e}")),
+            };
+            let count = content.matches(old_text).count();
+            if count == 0 {
+                return (false, format!("old_text not found in {rel}"));
+            }
+            if count > 1 {
+                return (
+                    false,
+                    format!("old_text matched {count} times in {rel}; supply more context"),
+                );
+            }
+            let updated = content.replacen(old_text, new_text, 1);
+            match std::fs::write(&path, updated) {
+                Ok(_) => (true, format!("Patched {rel} successfully")),
+                Err(e) => (false, format!("Failed to write {rel}: {e}")),
+            }
+        }
+        "write_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match resolve_safe_path(workspace, rel, true) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&path, content) {
+                Ok(_) => (true, format!("Wrote {} bytes to {rel}", content.len())),
+                Err(e) => (false, format!("Failed to write {rel}: {e}")),
+            }
+        }
+        "run_verify" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or(default_verify_cmd);
+            match cmd {
+                Some(c) => run_shell_in_dir(workspace, c),
+                None => (false, "No verification command configured".to_string()),
+            }
+        }
+        "finish" => {
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Done");
+            (true, summary.to_string())
+        }
+        other => (false, format!("Unknown tool: {other}")),
+    }
+}
+
+pub fn run_shell_in_dir(dir: &Path, command: &str) -> (bool, String) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-lc", command]);
+        c
+    };
+    cmd.current_dir(dir);
+    let started = Instant::now();
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!(
+                "exit={} ({:.1}s)\n{}{}",
+                out.status.code().unwrap_or(-1),
+                started.elapsed().as_secs_f32(),
+                stdout,
+                if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n--- STDERR ---\n{stderr}")
+                }
+            );
+            (out.status.success(), truncate(&combined, 12000))
+        }
+        Err(e) => (false, format!("Command execution error: {e}")),
+    }
+}
+
+fn resolve_safe_path(workspace: &Path, rel: &str, allow_new: bool) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(workspace)
+        .with_context(|| format!("Workspace not readable: {}", workspace.display()))?;
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canon_root);
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(anyhow!("Absolute paths are forbidden inside worker sandbox"));
+    }
+    for comp in rel_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(anyhow!("Parent traversal (..) forbidden inside worker sandbox"));
+        }
+    }
+    let joined = canon_root.join(rel_path);
+    if !allow_new && joined.exists() {
+        let canon = std::fs::canonicalize(&joined)?;
+        if !canon.starts_with(&canon_root) {
+            return Err(anyhow!("Resolved path escapes workspace sandbox"));
+        }
+        return Ok(canon);
+    }
+    Ok(joined)
+}
+
+fn is_ignored_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | "target" | ".equinox-worktrees" | "dist" | ".next" | "__pycache__"
+    )
+}
+
+fn is_git_repo(dir: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
+    let wt_root = repo.join(".equinox-worktrees");
+    std::fs::create_dir_all(&wt_root)?;
+    let wt_path = wt_root.join(wo_id);
+    let branch = format!("equinox/{wo_id}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .arg("worktree")
+        .arg("add")
+        .arg(&wt_path)
+        .arg("-b")
+        .arg(&branch)
+        .arg("HEAD")
+        .output()
+        .context("Failed to execute git worktree add")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((wt_path, branch))
+}
+
+fn capture_git_diff(dir: &Path) -> Result<String> {
+    // Include untracked files in diff via temporary intent-to-add (`git add -N .`) inside isolated worktree
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["add", "-N", "."])
+        .output();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--no-color"])
+        .output()?;
+    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok(truncate(&diff, 32_000))
+}
+
+fn emit(tx: &broadcast::Sender<String>, event_type: &str, payload: Value) {
+    let msg = json!({"type": event_type, "data": payload}).to_string();
+    let _ = tx.send(msg);
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("\n…[truncated]");
+        out
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_duration_import(_: Duration) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_sandbox_blocks_path_traversal_and_patches_files() {
+        let dir = std::env::temp_dir().join(format!("equinox_wo_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "alpha\nbeta\ngamma\n").unwrap();
+
+        let (ok, _) = execute_worker_tool(&dir, "read_file", &json!({"path": "../secret.txt"}), None);
+        assert!(!ok);
+
+        let (ok, _) = execute_worker_tool(
+            &dir,
+            "patch_file",
+            &json!({"path": "hello.txt", "old_text": "beta", "new_text": "BETA_PATCHED"}),
+            None,
+        );
+        assert!(ok);
+        let content = std::fs::read_to_string(dir.join("hello.txt")).unwrap();
+        assert!(content.contains("BETA_PATCHED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

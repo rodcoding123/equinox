@@ -1,0 +1,245 @@
+mod api;
+mod bootstrap;
+mod brain;
+mod catalog;
+mod config;
+mod db;
+mod llm;
+mod mcp;
+mod notify;
+mod providers;
+mod router;
+mod scheduler;
+mod setup;
+mod worker;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use config::EquinoxConfig;
+use db::Db;
+use llm::LocalEngineManager;
+use std::sync::Arc;
+use tokio::sync::{RwLock, broadcast};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "equinox",
+    version,
+    about = "Equinox — Lean universal AI orchestration hub & local Harness² offload daemon"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the Equinox daemon, embedded Dashboard, MCP HTTP server, and Tiered Scheduler
+    Serve {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Automatically open the Dashboard in your browser (if already running, focuses browser and exits)
+        #[arg(long)]
+        open: bool,
+    },
+    /// Run MCP server over stdio (for Claude Code, Codex CLI, Gemini CLI / Antigravity)
+    Mcp,
+    /// Print hardware telemetry, local engine status, detected providers, and Meridian stats
+    Status,
+    /// Run a full self-check across hardware, local engine, MCP configs, DB, and disk space
+    Doctor,
+    /// Non-destructively import existing ~/.claude/scheduled-tasks and ~/.codex/automations
+    ImportTasks,
+    /// Print hardware-tuned Qwen4-35B-A3B PLE bootstrap commands and MCP wiring snippets
+    BootstrapQwen4,
+    /// Create a silent Desktop & Start Menu app shortcut (zero black terminal window)
+    InstallShortcut,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut cfg = EquinoxConfig::load_or_init()?;
+
+    match cli.command.unwrap_or(Commands::Serve {
+        host: None,
+        port: None,
+        open: false,
+    }) {
+        Commands::Serve { host, port, open } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .init();
+
+            if let Some(h) = host {
+                cfg.server.host = h;
+            }
+            if let Some(p) = port {
+                cfg.server.port = p;
+            }
+
+            let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+            let url = format!("http://{addr}");
+
+            // Single-instance check: if Equinox is already serving on this port, open browser and exit cleanly!
+            let listener = match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => l,
+                Err(_) => {
+                    if open {
+                        notify::open_in_browser(&url);
+                        return Ok(());
+                    }
+                    anyhow::bail!("Equinox já está rodando em {url}. Abra no navegador ou use --port.");
+                }
+            };
+
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            brain::seed_defaults_if_empty(&db)?;
+            let engine = LocalEngineManager::new(&cfg.local_engine);
+            let (tx, _) = broadcast::channel::<String>(128);
+            let cfg_lock = Arc::new(RwLock::new(cfg.clone()));
+
+            scheduler::spawn_scheduler_loop(
+                db.clone(),
+                cfg_lock.clone(),
+                engine.clone(),
+                tx.clone(),
+            );
+
+            let state = api::AppState {
+                db,
+                cfg: cfg_lock,
+                engine,
+                tx,
+                install_job: Arc::new(RwLock::new(setup::InstallJobState::default())),
+            };
+            let app = api::build_router(state);
+
+            tracing::info!("Equinox v{} online at {url}", env!("CARGO_PKG_VERSION"));
+            tracing::info!("MCP Streamable HTTP endpoint: {url}/mcp");
+            tracing::info!("Config: {}", EquinoxConfig::config_path().display());
+
+            if open {
+                notify::open_in_browser(&url);
+            }
+
+            axum::serve(listener, app).await?;
+        }
+        Commands::Mcp => {
+            mcp::run_stdio_bridge(cfg).await?;
+        }
+        Commands::Status => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let hw = config::detect_hardware();
+            let engine = LocalEngineManager::new(&cfg.local_engine);
+            let eng_st = engine.status(&cfg.local_engine).await;
+            let provs = providers::detect_providers(&cfg).await;
+            let stats = db.meridian_stats()?;
+
+            println!("=== EQUINOX MERIDIAN STATUS ===");
+            println!("Home       : {}", EquinoxConfig::home_dir().display());
+            println!("Daemon RSS : {:.1} MB", hw.equinox_rss_mb);
+            println!(
+                "Host       : {} ({} cores) | {:.1}/{:.1} GB RAM free",
+                hw.cpu_brand,
+                hw.cpu_cores,
+                hw.ram_available_mb as f64 / 1024.0,
+                hw.ram_total_mb as f64 / 1024.0
+            );
+            if let Some(g) = hw.gpu {
+                println!(
+                    "GPU        : {} | {:.1}/{:.1} GB VRAM free ({}% util)",
+                    g.name,
+                    g.vram_free_mb as f64 / 1024.0,
+                    g.vram_total_mb as f64 / 1024.0,
+                    g.utilization_pct
+                );
+            }
+            println!(
+                "Local LLM  : {} | {} ({})",
+                eng_st.status, eng_st.active_model, eng_st.active_endpoint
+            );
+            println!("Providers  :");
+            for p in provs {
+                println!(
+                    "  - {:<8} : {} {}",
+                    p.id,
+                    if p.installed { "INSTALLED" } else { "missing" },
+                    p.version.unwrap_or_default()
+                );
+            }
+            println!(
+                "Meridian   : {:.0}% local offload | {} work orders | {} memories | ~{} frontier tokens saved",
+                stats.local_offload_ratio * 100.0,
+                stats.total_work_orders,
+                stats.memory_count,
+                stats.frontier_tokens_saved
+            );
+        }
+        Commands::Doctor => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let hw = config::detect_hardware();
+            let engine = LocalEngineManager::new(&cfg.local_engine);
+            let job = Arc::new(RwLock::new(setup::InstallJobState::default()));
+            let st = setup::get_setup_status(&cfg, &engine, &job).await;
+            let stats = db.meridian_stats()?;
+
+            println!("=== EQUINOX v{} DOCTOR ===", env!("CARGO_PKG_VERSION"));
+            println!("[OK] SQLite Shared Brain : {} ({} notas, {} rotinas ativas)", EquinoxConfig::db_path().display(), stats.memory_count, stats.active_tasks);
+            println!("[OK] Hardware            : {} | {:.1} GB RAM | {}", hw.cpu_brand, hw.ram_total_mb as f64 / 1024.0, hw.gpu.as_ref().map(|g| format!("{} ({:.0} GB VRAM)", g.name, g.vram_total_mb as f64 / 1024.0)).unwrap_or_else(|| "CPU".into()));
+            println!("[{}] Claude MCP         : {}", if st.claude_connected { "OK" } else { "--" }, if st.claude_connected { "conectado" } else { "não conectado" });
+            println!("[{}] Codex MCP          : {}", if st.codex_connected { "OK" } else { "--" }, if st.codex_connected { "conectado" } else { "não conectado" });
+            println!("[{}] Antigravity/Gemini : {}", if st.gemini_connected { "OK" } else { "--" }, if st.gemini_connected { "conectado" } else { "não conectado" });
+            println!("[{}] Regras de delegação: {}", if st.protocols_synced { "OK" } else { "--" }, if st.protocols_synced { "ativas" } else { "desativadas" });
+            println!("[{}] Iniciar c/ sistema : {}", if st.autostart_enabled { "OK" } else { "--" }, if st.autostart_enabled { "ativo" } else { "desativado" });
+            println!("[{}] IA Local           : {} ({})", if st.local_ready { "OK" } else { "--" }, st.active_local_model, st.active_local_endpoint);
+            println!("[{}] llama-server CUDA  : {}", if st.llama_server_installed { "OK" } else { "--" }, if st.llama_server_installed { "instalado" } else { "não instalado" });
+        }
+        Commands::InstallShortcut => {
+            let msg = setup::install_app_shortcut()?;
+            println!("{msg}");
+        }
+        Commands::ImportTasks => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let summary = scheduler::import_external_tasks(&db)?;
+            println!(
+                "Imported {} task(s) from Claude/Codex (paused by default):",
+                summary.imported
+            );
+            for t in summary.tasks {
+                println!(
+                    "  - [{}] {} ({} | schedule: {})",
+                    t.tier, t.name, t.source, t.schedule
+                );
+            }
+        }
+        Commands::BootstrapQwen4 => {
+            let hw = config::detect_hardware();
+            let plan = bootstrap::build_qwen4_bootstrap(&cfg, &hw);
+            let mcp = bootstrap::build_mcp_snippets(&cfg);
+            println!("=== EQUINOX QWEN4-35B-A3B BOOTSTRAP ===");
+            println!("Hardware    : {}", plan.hardware_summary);
+            println!("Recommended : {}", plan.recommended_quant);
+            println!("\nIMPORTANT PLE/ENGRAM NOTE:\n{}\n", plan.ple_warning);
+            println!("1) Download GGUF + Separate PLE table:");
+            for cmd in plan.download_commands {
+                println!("   {cmd}");
+            }
+            println!("\n2) Launch llama-server directly:");
+            println!("   {}\n", plan.llama_server_command);
+            println!("3) Or paste into {} for on-demand VRAM load/unload:", EquinoxConfig::config_path().display());
+            println!("{}", plan.equinox_config_snippet);
+            println!("=== MCP CONNECTION SNIPPETS ===");
+            println!("Claude Code (HTTP) : {}", mcp.claude_cli_http);
+            println!("Claude Code (stdio): {}", mcp.claude_cli_stdio);
+            println!("\nCodex CLI (~/.codex/config.toml):\n{}", mcp.codex_toml);
+            println!("Gemini / Antigravity (mcp_config.json):\n{}", mcp.gemini_json);
+        }
+    }
+    Ok(())
+}

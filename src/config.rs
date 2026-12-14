@@ -1,0 +1,275 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use sysinfo::{Pid, ProcessesToUpdate, System};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquinoxConfig {
+    pub server: ServerConfig,
+    pub local_engine: LocalEngineConfig,
+    pub routing: RoutingConfig,
+    pub providers: ProvidersConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalEngineConfig {
+    /// "auto" | "external" | "managed_llama_server"
+    pub mode: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub idle_unload_secs: u64,
+    pub llama_server_bin: Option<String>,
+    pub model_path: Option<String>,
+    pub ple_path: Option<String>,
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    pub kv_cache_type: String,
+    pub spec_mtp: bool,
+    pub lazy_mode: String,
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    pub default_worker_max_steps: usize,
+    pub default_escalate_provider: String,
+    pub auto_escalate_on_fail: bool,
+    pub estimated_frontier_tokens_per_step: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvidersConfig {
+    pub claude_bin: String,
+    pub codex_bin: String,
+    pub gemini_bin: String,
+}
+
+impl Default for EquinoxConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 7420,
+            },
+            local_engine: LocalEngineConfig {
+                mode: "auto".to_string(),
+                endpoint: "http://127.0.0.1:8080/v1".to_string(),
+                model: "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string(),
+                api_key: None,
+                idle_unload_secs: 600,
+                llama_server_bin: Some("llama-server".to_string()),
+                model_path: None,
+                ple_path: None,
+                ctx_size: 32768,
+                gpu_layers: 99,
+                kv_cache_type: "q8_0".to_string(),
+                spec_mtp: true,
+                lazy_mode: "auto".to_string(),
+                extra_args: vec![],
+            },
+            routing: RoutingConfig {
+                default_worker_max_steps: 16,
+                default_escalate_provider: "claude".to_string(),
+                auto_escalate_on_fail: false,
+                estimated_frontier_tokens_per_step: 4500,
+            },
+            providers: ProvidersConfig {
+                claude_bin: "claude".to_string(),
+                codex_bin: "codex".to_string(),
+                gemini_bin: "gemini".to_string(),
+            },
+        }
+    }
+}
+
+impl EquinoxConfig {
+    pub fn home_dir() -> PathBuf {
+        if let Ok(custom) = std::env::var("EQUINOX_HOME") {
+            if !custom.trim().is_empty() {
+                return PathBuf::from(custom);
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".equinox")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::home_dir().join("config.toml")
+    }
+
+    pub fn db_path() -> PathBuf {
+        Self::home_dir().join("equinox.db")
+    }
+
+    pub fn load_or_init() -> Result<Self> {
+        let dir = Self::home_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create Equinox home dir {}", dir.display()))?;
+
+        let path = Self::config_path();
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config {}", path.display()))?;
+            let cfg: EquinoxConfig = toml::from_str(&raw)
+                .with_context(|| format!("Invalid TOML in {}", path.display()))?;
+            Ok(cfg)
+        } else {
+            let cfg = Self::default();
+            cfg.save()?;
+            Ok(cfg)
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = Self::home_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = Self::config_path();
+        let content = toml::to_string_pretty(self)?;
+        std::fs::write(&path, content)
+            .with_context(|| format!("Failed to write config {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.server.host, self.server.port)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vram_total_mb: u64,
+    pub vram_used_mb: u64,
+    pub vram_free_mb: u64,
+    pub utilization_pct: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub os: String,
+    pub arch: String,
+    pub cpu_brand: String,
+    pub cpu_cores: usize,
+    pub ram_total_mb: u64,
+    pub ram_available_mb: u64,
+    pub equinox_rss_mb: f64,
+    pub gpu: Option<GpuInfo>,
+    pub recommended_quant: String,
+    pub recommended_note: String,
+}
+
+pub fn detect_hardware() -> HardwareProfile {
+    let mut sys = System::new_all();
+    sys.refresh_memory();
+    sys.refresh_cpu_all();
+
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let rss_bytes = sys.process(pid).map(|p| p.memory()).unwrap_or(0);
+    let equinox_rss_mb = (rss_bytes as f64) / (1024.0 * 1024.0);
+
+    let cpu_brand = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+
+    let ram_total_mb = sys.total_memory() / (1024 * 1024);
+    let ram_available_mb = sys.available_memory() / (1024 * 1024);
+    let gpu = detect_nvidia_gpu();
+
+    let (recommended_quant, recommended_note) = match (&gpu, ram_total_mb) {
+        (Some(g), ram) if g.vram_total_mb >= 24_000 && ram >= 48_000 => (
+            "Q5_K_M + PLE Q8_0 (RAM)".to_string(),
+            "Full hot-path fits comfortably in VRAM with PLE in RAM (~45-70 tok/s).".to_string(),
+        ),
+        (Some(g), ram) if g.vram_total_mb >= 15_000 && ram >= 28_000 => (
+            "IQ4_XS / Q3_K_M + PLE Q8_0 (--lazy-mode auto)".to_string(),
+            "Ideal for 16GB VRAM + 32GB RAM: hot MoE weights on GPU, separate PLE table lazy-mapped in RAM/SSD, KV cache q8_0 + native MTP (~30-50 tok/s).".to_string(),
+        ),
+        (Some(g), _) if g.vram_total_mb >= 8_000 => (
+            "IQ2_XXS / IQ3_XXS + PLE lazy SSD (or 7B-14B dense)".to_string(),
+            "8-12GB VRAM: use aggressive MoE quant with PLE streamed via --lazy-mode auto, or a lean 7B-14B coding model.".to_string(),
+        ),
+        _ => (
+            "4B-9B Q4_K_M (CPU/Unified RAM)".to_string(),
+            "No discrete NVIDIA GPU detected: prefer compact 4B-9B local models or MLX on Apple Silicon.".to_string(),
+        ),
+    };
+
+    HardwareProfile {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu_brand,
+        cpu_cores: sys.cpus().len(),
+        ram_total_mb,
+        ram_available_mb,
+        equinox_rss_mb: (equinox_rss_mb * 10.0).round() / 10.0,
+        gpu,
+        recommended_quant,
+        recommended_note,
+    }
+}
+
+fn detect_nvidia_gpu() -> Option<GpuInfo> {
+    let output = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    Some(GpuInfo {
+        name: parts[0].to_string(),
+        vram_total_mb: parts[1].parse().ok()?,
+        vram_used_mb: parts[2].parse().ok()?,
+        vram_free_mb: parts[3].parse().ok()?,
+        utilization_pct: parts[4].parse().unwrap_or(0),
+    })
+}
+
+pub fn which_binary(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() && candidate.exists() {
+        return Some(candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let exts: Vec<&str> = if cfg!(windows) {
+        vec!["", ".exe", ".cmd", ".bat", ".ps1"]
+    } else {
+        vec![""]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for ext in &exts {
+            let file_name = if ext.is_empty() || name.ends_with(ext) {
+                name.to_string()
+            } else {
+                format!("{name}{ext}")
+            };
+            let full = dir.join(file_name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
