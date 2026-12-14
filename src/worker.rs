@@ -326,8 +326,9 @@ Rules:
         if let Ok(wrap) = engine.chat(&cfg.local_engine, &messages, None, 0.15, 512).await {
             wo.local_tokens_in += wrap.prompt_tokens;
             wo.local_tokens_out += wrap.completion_tokens;
-            if !wrap.content.trim().is_empty() {
-                finished_summary = Some(wrap.content.trim().to_string());
+            let cleaned = strip_tool_call_xml(wrap.content.trim());
+            if !cleaned.is_empty() {
+                finished_summary = Some(cleaned);
             }
         }
     }
@@ -686,6 +687,7 @@ fn execute_worker_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(80)
                 .min(250) as usize;
+            let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
             let root = match resolve_safe_path(workspace, rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
@@ -693,11 +695,14 @@ fn execute_worker_tool(
             let mut items = Vec::new();
             for entry in WalkDir::new(&root)
                 .into_iter()
-                .filter_entry(|e| !is_ignored_entry(e.file_name().to_string_lossy().as_ref()))
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !is_ignored_entry(e.file_name().to_string_lossy().as_ref())
+                })
                 .flatten()
             {
                 if entry.file_type().is_file() {
-                    if let Ok(stripped) = entry.path().strip_prefix(workspace) {
+                    if let Ok(stripped) = entry.path().strip_prefix(&canon_ws) {
                         items.push(stripped.to_string_lossy().replace('\\', "/"));
                     }
                     if items.len() >= max_entries {
@@ -705,7 +710,11 @@ fn execute_worker_tool(
                     }
                 }
             }
-            (true, items.join("\n"))
+            if items.is_empty() {
+                (true, "(no files found)".to_string())
+            } else {
+                (true, items.join("\n"))
+            }
         }
         "search_text" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -714,6 +723,7 @@ fn execute_worker_tool(
                 Ok(r) => r,
                 Err(e) => return (false, format!("Invalid regex: {e}")),
             };
+            let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
             let root = match resolve_safe_path(workspace, rel, false) {
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
@@ -721,7 +731,10 @@ fn execute_worker_tool(
             let mut hits = Vec::new();
             for entry in WalkDir::new(&root)
                 .into_iter()
-                .filter_entry(|e| !is_ignored_entry(e.file_name().to_string_lossy().as_ref()))
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !is_ignored_entry(e.file_name().to_string_lossy().as_ref())
+                })
                 .flatten()
             {
                 if !entry.file_type().is_file() {
@@ -733,7 +746,7 @@ fn execute_worker_tool(
                 if let Ok(content) = std::fs::read_to_string(entry.path()) {
                     let rel_file = entry
                         .path()
-                        .strip_prefix(workspace)
+                        .strip_prefix(&canon_ws)
                         .unwrap_or(entry.path())
                         .to_string_lossy()
                         .replace('\\', "/");
@@ -983,10 +996,64 @@ fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+
+    // Hydrate gitignored dependency/asset folders cleanly so JS/TS (`tsc`/`vitest`) & RustEmbed verify immediately
+    hydrate_worktree_deps(repo, &wt_path);
     Ok((wt_path, branch))
 }
 
+fn hydrate_worktree_deps(repo: &Path, wt: &Path) {
+    // 1. Zero-copy read-through junction/symlink for gitignored node_modules (root or common web/ subdirs)
+    for rel in ["node_modules", "web/node_modules", "frontend/node_modules", "app/node_modules"] {
+        let src = repo.join(rel);
+        let dst = wt.join(rel);
+        if src.is_dir() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            link_dir_junction(&src, &dst);
+        }
+    }
+    // 2. If RustEmbed expects `web/dist` (gitignored), ensure minimal placeholder exists in worktree
+    if repo.join("Cargo.toml").is_file() && repo.join("web/dist").is_dir() && !wt.join("web/dist").exists() {
+        let _ = std::fs::create_dir_all(wt.join("web/dist"));
+        let _ = std::fs::write(wt.join("web/dist/index.html"), "<!doctype html><html><body>worktree</body></html>");
+    }
+}
+
+fn link_dir_junction(src: &Path, dst: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dst)
+            .arg(src)
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src, dst);
+    }
+}
+
+fn unlink_worktree_junctions(wt: &Path) {
+    for rel in ["node_modules", "web/node_modules", "frontend/node_modules", "app/node_modules"] {
+        let dst = wt.join(rel);
+        if dst.exists() {
+            #[cfg(windows)]
+            {
+                let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(&dst).output();
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&dst);
+            }
+        }
+    }
+}
+
 fn cleanup_git_worktree(repo: &Path, wt: &Path, branch: Option<&str>) {
+    unlink_worktree_junctions(wt);
     let _ = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1000,6 +1067,19 @@ fn cleanup_git_worktree(repo: &Path, wt: &Path, branch: Option<&str>) {
             .args(["branch", "-D", b])
             .output();
     }
+}
+
+fn strip_tool_call_xml(text: &str) -> String {
+    if let Some(s) = text.find("<parameter=summary>") {
+        let after = &text[s + "<parameter=summary>".len()..];
+        if let Some(e) = after.find("</parameter>") {
+            return after[..e].trim().to_string();
+        }
+    }
+    text.replace("<tool_call>", "")
+        .replace("</tool_call>", "")
+        .trim()
+        .to_string()
 }
 
 fn capture_git_diff(dir: &Path) -> Result<String> {
@@ -1072,6 +1152,11 @@ mod tests {
         assert!(ok);
         let content = std::fs::read_to_string(dir.join("hello.txt")).unwrap();
         assert!(content.contains("BETA_PATCHED"));
+
+        // Verify list_files returns relative paths properly on Windows (canonical \\?\ prefix handled)
+        let (ok, listed) = execute_worker_tool(&dir, &dir, "list_files", &json!({"path": "."}), None);
+        assert!(ok);
+        assert!(listed.contains("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

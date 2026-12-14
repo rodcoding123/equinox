@@ -13,9 +13,11 @@ import {
   api,
   fmtCronHuman,
   fmtTime,
+  fmtTokens,
   ScheduledTask,
   TaskRun,
   WorkOrder,
+  WorkOrderStep,
 } from '../api';
 
 interface Props {
@@ -40,6 +42,20 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
   const [expandedWoId, setExpandedWoId] = useState<string | null>(null);
+  const [stepsByWo, setStepsByWo] = useState<Record<string, WorkOrderStep[]>>({});
+  const [expandedStepsWoId, setExpandedStepsWoId] = useState<string | null>(null);
+
+  async function toggleSteps(woId: string) {
+    if (expandedStepsWoId === woId) {
+      setExpandedStepsWoId(null);
+      return;
+    }
+    setExpandedStepsWoId(woId);
+    if (!stepsByWo[woId]) {
+      const res = await api.workOrderGet(woId);
+      setStepsByWo((prev) => ({ ...prev, [woId]: res.steps }));
+    }
+  }
 
   // Simple New Routine form
   const [showNewRoutine, setShowNewRoutine] = useState(false);
@@ -644,6 +660,14 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                       </div>
                       <div className="eq-row-hint">
                         {wo.repo_path} · {wo.steps_taken} passos
+                        <span className="eq-pill gray" style={{ marginLeft: 8 }}>
+                          via {wo.requested_by}
+                        </span>
+                        {wo.frontier_tokens_saved > 0 && (
+                          <span className="eq-pill green" style={{ marginLeft: 6 }}>
+                            ~{fmtTokens(wo.frontier_tokens_saved)} tok poupados
+                          </span>
+                        )}
                       </div>
                     </div>
                     <span
@@ -695,7 +719,25 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                         <ArrowUpRight size={13} /> Pedir ajuda ao Claude
                       </button>
                     )}
+                    <button className="eq-btn soft sm" onClick={() => toggleSteps(wo.id)}>
+                      {expandedStepsWoId === wo.id ? 'Ocultar passos' : 'Ver passos'}
+                    </button>
                   </div>
+
+                  {expandedStepsWoId === wo.id && (
+                    <div className="eq-output-box" style={{ marginTop: 12, maxHeight: 240, overflowY: 'auto' }}>
+                      {!stepsByWo[wo.id] ? (
+                        'Carregando passos…'
+                      ) : (
+                        stepsByWo[wo.id].map((s) => (
+                          <div key={s.id}>
+                            #{s.step_no} · {s.tool_name || s.actor} ({s.duration_ms} ms)
+                            {s.input_summary ? ` — ${s.input_summary}` : ''}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
 
                   {open && wo.git_diff && (
                     <div className="eq-code-box" style={{ marginTop: 12, maxHeight: 340, overflowY: 'auto' }}>

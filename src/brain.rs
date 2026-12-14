@@ -147,3 +147,37 @@ fn compact_line(text: &str, max_len: usize) -> String {
         format!("{truncated}…")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_truncates_utf8_safely_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("equinox_brain_{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("brain.db")).expect("open temp db");
+        db.insert_memory(NewMemory {
+            kind: "user_profile".into(),
+            scope: "global".into(),
+            title: "Perfil".into(),
+            content: "Configurações avançadas de delegação e memória compartilhada com acentuação: ç, ã, õ, é, ê, ú — repetido várias vezes para forçar truncamento seguro.".into(),
+            source_provider: "equinox".into(),
+            tags: vec![],
+            pinned: true,
+        })
+        .expect("insert memory");
+
+        let digest = build_compact_digest(&db, Some("global"), "claude", 180).expect("digest");
+        assert!(digest.markdown.contains("truncated"));
+        assert!(digest.included_memories >= 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_line_collapses_whitespace_and_adds_ellipsis() {
+        assert_eq!(compact_line("  olá\n   mundo\t  equinox  ", 10), "olá mundo …");
+        assert_eq!(compact_line("ok", 10), "ok");
+    }
+}
