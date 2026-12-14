@@ -46,10 +46,24 @@ pub struct RoutingConfig {
     /// "balanced" | "maximum" (controls how aggressively frontier AIs offload to the local GPU)
     #[serde(default = "default_offload_mode")]
     pub offload_mode: String,
+    /// Bounded local worker concurrency (default 1 keeps 1 GPU job at full speed without OOM/thrashing)
+    #[serde(default = "default_max_concurrent_local_jobs")]
+    pub max_concurrent_local_jobs: usize,
+    /// Minimum free system RAM (MiB) required before cold-launching a heavy local model
+    #[serde(default = "default_min_free_ram_mb")]
+    pub min_free_ram_mb: u64,
 }
 
 fn default_offload_mode() -> String {
     "balanced".to_string()
+}
+
+fn default_max_concurrent_local_jobs() -> usize {
+    1
+}
+
+fn default_min_free_ram_mb() -> u64 {
+    3072
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +102,8 @@ impl Default for EquinoxConfig {
                 auto_escalate_on_fail: false,
                 estimated_frontier_tokens_per_step: 4500,
                 offload_mode: default_offload_mode(),
+                max_concurrent_local_jobs: default_max_concurrent_local_jobs(),
+                min_free_ram_mb: default_min_free_ram_mb(),
             },
             providers: ProvidersConfig {
                 claude_bin: "claude".to_string(),

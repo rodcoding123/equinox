@@ -14,6 +14,7 @@ import {
   fmtCronHuman,
   fmtTime,
   fmtTokens,
+  QueueStatus,
   ScheduledTask,
   TaskRun,
   WorkOrder,
@@ -38,6 +39,7 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [runs, setRuns] = useState<TaskRun[]>([]);
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
+  const [queue, setQueue] = useState<QueueStatus | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
@@ -73,10 +75,15 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
 
   async function loadAll() {
     try {
-      const [tRes, wRes] = await Promise.all([api.tasksList(), api.workOrdersList()]);
+      const [tRes, wRes, qRes] = await Promise.all([
+        api.tasksList(),
+        api.workOrdersList(),
+        api.queueStatus(),
+      ]);
       setTasks(tRes.tasks);
       setRuns(tRes.runs);
       setWorkOrders(wRes.items);
+      setQueue(qRes);
     } catch {
       // ignore transient
     }
@@ -575,10 +582,32 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
       {/* SECTION 2: CODE TASKS */}
       {section === 'code' && (
         <div>
-          <div style={{ marginBottom: 16 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              marginBottom: 16,
+            }}
+          >
             <button className="eq-btn primary" onClick={() => setShowNewCode((v) => !v)}>
               <Plus size={15} /> Nova tarefa no PC (Grátis)
             </button>
+            {queue && (
+              <span
+                className={`eq-pill ${
+                  queue.pressure === 'protected' || queue.pressure === 'tight'
+                    ? 'amber'
+                    : queue.pressure === 'busy'
+                      ? 'blue'
+                      : 'green'
+                }`}
+              >
+                {queue.summary_pt}
+              </span>
+            )}
           </div>
 
           {showNewCode && (

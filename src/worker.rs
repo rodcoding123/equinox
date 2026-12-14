@@ -9,13 +9,253 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueStatus {
+    pub max_concurrent: usize,
+    pub min_free_ram_mb: u64,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub running_ids: Vec<String>,
+    pub queued_ids: Vec<String>,
+    pub ram_free_mb: u64,
+    pub ram_total_mb: u64,
+    pub vram_free_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    pub engine_loaded: bool,
+    /// "smooth" | "busy" | "tight" | "protected"
+    pub pressure: String,
+    pub summary_pt: String,
+}
+
+struct QueueInner {
+    running_ids: Vec<String>,
+    queued_ids: VecDeque<String>,
+}
+
+struct LocalQueueState {
+    inner: StdMutex<QueueInner>,
+    notify: Notify,
+}
+
+fn queue_state() -> &'static Arc<LocalQueueState> {
+    static STATE: OnceLock<Arc<LocalQueueState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Arc::new(LocalQueueState {
+            inner: StdMutex::new(QueueInner {
+                running_ids: Vec::new(),
+                queued_ids: VecDeque::new(),
+            }),
+            notify: Notify::new(),
+        })
+    })
+}
+
+fn verify_gate() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+pub fn notify_queue_changed() {
+    queue_state().notify.notify_waiters();
+}
+
+pub fn queue_position(wo_id: &str) -> Option<usize> {
+    let g = queue_state().inner.lock().ok()?;
+    g.queued_ids
+        .iter()
+        .position(|id| id == wo_id)
+        .map(|idx| idx + 1)
+}
+
+struct QueueSlotGuard {
+    wo_id: String,
+    tx: broadcast::Sender<String>,
+}
+
+impl Drop for QueueSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = queue_state().inner.lock() {
+            g.running_ids.retain(|id| id != &self.wo_id);
+            g.queued_ids.retain(|id| id != &self.wo_id);
+        }
+        queue_state().notify.notify_waiters();
+        emit(&self.tx, "queue_updated", json!({"released": self.wo_id}));
+    }
+}
+
+pub async fn queue_status(cfg: &EquinoxConfig, engine: &LocalEngineManager) -> QueueStatus {
+    let hw = crate::config::detect_hardware();
+    let eng = engine.status(&cfg.local_engine).await;
+    let engine_loaded = eng.status == "ready" || eng.managed_pid.is_some();
+    let (running_ids, queued_ids) = queue_state()
+        .inner
+        .lock()
+        .map(|g| (g.running_ids.clone(), g.queued_ids.iter().cloned().collect::<Vec<_>>()))
+        .unwrap_or_default();
+    let running_count = running_ids.len();
+    let queued_count = queued_ids.len();
+    let max_concurrent = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
+    let min_free = cfg.routing.min_free_ram_mb.max(1024);
+
+    let (pressure, summary_pt) = if !engine_loaded && hw.ram_available_mb < min_free {
+        (
+            "protected".to_string(),
+            format!(
+                "Proteção anti-travamento ativa ({:.1} GB RAM livre < {:.1} GB mínimo) — fila aguarda folga.",
+                hw.ram_available_mb as f64 / 1024.0,
+                min_free as f64 / 1024.0
+            ),
+        )
+    } else if hw.ram_available_mb < min_free + 2048 {
+        (
+            "tight".to_string(),
+            format!(
+                "Memória justa ({:.1} GB livre) · Fila: {} rodando, {} aguardando (máx. {} por vez).",
+                hw.ram_available_mb as f64 / 1024.0,
+                running_count,
+                queued_count,
+                max_concurrent
+            ),
+        )
+    } else if running_count > 0 || queued_count > 0 {
+        (
+            "busy".to_string(),
+            format!(
+                "Fila organizada · {} rodando, {} aguardando ({} por vez · {:.1} GB RAM livre).",
+                running_count,
+                queued_count,
+                max_concurrent,
+                hw.ram_available_mb as f64 / 1024.0
+            ),
+        )
+    } else {
+        (
+            "smooth".to_string(),
+            format!(
+                "PC suave · Fila livre ({} por vez · {:.1} GB RAM livre).",
+                max_concurrent,
+                hw.ram_available_mb as f64 / 1024.0
+            ),
+        )
+    };
+
+    QueueStatus {
+        max_concurrent,
+        min_free_ram_mb: min_free,
+        running_count,
+        queued_count,
+        running_ids,
+        queued_ids,
+        ram_free_mb: hw.ram_available_mb,
+        ram_total_mb: hw.ram_total_mb,
+        vram_free_mb: hw.gpu.as_ref().map(|g| g.vram_free_mb),
+        vram_total_mb: hw.gpu.as_ref().map(|g| g.vram_total_mb),
+        engine_loaded,
+        pressure,
+        summary_pt,
+    }
+}
+
+async fn acquire_local_queue_slot(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    wo_id: &str,
+) -> Result<QueueSlotGuard> {
+    let qs = queue_state();
+    let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
+    let initial_pos = {
+        let mut g = qs.inner.lock().unwrap();
+        if !g.queued_ids.iter().any(|x| x == wo_id) {
+            g.queued_ids.push_back(wo_id.to_string());
+        }
+        g.queued_ids.len() + g.running_ids.len()
+    };
+    if initial_pos > max_conc {
+        let _ = db.add_work_order_step(
+            wo_id,
+            0,
+            "queue",
+            Some("fifo_queue"),
+            &format!("Na fila local (posição #{}, limite {} por vez)", initial_pos.saturating_sub(max_conc), max_conc),
+            "Aguardando slot livre na GPU local para evitar travamento ou queda de velocidade.",
+            0,
+        );
+        emit(tx, "queue_updated", json!({"queued": wo_id}));
+    }
+
+    let guard = QueueSlotGuard {
+        wo_id: wo_id.to_string(),
+        tx: tx.clone(),
+    };
+
+    // Wait in strict FIFO order for an execution slot
+    loop {
+        let notified = qs.notify.notified();
+        let acquired = {
+            let mut g = qs.inner.lock().unwrap();
+            let is_front = g.queued_ids.front().map(|x| x == wo_id).unwrap_or(false);
+            if is_front && g.running_ids.len() < max_conc {
+                g.queued_ids.pop_front();
+                g.running_ids.push(wo_id.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if acquired {
+            break;
+        }
+        notified.await;
+    }
+
+    // Memory/VRAM anti-crash admission guard before cold-loading heavy local weights
+    let min_ram = cfg.routing.min_free_ram_mb.max(1024);
+    let eng_st = engine.status(&cfg.local_engine).await;
+    let already_loaded = eng_st.status == "ready" || eng_st.managed_pid.is_some();
+    if !already_loaded {
+        let mut waited_checks = 0u8;
+        loop {
+            let hw = crate::config::detect_hardware();
+            if hw.ram_available_mb >= min_ram {
+                break;
+            }
+            if waited_checks == 0 {
+                let _ = db.add_work_order_step(
+                    wo_id,
+                    0,
+                    "guard",
+                    Some("memory_guard"),
+                    &format!("RAM livre baixa ({:.1} GB < {:.1} GB)", hw.ram_available_mb as f64 / 1024.0, min_ram as f64 / 1024.0),
+                    "Aguardando até 25s por folga de memória antes de subir o modelo local (proteção anti-crash).",
+                    0,
+                );
+            }
+            waited_checks += 1;
+            if waited_checks >= 10 {
+                return Err(anyhow!(
+                    "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do limite seguro ({:.1} GB) para carregar o modelo local. Feche apps pesados ou troque para um modelo leve em Minhas IAs.",
+                    hw.ram_available_mb as f64 / 1024.0,
+                    min_ram as f64 / 1024.0
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        }
+    }
+
+    emit(tx, "queue_updated", json!({"running": wo_id}));
+    Ok(guard)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DispatchWorkOrderReq {
@@ -103,6 +343,20 @@ pub async fn execute_work_order(
     let mut wo = db
         .get_work_order(&wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+
+    // Acquire bounded FIFO queue slot + live RAM admission guard so parallel Claude/Codex/Gemini
+    // traffic never thrashes the GPU or freezes the user's machine.
+    let _queue_guard = match acquire_local_queue_slot(&db, &cfg, &engine, &tx, &wo.id).await {
+        Ok(g) => g,
+        Err(e) => {
+            wo.status = "failed".to_string();
+            wo.error = Some(e.to_string());
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
+        }
+    };
 
     wo.status = "running".to_string();
     wo.started_at = Some(Utc::now().to_rfc3339());
@@ -313,13 +567,24 @@ Rules:
         for tc in &resp.tool_calls {
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
-            let (ok, output) = execute_worker_tool(
-                &workspace_dir,
-                &effective_repo_root,
-                &tc.name,
-                &tc.arguments,
-                wo.verify_cmd.as_deref(),
-            );
+            let (ok, output) = if tc.name == "run_verify" {
+                let _vguard = verify_gate().lock().await;
+                execute_worker_tool(
+                    &workspace_dir,
+                    &effective_repo_root,
+                    &tc.name,
+                    &tc.arguments,
+                    wo.verify_cmd.as_deref(),
+                )
+            } else {
+                execute_worker_tool(
+                    &workspace_dir,
+                    &effective_repo_root,
+                    &tc.name,
+                    &tc.arguments,
+                    wo.verify_cmd.as_deref(),
+                )
+            };
 
             if (tc.name == "write_file" || tc.name == "patch_file") && ok {
                 edited_since_verify = true;
@@ -394,6 +659,7 @@ Rules:
     if wo.error.is_none() {
         if let Some(vcmd) = wo.verify_cmd.as_deref() {
             if last_verify_passed.is_none() || edited_since_verify {
+                let _vguard = verify_gate().lock().await;
                 let vt0 = Instant::now();
                 let (ok, out) = run_shell_in_dir_with_repo(&workspace_dir, Some(&effective_repo_root), vcmd);
                 last_verify_passed = Some(ok);
@@ -497,6 +763,7 @@ Rules:
     );
 
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
+    crate::telemetry::invalidate_metrics_cache();
     Ok(wo)
 }
 

@@ -4,6 +4,7 @@ use crate::db::{Db, NewMemory};
 use crate::llm::LocalEngineManager;
 use crate::providers;
 use crate::scheduler;
+use crate::telemetry::{self, CaptureHandoffReq};
 use crate::worker::{self, DispatchWorkOrderReq};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -37,7 +38,7 @@ pub async fn handle_rpc(
                 "name": "equinox",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Equinox is the user's shared cross-provider AI hub & free local GPU Harness² worker. 1) Call equinox_get_context first to inherit shared context across Claude/Codex/Gemini. 2) Offload tests (*.test.*/*.spec.*), 3+ file batches, i18n/mocks/wiring, and parallel slices via equinox_offload_task (omit use_worktree for smart auto-mode; use wait=false for parallel GPU execution; call equinox_apply_work_order to apply isolated diffs in 1 step). 3) Save concise handoffs via equinox_memory_save."
+            "instructions": "Equinox is the user's shared cross-provider AI hub, Session Relay (Passagem de Bastão), and queued local GPU Harness² worker. 1) Call equinox_get_context first to inherit shared context, pending handoffs, and active parallel sessions across Claude/Codex/Gemini. 2) Offload tests (*.test.*/*.spec.*), 3+ file batches, i18n/mocks/wiring, and parallel slices via equinox_offload_task (omit use_worktree for smart auto-mode; FIFO queue handles bursts safely without thrashing GPU/RAM; call equinox_apply_work_order to apply isolated diffs in 1 step). 3) Use equinox_handoff_session / equinox_resume_handoff to pass or pick up work seamlessly across providers."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -134,6 +135,10 @@ async fn dispatch_tool_call(
                         )
                     };
                     markdown.push_str(&directive);
+                }
+                let parallel = telemetry::build_parallel_awareness_markdown(db, &digest.scope, caller);
+                if !parallel.is_empty() {
+                    markdown.push_str(&parallel);
                 }
             }
             let _ = db.log_event(
@@ -317,17 +322,23 @@ async fn dispatch_tool_call(
                     Ok(tool_text_ok(&report))
                 } else {
                     let cur = db.get_work_order(&wo.id).ok().flatten();
+                    let qpos = worker::queue_position(&wo.id)
+                        .map(|p| format!(", queue_pos=#{p}"))
+                        .unwrap_or_default();
                     let step_info = cur
-                        .map(|w| format!("status={}, steps={}/{}", w.status, w.steps_taken, w.max_steps))
-                        .unwrap_or_else(|| "status=running".into());
+                        .map(|w| format!("status={}, steps={}/{}{qpos}", w.status, w.steps_taken, w.max_steps))
+                        .unwrap_or_else(|| format!("status=running{qpos}"));
                     Ok(tool_text_ok(&format!(
-                        "Work Order `{}` is still running locally ({step_info}) after {wait_timeout_secs}s. Call `equinox_work_order_status(work_order_id=\"{}\")` in ~15-30s to retrieve its final summary and unified diff without timing out.",
+                        "Work Order `{}` is still running/queued locally ({step_info}) after {wait_timeout_secs}s. Call `equinox_work_order_status(work_order_id=\"{}\")` in ~15-30s to retrieve its final summary and unified diff without timing out.",
                         wo.id, wo.id
                     )))
                 }
             } else {
+                let qpos = worker::queue_position(&wo.id)
+                    .map(|p| format!(" (position #{p} in local FIFO queue)"))
+                    .unwrap_or_default();
                 Ok(tool_text_ok(&format!(
-                    "Queued Work Order `{}` asynchronously. Poll via equinox_work_order_status.",
+                    "Queued Work Order `{}` asynchronously{qpos}. Poll via equinox_work_order_status.",
                     wo.id
                 )))
             }
@@ -409,6 +420,50 @@ async fn dispatch_tool_call(
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&serde_json::to_string_pretty(&run).unwrap()))
+        }
+        "equinox_handoff_session" => {
+            let req = CaptureHandoffReq {
+                live_session_id: args.get("live_session_id").and_then(|v| v.as_str()).map(String::from),
+                source_provider: args.get("source_provider").and_then(|v| v.as_str()).map(String::from),
+                source_session_id: args.get("source_session_id").and_then(|v| v.as_str()).map(String::from),
+                target_provider: args.get("target_provider").and_then(|v| v.as_str()).map(String::from),
+                project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                repo_path: args.get("repo_path").and_then(|v| v.as_str()).map(String::from),
+                title: args.get("title").and_then(|v| v.as_str()).map(String::from),
+                objective: args.get("objective").and_then(|v| v.as_str()).map(String::from),
+                completed_summary: args.get("completed_summary").and_then(|v| v.as_str()).map(String::from),
+                pending_next_steps: args.get("pending_next_steps").and_then(|v| v.as_str()).map(String::from),
+                touched_files: args
+                    .get("touched_files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                auto_wip_commit: args.get("auto_wip_commit").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let saved = telemetry::capture_session_handoff(db, tx, req)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&format!(
+                "Session Handoff `{}` created ({} → {} | project `{}` | branch `{}`).\n\nOne-line resume trigger for the next AI:\n`Retome o handoff {} do Equinox usando equinox_resume_handoff(handoff_id=\"{}\") e continue exatamente de onde parou.`\n\n{}",
+                saved.id,
+                saved.source_provider,
+                saved.target_provider,
+                saved.project,
+                saved.git_branch.as_deref().unwrap_or("-"),
+                saved.id,
+                saved.id,
+                saved.resume_prompt
+            )))
+        }
+        "equinox_resume_handoff" => {
+            let handoff_id = args.get("handoff_id").and_then(|v| v.as_str());
+            let project = args.get("project").and_then(|v| v.as_str());
+            let caller = args
+                .get("caller_provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("frontier");
+            let (_, md) = telemetry::resume_handoff_markdown(db, tx, handoff_id, project, caller)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&md))
         }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
@@ -540,6 +595,38 @@ fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["task_id"]
             }
+        },
+        {
+            "name": "equinox_handoff_session",
+            "description": "Create a seamless Cross-Provider Session Handoff (Passagem de Bastão) capturing live git branch/HEAD/dirty files/diff-stat, completed work, and exact next steps so Claude, Codex, Gemini, or Local AI can resume without losing context or repeating work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "repo_path": { "type": "string", "description": "Absolute path to repo or active worktree" },
+                    "source_provider": { "type": "string", "description": "claude | codex | gemini | local" },
+                    "target_provider": { "type": "string", "description": "any | claude | codex | gemini | local" },
+                    "title": { "type": "string" },
+                    "objective": { "type": "string" },
+                    "completed_summary": { "type": "string" },
+                    "pending_next_steps": { "type": "string" },
+                    "touched_files": { "type": "array", "items": { "type": "string" } },
+                    "auto_wip_commit": { "type": "boolean", "description": "Optional: create a safe WIP git commit before handing off (default false)" }
+                },
+                "required": ["repo_path", "title"]
+            }
+        },
+        {
+            "name": "equinox_resume_handoff",
+            "description": "Claim and resume a pending Equinox Session Handoff by handoff_id (or latest pending handoff for a project). Returns exact repo/worktree path, git state, completed work, next steps, and active parallel sessions to avoid file collisions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handoff_id": { "type": "string", "description": "Optional specific hnd_xxx id; if omitted, claims latest pending handoff for `project`" },
+                    "project": { "type": "string" },
+                    "caller_provider": { "type": "string", "description": "claude | codex | gemini | local" }
+                }
+            }
         }
     ])
 }
@@ -645,7 +732,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tools["result"]["tools"].as_array().unwrap().len() >= 9);
+        assert!(tools["result"]["tools"].as_array().unwrap().len() >= 11);
 
         let _ = handle_rpc(
             json!({

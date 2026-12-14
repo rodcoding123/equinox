@@ -161,6 +161,58 @@ pub struct MeridianStats {
     pub local_offload_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSavingsRow {
+    pub provider: String,
+    pub work_orders_offloaded: i64,
+    pub mcp_context_calls: i64,
+    pub local_tokens_used: i64,
+    pub tokens_saved: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoff {
+    pub id: String,
+    pub source_provider: String,
+    pub source_session_id: Option<String>,
+    pub target_provider: String,
+    pub project: String,
+    pub repo_path: String,
+    pub worktree_path: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_head: Option<String>,
+    pub title: String,
+    pub objective: String,
+    pub completed_summary: String,
+    pub pending_next_steps: String,
+    pub touched_files: Vec<String>,
+    pub git_diff_stat: Option<String>,
+    pub resume_prompt: String,
+    pub status: String, // "ready" | "claimed" | "completed"
+    pub claimed_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewSessionHandoff {
+    pub source_provider: String,
+    pub source_session_id: Option<String>,
+    pub target_provider: String,
+    pub project: String,
+    pub repo_path: String,
+    pub worktree_path: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_head: Option<String>,
+    pub title: String,
+    pub objective: String,
+    pub completed_summary: String,
+    pub pending_next_steps: String,
+    pub touched_files: Vec<String>,
+    pub git_diff_stat: Option<String>,
+    pub resume_prompt: String,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -324,10 +376,34 @@ impl Db {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS session_handoffs (
+                id TEXT PRIMARY KEY,
+                source_provider TEXT NOT NULL,
+                source_session_id TEXT,
+                target_provider TEXT NOT NULL DEFAULT 'any',
+                project TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT,
+                git_branch TEXT,
+                git_head TEXT,
+                title TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                completed_summary TEXT NOT NULL,
+                pending_next_steps TEXT NOT NULL,
+                touched_files TEXT NOT NULL DEFAULT '[]',
+                git_diff_stat TEXT,
+                resume_prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ready',
+                claimed_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
             CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON session_handoffs(project, status, created_at DESC);
             "#,
         )?;
         Ok(())
@@ -1094,6 +1170,299 @@ impl Db {
             local_offload_ratio: (ratio * 1000.0).round() / 1000.0,
         })
     }
+
+    pub fn provider_savings_since(&self, since_iso: &str) -> Result<Vec<ProviderSavingsRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut map: std::collections::HashMap<String, ProviderSavingsRow> =
+            std::collections::HashMap::new();
+
+        let normalize = |raw: &str| -> String {
+            let low = raw.trim().to_ascii_lowercase();
+            if low.contains("claude") {
+                "claude".to_string()
+            } else if low.contains("codex") || low.contains("openai") {
+                "codex".to_string()
+            } else if low.contains("gemini") || low.contains("antigravity") {
+                "gemini".to_string()
+            } else if low.contains("local") || low.contains("qwen") || low.contains("ollama") {
+                "local".to_string()
+            } else {
+                "equinox".to_string()
+            }
+        };
+
+        fn ensure_row<'a>(
+            map: &'a mut std::collections::HashMap<String, ProviderSavingsRow>,
+            prov: &str,
+        ) -> &'a mut ProviderSavingsRow {
+            map.entry(prov.to_string())
+                .or_insert_with(|| ProviderSavingsRow {
+                    provider: prov.to_string(),
+                    work_orders_offloaded: 0,
+                    mcp_context_calls: 0,
+                    local_tokens_used: 0,
+                    tokens_saved: 0,
+                })
+        }
+
+        for p in ["claude", "codex", "gemini", "local"] {
+            ensure_row(&mut map, p);
+        }
+
+        // 1. Work Orders (attributed to requesting frontier provider + local GPU totals)
+        {
+            let mut stmt = conn.prepare(
+                "SELECT requested_by, local_tokens_in + local_tokens_out, frontier_tokens_saved
+                 FROM work_orders
+                 WHERE created_at >= ?1",
+            )?;
+            let rows = stmt.query_map([since_iso], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let req_by = normalize(&row.0);
+                let local_tok = row.1.max(0);
+                let saved = row.2.max(0);
+                if matches!(req_by.as_str(), "claude" | "codex" | "gemini") {
+                    let entry = ensure_row(&mut map, &req_by);
+                    entry.work_orders_offloaded += 1;
+                    entry.tokens_saved += saved;
+                }
+                let loc = ensure_row(&mut map, "local");
+                loc.local_tokens_used += local_tok;
+                if !matches!(req_by.as_str(), "claude" | "codex" | "gemini") {
+                    loc.tokens_saved += saved;
+                }
+            }
+        }
+
+        // 2. MCP context digest calls (tokens saved via cross-provider context reuse)
+        {
+            let mut stmt = conn.prepare(
+                "SELECT provider, COUNT(*), COALESCE(SUM(tokens_saved), 0)
+                 FROM events
+                 WHERE kind = 'mcp_call' AND created_at >= ?1
+                 GROUP BY provider",
+            )?;
+            let rows = stmt.query_map([since_iso], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let p = normalize(&row.0);
+                if matches!(p.as_str(), "claude" | "codex" | "gemini") {
+                    let entry = ensure_row(&mut map, &p);
+                    entry.mcp_context_calls += row.1;
+                    entry.tokens_saved += row.2.max(0);
+                }
+            }
+        }
+
+        // 3. Hub Chat + Scheduled Task Runs run on local GPU
+        {
+            let (chat_local, chat_saved): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(local_tokens), 0), COALESCE(SUM(frontier_tokens_saved), 0)
+                 FROM chat_messages
+                 WHERE role = 'assistant' AND created_at >= ?1",
+                [since_iso],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (run_local, run_saved): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(local_tokens), 0), COALESCE(SUM(frontier_tokens_saved), 0)
+                 FROM task_runs
+                 WHERE started_at >= ?1",
+                [since_iso],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let loc = ensure_row(&mut map, "local");
+            loc.local_tokens_used += chat_local.max(0) + run_local.max(0);
+            loc.tokens_saved += chat_saved.max(0) + run_saved.max(0);
+        }
+
+        let mut out: Vec<ProviderSavingsRow> = map.into_values().collect();
+        out.sort_by(|a, b| a.provider.cmp(&b.provider));
+        Ok(out)
+    }
+
+    // ---------- SESSION HANDOFFS (PASSAGEM DE BASTÃO) ----------
+
+    pub fn insert_session_handoff(&self, h: NewSessionHandoff) -> Result<SessionHandoff> {
+        let now = Utc::now().to_rfc3339();
+        let id = format!("hnd_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let files_json = serde_json::to_string(&h.touched_files)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_handoffs (
+                id, source_provider, source_session_id, target_provider, project, repo_path,
+                worktree_path, git_branch, git_head, title, objective, completed_summary,
+                pending_next_steps, touched_files, git_diff_stat, resume_prompt, status,
+                claimed_by, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'ready', NULL, ?17, ?18
+             )",
+            params![
+                id,
+                h.source_provider,
+                h.source_session_id,
+                h.target_provider,
+                h.project,
+                h.repo_path,
+                h.worktree_path,
+                h.git_branch,
+                h.git_head,
+                h.title,
+                h.objective,
+                h.completed_summary,
+                h.pending_next_steps,
+                files_json,
+                h.git_diff_stat,
+                h.resume_prompt,
+                now,
+                now
+            ],
+        )?;
+        Ok(SessionHandoff {
+            id,
+            source_provider: h.source_provider,
+            source_session_id: h.source_session_id,
+            target_provider: h.target_provider,
+            project: h.project,
+            repo_path: h.repo_path,
+            worktree_path: h.worktree_path,
+            git_branch: h.git_branch,
+            git_head: h.git_head,
+            title: h.title,
+            objective: h.objective,
+            completed_summary: h.completed_summary,
+            pending_next_steps: h.pending_next_steps,
+            touched_files: h.touched_files,
+            git_diff_stat: h.git_diff_stat,
+            resume_prompt: h.resume_prompt,
+            status: "ready".to_string(),
+            claimed_by: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_session_handoff(&self, id: &str) -> Result<Option<SessionHandoff>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, source_provider, source_session_id, target_provider, project, repo_path,
+                    worktree_path, git_branch, git_head, title, objective, completed_summary,
+                    pending_next_steps, touched_files, git_diff_stat, resume_prompt, status,
+                    claimed_by, created_at, updated_at
+             FROM session_handoffs WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(map_handoff_row(r)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_session_handoffs(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionHandoff>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, source_provider, source_session_id, target_provider, project, repo_path,
+                    worktree_path, git_branch, git_head, title, objective, completed_summary,
+                    pending_next_steps, touched_files, git_diff_stat, resume_prompt, status,
+                    claimed_by, created_at, updated_at
+             FROM session_handoffs WHERE 1=1",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = project.filter(|s| !s.trim().is_empty() && *s != "global") {
+            sql.push_str(" AND LOWER(project) = LOWER(?)");
+            vals.push(rusqlite::types::Value::from(p.to_string()));
+        }
+        if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+            sql.push_str(" AND status = ?");
+            vals.push(rusqlite::types::Value::from(st.to_string()));
+        }
+        sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+        vals.push(rusqlite::types::Value::from(limit as i64));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), map_handoff_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn claim_session_handoff(&self, id: &str, claimed_by: &str) -> Result<Option<SessionHandoff>> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = conn.execute(
+                "UPDATE session_handoffs
+                 SET status = 'claimed', claimed_by = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![claimed_by, now, id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_session_handoff(id)
+    }
+
+    pub fn complete_session_handoff(&self, id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE session_handoffs SET status = 'completed', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_session_handoff(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM session_handoffs WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+}
+
+fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {
+    let files_raw: String = r.get(13)?;
+    let touched_files: Vec<String> = serde_json::from_str(&files_raw).unwrap_or_default();
+    Ok(SessionHandoff {
+        id: r.get(0)?,
+        source_provider: r.get(1)?,
+        source_session_id: r.get(2)?,
+        target_provider: r.get(3)?,
+        project: r.get(4)?,
+        repo_path: r.get(5)?,
+        worktree_path: r.get(6)?,
+        git_branch: r.get(7)?,
+        git_head: r.get(8)?,
+        title: r.get(9)?,
+        objective: r.get(10)?,
+        completed_summary: r.get(11)?,
+        pending_next_steps: r.get(12)?,
+        touched_files,
+        git_diff_stat: r.get(14)?,
+        resume_prompt: r.get(15)?,
+        status: r.get(16)?,
+        claimed_by: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
+    })
 }
 
 fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {

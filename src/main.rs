@@ -11,6 +11,7 @@ mod providers;
 mod router;
 mod scheduler;
 mod setup;
+mod telemetry;
 mod worker;
 
 use anyhow::Result;

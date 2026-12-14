@@ -276,10 +276,102 @@ export interface CatalogResponse {
   models: ModelRecommendation[];
 }
 
+export interface QueueStatus {
+  max_concurrent: number;
+  min_free_ram_mb: number;
+  running_count: number;
+  queued_count: number;
+  running_ids: string[];
+  queued_ids: string[];
+  ram_free_mb: number;
+  ram_total_mb: number;
+  vram_free_mb: number | null;
+  vram_total_mb: number | null;
+  engine_loaded: boolean;
+  pressure: 'smooth' | 'busy' | 'tight' | 'protected' | string;
+  summary_pt: string;
+}
+
+export interface ProviderUsageMetric {
+  provider: string;
+  label: string;
+  sessions_count: number;
+  active_now_count: number;
+  top_model: string | null;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  billable_tokens: number;
+  total_tokens: number;
+  tokens_saved: number;
+  work_orders_offloaded: number;
+  mcp_context_calls: number;
+  savings_pct: number;
+}
+
+export interface ProviderMetricsReport {
+  window_days: number;
+  updated_at: string;
+  total_billable_tokens: number;
+  total_cache_tokens: number;
+  total_local_tokens: number;
+  total_tokens_saved: number;
+  overall_savings_pct: number;
+  providers: ProviderUsageMetric[];
+}
+
+export interface LiveSession {
+  id: string;
+  provider: 'claude' | 'codex' | 'gemini' | string;
+  session_id: string;
+  source_path: string;
+  project: string;
+  repo_path: string | null;
+  is_worktree: boolean;
+  git_branch: string | null;
+  git_head: string | null;
+  dirty_files_count: number;
+  dirty_files_preview: string[];
+  title: string;
+  recent_user_goal: string;
+  last_summary: string;
+  model: string | null;
+  billable_tokens: number;
+  output_tokens: number;
+  cache_tokens: number;
+  last_active_at: string;
+  is_active_now: boolean;
+}
+
+export interface SessionHandoff {
+  id: string;
+  source_provider: string;
+  source_session_id: string | null;
+  target_provider: string;
+  project: string;
+  repo_path: string;
+  worktree_path: string | null;
+  git_branch: string | null;
+  git_head: string | null;
+  title: string;
+  objective: string;
+  completed_summary: string;
+  pending_next_steps: string;
+  touched_files: string[];
+  git_diff_stat: string | null;
+  resume_prompt: string;
+  status: 'ready' | 'claimed' | 'completed' | string;
+  claimed_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface OverviewPayload {
   hardware: HardwareProfile;
   stats: MeridianStats;
   engine: EngineRuntimeStatus;
+  queue?: QueueStatus;
   providers: ProviderStatus[];
   recent_events: TransitEvent[];
   recent_work_orders: WorkOrder[];
@@ -492,6 +584,40 @@ export const api = {
       '/api/config/local-engine',
       { method: 'PUT', body: JSON.stringify(cfg) }
     ),
+  metricsProviders: (days: 1 | 7 | 30 = 1) =>
+    req<ProviderMetricsReport>(`/api/metrics/providers?days=${days}`),
+  liveSessions: () => req<{ sessions: LiveSession[] }>('/api/sessions/live'),
+  handoffsList: (params?: { project?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.project) qs.set('project', params.project);
+    if (params?.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<{ items: SessionHandoff[] }>(`/api/handoffs${suffix}`);
+  },
+  handoffCapture: (body: {
+    live_session_id?: string;
+    source_provider?: string;
+    target_provider?: string;
+    project?: string;
+    repo_path?: string;
+    title?: string;
+    pending_next_steps?: string;
+    auto_wip_commit?: boolean;
+  }) =>
+    req<SessionHandoff>('/api/handoffs/capture', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  handoffComplete: (id: string) =>
+    req<{ ok: boolean }>(`/api/handoffs/${id}/complete`, { method: 'POST', body: '{}' }),
+  handoffDelete: (id: string) =>
+    req<{ ok: boolean }>(`/api/handoffs/${id}`, { method: 'DELETE' }),
+  queueStatus: () => req<QueueStatus>('/api/queue/status'),
+  queueConfig: (body: { max_concurrent_local_jobs?: number; min_free_ram_mb?: number }) =>
+    req<{ ok: boolean; queue: QueueStatus }>('/api/queue/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
 
 export function fmtTokens(n: number): string {

@@ -8,6 +8,7 @@ use crate::providers;
 use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
 use crate::setup::{self, InstallJobState};
+use crate::telemetry::{self, CaptureHandoffReq};
 use crate::worker::{self, DispatchWorkOrderReq};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri, header};
@@ -62,11 +63,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/brain/{id}/pin", patch(toggle_pin))
         .route("/api/brain/{id}", delete(delete_brain_memory))
         .route("/api/backup/export", get(export_backup))
-        // Work Orders (Harness²)
+        // Work Orders (Harness²) & Local Queue Guard
         .route("/api/work-orders", get(list_work_orders).post(dispatch_work_order))
         .route("/api/work-orders/{id}", get(get_work_order))
         .route("/api/work-orders/{id}/apply", post(apply_work_order))
         .route("/api/work-orders/{id}/escalate", post(escalate_work_order))
+        .route("/api/queue/status", get(get_queue_status))
+        .route("/api/queue/config", post(update_queue_config))
+        // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
+        .route("/api/metrics/providers", get(get_provider_metrics))
+        .route("/api/sessions/live", get(get_live_sessions))
+        .route("/api/handoffs", get(list_handoffs))
+        .route("/api/handoffs/capture", post(capture_handoff))
+        .route("/api/handoffs/{id}/claim", post(claim_handoff))
+        .route("/api/handoffs/{id}/complete", post(complete_handoff))
+        .route("/api/handoffs/{id}", delete(delete_handoff))
         // Tiered Scheduler
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/import", post(import_tasks))
@@ -292,17 +303,157 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
     let events = state.db.list_events(25).unwrap_or_default();
     let work_orders = state.db.list_work_orders(12).unwrap_or_default();
     let tasks = state.db.list_tasks().unwrap_or_default();
+    let queue = worker::queue_status(&cfg, &state.engine).await;
 
     Json(json!({
         "hardware": hw,
         "stats": stats,
         "engine": engine,
+        "queue": queue,
         "providers": provs,
         "recent_events": events,
         "recent_work_orders": work_orders,
         "tasks": tasks,
         "server_url": cfg.base_url(),
     }))
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    days: Option<u32>,
+}
+
+async fn get_provider_metrics(
+    State(state): State<AppState>,
+    Query(q): Query<MetricsQuery>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    let days = q.days.unwrap_or(1);
+    match tokio::task::spawn_blocking(move || telemetry::compute_provider_metrics(&db, days)).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_live_sessions() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(|| telemetry::discover_live_sessions(12)).await {
+        Ok(sessions) => (StatusCode::OK, Json(json!({"sessions": sessions}))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct HandoffsQuery {
+    project: Option<String>,
+    status: Option<String>,
+}
+
+async fn list_handoffs(
+    State(state): State<AppState>,
+    Query(q): Query<HandoffsQuery>,
+) -> impl IntoResponse {
+    match state
+        .db
+        .list_session_handoffs(q.project.as_deref(), q.status.as_deref(), 25)
+    {
+        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn capture_handoff(
+    State(state): State<AppState>,
+    Json(req): Json<CaptureHandoffReq>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    let tx = state.tx.clone();
+    match tokio::task::spawn_blocking(move || telemetry::capture_session_handoff(&db, &tx, req))
+        .await
+    {
+        Ok(Ok(saved)) => (StatusCode::CREATED, Json(saved)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimHandoffBody {
+    claimed_by: Option<String>,
+}
+
+async fn claim_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ClaimHandoffBody>,
+) -> impl IntoResponse {
+    let who = body.claimed_by.unwrap_or_else(|| "dashboard".into());
+    match telemetry::resume_handoff_markdown(&state.db, &state.tx, Some(&id), None, &who) {
+        Ok((h, md)) => (StatusCode::OK, Json(json!({"handoff": h, "markdown": md}))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn complete_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.complete_session_handoff(&id) {
+        Ok(true) => {
+            let _ = state.tx.send(
+                json!({"type": "handoff_updated", "data": {"id": id, "status": "completed"}})
+                    .to_string(),
+            );
+            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Handoff not found".into()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_session_handoff(&id) {
+        Ok(true) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Handoff not found".into()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_queue_status(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let st = worker::queue_status(&cfg, &state.engine).await;
+    Json(st)
+}
+
+#[derive(Deserialize)]
+struct QueueConfigBody {
+    max_concurrent_local_jobs: Option<usize>,
+    min_free_ram_mb: Option<u64>,
+}
+
+async fn update_queue_config(
+    State(state): State<AppState>,
+    Json(body): Json<QueueConfigBody>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.cfg.write().await;
+        if let Some(mc) = body.max_concurrent_local_jobs {
+            cfg.routing.max_concurrent_local_jobs = mc.clamp(1, 3);
+        }
+        if let Some(mr) = body.min_free_ram_mb {
+            cfg.routing.min_free_ram_mb = mr.clamp(1024, 16384);
+        }
+        if let Err(e) = cfg.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+    worker::notify_queue_changed();
+    let cfg = state.cfg.read().await.clone();
+    let st = worker::queue_status(&cfg, &state.engine).await;
+    let _ = state.tx.send(json!({"type": "queue_updated", "data": st}).to_string());
+    (StatusCode::OK, Json(json!({"ok": true, "queue": st}))).into_response()
 }
 
 #[derive(Deserialize)]

@@ -11,6 +11,7 @@ import {
   SetupStatus,
 } from '../api';
 import { Tab } from '../App';
+import { RelayMetricsPanel } from '../components/RelayMetricsPanel';
 
 interface Props {
   overview: OverviewPayload;
@@ -470,6 +471,9 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
           <div className="eq-stat-foot">Compartilhadas entre todas as IAs</div>
         </div>
       </div>
+
+      {/* Per-Provider Token Metrics, Local Queue Health & Cross-Provider Session Handoff */}
+      <RelayMetricsPanel overview={overview} onRefresh={onRefresh} onToast={onToast} />
 
       {/* Clean Recent Activity */}
       {overview.recent_events.length > 0 && (
