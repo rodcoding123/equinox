@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredBackend {
@@ -50,12 +51,21 @@ struct InnerState {
 pub struct LocalEngineManager {
     client: Client,
     inner: Arc<RwLock<InnerState>>,
+    start_lock: Arc<Mutex<()>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl LocalEngineManager {
     pub fn new(cfg: &LocalEngineConfig) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(240))
             .build()
             .expect("reqwest client");
         Self {
@@ -68,6 +78,8 @@ impl LocalEngineManager {
                 active_model: cfg.model.clone(),
                 last_error: None,
             })),
+            start_lock: Arc::new(Mutex::new(())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -191,6 +203,10 @@ impl LocalEngineManager {
     }
 
     pub async fn start_managed(&self, cfg: &LocalEngineConfig) -> Result<EngineRuntimeStatus> {
+        // Serialize concurrent cold starts so parallel Work Orders wait for the first load
+        // instead of double-spawning llama-server or failing with "loading" status.
+        let _start_guard = self.start_lock.lock().await;
+
         let model_path = cfg
             .model_path
             .as_deref()
@@ -225,19 +241,13 @@ impl LocalEngineManager {
 
         {
             let mut st = self.inner.write().await;
-            if st.managed.is_some() {
-                return Ok(EngineRuntimeStatus {
-                    status: st.status.clone(),
-                    mode: cfg.mode.clone(),
-                    active_endpoint: st.active_endpoint.clone(),
-                    active_model: st.active_model.clone(),
-                    managed_pid: st.managed.as_ref().and_then(|m| m.pid),
-                    idle_seconds: st.last_used.map(|t| t.elapsed().as_secs()),
-                    idle_unload_secs: cfg.idle_unload_secs,
-                    ple_configured: cfg.ple_path.is_some(),
-                    discovered_backends: vec![],
-                    last_error: None,
-                });
+            if let Some(m) = st.managed.as_mut() {
+                if let Ok(Some(_)) = m.child.try_wait() {
+                    st.managed = None;
+                } else {
+                    drop(st);
+                    return Ok(self.status(cfg).await);
+                }
             }
             st.status = "loading".to_string();
             st.last_error = None;
@@ -352,7 +362,7 @@ impl LocalEngineManager {
     }
 
     pub async fn maybe_unload_if_idle(&self, idle_unload_secs: u64) -> bool {
-        if idle_unload_secs == 0 {
+        if idle_unload_secs == 0 || self.in_flight.load(Ordering::SeqCst) > 0 {
             return false;
         }
         let should_unload = {
@@ -434,6 +444,8 @@ impl LocalEngineManager {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<ChatCompletion> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(self.in_flight.clone());
         let (endpoint, model) = self.ensure_ready(cfg).await?;
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
 
@@ -462,11 +474,8 @@ impl LocalEngineManager {
         let status = resp.status();
         let body_text = resp.text().await?;
         if !status.is_success() {
-            return Err(anyhow!(
-                "Local LLM error HTTP {}: {}",
-                status,
-                &body_text[..body_text.len().min(400)]
-            ));
+            let preview: String = body_text.chars().take(400).collect();
+            return Err(anyhow!("Local LLM error HTTP {}: {}", status, preview));
         }
 
         {

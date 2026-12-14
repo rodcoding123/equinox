@@ -9,6 +9,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -106,41 +107,62 @@ pub async fn execute_work_order(
         return Ok(wo);
     }
 
-    // Prepare workspace (isolated git worktree when inside a git repo and requested)
-    let is_git = is_git_repo(&repo);
-    let workspace_dir = if wo.use_worktree && is_git {
-        match create_git_worktree(&repo, &wo.id) {
-            Ok((wt_path, branch)) => {
-                wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
-                wo.branch_name = Some(branch.clone());
-                db.update_work_order(&wo)?;
-                let _ = db.add_work_order_step(
-                    &wo.id,
-                    0,
-                    "harness",
-                    Some("git_worktree"),
-                    &format!("Isolate worktree on branch {branch}"),
-                    &format!("Worktree ready at {}", wt_path.display()),
-                    0,
-                );
-                wt_path
+    // Prepare workspace (isolated git worktree when inside a git repo and requested).
+    // If repo_path is a subdirectory of a git repo (e.g. ParadiseHMS/web), create the worktree
+    // at the git toplevel and run the worker inside the matching subdirectory.
+    let git_root = git_toplevel(&repo);
+    let is_git = git_root.is_some();
+    let repo_subpath = git_root
+        .as_ref()
+        .and_then(|root| {
+            let c_root = std::fs::canonicalize(root).ok()?;
+            let c_repo = std::fs::canonicalize(&repo).ok()?;
+            c_repo.strip_prefix(&c_root).ok().map(PathBuf::from)
+        })
+        .unwrap_or_default();
+    let workspace_dir = if wo.use_worktree {
+        if let Some(ref root) = git_root {
+            match create_git_worktree(root, &wo.id) {
+                Ok((wt_path, branch)) => {
+                    wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
+                    wo.branch_name = Some(branch.clone());
+                    db.update_work_order(&wo)?;
+                    let effective_ws = if repo_subpath.as_os_str().is_empty() {
+                        wt_path.clone()
+                    } else {
+                        wt_path.join(&repo_subpath)
+                    };
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        0,
+                        "harness",
+                        Some("git_worktree"),
+                        &format!("Isolate worktree on branch {branch}"),
+                        &format!("Worktree ready at {}", effective_ws.display()),
+                        0,
+                    );
+                    effective_ws
+                }
+                Err(e) => {
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        0,
+                        "harness",
+                        Some("git_worktree"),
+                        "Attempted isolated git worktree",
+                        &format!("Worktree skipped (fallback to repo dir): {e}"),
+                        0,
+                    );
+                    repo.clone()
+                }
             }
-            Err(e) => {
-                let _ = db.add_work_order_step(
-                    &wo.id,
-                    0,
-                    "harness",
-                    Some("git_worktree"),
-                    "Attempted isolated git worktree",
-                    &format!("Worktree skipped (fallback to repo dir): {e}"),
-                    0,
-                );
-                repo.clone()
-            }
+        } else {
+            repo.clone()
         }
     } else {
         repo.clone()
     };
+    let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
 
     let scope = repo
         .file_name()
@@ -189,6 +211,7 @@ Rules:
     let mut last_verify_passed: Option<bool> = None;
     let mut last_verify_output: Option<String> = None;
     let mut edited_since_verify = false;
+    let mut touched_files: HashSet<String> = HashSet::new();
 
     for step in 1..=wo.max_steps {
         let t0 = Instant::now();
@@ -264,14 +287,20 @@ Rules:
             let input_preview = truncate(&tc.arguments.to_string(), 240);
             let (ok, output) = execute_worker_tool(
                 &workspace_dir,
-                &repo,
+                &effective_repo_root,
                 &tc.name,
                 &tc.arguments,
                 wo.verify_cmd.as_deref(),
             );
 
-            if tc.name == "write_file" || tc.name == "patch_file" {
+            if (tc.name == "write_file" || tc.name == "patch_file") && ok {
                 edited_since_verify = true;
+                if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                    let clean = p.trim().replace('\\', "/");
+                    if !clean.is_empty() {
+                        touched_files.insert(clean);
+                    }
+                }
             }
             if tc.name == "run_verify" {
                 last_verify_passed = Some(ok);
@@ -338,7 +367,7 @@ Rules:
         if let Some(vcmd) = wo.verify_cmd.as_deref() {
             if last_verify_passed.is_none() || edited_since_verify {
                 let vt0 = Instant::now();
-                let (ok, out) = run_shell_in_dir_with_repo(&workspace_dir, Some(&repo), vcmd);
+                let (ok, out) = run_shell_in_dir_with_repo(&workspace_dir, Some(&effective_repo_root), vcmd);
                 last_verify_passed = Some(ok);
                 last_verify_output = Some(out.clone());
                 let _ = db.add_work_order_step(
@@ -358,7 +387,12 @@ Rules:
     wo.verify_output = last_verify_output;
 
     if is_git {
-        wo.git_diff = capture_git_diff(&workspace_dir).ok();
+        if let Some(ref wt_str) = wo.worktree_path {
+            wo.git_diff = capture_git_diff(Path::new(wt_str)).ok();
+        } else {
+            // In-place run: never run `git add -N .` or leak unrelated dirty repo changes
+            wo.git_diff = capture_scoped_in_place_diff(&workspace_dir, &touched_files).ok();
+        }
     }
 
     let step_savings =
@@ -521,7 +555,9 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         .clone()
         .ok_or_else(|| anyhow!("Work order has no isolated worktree to apply"))?;
     let wt = Path::new(&wt_str);
-    let repo = Path::new(&wo.repo_path);
+    let repo_raw = Path::new(&wo.repo_path);
+    let repo_root = git_toplevel(repo_raw).unwrap_or_else(|| repo_raw.to_path_buf());
+    let repo = repo_root.as_path();
 
     // Stage and commit inside worktree so we can merge cleanly or export patch
     let diff = capture_git_diff(wt)?;
@@ -960,18 +996,45 @@ fn resolve_safe_path(workspace: &Path, rel: &str, allow_new: bool) -> Result<Pat
 fn is_ignored_entry(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "node_modules" | "target" | ".equinox-worktrees" | "dist" | ".next" | "__pycache__"
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".equinox-worktrees"
+            | "dist"
+            | ".next"
+            | ".nuxt"
+            | ".output"
+            | ".vercel"
+            | "__pycache__"
+            | "vendor"
+            | ".claude"
+            | ".codex"
+            | ".local"
+            | "storage"
+            | "test-results"
     )
 }
 
-fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args(["rev-parse", "--show-toplevel"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn is_git_repo(dir: &Path) -> bool {
+    git_toplevel(dir).is_some()
 }
 
 fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
@@ -1002,9 +1065,18 @@ fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
     Ok((wt_path, branch))
 }
 
+const WORKTREE_JUNCTION_DIRS: &[&str] = &[
+    "node_modules",
+    "web/node_modules",
+    "frontend/node_modules",
+    "app/node_modules",
+    ".nuxt",
+    "web/.nuxt",
+];
+
 fn hydrate_worktree_deps(repo: &Path, wt: &Path) {
-    // 1. Zero-copy read-through junction/symlink for gitignored node_modules (root or common web/ subdirs)
-    for rel in ["node_modules", "web/node_modules", "frontend/node_modules", "app/node_modules"] {
+    // 1. Zero-copy read-through junction/symlink for gitignored node_modules & Nuxt build cache
+    for rel in WORKTREE_JUNCTION_DIRS {
         let src = repo.join(rel);
         let dst = wt.join(rel);
         if src.is_dir() && !dst.exists() {
@@ -1037,7 +1109,7 @@ fn link_dir_junction(src: &Path, dst: &Path) {
 }
 
 fn unlink_worktree_junctions(wt: &Path) {
-    for rel in ["node_modules", "web/node_modules", "frontend/node_modules", "app/node_modules"] {
+    for rel in WORKTREE_JUNCTION_DIRS {
         let dst = wt.join(rel);
         if dst.exists() {
             #[cfg(windows)]
@@ -1098,6 +1170,22 @@ fn capture_git_diff(dir: &Path) -> Result<String> {
     Ok(truncate(&diff, 32_000))
 }
 
+fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result<String> {
+    if touched.is_empty() {
+        return Ok(String::new());
+    }
+    let mut sorted: Vec<&String> = touched.iter().collect();
+    sorted.sort();
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(["diff", "--no-color", "--"]);
+    for p in &sorted {
+        cmd.arg(p);
+    }
+    let out = cmd.output()?;
+    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok(truncate(&diff, 32_000))
+}
+
 fn emit(tx: &broadcast::Sender<String>, event_type: &str, payload: Value) {
     let msg = json!({"type": event_type, "data": payload}).to_string();
     let _ = tx.send(msg);
@@ -1153,10 +1241,17 @@ mod tests {
         let content = std::fs::read_to_string(dir.join("hello.txt")).unwrap();
         assert!(content.contains("BETA_PATCHED"));
 
-        // Verify list_files returns relative paths properly on Windows (canonical \\?\ prefix handled)
+        // Verify list_files returns relative paths properly on Windows and skips .claude/vendor/.nuxt
+        std::fs::create_dir_all(dir.join(".claude/worktrees/old")).unwrap();
+        std::fs::write(dir.join(".claude/worktrees/old/stale.txt"), "stale").unwrap();
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("vendor/lib.php"), "php").unwrap();
+
         let (ok, listed) = execute_worker_tool(&dir, &dir, "list_files", &json!({"path": "."}), None);
         assert!(ok);
         assert!(listed.contains("hello.txt"));
+        assert!(!listed.contains("stale.txt"));
+        assert!(!listed.contains("lib.php"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
