@@ -72,6 +72,19 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
     }
   }
 
+  async function handleOffloadMode(nextMode: 'balanced' | 'maximum') {
+    setConnecting('offload_mode');
+    try {
+      const res = await api.setupOffloadMode(nextMode);
+      onToast(res.message);
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao alterar modo de economia.');
+    } finally {
+      setConnecting(null);
+    }
+  }
+
   async function handleAsk(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim()) return;
@@ -378,25 +391,49 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
             </div>
           </div>
 
-          {/* Auto-Teach Protocol Row */}
+          {/* Auto-Teach Protocol & Savings Mode Row */}
           <div className="eq-settings-row">
             <div className="eq-row-left">
               <div className="eq-app-badge gemini">
                 <Wand2 size={17} />
               </div>
               <div>
-                <div className="eq-row-name">Ensinar suas IAs a delegar automaticamente</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="eq-row-name">Modo de economia (Delegação automática)</span>
+                  {setup.offload_skill_installed && (
+                    <span className="eq-pill blue" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                      /offload pronto
+                    </span>
+                  )}
+                </div>
                 <div className="eq-row-hint">
                   {setup.protocols_synced
-                    ? 'Ativo — Claude, Codex e Gemini sabem ler sua memória e delegar código pro PC local.'
-                    : 'Adiciona 3 regras curtas no Claude, Codex e Gemini para economizar até 85% dos tokens.'}
+                    ? setup.offload_mode === 'maximum'
+                      ? 'Economia Máxima ativa — quase todo código e teste vai pro seu PC local. Em chats já abertos, digite /offload.'
+                      : 'Equilibrado ativo — arquitetura na nuvem e testes/lotes no PC local. Em chats já abertos, digite /offload.'
+                    : 'Ativa as regras automáticas e o atalho /offload no Claude, Codex e Gemini para economizar até 85% dos tokens.'}
                 </div>
               </div>
             </div>
             {setup.protocols_synced ? (
-              <span className="eq-pill green">
-                <Check size={14} /> Ativo
-              </span>
+              <div className="eq-seg">
+                <button
+                  type="button"
+                  className={`eq-seg-btn ${setup.offload_mode !== 'maximum' ? 'active' : ''}`}
+                  disabled={connecting === 'offload_mode'}
+                  onClick={() => handleOffloadMode('balanced')}
+                >
+                  Equilibrado
+                </button>
+                <button
+                  type="button"
+                  className={`eq-seg-btn ${setup.offload_mode === 'maximum' ? 'active' : ''}`}
+                  disabled={connecting === 'offload_mode'}
+                  onClick={() => handleOffloadMode('maximum')}
+                >
+                  Máximo
+                </button>
+              </div>
             ) : (
               <button
                 className="eq-btn primary sm"

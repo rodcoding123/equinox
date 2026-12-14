@@ -110,16 +110,29 @@ async fn dispatch_tool_call(
                     } else {
                         cfg.local_engine.model.clone()
                     };
-                    let directive = format!(
-                        "\n\n## Local GPU Offload Engine (ACTIVE — $0 Frontier Cost)\n\
-                        - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
-                        - **MANDATORY Offload Split:** You are the architect & reviewer. MUST delegate via `equinox_offload_task`:\n\
-                          1. Writing or updating tests (`*.test.*`, `*.spec.*`, `*_test.*`, unit/integration suites).\n\
-                          2. Multi-file edits (3+ files), i18n, mocks, CRUD/UI wiring, audit scripts, or mechanical refactors.\n\
-                          3. Parallel independent slices — dispatch 2–3 `equinox_offload_task(..., wait=false)` in parallel on the free local GPU instead of burning quota on frontier subagents.\n\
-                        - **Direct frontier edits only for:** initial architecture/SQL DDL, tiny 1-file tweaks (< 30 lines), or reviewing/polishing worker diffs.\n\
-                        - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-detects linked feature worktrees and edits directly in-place with scoped diffs, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
-                    );
+                    let is_maximum = cfg.routing.offload_mode == "maximum";
+                    let directive = if is_maximum {
+                        format!(
+                            "\n\n## Local GPU Offload Engine (MAXIMUM SAVINGS MODE — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
+                            - **STRICT MAXIMUM OFFLOAD POLICY:** The user enabled **Maximum Savings Mode**. You MUST act strictly as Architect, Planner, and Diff Reviewer:\n\
+                              1. Delegate **ALL** code implementation, file creation/edits, tests (`*.test.*`/`*.spec.*`/`*_test.*`), i18n, mocks, refactors, and scripts to `equinox_offload_task` (split into 1–3 file Work Orders with exact paths, line ranges, and `verify_cmd`).\n\
+                              2. Dispatch 2–3 independent `equinox_offload_task(..., wait=false)` calls in parallel on the free local GPU instead of spawning frontier subagents.\n\
+                              3. Do **NOT** call `write_file`/`edit_file` directly unless the local worker failed twice on the same slice or for tiny <10-line one-off fixes.\n\
+                            - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-edits in-place with scoped diffs inside linked feature worktrees, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
+                        )
+                    } else {
+                        format!(
+                            "\n\n## Local GPU Offload Engine (ACTIVE — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
+                            - **MANDATORY Offload Split:** You are the architect & reviewer. MUST delegate via `equinox_offload_task`:\n\
+                              1. Writing or updating tests (`*.test.*`, `*.spec.*`, `*_test.*`, unit/integration suites).\n\
+                              2. Multi-file edits (3+ files), i18n, mocks, CRUD/UI wiring, audit scripts, or mechanical refactors.\n\
+                              3. Parallel independent slices — dispatch 2–3 `equinox_offload_task(..., wait=false)` in parallel on the free local GPU instead of burning quota on frontier subagents.\n\
+                            - **Direct frontier edits only for:** initial architecture/SQL DDL, tiny 1-file tweaks (< 30 lines), or reviewing/polishing worker diffs.\n\
+                            - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-detects linked feature worktrees and edits directly in-place with scoped diffs, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
+                        )
+                    };
                     markdown.push_str(&directive);
                 }
             }

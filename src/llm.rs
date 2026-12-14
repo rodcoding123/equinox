@@ -264,7 +264,8 @@ impl LocalEngineManager {
             .arg(&cfg.kv_cache_type)
             .arg("-ctv")
             .arg(&cfg.kv_cache_type)
-            .arg("--jinja");
+            .arg("--jinja")
+            .arg("--no-reasoning-preserve");
 
         // When gpu_layers < 0 (smart auto-fit), let llama-server --fit on automatically
         // pack maximum MoE layers into available VRAM without OOM on 8/12/16/24GB GPUs.
@@ -272,14 +273,18 @@ impl LocalEngineManager {
             cmd.arg("-fit")
                 .arg("on")
                 .arg("-fitt")
-                .arg("2048")
+                .arg("1024")
                 .arg("-fitc")
-                .arg(cfg.ctx_size.to_string());
+                .arg(cfg.ctx_size.to_string())
+                .arg("-np")
+                .arg("2");
         } else {
             cmd.arg("-c")
                 .arg(cfg.ctx_size.to_string())
                 .arg("-ngl")
-                .arg(cfg.gpu_layers.to_string());
+                .arg(cfg.gpu_layers.to_string())
+                .arg("-np")
+                .arg("2");
         }
 
         if let Some(ple) = cfg.ple_path.as_deref().filter(|s| !s.trim().is_empty()) {

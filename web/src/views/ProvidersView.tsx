@@ -500,7 +500,7 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
             <div className="eq-row-left">
               <div className="eq-app-badge claude">C</div>
               <div>
-                <div className="eq-row-name">Claude Code</div>
+                <div className="eq-row-name">Claude (Code e Desktop)</div>
                 <div className="eq-row-hint">
                   {setup?.claude_connected
                     ? 'Conectado ao Equinox.'
@@ -620,6 +620,64 @@ export function ProvidersView({ setup, refreshTick, onRefresh, onToast }: Props)
               }}
               aria-label="Ensinar IAs a delegar"
             />
+          </div>
+
+          <div className="eq-settings-row">
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className="eq-row-name">Modo de economia de tokens</span>
+                {setup?.offload_skill_installed && (
+                  <span className="eq-pill blue" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                    Atalho /offload instalado
+                  </span>
+                )}
+              </div>
+              <div className="eq-row-hint">
+                <strong>Equilibrado</strong> manda testes e lotes grandes pro PC local.{' '}
+                <strong>Máximo</strong> força praticamente toda edição pro seu PC local (e você pode
+                digitar <code>/offload</code> em qualquer chat já aberto).
+              </div>
+            </div>
+            <div className="eq-seg">
+              <button
+                type="button"
+                className={`eq-seg-btn ${setup?.offload_mode !== 'maximum' ? 'active' : ''}`}
+                disabled={busy === 'offload_mode'}
+                onClick={async () => {
+                  setBusy('offload_mode');
+                  try {
+                    const res = await api.setupOffloadMode('balanced');
+                    onToast(res.message);
+                    onRefresh();
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : 'Erro ao alterar modo.');
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                Equilibrado
+              </button>
+              <button
+                type="button"
+                className={`eq-seg-btn ${setup?.offload_mode === 'maximum' ? 'active' : ''}`}
+                disabled={busy === 'offload_mode'}
+                onClick={async () => {
+                  setBusy('offload_mode');
+                  try {
+                    const res = await api.setupOffloadMode('maximum');
+                    onToast(res.message);
+                    onRefresh();
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : 'Erro ao alterar modo.');
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                Máximo
+              </button>
+            </div>
           </div>
 
           <div className="eq-settings-row">

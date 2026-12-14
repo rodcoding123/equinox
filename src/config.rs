@@ -43,6 +43,13 @@ pub struct RoutingConfig {
     pub default_escalate_provider: String,
     pub auto_escalate_on_fail: bool,
     pub estimated_frontier_tokens_per_step: u64,
+    /// "balanced" | "maximum" (controls how aggressively frontier AIs offload to the local GPU)
+    #[serde(default = "default_offload_mode")]
+    pub offload_mode: String,
+}
+
+fn default_offload_mode() -> String {
+    "balanced".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +87,7 @@ impl Default for EquinoxConfig {
                 default_escalate_provider: "claude".to_string(),
                 auto_escalate_on_fail: false,
                 estimated_frontier_tokens_per_step: 4500,
+                offload_mode: default_offload_mode(),
             },
             providers: ProvidersConfig {
                 claude_bin: "claude".to_string(),

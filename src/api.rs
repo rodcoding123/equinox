@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/status", get(get_setup_status))
         .route("/api/setup/connect", post(connect_provider_oneclick))
         .route("/api/setup/protocols", post(toggle_protocols))
+        .route("/api/setup/offload-mode", post(set_offload_mode))
         .route("/api/setup/autostart", post(toggle_autostart))
         .route("/api/setup/shortcut", post(create_shortcut))
         .route("/api/setup/activate-ollama", post(activate_ollama_oneclick))
@@ -225,8 +226,24 @@ async fn toggle_protocols(
     State(state): State<AppState>,
     Json(body): Json<ToggleBoolBody>,
 ) -> impl IntoResponse {
-    match setup::set_provider_protocols(body.enabled, &state.db, &state.tx) {
+    let mode = state.cfg.read().await.routing.offload_mode.clone();
+    match setup::set_provider_protocols(body.enabled, &mode, &state.db, &state.tx) {
         Ok(message) => (StatusCode::OK, Json(json!({"ok": true, "message": message}))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OffloadModeBody {
+    mode: String,
+}
+
+async fn set_offload_mode(
+    State(state): State<AppState>,
+    Json(body): Json<OffloadModeBody>,
+) -> impl IntoResponse {
+    match setup::set_offload_mode(&body.mode, &state.cfg, &state.db, &state.tx).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

@@ -230,6 +230,8 @@ export interface SetupStatus {
   gemini_available: boolean;
   gemini_connected: boolean;
   protocols_synced: boolean;
+  offload_mode: 'balanced' | 'maximum' | string;
+  offload_skill_installed: boolean;
   autostart_enabled: boolean;
   ollama_installed: boolean;
   ollama_models: string[];
@@ -432,6 +434,11 @@ export const api = {
     req<{ ok: boolean; message: string }>('/api/setup/protocols', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
+    }),
+  setupOffloadMode: (mode: 'balanced' | 'maximum') =>
+    req<{ ok: boolean; mode: string; message: string }>('/api/setup/offload-mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
     }),
   setupAutostart: (enabled: boolean) =>
     req<{ ok: boolean; message: string }>('/api/setup/autostart', {

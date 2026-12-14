@@ -41,6 +41,8 @@ pub struct SetupStatus {
     pub gemini_available: bool,
     pub gemini_connected: bool,
     pub protocols_synced: bool,
+    pub offload_mode: String,
+    pub offload_skill_installed: bool,
     pub autostart_enabled: bool,
     pub ollama_installed: bool,
     pub ollama_models: Vec<String>,
@@ -92,6 +94,8 @@ pub async fn get_setup_status(
         gemini_available,
         gemini_connected,
         protocols_synced: check_protocols_synced(),
+        offload_mode: cfg.routing.offload_mode.clone(),
+        offload_skill_installed: check_offload_skill_installed(),
         autostart_enabled: is_autostart_enabled(),
         ollama_installed,
         ollama_models,
@@ -117,53 +121,63 @@ pub async fn connect_provider(
 
     let msg = match provider {
         "claude" => {
-            let bin = which_binary(&cfg.providers.claude_bin)
-                .ok_or_else(|| anyhow!("Claude Code não encontrado neste computador."))?;
-            let http_url = format!("{}/mcp", cfg.base_url());
-            // Remove existing entry silently if present, then add cleanly at user scope
-            let _ = Command::new(&bin)
-                .args(["mcp", "remove", "equinox", "-s", "user"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .await;
-
-            let out = tokio::time::timeout(
-                Duration::from_secs(15),
-                Command::new(&bin)
-                    .args([
-                        "mcp",
-                        "add",
-                        "-s",
-                        "user",
-                        "--transport",
-                        "http",
-                        "equinox",
-                        &http_url,
-                    ])
-                    .output(),
-            )
-            .await
-            .map_err(|_| anyhow!("Tempo esgotado ao configurar o Claude Code."))?
-            .context("Falha ao executar claude mcp add")?;
-
-            if !out.status.success() {
-                // Fallback to stdio registration directly in ~/.claude.json
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let out2 = Command::new(&bin)
-                    .args(["mcp", "add", "-s", "user", "equinox", "--", &exe, "mcp"])
+            let mut connected_parts: Vec<&str> = Vec::new();
+            // 1. Claude Code CLI (~/.claude.json)
+            if let Some(bin) = which_binary(&cfg.providers.claude_bin) {
+                let http_url = format!("{}/mcp", cfg.base_url());
+                let _ = Command::new(&bin)
+                    .args(["mcp", "remove", "equinox", "-s", "user"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .output()
-                    .await
-                    .context("Falha no fallback stdio do Claude Code")?;
-                if !out2.status.success() {
-                    return Err(anyhow!(
-                        "Não foi possível conectar o Claude automaticamente: {}",
-                        stderr.trim()
-                    ));
+                    .await;
+
+                let out = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    Command::new(&bin)
+                        .args([
+                            "mcp",
+                            "add",
+                            "-s",
+                            "user",
+                            "--transport",
+                            "http",
+                            "equinox",
+                            &http_url,
+                        ])
+                        .output(),
+                )
+                .await
+                .map_err(|_| anyhow!("Tempo esgotado ao configurar o Claude Code."))?
+                .context("Falha ao executar claude mcp add")?;
+
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let out2 = Command::new(&bin)
+                        .args(["mcp", "add", "-s", "user", "equinox", "--", &exe, "mcp"])
+                        .output()
+                        .await
+                        .context("Falha no fallback stdio do Claude Code")?;
+                    if !out2.status.success() {
+                        return Err(anyhow!(
+                            "Não foi possível conectar o Claude Code automaticamente: {}",
+                            stderr.trim()
+                        ));
+                    }
                 }
+                connected_parts.push("Claude Code");
             }
-            "Claude conectado ao Equinox com sucesso! Reinicie uma conversa do Claude para usar."
-                .to_string()
+            // 2. Claude Desktop (claude_desktop_config.json) when installed
+            if let Ok(true) = connect_claude_desktop(&exe) {
+                connected_parts.push("Claude Desktop");
+            }
+            if connected_parts.is_empty() {
+                return Err(anyhow!("Claude Code / Claude Desktop não encontrado neste computador."));
+            }
+            format!(
+                "{} conectado ao Equinox com sucesso! Reinicie o app/conversa do Claude para ativar.",
+                connected_parts.join(" e ")
+            )
         }
         "codex" => {
             let codex_dir = home.join(".codex");
@@ -1055,11 +1069,65 @@ async fn detect_ollama_models() -> Vec<String> {
     found
 }
 
+fn claude_desktop_config_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Claude").join("claude_desktop_config.json"))
+    } else if cfg!(target_os = "macos") {
+        dirs::home_dir().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        })
+    } else {
+        dirs::home_dir().map(|h| h.join(".config").join("Claude").join("claude_desktop_config.json"))
+    }
+}
+
+pub fn connect_claude_desktop(exe: &str) -> Result<bool> {
+    let Some(path) = claude_desktop_config_path() else {
+        return Ok(false);
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    if !parent.exists() {
+        return Ok(false);
+    }
+    let mut root: Value = if path.exists() {
+        let raw = std::fs::read_to_string(&path)?;
+        let bak = parent.join("claude_desktop_config.json.equinox.bak");
+        if !bak.exists() {
+            let _ = std::fs::write(&bak, &raw);
+        }
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "mcpServers": {} }))
+    } else {
+        json!({ "mcpServers": {} })
+    };
+    if !root.is_object() {
+        root = json!({ "mcpServers": {} });
+    }
+    if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
+        root["mcpServers"] = json!({});
+    }
+    root["mcpServers"]["equinox"] = json!({
+        "command": exe,
+        "args": ["mcp"]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
+    Ok(true)
+}
+
 fn check_claude_connected(home: &PathBuf) -> bool {
-    let candidates = [
+    let mut candidates = vec![
         home.join(".claude.json"),
         home.join(".claude").join("settings.json"),
     ];
+    if let Some(desktop) = claude_desktop_config_path() {
+        candidates.push(desktop);
+    }
     for p in candidates {
         if check_json_has_equinox(&p) {
             return true;
@@ -1089,7 +1157,22 @@ fn check_json_has_equinox(path: &PathBuf) -> bool {
 const PROTOCOL_BEGIN: &str = "<!-- EQUINOX:BEGIN -->";
 const PROTOCOL_END: &str = "<!-- EQUINOX:END -->";
 
-const EQUINOX_PROTOCOL_BLOCK: &str = r#"<!-- EQUINOX:BEGIN -->
+fn equinox_protocol_block(offload_mode: &str) -> &'static str {
+    if offload_mode == "maximum" {
+        r#"<!-- EQUINOX:BEGIN -->
+## Equinox Shared Hub & Local GPU Offload (MODO ECONOMIA MÁXIMA — Obrigatório)
+Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e a GPU local gratuita do usuário. O usuário ativou o **Modo Economia Máxima**: seu papel é atuar exclusivamente como **Arquiteto, Planejador e Revisor de Diff** — delegue praticamente toda execução de código para a GPU local gratuita:
+
+1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
+2. **REGRA ESTRITA DE ECONOMIA MÁXIMA (`equinox_offload_task`):**
+   - **DEVE delegar pro PC local:** TODA criação ou edição de código, testes (`*.test.*`, `*.spec.*`, `*_test.*`), i18n, mocks, componentes, rotas, scripts e refatorações — quebre em Work Orders de 1–3 arquivos (caminhos exatos, faixas de linha e `verify_cmd`) e dispare 2–3 `equinox_offload_task(..., wait=false)` em paralelo na GPU local em vez de abrir subagentes frontier pagos.
+   - **NÃO use `write_file`/`edit_file` diretamente** no frontier, exceto se o worker local falhar 2 vezes na mesma fatia ou para ajustes triviais de menos de 10 linhas.
+   - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
+   - Acompanhe Work Orders em andamento com `equinox_work_order_status` e revise o diff antes de aprovar.
+3. **Feche com um handoff curto:** Ao concluir entregas relevantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex e Gemini continuem exatamente daqui.
+<!-- EQUINOX:END -->"#
+    } else {
+        r#"<!-- EQUINOX:BEGIN -->
 ## Equinox Shared Hub & Local GPU Offload (Harness² — Obrigatório)
 Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e a GPU local gratuita do usuário. Seu papel principal é ser **Arquiteto, Orquestrador e Revisor** — nunca queime cota frontier em código braçal que o modelo local executa de graça:
 
@@ -1100,7 +1183,66 @@ Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex
    - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
    - Envie Work Orders objetivos (1–3 arquivos, caminhos exatos, faixas de linha e `verify_cmd`). Se retornar em andamento, acompanhe via `equinox_work_order_status`.
 3. **Feche com um handoff curto:** Ao concluir entregas relevantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex e Gemini continuem exatamente daqui.
-<!-- EQUINOX:END -->"#;
+<!-- EQUINOX:END -->"#
+    }
+}
+
+const OFFLOAD_SKILL_MD: &str = r#"---
+name: offload
+description: Delegate the current coding, testing, or refactoring work immediately to Equinox's free local GPU worker (Harness²) via equinox_offload_task, then review diffs and apply cleanly.
+---
+
+# /offload — Delegar Execução para a GPU Local (Equinox Harness²)
+
+O usuário acionou `/offload`. A partir deste ponto, atue **estritamente como Arquiteto, Orquestrador e Revisor** e execute o trabalho braçal na GPU local gratuita via MCP `equinox`:
+
+1. **Planeje fatias objetivas (1–3 arquivos por Work Order):**
+   - Para cada fatia independente, prepare uma `spec` clara com caminhos exatos dos arquivos, faixas de linha aproximadas, critérios de aceitação e comando `verify_cmd` (ex.: `npx vitest run ...`, `cargo test ...`, `node --check ...`).
+2. **Dispare no PC local com `equinox_offload_task`:**
+   - **Omita `use_worktree`** — o Equinox escolhe automaticamente in-place com diff cirúrgico se você já estiver em um feature worktree (vendo arquivos não commitados) ou worktree isolado em `~/.equinox/worktrees` se estiver na branch principal.
+   - Quando houver 2–3 frentes independentes, dispare em paralelo usando `wait: false` em vez de abrir subagentes frontier pagos.
+   - **Não use `write_file`/`edit_file` diretamente** para implementar código ou testes que o worker local consegue executar, exceto se o worker local falhar 2 vezes na mesma fatia ou para polimento final (< 10 linhas).
+3. **Acompanhe, revise e aplique:**
+   - Se o Work Order retornar ainda em andamento, acompanhe via `equinox_work_order_status(work_order_id=...)`.
+   - Revise o `git_diff` e o `verify_output`. Se rodou em worktree isolado, aplique em 1 passo com `equinox_apply_work_order(work_order_id=...)`.
+4. **Feche com handoff:**
+   - Salve um resumo curto (2–4 linhas) em `equinox_memory_save(kind="handoff", ...)` reportando Work Orders concluídos, testes e economia de tokens.
+"#;
+
+fn offload_skill_paths() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return vec![];
+    };
+    vec![
+        home.join(".agents").join("skills").join("offload").join("SKILL.md"),
+        home.join(".gemini").join("config").join("skills").join("offload").join("SKILL.md"),
+        home.join(".claude").join("commands").join("offload.md"),
+        home.join(".claude").join("skills").join("offload").join("SKILL.md"),
+        home.join(".codex").join("skills").join("offload").join("SKILL.md"),
+    ]
+}
+
+pub fn check_offload_skill_installed() -> bool {
+    let paths = offload_skill_paths();
+    !paths.is_empty() && paths.iter().any(|p| p.is_file())
+}
+
+pub fn sync_offload_skill(enabled: bool) -> Result<usize> {
+    let mut touched = 0usize;
+    for path in offload_skill_paths() {
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, OFFLOAD_SKILL_MD)?;
+            touched += 1;
+        } else if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+            touched += 1;
+        }
+    }
+    Ok(touched)
+}
 
 fn protocol_target_files() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
@@ -1125,9 +1267,11 @@ pub fn check_protocols_synced() -> bool {
 
 pub fn set_provider_protocols(
     enabled: bool,
+    offload_mode: &str,
     db: &Db,
     tx: &broadcast::Sender<String>,
 ) -> Result<String> {
+    let block = equinox_protocol_block(offload_mode);
     let mut touched = 0usize;
     for path in protocol_target_files() {
         if let Some(parent) = path.parent() {
@@ -1150,9 +1294,9 @@ pub fn set_provider_protocols(
         let cleaned = strip_fenced_block(&existing);
         let updated = if enabled {
             if cleaned.trim().is_empty() {
-                format!("{EQUINOX_PROTOCOL_BLOCK}\n")
+                format!("{block}\n")
             } else {
-                format!("{}\n\n{}\n", cleaned.trim_end(), EQUINOX_PROTOCOL_BLOCK)
+                format!("{}\n\n{}\n", cleaned.trim_end(), block)
             }
         } else if cleaned.trim().is_empty() {
             String::new()
@@ -1164,14 +1308,53 @@ pub fn set_provider_protocols(
         touched += 1;
     }
 
+    let skills_touched = sync_offload_skill(enabled).unwrap_or(0);
+
     let msg = if enabled {
-        format!("Instruções do Equinox ativadas em {touched} arquivos (Claude, Codex e Gemini).")
+        let mode_label = if offload_mode == "maximum" {
+            "Economia Máxima"
+        } else {
+            "Equilibrado"
+        };
+        format!(
+            "Instruções ({mode_label}) + atalho /offload ativados para Claude, Codex e Gemini ({touched} regras, {skills_touched} skills)."
+        )
     } else {
-        "Instruções automáticas do Equinox removidas dos arquivos das IAs.".to_string()
+        "Instruções automáticas e atalho /offload removidos das IAs.".to_string()
     };
     let _ = db.log_event("mcp_call", "equinox", "Protocolo de delegação atualizado", &msg, 0, 0);
-    let _ = tx.send(json!({"type": "setup_updated", "data": {"protocols": enabled}}).to_string());
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"protocols": enabled, "offload_mode": offload_mode}}).to_string());
     Ok(msg)
+}
+
+pub async fn set_offload_mode(
+    mode: &str,
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<Value> {
+    let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+        "maximum" | "max" | "maximo" => "maximum",
+        "balanced" | "equilibrado" | "auto" => "balanced",
+        other => return Err(anyhow!("Modo de economia inválido: {other}")),
+    };
+    {
+        let mut cfg = cfg_lock.write().await;
+        cfg.routing.offload_mode = normalized.to_string();
+        cfg.save()?;
+    }
+    let sync_msg = set_provider_protocols(true, normalized, db, tx)?;
+    let friendly = if normalized == "maximum" {
+        "Modo Economia Máxima ativado: suas IAs vão mandar praticamente todo código e teste pro PC local!"
+    } else {
+        "Modo Equilibrado ativado: arquitetura no frontier e testes/lotes/refatorações no PC local."
+    };
+    Ok(json!({
+        "ok": true,
+        "mode": normalized,
+        "message": friendly,
+        "detail": sync_msg
+    }))
 }
 
 fn strip_fenced_block(raw: &str) -> String {
@@ -1399,5 +1582,15 @@ mod tests {
             assert_eq!(picked[0].0, "llama-b13267-bin-win-cuda-12.4-x64.zip");
             assert_eq!(picked[1].0, "cudart-llama-bin-win-cuda-12.4-x64.zip");
         }
+    }
+
+    #[test]
+    fn protocol_blocks_distinguish_balanced_and_maximum_modes() {
+        let balanced = equinox_protocol_block("balanced");
+        let max = equinox_protocol_block("maximum");
+        assert!(balanced.contains("equinox_offload_task"));
+        assert!(balanced.contains("equinox_apply_work_order"));
+        assert!(max.contains("MODO ECONOMIA MÁXIMA"));
+        assert!(OFFLOAD_SKILL_MD.contains("name: offload"));
     }
 }
