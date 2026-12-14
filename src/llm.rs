@@ -270,21 +270,20 @@ impl LocalEngineManager {
         // When gpu_layers < 0 (smart auto-fit), let llama-server --fit on automatically
         // pack maximum MoE layers into available VRAM without OOM on 8/12/16/24GB GPUs.
         if cfg.gpu_layers < 0 {
+            // Keep 2048 MiB VRAM headroom on primary display GPUs so Windows WDDM never
+            // spills CUDA buffers over PCIe into system RAM (which tanks speed from ~45 t/s to ~2 t/s),
+            // and omit `-np` so llama-server keeps `kv_unified = true`.
             cmd.arg("-fit")
                 .arg("on")
                 .arg("-fitt")
-                .arg("1024")
+                .arg("2048")
                 .arg("-fitc")
-                .arg(cfg.ctx_size.to_string())
-                .arg("-np")
-                .arg("2");
+                .arg(cfg.ctx_size.to_string());
         } else {
             cmd.arg("-c")
                 .arg(cfg.ctx_size.to_string())
                 .arg("-ngl")
-                .arg(cfg.gpu_layers.to_string())
-                .arg("-np")
-                .arg("2");
+                .arg(cfg.gpu_layers.to_string());
         }
 
         if let Some(ple) = cfg.ple_path.as_deref().filter(|s| !s.trim().is_empty()) {

@@ -445,7 +445,8 @@ body,
   padding: 3px;
   border-radius: var(--eq-r-sm);
   gap: 2px;
-  flex-wrap: wrap;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .eq-seg-btn {
