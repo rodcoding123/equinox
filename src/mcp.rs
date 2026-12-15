@@ -259,6 +259,10 @@ async fn dispatch_tool_call(
                     .get("escalate_to")
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                target_engine: args
+                    .get("target_engine")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
             };
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
             let wait_timeout_secs = args
@@ -329,7 +333,7 @@ async fn dispatch_tool_call(
                         .map(|w| format!("status={}, steps={}/{}{qpos}", w.status, w.steps_taken, w.max_steps))
                         .unwrap_or_else(|| format!("status=running{qpos}"));
                     Ok(tool_text_ok(&format!(
-                        "Work Order `{}` is still running/queued locally ({step_info}) after {wait_timeout_secs}s. Call `equinox_work_order_status(work_order_id=\"{}\")` in ~15-30s to retrieve its final summary and unified diff without timing out.",
+                        "Work Order `{}` is still running/queued locally ({step_info}) after {wait_timeout_secs}s. Call `equinox_work_order_status(work_order_id=\"{}\", wait_secs=35)` once to wait cleanly for its final summary and unified diff without multiple polling turns.",
                         wo.id, wo.id
                     )))
                 }
@@ -348,10 +352,24 @@ async fn dispatch_tool_call(
                 .get("work_order_id")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing `work_order_id`".to_string()))?;
-            let wo = db
-                .get_work_order(id)
-                .map_err(|e| (-32000, e.to_string()))?
-                .ok_or((-32000, format!("Work order `{id}` not found")))?;
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(45);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+            let wo = loop {
+                let cur = db
+                    .get_work_order(id)
+                    .map_err(|e| (-32000, e.to_string()))?
+                    .ok_or((-32000, format!("Work order `{id}` not found")))?;
+                if (cur.status != "queued" && cur.status != "running")
+                    || std::time::Instant::now() >= deadline
+                {
+                    break cur;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            };
             let steps = db
                 .list_work_order_steps(id)
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -465,6 +483,43 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&md))
         }
+        "equinox_compress_context" => {
+            let req = worker::CompressContextReq {
+                question: args
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing required argument `question`".to_string()))?
+                    .to_string(),
+                repo_path: args
+                    .get("repo_path")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                paths: args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                raw_text: args
+                    .get("raw_text")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                caller_provider: args
+                    .get("caller_provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("frontier_mcp")
+                    .to_string(),
+            };
+            let res = worker::compress_context(db, &cfg, engine, tx, req)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&format!(
+                "### Compressed Dossier (via free local GPU `{}` in {:.1}s · ~{} paid tokens saved)\n\n{}",
+                res.model,
+                res.duration_ms as f64 / 1000.0,
+                res.frontier_tokens_saved,
+                res.summary
+            )))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -536,6 +591,7 @@ fn mcp_tool_definitions() -> Value {
                     "verify_cmd": { "type": "string", "description": "Test/lint/build command to validate edits" },
                     "use_worktree": { "type": "boolean", "description": "Optional. Omit for smart auto-mode (in-place when already inside a linked feature worktree; isolated worktree on main checkouts). Set false to edit uncommitted files directly, true to force isolation." },
                     "requested_by": { "type": "string", "description": "Calling provider (claude | codex | gemini)" },
+                    "target_engine": { "type": "string", "enum": ["local", "codex", "gemini", "claude"], "description": "Execution engine: 'local' (default, free local GPU — best for atomic 1-2 file slices, tests, i18n, mocks) or 'codex'/'gemini'/'claude' (delegate heavy multi-file coding to a sibling paid subscription CLI)" },
                     "max_steps": { "type": "integer" },
                     "wait": { "type": "boolean", "description": "Wait up to wait_timeout_secs before returning async handle (default true; set false to launch 2-3 Work Orders in parallel on the local GPU)" },
                     "wait_timeout_secs": { "type": "integer", "description": "Max seconds to wait synchronously before returning work_order_id for polling (default 50)" }
@@ -545,11 +601,12 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_work_order_status",
-            "description": "Inspect status, step trace, verification output, and unified git diff of an Equinox Work Order.",
+            "description": "Inspect status, step trace, verification output, and unified git diff of an Equinox Work Order. Pass wait_secs (up to 45) to wait cleanly until completion instead of polling repeatedly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "work_order_id": { "type": "string" }
+                    "work_order_id": { "type": "string" },
+                    "wait_secs": { "type": "integer", "description": "Optional seconds (0-45) to wait for queued/running Work Order to finish before returning (default 0)" }
                 },
                 "required": ["work_order_id"]
             }
@@ -626,6 +683,21 @@ fn mcp_tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "caller_provider": { "type": "string", "description": "claude | codex | gemini | local" }
                 }
+            }
+        },
+        {
+            "name": "equinox_compress_context",
+            "description": "Free Local GPU Context Compressor: read large files, build/test logs, or diffs locally on the GPU and return a surgical 300-600 token dossier with exact line numbers and root causes — saving 5k-30k paid frontier tokens per call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Specific question or facts you need extracted" },
+                    "repo_path": { "type": "string", "description": "Optional base directory for relative `paths`" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Up to 6 file paths to inspect locally" },
+                    "raw_text": { "type": "string", "description": "Optional raw log, error dump, or git diff to compress" },
+                    "caller_provider": { "type": "string", "description": "claude | codex | gemini" }
+                },
+                "required": ["question"]
             }
         }
     ])

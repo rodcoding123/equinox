@@ -112,9 +112,299 @@ export interface WorkOrder {
   git_diff: string | null;
   summary: string | null;
   error: string | null;
+  local_model: string;
+  task_category: string;
+  duration_ms: number;
+  diff_lines_added: number;
+  diff_lines_removed: number;
+  tool_errors: number;
+  quality_score: number;
+  audit_report: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface DiffAuditFinding {
+  severity: 'critical' | 'warning' | string;
+  file: string;
+  line: string;
+  issue: string;
+  fix: string;
+}
+
+export interface DiffAuditReport {
+  reviewer: string;
+  reviewer_model: string;
+  audited_at: string;
+  duration_ms: number;
+  verdict: 'clean' | 'warnings' | 'critical' | string;
+  summary: string;
+  findings: DiffAuditFinding[];
+}
+
+export interface ProviderBenchmark {
+  provider: string;
+  label: string;
+  top_model: string | null;
+  sessions_count: number;
+  tasks_count: number;
+  billable_tokens: number;
+  cache_read_tokens: number;
+  avg_tokens_per_task: number;
+  cache_hit_pct: number;
+  tool_calls: number;
+  tool_errors: number;
+  tool_error_rate_pct: number;
+  friction_loops: number;
+  friction_rate_pct: number;
+  quality_score: number;
+  tokens_saved: number;
+  est_usd_saved: number;
+  five_hour_burn_tokens: number;
+  work_orders_offloaded: number;
+  hook_redirects: number;
+}
+
+export interface LocalModelBenchmark {
+  model: string;
+  work_orders: number;
+  succeeded: number;
+  applied: number;
+  failed: number;
+  verify_pass_pct: number;
+  real_diff_pct: number;
+  apply_rate_pct: number;
+  avg_steps: number;
+  avg_duration_secs: number;
+  avg_tokens_per_task: number;
+  avg_tokens_per_line: number;
+  total_lines_changed: number;
+  quality_score: number;
+  best_category: string;
+}
+
+export interface QuadrantPoint {
+  id: string;
+  label: string;
+  kind: 'frontier' | 'local' | string;
+  provider: string;
+  avg_tokens_per_task: number;
+  quality_score: number;
+  tasks_count: number;
+}
+
+export interface DailyTrendPoint {
+  day: string;
+  claude_tokens: number;
+  codex_tokens: number;
+  gemini_tokens: number;
+  saved_tokens: number;
+  tasks_count: number;
+  work_orders: number;
+  avg_quality: number;
+}
+
+export interface ProjectBenchmark {
+  project: string;
+  sessions: number;
+  tasks: number;
+  billable_tokens: number;
+  avg_tokens_per_task: number;
+  work_orders: number;
+  tokens_saved: number;
+  avg_quality: number;
+  top_provider: string;
+}
+
+export interface CategoryBenchmark {
+  category: string;
+  label: string;
+  tasks: number;
+  work_orders: number;
+  avg_tokens_per_task: number;
+  avg_quality: number;
+  local_offload_pct: number;
+}
+
+export interface BenchmarkSummary {
+  ecosystem_quality_score: number;
+  avg_tokens_per_task: number;
+  total_tasks: number;
+  total_sessions: number;
+  total_billable_tokens: number;
+  total_tokens_saved: number;
+  est_usd_saved: number;
+  overall_savings_pct: number;
+  overall_friction_pct: number;
+  local_work_orders: number;
+  local_avg_quality: number;
+}
+
+export interface BenchmarkReport {
+  window_days: number;
+  category_filter: string;
+  updated_at: string;
+  summary: BenchmarkSummary;
+  providers: ProviderBenchmark[];
+  local_models: LocalModelBenchmark[];
+  quadrant_points: QuadrantPoint[];
+  daily_series: DailyTrendPoint[];
+  projects: ProjectBenchmark[];
+  categories: CategoryBenchmark[];
+}
+
+export interface ProviderContextDiet {
+  provider: string;
+  label: string;
+  mcp_count: number;
+  mcp_names: string[];
+  estimated_mcp_tokens: number;
+  rules_file: string;
+  rules_words: number;
+  rules_tokens: number;
+  total_turn0_tokens: number;
+  status: 'lean' | 'moderate' | 'bloated' | string;
+  notes: string[];
+}
+
+export interface ObeseSessionAlert {
+  provider: string;
+  session_id: string;
+  project: string;
+  peak_context_tokens: number;
+  billable_tokens: number;
+  real_tasks: number;
+  last_active_at: string;
+  recommendation: string;
+}
+
+export interface ContextDietAudit {
+  audited_at: string;
+  total_turn0_tax_tokens: number;
+  providers: ProviderContextDiet[];
+  obese_sessions: ObeseSessionAlert[];
+  five_hour_burn_total: number;
+  top_recommendation: string;
+}
+
+export interface AttentionAgentItem {
+  id: string;
+  provider: string;
+  project: string;
+  repo_path: string | null;
+  title: string;
+  state: 'needs_attention' | 'working' | 'ready' | string;
+  state_reason: string;
+  billable_tokens: number;
+  obese: boolean;
+  dirty_files_count: number;
+  last_active_at: string;
+  idle_seconds: number;
+}
+
+export interface RepoCollisionAlert {
+  project: string;
+  repo_path: string;
+  providers: string[];
+  session_count: number;
+  dirty_files_preview: string[];
+}
+
+export interface AttentionRadar {
+  updated_at: string;
+  needs_attention_count: number;
+  working_count: number;
+  ready_count: number;
+  active_work_orders: number;
+  collisions: RepoCollisionAlert[];
+  agents: AttentionAgentItem[];
+}
+
+export interface InsightStrength {
+  title: string;
+  detail: string;
+  metric: string;
+}
+
+export interface InsightFriction {
+  severity: 'high' | 'medium' | 'low' | string;
+  title: string;
+  detail: string;
+  affected_provider: string;
+  fix: string;
+}
+
+export interface InsightRuleSuggestion {
+  title: string;
+  scope: string;
+  rule_text: string;
+  rationale: string;
+}
+
+export interface InsightCodeTip {
+  project: string;
+  title: string;
+  detail: string;
+  impact: string;
+}
+
+export interface InsightHorizon {
+  title: string;
+  detail: string;
+}
+
+export interface InsightsNarrative {
+  headline: string;
+  at_a_glance: string[];
+  whats_working: InsightStrength[];
+  friction_patterns: InsightFriction[];
+  rule_suggestions: InsightRuleSuggestion[];
+  code_and_flow_tips: InsightCodeTip[];
+  on_the_horizon: InsightHorizon[];
+}
+
+export interface FullInsightReport {
+  id: string;
+  window_days: number;
+  generated_by_model: string;
+  trigger_source: string;
+  created_at: string;
+  html_path: string | null;
+  benchmark: BenchmarkReport;
+  context_diet: ContextDietAudit;
+  narrative: InsightsNarrative;
+}
+
+export interface InsightHistoryMeta {
+  id: string;
+  window_days: number;
+  generated_by_model: string;
+  trigger_source: string;
+  headline: string;
+  html_path: string | null;
+  created_at: string;
+}
+
+export interface InsightsOverviewPayload {
+  latest: FullInsightReport | null;
+  history: InsightHistoryMeta[];
+  config: {
+    idle_insights_enabled: boolean;
+    idle_insights_min_idle_mins: number;
+    idle_insights_cooldown_hours: number;
+  };
+}
+
+export interface SsotRule {
+  id: string;
+  title: string;
+  content: string;
+  scope: string;
+  enabled: boolean;
+  source: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface WorkOrderStep {
@@ -640,6 +930,63 @@ export const api = {
   queueStatus: () => req<QueueStatus>('/api/queue/status'),
   queueConfig: (body: { max_concurrent_local_jobs?: number; min_free_ram_mb?: number }) =>
     req<{ ok: boolean; queue: QueueStatus }>('/api/queue/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  benchmarks: (days: 1 | 7 | 30 = 7, category = 'all') =>
+    req<BenchmarkReport>(`/api/benchmarks?days=${days}&category=${encodeURIComponent(category)}`),
+  contextDiet: () => req<ContextDietAudit>('/api/context-diet'),
+  attentionRadar: () => req<AttentionRadar>('/api/attention-radar'),
+  insightsOverview: () => req<InsightsOverviewPayload>('/api/insights'),
+  insightsGenerate: (days: 1 | 7 | 30 = 7) =>
+    req<FullInsightReport>('/api/insights/generate', {
+      method: 'POST',
+      body: JSON.stringify({ days }),
+    }),
+  insightsConfig: (body: {
+    idle_insights_enabled?: boolean;
+    idle_insights_min_idle_mins?: number;
+    idle_insights_cooldown_hours?: number;
+  }) =>
+    req<{
+      ok: boolean;
+      idle_insights_enabled: boolean;
+      idle_insights_min_idle_mins: number;
+      idle_insights_cooldown_hours: number;
+    }>('/api/insights/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  rulesList: () => req<{ rules: SsotRule[] }>('/api/rules'),
+  ruleCreate: (body: { title: string; content: string; scope?: string; source?: string }) =>
+    req<{ rule: SsotRule; sync?: { synced_files: string[]; active_rules_count: number; message: string } }>(
+      '/api/rules',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  ruleToggle: (id: string, enabled: boolean) =>
+    req<{ ok: boolean }>(`/api/rules/${id}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  ruleDelete: (id: string) => req<{ ok: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
+  rulesSync: () =>
+    req<{ ok: boolean; synced_files: string[]; active_rules_count: number; message: string }>(
+      '/api/rules/sync',
+      { method: 'POST', body: '{}' }
+    ),
+  workOrderAudit: (id: string, reviewer: 'local' | 'claude' | 'codex' | 'gemini' = 'local') =>
+    req<DiffAuditReport>(`/api/work-orders/${id}/audit`, {
+      method: 'POST',
+      body: JSON.stringify({ reviewer }),
+    }),
+  workOrderCreateWithEngine: (body: {
+    title: string;
+    spec: string;
+    repo_path: string;
+    verify_cmd?: string;
+    target_engine?: 'local' | 'codex' | 'gemini' | 'claude';
+  }) =>
+    req<WorkOrder>('/api/work-orders', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

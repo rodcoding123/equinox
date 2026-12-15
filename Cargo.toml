@@ -1,6 +1,6 @@
 [package]
 name = "equinox"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2024"
 description = "Universal lean AI orchestration hub & local Harness² offload daemon (Claude/Codex/Gemini <-> Local LLM)"
 

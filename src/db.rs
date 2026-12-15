@@ -63,9 +63,58 @@ pub struct WorkOrder {
     pub git_diff: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub local_model: String,
+    #[serde(default)]
+    pub task_category: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub diff_lines_added: i64,
+    #[serde(default)]
+    pub diff_lines_removed: i64,
+    #[serde(default)]
+    pub tool_errors: i64,
+    #[serde(default)]
+    pub quality_score: i64,
+    #[serde(default)]
+    pub audit_report: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightReportRow {
+    pub id: String,
+    pub window_days: i64,
+    pub generated_by_model: String,
+    pub trigger_source: String, // "idle_auto" | "manual"
+    pub headline: String,
+    pub payload_json: String,
+    pub html_path: Option<String>,
+    pub created_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionFacetCacheRow {
+    pub provider: String,
+    pub session_id: String,
+    pub mtime_secs: i64,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SsotRule {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub scope: String, // "global" or repo name
+    pub enabled: bool,
+    pub source: String, // "user" | "insights"
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,13 +448,58 @@ impl Db {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS session_facets_cache (
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                mtime_secs INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (provider, session_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS insight_reports (
+                id TEXT PRIMARY KEY,
+                window_days INTEGER NOT NULL,
+                generated_by_model TEXT NOT NULL,
+                trigger_source TEXT NOT NULL,
+                headline TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                html_path TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ssot_rules (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                source TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
             CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON session_handoffs(project, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_insights_created ON insight_reports(created_at DESC);
             "#,
         )?;
+
+        // Additive non-destructive migrations for Equinox v2.0 granular benchmark columns on work_orders
+        for alter in [
+            "ALTER TABLE work_orders ADD COLUMN local_model TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE work_orders ADD COLUMN task_category TEXT NOT NULL DEFAULT 'other'",
+            "ALTER TABLE work_orders ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE work_orders ADD COLUMN diff_lines_added INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE work_orders ADD COLUMN diff_lines_removed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE work_orders ADD COLUMN tool_errors INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
+        ] {
+            let _ = conn.execute(alter, []);
+        }
         Ok(())
     }
 
@@ -560,8 +654,10 @@ impl Db {
                 worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
                 status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
                 frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
+                tool_errors, quality_score, audit_report,
                 created_at, started_at, finished_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
             params![
                 wo.id,
                 wo.title,
@@ -586,6 +682,14 @@ impl Db {
                 wo.git_diff,
                 wo.summary,
                 wo.error,
+                wo.local_model,
+                wo.task_category,
+                wo.duration_ms,
+                wo.diff_lines_added,
+                wo.diff_lines_removed,
+                wo.tool_errors,
+                wo.quality_score,
+                wo.audit_report,
                 wo.created_at,
                 wo.started_at,
                 wo.finished_at
@@ -601,7 +705,11 @@ impl Db {
                 worktree_path = ?2, branch_name = ?3, assigned_engine = ?4, status = ?5,
                 steps_taken = ?6, local_tokens_in = ?7, local_tokens_out = ?8,
                 frontier_tokens_saved = ?9, verify_passed = ?10, verify_output = ?11,
-                git_diff = ?12, summary = ?13, error = ?14, started_at = ?15, finished_at = ?16
+                git_diff = ?12, summary = ?13, error = ?14,
+                local_model = ?15, task_category = ?16, duration_ms = ?17,
+                diff_lines_added = ?18, diff_lines_removed = ?19, tool_errors = ?20,
+                quality_score = ?21, audit_report = ?22,
+                started_at = ?23, finished_at = ?24
              WHERE id = ?1",
             params![
                 wo.id,
@@ -618,6 +726,14 @@ impl Db {
                 wo.git_diff,
                 wo.summary,
                 wo.error,
+                wo.local_model,
+                wo.task_category,
+                wo.duration_ms,
+                wo.diff_lines_added,
+                wo.diff_lines_removed,
+                wo.tool_errors,
+                wo.quality_score,
+                wo.audit_report,
                 wo.started_at,
                 wo.finished_at
             ],
@@ -632,6 +748,8 @@ impl Db {
                     worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
                     status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
+                    tool_errors, quality_score, audit_report,
                     created_at, started_at, finished_at
              FROM work_orders WHERE id = ?1",
             params![id],
@@ -648,10 +766,32 @@ impl Db {
                     worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
                     status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
+                    tool_errors, quality_score, audit_report,
                     created_at, started_at, finished_at
              FROM work_orders ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_work_order_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_work_orders_since(&self, since_iso: &str, limit: usize) -> Result<Vec<WorkOrder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
+                    worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
+                    status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
+                    frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
+                    tool_errors, quality_score, audit_report,
+                    created_at, started_at, finished_at
+             FROM work_orders WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_iso, limit as i64], map_work_order_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1522,6 +1662,212 @@ impl Db {
         }
         Ok(false)
     }
+
+    // ---------- SESSION FACETS CACHE ----------
+
+    pub fn get_cached_session_facet(
+        &self,
+        provider: &str,
+        session_id: &str,
+        mtime_secs: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM session_facets_cache
+             WHERE provider = ?1 AND session_id = ?2 AND mtime_secs = ?3",
+            params![provider, session_id, mtime_secs],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_cached_session_facet(
+        &self,
+        provider: &str,
+        session_id: &str,
+        mtime_secs: i64,
+        payload_json: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_facets_cache (provider, session_id, mtime_secs, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider, session_id) DO UPDATE SET
+               mtime_secs = excluded.mtime_secs,
+               payload_json = excluded.payload_json",
+            params![provider, session_id, mtime_secs, payload_json],
+        )?;
+        Ok(())
+    }
+
+    // ---------- INSIGHT REPORTS ----------
+
+    pub fn insert_insight_report(&self, row: &InsightReportRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO insight_reports (
+                id, window_days, generated_by_model, trigger_source, headline, payload_json, html_path, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                row.window_days,
+                row.generated_by_model,
+                row.trigger_source,
+                row.headline,
+                row.payload_json,
+                row.html_path,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_insight_reports(&self, limit: usize) -> Result<Vec<InsightReportRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, window_days, generated_by_model, trigger_source, headline, payload_json, html_path, created_at
+             FROM insight_reports ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(InsightReportRow {
+                id: r.get(0)?,
+                window_days: r.get(1)?,
+                generated_by_model: r.get(2)?,
+                trigger_source: r.get(3)?,
+                headline: r.get(4)?,
+                payload_json: r.get(5)?,
+                html_path: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_insight_report(&self, id: &str) -> Result<Option<InsightReportRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, window_days, generated_by_model, trigger_source, headline, payload_json, html_path, created_at
+             FROM insight_reports WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(InsightReportRow {
+                    id: r.get(0)?,
+                    window_days: r.get(1)?,
+                    generated_by_model: r.get(2)?,
+                    trigger_source: r.get(3)?,
+                    headline: r.get(4)?,
+                    payload_json: r.get(5)?,
+                    html_path: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn latest_insight_report(&self) -> Result<Option<InsightReportRow>> {
+        Ok(self.list_insight_reports(1)?.into_iter().next())
+    }
+
+    pub fn last_work_order_activity_iso(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT MAX(COALESCE(finished_at, started_at, created_at)) FROM work_orders",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(Into::into)
+    }
+
+    // ---------- SSOT RULES (Single Source of Truth across Claude / Codex / Gemini) ----------
+
+    pub fn list_ssot_rules(&self) -> Result<Vec<SsotRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, content, scope, enabled, source, created_at, updated_at
+             FROM ssot_rules ORDER BY enabled DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SsotRule {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                content: r.get(2)?,
+                scope: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                source: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_ssot_rule(
+        &self,
+        title: &str,
+        content: &str,
+        scope: &str,
+        source: &str,
+    ) -> Result<SsotRule> {
+        let now = Utc::now().to_rfc3339();
+        let id = format!("rule_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let scope_clean = if scope.trim().is_empty() {
+            "global".to_string()
+        } else {
+            scope.trim().to_string()
+        };
+        let rule = SsotRule {
+            id,
+            title: title.trim().to_string(),
+            content: content.trim().to_string(),
+            scope: scope_clean,
+            enabled: true,
+            source: source.trim().to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO ssot_rules (id, title, content, scope, enabled, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
+            params![
+                rule.id,
+                rule.title,
+                rule.content,
+                rule.scope,
+                rule.source,
+                rule.created_at,
+                rule.updated_at
+            ],
+        )?;
+        Ok(rule)
+    }
+
+    pub fn toggle_ssot_rule(&self, id: &str, enabled: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE ssot_rules SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_ssot_rule(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM ssot_rules WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
 }
 
 fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {
@@ -1595,9 +1941,17 @@ fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
         git_diff: r.get(20)?,
         summary: r.get(21)?,
         error: r.get(22)?,
-        created_at: r.get(23)?,
-        started_at: r.get(24)?,
-        finished_at: r.get(25)?,
+        local_model: r.get::<_, String>(23).unwrap_or_default(),
+        task_category: r.get::<_, String>(24).unwrap_or_else(|_| "other".into()),
+        duration_ms: r.get::<_, i64>(25).unwrap_or(0),
+        diff_lines_added: r.get::<_, i64>(26).unwrap_or(0),
+        diff_lines_removed: r.get::<_, i64>(27).unwrap_or(0),
+        tool_errors: r.get::<_, i64>(28).unwrap_or(0),
+        quality_score: r.get::<_, i64>(29).unwrap_or(0),
+        audit_report: r.get::<_, Option<String>>(30).unwrap_or(None),
+        created_at: r.get(31)?,
+        started_at: r.get(32)?,
+        finished_at: r.get(33)?,
     })
 }
 
@@ -1694,6 +2048,14 @@ mod tests {
             git_diff: None,
             summary: None,
             error: None,
+            local_model: "gpt-oss:20b".into(),
+            task_category: "tests".into(),
+            duration_ms: 0,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            tool_errors: 0,
+            quality_score: 0,
+            audit_report: None,
             created_at: now.clone(),
             started_at: Some(now),
             finished_at: None,

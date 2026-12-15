@@ -485,6 +485,17 @@ pub fn spawn_scheduler_loop(
             }
             last_tick_minute = minute_key;
 
+            // Pillar 2: Idle-Time Free Local GPU Analyst (checks every 2 minutes; runs only when PC/GPU are truly idle)
+            if now_local.minute() % 2 == 0 {
+                let db_i = db.clone();
+                let cfg_i = cfg.clone();
+                let eng_i = engine.clone();
+                let tx_i = tx.clone();
+                tokio::spawn(async move {
+                    let _ = crate::insights::maybe_run_idle_insights(&db_i, &cfg_i, &eng_i, &tx_i).await;
+                });
+            }
+
             if let Ok(tasks) = db.list_tasks() {
                 for task in tasks.into_iter().filter(|t| t.enabled && t.schedule != "manual") {
                     if cron_matches_now(&task.schedule, &now_local) {

@@ -121,6 +121,9 @@ export function OverviewView({ overview, setup, onNavigate, onRefresh, onToast }
             trabalharem juntos.
           </p>
         </div>
+        <button className="eq-btn soft sm" onClick={() => onNavigate('insights')}>
+          <Sparkles size={14} color="var(--eq-blue)" /> Ver Insights & Benchmark <ChevronRight size={14} />
+        </button>
       </div>
 
       {/* Spotlight Auto-Router Hub Chat */}

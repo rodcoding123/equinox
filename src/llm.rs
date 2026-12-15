@@ -65,7 +65,7 @@ impl Drop for InFlightGuard {
 impl LocalEngineManager {
     pub fn new(cfg: &LocalEngineConfig) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(240))
+            .timeout(Duration::from_secs(90))
             .build()
             .expect("reqwest client");
         Self {
@@ -439,18 +439,95 @@ impl LocalEngineManager {
         let (endpoint, model) = self.ensure_ready(cfg).await?;
         let is_ollama = endpoint.contains(":11434");
 
+        let primary = self
+            .chat_once(cfg, &endpoint, &model, is_ollama, messages, tools, temperature, max_tokens)
+            .await;
+
+        let needs_fallback = match &primary {
+            Err(_) if is_ollama => true,
+            Ok(resp)
+                if is_ollama
+                    && tools.map(|t| !t.is_empty()).unwrap_or(false)
+                    && is_false_safety_refusal(&resp.content, resp.tool_calls.is_empty()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+
+        if needs_fallback {
+            let backends = self.probe_backends(cfg).await;
+            let available: Vec<String> = backends
+                .into_iter()
+                .find(|b| b.online && b.endpoint.contains(":11434"))
+                .map(|b| b.models)
+                .unwrap_or_default();
+            if let Some(fallback_model) = pick_fast_vram_fallback(&available, &model) {
+                tracing::warn!(
+                    "Primary local model `{model}` stalled or false-refused; auto-failing over turn to VRAM-safe `{fallback_model}`"
+                );
+                if let Ok(fb) = self
+                    .chat_once(
+                        cfg,
+                        &endpoint,
+                        &fallback_model,
+                        true,
+                        messages,
+                        tools,
+                        temperature,
+                        max_tokens,
+                    )
+                    .await
+                {
+                    return Ok(fb);
+                }
+            }
+        }
+
+        primary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_once(
+        &self,
+        cfg: &LocalEngineConfig,
+        endpoint: &str,
+        model: &str,
+        is_ollama: bool,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<ChatCompletion> {
         let (url, payload) = if is_ollama {
-            // Use Ollama's native /api/chat for 16K context (`num_ctx`) and adaptive reasoning:
-            // - Quick non-tool calls (test-local, tiny chat, wrap-ups): `think: false` for ~1s speed.
-            // - Harness² coding Work Orders (tools present): allow reasoning so models like gpt-oss:20b
-            //   ("low" reasoning effort) and qwen3.5:9b maintain strong multi-file coding precision.
+            // Use Ollama's native /api/chat with VRAM-safe `num_ctx` and adaptive reasoning:
+            // - Keep 14B-24B models (like gpt-oss:20b) at 12K ctx on <=16GB GPUs so KV cache
+            //   never spills layers over PCIe into CPU RAM (which turns 94 t/s into 240s stalls!).
+            // - Compact <=10B models (like qwen3.5:9b) keep full 16K ctx comfortably inside VRAM.
             let base = endpoint
                 .trim_end_matches('/')
                 .trim_end_matches("/v1");
             let url = format!("{base}/api/chat");
-            let num_ctx = cfg.ctx_size.clamp(8192, 16384);
-            let is_coding_agent = tools.map(|t| !t.is_empty()).unwrap_or(false);
             let model_lower = model.to_ascii_lowercase();
+            let vram_mb = cached_vram_total_mb();
+            let is_heavy_model = model_lower.contains("gpt-oss")
+                || model_lower.contains(":20b")
+                || model_lower.contains(":24b")
+                || model_lower.contains(":27b")
+                || model_lower.contains(":32b")
+                || model_lower.contains(":35b")
+                || model_lower.contains(":14b");
+            let num_ctx = if is_heavy_model && vram_mb > 0 && vram_mb <= 17000 {
+                cfg.ctx_size.clamp(8192, 12288)
+            } else {
+                cfg.ctx_size.clamp(8192, 16384)
+            };
+            let is_coding_agent = tools.map(|t| !t.is_empty()).unwrap_or(false);
+            let capped_predict = if is_coding_agent && is_heavy_model {
+                max_tokens.min(3072)
+            } else {
+                max_tokens
+            };
             let mut p = json!({
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
@@ -458,7 +535,7 @@ impl LocalEngineManager {
                 "options": {
                     "num_ctx": num_ctx,
                     "temperature": temperature,
-                    "num_predict": max_tokens,
+                    "num_predict": capped_predict,
                 }
             });
             if !is_coding_agent && max_tokens <= 512 {
@@ -501,7 +578,7 @@ impl LocalEngineManager {
         let resp = req
             .send()
             .await
-            .with_context(|| format!("Failed calling local LLM at {url}"))?;
+            .with_context(|| format!("Failed calling local LLM ({model}) at {url}"))?;
         let status = resp.status();
         let body_text = resp.text().await?;
         if !status.is_success() {
@@ -584,7 +661,7 @@ impl LocalEngineManager {
             .unwrap_or((content.len() / 4) as i64);
 
         Ok(ChatCompletion {
-            model,
+            model: model.to_string(),
             content,
             tool_calls,
             prompt_tokens,
@@ -608,6 +685,59 @@ pub struct ChatCompletion {
     pub tool_calls: Vec<ParsedToolCall>,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+}
+
+fn cached_vram_total_mb() -> u64 {
+    static VRAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VRAM_MB.get_or_init(|| {
+        crate::config::detect_hardware()
+            .gpu
+            .map(|g| g.vram_total_mb)
+            .unwrap_or(0)
+    })
+}
+
+fn is_false_safety_refusal(content: &str, tool_calls_empty: bool) -> bool {
+    if !tool_calls_empty {
+        return false;
+    }
+    let clean = content.trim();
+    if clean.is_empty() || clean.len() > 260 {
+        return false;
+    }
+    let lower = clean
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'");
+    lower.contains("i'm sorry, but i can't complete")
+        || lower.contains("i'm sorry, i can't complete")
+        || lower.contains("i cannot complete this")
+        || lower.contains("i can't assist with that")
+        || lower.contains("i cannot assist with that")
+        || lower.contains("sorry, but i cannot fulfill")
+}
+
+fn pick_fast_vram_fallback(available: &[String], failed_model: &str) -> Option<String> {
+    let failed_lower = failed_model.to_ascii_lowercase();
+    // Prefer strong compact coding models that fit 100% in VRAM without spilling
+    let preferred_patterns = [
+        "qwen3.5:9b",
+        "qwen3-coder",
+        "qwen2.5-coder:14b",
+        "qwen2.5-coder:7b",
+        "qwen3.5",
+        "qwen3:",
+        "devstral",
+        "deepseek-coder",
+    ];
+    for pat in preferred_patterns {
+        if let Some(m) = available.iter().find(|m| {
+            let l = m.to_ascii_lowercase();
+            l != failed_lower && l.contains(pat)
+        }) {
+            return Some(m.clone());
+        }
+    }
+    None
 }
 
 fn pick_preferred_model(available: &[String], configured: &str) -> String {

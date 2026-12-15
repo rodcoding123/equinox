@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, OverviewPayload, SetupStatus } from './api';
 import { OverviewView } from './views/OverviewView';
+import { InsightsView } from './views/InsightsView';
 import { ProvidersView } from './views/ProvidersView';
 import { TasksHubView } from './views/TasksHubView';
 import { BrainView } from './views/BrainView';
 
-export type Tab = 'home' | 'ais' | 'tasks' | 'memory';
+export type Tab = 'home' | 'insights' | 'ais' | 'tasks' | 'memory';
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('home');
@@ -67,6 +68,12 @@ export default function App() {
               Início
             </button>
             <button
+              className={`eq-tab ${tab === 'insights' ? 'active' : ''}`}
+              onClick={() => setTab('insights')}
+            >
+              Insights
+            </button>
+            <button
               className={`eq-tab ${tab === 'ais' ? 'active' : ''}`}
               onClick={() => setTab('ais')}
             >
@@ -118,6 +125,13 @@ export default function App() {
           ) : (
             <div className="eq-empty">Abrindo Equinox…</div>
           ))}
+
+        {tab === 'insights' && (
+          <InsightsView
+            refreshTick={refreshTick}
+            onToast={showToast}
+          />
+        )}
 
         {tab === 'ais' && (
           <ProvidersView

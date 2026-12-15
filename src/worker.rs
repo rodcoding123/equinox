@@ -68,6 +68,14 @@ pub fn notify_queue_changed() {
     queue_state().notify.notify_waiters();
 }
 
+pub fn queue_is_empty() -> bool {
+    queue_state()
+        .inner
+        .lock()
+        .map(|g| g.running_ids.is_empty() && g.queued_ids.is_empty())
+        .unwrap_or(true)
+}
+
 pub fn queue_position(wo_id: &str) -> Option<usize> {
     let g = queue_state().inner.lock().ok()?;
     g.queued_ids
@@ -291,6 +299,247 @@ pub struct DispatchWorkOrderReq {
     pub requested_by: String,
     pub max_steps: Option<i64>,
     pub escalate_to: Option<String>,
+    /// "local" (default, free GPU) | "codex" | "gemini" | "claude" (paid peer subscription CLI)
+    #[serde(default)]
+    pub target_engine: Option<String>,
+}
+
+/// Instant Scope Gate (<5ms): stops oversized multi-file or large-file mega-specs from
+/// burning 4-12 minutes on a 9B-24B local GPU worker where empirical accuracy is <25%.
+pub fn assess_local_scope(repo_path: &str, spec: &str, files_hint: &[String]) -> Option<String> {
+    if files_hint.len() > 3 {
+        return Some(format!(
+            "{} arquivos em files_hint (máx. recomendado p/ GPU local: 1–3 arquivos)",
+            files_hint.len()
+        ));
+    }
+    if spec.len() > 2800 {
+        return Some(format!(
+            "spec muito extensa ({} chars — máx. 2.800 chars p/ worker local; specs de 6+ passos têm <25% de acerto)",
+            spec.len()
+        ));
+    }
+    let repo = Path::new(repo_path);
+    for hint in files_hint {
+        let lower = hint.to_ascii_lowercase();
+        if lower.contains(".test.") || lower.contains(".spec.") || lower.contains("__tests__") {
+            continue;
+        }
+        let candidate = Path::new(hint);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            repo.join(hint)
+        };
+        if full.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&full) {
+                let lines = text.lines().count();
+                if lines > 600 && spec.len() > 1100 {
+                    return Some(format!(
+                        "arquivo alvo `{hint}` tem {lines} linhas com spec complexa ({} chars) — zona onde modelos locais perdem passos",
+                        spec.len()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Completeness Gate: checks which required `files_hint` paths were never created/edited,
+/// preventing false-positive `succeeded` marks when e.g. only 1 of 4 files was touched or a
+/// new test file was never created.
+pub fn missing_required_files(
+    workspace_dir: &Path,
+    files_hint: &[String],
+    touched_files: &HashSet<String>,
+    git_diff: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut missing_all = Vec::new();
+    let mut missing_tests = Vec::new();
+    let diff_norm = git_diff.replace('\\', "/").to_ascii_lowercase();
+    let touched_norm: Vec<String> = touched_files
+        .iter()
+        .map(|s| s.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase())
+        .collect();
+
+    for hint in files_hint {
+        let h_norm = hint
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if h_norm.is_empty() {
+            continue;
+        }
+        let is_test = h_norm.contains(".test.")
+            || h_norm.contains(".spec.")
+            || h_norm.contains("_test.")
+            || h_norm.contains("__tests__/");
+        let in_touched = touched_norm.iter().any(|t| {
+            t == &h_norm || t.ends_with(&format!("/{h_norm}")) || h_norm.ends_with(&format!("/{t}"))
+        });
+        let in_diff = diff_norm.contains(&h_norm);
+        let exists_on_disk = {
+            let p = Path::new(hint);
+            if p.is_absolute() {
+                p.is_file()
+            } else {
+                workspace_dir.join(hint).is_file()
+            }
+        };
+
+        let satisfied = if is_test {
+            (in_touched || in_diff) && exists_on_disk
+        } else {
+            in_touched || in_diff
+        };
+        if !satisfied {
+            missing_all.push(hint.clone());
+            if is_test {
+                missing_tests.push(hint.clone());
+            }
+        }
+    }
+    (missing_all, missing_tests)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompressContextReq {
+    pub question: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub raw_text: Option<String>,
+    #[serde(default = "default_requester")]
+    pub caller_provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressContextResult {
+    pub model: String,
+    pub summary: String,
+    pub raw_chars: usize,
+    pub summary_chars: usize,
+    pub est_raw_tokens: i64,
+    pub est_summary_tokens: i64,
+    pub frontier_tokens_saved: i64,
+    pub duration_ms: u64,
+    pub files_read: Vec<String>,
+}
+
+/// Free Local GPU Context Compressor: reads large files, logs, or diffs locally on the GPU
+/// and returns a compact 300-600 token surgical dossier for Claude/Codex/Gemini — saving
+/// 5k-30k paid frontier input tokens per call with high reliability.
+pub async fn compress_context(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    req: CompressContextReq,
+) -> Result<CompressContextResult> {
+    let t0 = Instant::now();
+    let mut bundle = String::new();
+    let mut files_read = Vec::new();
+    const MAX_TOTAL_CHARS: usize = 34_000;
+
+    let base_dir = req.repo_path.as_deref().map(PathBuf::from);
+    for raw_p in req.paths.iter().take(6) {
+        if bundle.len() >= MAX_TOTAL_CHARS {
+            break;
+        }
+        let p = Path::new(raw_p);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(ref b) = base_dir {
+            b.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if full.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let remaining = MAX_TOTAL_CHARS.saturating_sub(bundle.len());
+                let numbered: String = content
+                    .lines()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}: {l}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let slice: String = numbered.chars().take(remaining.min(12_000)).collect();
+                bundle.push_str(&format!("\n=== FILE: {} ===\n{}\n", raw_p, slice));
+                files_read.push(raw_p.clone());
+            }
+        }
+    }
+
+    if let Some(raw) = req.raw_text.as_deref() {
+        if !raw.trim().is_empty() && bundle.len() < MAX_TOTAL_CHARS {
+            let remaining = MAX_TOTAL_CHARS.saturating_sub(bundle.len());
+            let slice: String = raw.chars().take(remaining).collect();
+            bundle.push_str(&format!("\n=== RAW INPUT / LOG ===\n{}\n", slice));
+        }
+    }
+
+    if bundle.trim().is_empty() {
+        return Err(anyhow!(
+            "Nenhum arquivo legível em `paths` e `raw_text` está vazio."
+        ));
+    }
+
+    let raw_chars = bundle.len();
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": "You are Equinox's fast Local Context Compressor. A frontier AI (Claude/Codex/Gemini) sent large files/logs so it does NOT waste 10k-30k paid context tokens reading them raw. Return ONLY a crisp, dense technical dossier (max 450 words) answering the question: cite EXACT file paths, line numbers, function/symbol names, root causes, and relevant tiny snippets. No fluff, no preamble."
+        }),
+        json!({
+            "role": "user",
+            "content": format!("Question / focus:\n{}\n\nSource material:\n{}", req.question, bundle)
+        }),
+    ];
+
+    let resp = engine
+        .chat(&cfg.local_engine, &messages, None, 0.1, 900)
+        .await
+        .context("Local GPU Context Compressor call failed")?;
+
+    let summary = resp.content.trim().to_string();
+    let summary_chars = summary.len();
+    let est_raw_tokens = (raw_chars as i64 / 4).max(1);
+    let est_summary_tokens = (summary_chars as i64 / 4).max(1);
+    let frontier_tokens_saved = est_raw_tokens.saturating_sub(est_summary_tokens);
+    let duration_ms = t0.elapsed().as_millis() as u64;
+
+    let _ = db.log_event(
+        "context_compress",
+        &req.caller_provider,
+        &format!(
+            "Compressor Local poupou ~{} tokens ({} arq.)",
+            frontier_tokens_saved,
+            files_read.len()
+        ),
+        &truncate(&req.question, 160),
+        resp.prompt_tokens + resp.completion_tokens,
+        frontier_tokens_saved,
+    );
+    emit(
+        tx,
+        "telemetry_updated",
+        json!({"kind": "context_compress", "saved": frontier_tokens_saved}),
+    );
+
+    Ok(CompressContextResult {
+        model: resp.model,
+        summary,
+        raw_chars,
+        summary_chars,
+        est_raw_tokens,
+        est_summary_tokens,
+        frontier_tokens_saved,
+        duration_ms,
+        files_read,
+    })
 }
 
 fn default_requester() -> String {
@@ -315,18 +564,24 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
     let resolved_use_worktree = req
         .use_worktree
         .unwrap_or_else(|| should_isolate_worktree(Path::new(&req.repo_path)));
+    let target_engine = req
+        .target_engine
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "local" | "codex" | "gemini" | "claude"))
+        .unwrap_or_else(|| "local".to_string());
     let wo = WorkOrder {
         id,
-        title: req.title,
-        spec: req.spec,
+        title: req.title.clone(),
+        spec: req.spec.clone(),
         repo_path: req.repo_path,
-        files_hint: req.files_hint,
+        files_hint: req.files_hint.clone(),
         verify_cmd: req.verify_cmd.filter(|s| !s.trim().is_empty()),
         use_worktree: resolved_use_worktree,
         worktree_path: None,
         branch_name: None,
         requested_by: req.requested_by,
-        assigned_engine: "local".to_string(),
+        assigned_engine: target_engine.clone(),
         escalate_to: req
             .escalate_to
             .filter(|s| !s.trim().is_empty())
@@ -345,6 +600,18 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         git_diff: None,
         summary: None,
         error: None,
+        local_model: if target_engine == "local" {
+            cfg.local_engine.model.clone()
+        } else {
+            format!("peer:{target_engine}")
+        },
+        task_category: classify_task_category(&req.title, &req.spec, &req.files_hint).to_string(),
+        duration_ms: 0,
+        diff_lines_added: 0,
+        diff_lines_removed: 0,
+        tool_errors: 0,
+        quality_score: 0,
+        audit_report: None,
         created_at: now,
         started_at: None,
         finished_at: None,
@@ -363,6 +630,35 @@ pub async fn execute_work_order(
     let mut wo = db
         .get_work_order(&wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+
+    // Hybrid Architecture — Peer Subscription Offload (codex | gemini | claude)
+    // Bypasses local GPU queue and executes directly with frontier-grade quality via sibling CLI!
+    if matches!(wo.assigned_engine.as_str(), "codex" | "gemini" | "claude") {
+        return execute_peer_work_order(db, cfg, tx, wo).await;
+    }
+
+    // Instant Scope Gate (<5ms): fail fast on oversized multi-file / large-file mega-specs
+    // instead of tying up the local GPU queue for 4-12 minutes with <25% odds of success.
+    if let Some(scope_reason) = assess_local_scope(&wo.repo_path, &wo.spec, &wo.files_hint) {
+        wo.status = "failed".to_string();
+        wo.error = Some(format!(
+            "Gate de Escopo (5ms): {scope_reason}. Para evitar falhas parciais e espera longa: (1) edite direto no frontier, (2) quebre em micro-fatia de 1–2 arquivos, ou (3) reenvie com `target_engine=\"codex\"` ou `\"gemini\"` para delegar a outra assinatura paga."
+        ));
+        wo.summary = wo.error.clone();
+        wo.finished_at = Some(Utc::now().to_rfc3339());
+        let _ = db.add_work_order_step(
+            &wo.id,
+            0,
+            "guard",
+            Some("scope_gate"),
+            "Verificação instantânea de escopo local",
+            &scope_reason,
+            0,
+        );
+        db.update_work_order(&wo)?;
+        emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+        return Ok(wo);
+    }
 
     // Acquire bounded FIFO queue slot + live RAM admission guard so parallel Claude/Codex/Gemini
     // traffic never thrashes the GPU or freezes the user's machine.
@@ -515,6 +811,16 @@ Rules:
     let mut edited_since_verify = false;
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
+    let mut nudged_premature_stop = false;
+    let mut nudged_completeness = false;
+    let mut tool_errors_count: i64 = 0;
+    let wo_started_at = Instant::now();
+    if wo.local_model.trim().is_empty() {
+        wo.local_model = cfg.local_engine.model.clone();
+    }
+    if wo.task_category.trim().is_empty() || wo.task_category == "other" {
+        wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
+    }
 
     for step in 1..=wo.max_steps {
         let t0 = Instant::now();
@@ -542,10 +848,38 @@ Rules:
         wo.steps_taken = step;
         wo.local_tokens_in += resp.prompt_tokens;
         wo.local_tokens_out += resp.completion_tokens;
+        if !resp.model.trim().is_empty() {
+            wo.local_model = resp.model.clone();
+        }
 
         if resp.tool_calls.is_empty() {
+            let trimmed = resp.content.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let looks_mid_task = !trimmed.is_empty()
+                && trimmed.len() < 260
+                && (trimmed.ends_with(':')
+                    || lower.starts_with("now i ")
+                    || lower.starts_with("next i ")
+                    || lower.starts_with("next, ")
+                    || lower.starts_with("let me ")
+                    || lower.starts_with("agora vou"));
+            let unverified_edits = edited_since_verify && wo.verify_cmd.is_some();
+
+            if !nudged_premature_stop && step < wo.max_steps && (looks_mid_task || unverified_edits) {
+                nudged_premature_stop = true;
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": resp.content
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "Do not stop mid-task. Finish your remaining patch_file/write_file edits and call run_verify now before writing your final summary."
+                }));
+                continue;
+            }
+
             // Model replied with plain text (no tool calls) — treat as final summary
-            let summary = if resp.content.trim().is_empty() {
+            let summary = if trimmed.is_empty() {
                 "Local worker ended turn without tool calls.".to_string()
             } else {
                 resp.content.clone()
@@ -590,13 +924,16 @@ Rules:
             let input_preview = truncate(&tc.arguments.to_string(), 240);
             let (ok, output) = if tc.name == "run_verify" {
                 let _vguard = verify_gate().lock().await;
-                execute_worker_tool(
-                    &workspace_dir,
-                    &effective_repo_root,
-                    &tc.name,
-                    &tc.arguments,
-                    wo.verify_cmd.as_deref(),
-                )
+                let ws = workspace_dir.clone();
+                let rr = effective_repo_root.clone();
+                let tname = tc.name.clone();
+                let targs = tc.arguments.clone();
+                let vcmd = wo.verify_cmd.clone();
+                tokio::task::spawn_blocking(move || {
+                    execute_worker_tool(&ws, &rr, &tname, &targs, vcmd.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")))
             } else {
                 execute_worker_tool(
                     &workspace_dir,
@@ -607,6 +944,9 @@ Rules:
                 )
             };
 
+            if !ok && tc.name != "run_verify" {
+                tool_errors_count += 1;
+            }
             if (tc.name == "write_file" || tc.name == "patch_file") && ok {
                 edited_since_verify = true;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
@@ -622,6 +962,32 @@ Rules:
                 edited_since_verify = false;
             }
             if tc.name == "finish" {
+                let (missing_all, missing_tests) =
+                    missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                let incomplete_on_finish = !missing_tests.is_empty()
+                    || (wo.files_hint.len() >= 2 && missing_all.len() * 2 > wo.files_hint.len());
+                if incomplete_on_finish && !nudged_completeness && step < wo.max_steps {
+                    nudged_completeness = true;
+                    let warn = format!(
+                        "FINISH REJECTED (Completeness Gate): Required files from `files_hint` have NOT been created/edited yet: {}. Do NOT stop early — edit/create these files now, run `run_verify`, and then call `finish`.",
+                        missing_all.join(", ")
+                    );
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        step,
+                        "guard",
+                        Some("completeness_gate"),
+                        "Blocked premature finish",
+                        &warn,
+                        0,
+                    );
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": warn
+                    }));
+                    continue;
+                }
                 finished_summary = tc
                     .arguments
                     .get("summary")
@@ -733,8 +1099,14 @@ Rules:
     wo.frontier_tokens_saved = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
 
     if wo.error.is_none() {
-        let diff_empty = wo.git_diff.as_deref().unwrap_or("").trim().is_empty();
+        let diff_str = wo.git_diff.as_deref().unwrap_or("");
+        let diff_empty = diff_str.trim().is_empty();
         let expected_edits = !wo.files_hint.is_empty();
+        let (missing_all, missing_tests) =
+            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, diff_str);
+        let severe_incomplete = !missing_tests.is_empty()
+            || (wo.files_hint.len() >= 2 && missing_all.len() * 2 > wo.files_hint.len());
+
         if expected_edits && touched_files.is_empty() && diff_empty {
             wo.status = "failed".to_string();
             wo.error = Some(
@@ -746,6 +1118,19 @@ Rules:
                 cleanup_git_worktree(git_root.as_deref().unwrap_or(&repo), Path::new(&wt_str), wo.branch_name.as_deref());
                 wo.branch_name = None;
             }
+        } else if severe_incomplete {
+            wo.status = "failed".to_string();
+            wo.error = Some(format!(
+                "Conclusão parcial bloqueada (Completeness Gate): {} de {} arquivos obrigatórios não foram criados/alterados ({}).",
+                missing_all.len(),
+                wo.files_hint.len(),
+                missing_all.join(", ")
+            ));
+            wo.summary = Some(format!(
+                "{} | {}",
+                wo.error.as_deref().unwrap_or(""),
+                finished_summary.unwrap_or_default()
+            ));
         } else {
             let passed = wo.verify_passed.unwrap_or(true);
             wo.status = if passed {
@@ -762,6 +1147,21 @@ Rules:
             });
         }
     }
+
+    let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
+    wo.diff_lines_added = added;
+    wo.diff_lines_removed = removed;
+    wo.tool_errors = tool_errors_count;
+    wo.duration_ms = wo_started_at.elapsed().as_millis() as i64;
+    wo.quality_score = compute_work_order_quality_score(
+        &wo.status,
+        wo.verify_passed,
+        wo.diff_lines_added + wo.diff_lines_removed,
+        wo.steps_taken,
+        wo.max_steps,
+        wo.tool_errors,
+        !wo.files_hint.is_empty(),
+    );
 
     wo.finished_at = Some(Utc::now().to_rfc3339());
     db.update_work_order(&wo)?;
@@ -816,6 +1216,134 @@ Rules:
             .unwrap_or("Execução concluída."),
     );
 
+    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
+    crate::telemetry::invalidate_metrics_cache();
+    Ok(wo)
+}
+
+/// Hybrid Architecture Peer Subscription Worker: delegates complex multi-file coding specs
+/// directly to a sibling paid subscription CLI (`codex`, `gemini`, or `claude`) inside the repo/worktree.
+async fn execute_peer_work_order(
+    db: Db,
+    cfg: EquinoxConfig,
+    tx: broadcast::Sender<String>,
+    mut wo: WorkOrder,
+) -> Result<WorkOrder> {
+    let t0 = Instant::now();
+    let provider = wo.assigned_engine.clone();
+    wo.status = "running".to_string();
+    wo.started_at = Some(Utc::now().to_rfc3339());
+    db.update_work_order(&wo)?;
+    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
+
+    let repo = PathBuf::from(&wo.repo_path);
+    if !repo.exists() {
+        wo.status = "failed".to_string();
+        wo.error = Some(format!("Repository path does not exist: {}", wo.repo_path));
+        wo.finished_at = Some(Utc::now().to_rfc3339());
+        db.update_work_order(&wo)?;
+        return Ok(wo);
+    }
+
+    let git_root = git_toplevel(&repo);
+    let is_git = git_root.is_some();
+    let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
+    let prompt = format!(
+        "You are executing an Equinox Peer Work Order delegated by `{}`.\n\n## Title\n{}\n\n## Target Files\n{}\n\n## Specification\n{}\n\n## Verification Command\n{}\n\nApply all required edits directly inside the current directory, verify them, and finish with a concise summary.",
+        wo.requested_by,
+        wo.title,
+        if wo.files_hint.is_empty() { "See spec".into() } else { wo.files_hint.join(", ") },
+        wo.spec,
+        wo.verify_cmd.as_deref().unwrap_or("None")
+    );
+
+    let cwd_str = repo.to_string_lossy().to_string();
+    match providers::run_subscription_cli(&cfg, &provider, &prompt, Some(&cwd_str)).await {
+        Ok(answer) => {
+            wo.steps_taken = 1;
+            wo.summary = Some(truncate(&answer, 2000));
+            let _ = db.add_work_order_step(
+                &wo.id,
+                1,
+                "peer",
+                Some(&provider),
+                "Peer subscription execution",
+                &truncate(&answer, 800),
+                t0.elapsed().as_millis() as i64,
+            );
+            if let Some(vcmd) = wo.verify_cmd.as_deref() {
+                let _vguard = verify_gate().lock().await;
+                let ws = repo.clone();
+                let rr = effective_repo_root.clone();
+                let vc = vcmd.to_string();
+                let vt0 = Instant::now();
+                let (ok, out) = tokio::task::spawn_blocking(move || {
+                    run_shell_in_dir_with_repo(&ws, Some(&rr), &vc)
+                })
+                .await
+                .unwrap_or_else(|e| (false, format!("verify thread error: {e}")));
+                wo.verify_passed = Some(ok);
+                wo.verify_output = Some(out.clone());
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    2,
+                    "verifier",
+                    Some("final_verify"),
+                    vcmd,
+                    &truncate(&out, 800),
+                    vt0.elapsed().as_millis() as i64,
+                );
+            }
+            if is_git {
+                let touched: HashSet<String> = wo.files_hint.iter().cloned().collect();
+                wo.git_diff = if touched.is_empty() {
+                    capture_git_diff(&repo).ok()
+                } else {
+                    capture_scoped_in_place_diff(&repo, &touched).ok()
+                };
+            }
+            let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
+            wo.diff_lines_added = added;
+            wo.diff_lines_removed = removed;
+            wo.duration_ms = t0.elapsed().as_millis() as i64;
+            let passed = wo.verify_passed.unwrap_or(true);
+            wo.status = if passed { "succeeded".into() } else { "failed".into() };
+            wo.quality_score = compute_work_order_quality_score(
+                &wo.status,
+                wo.verify_passed,
+                added + removed,
+                1,
+                wo.max_steps,
+                0,
+                !wo.files_hint.is_empty(),
+            );
+        }
+        Err(e) => {
+            wo.status = "failed".to_string();
+            wo.error = Some(e.to_string());
+            wo.duration_ms = t0.elapsed().as_millis() as i64;
+            let _ = db.add_work_order_step(
+                &wo.id,
+                1,
+                "peer",
+                Some(&provider),
+                "Peer subscription execution",
+                &format!("ERROR: {e}"),
+                wo.duration_ms,
+            );
+        }
+    }
+
+    wo.finished_at = Some(Utc::now().to_rfc3339());
+    db.update_work_order(&wo)?;
+    let _ = db.log_event(
+        "offload",
+        &provider,
+        &format!("Peer Work Order {} ({})", wo.title, wo.status),
+        wo.summary.as_deref().or(wo.error.as_deref()).unwrap_or("done"),
+        0,
+        0,
+    );
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
     crate::telemetry::invalidate_metrics_cache();
     Ok(wo)
@@ -946,6 +1474,289 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         0,
     );
     Ok(wo)
+}
+
+/// Deterministic task category classifier for per-category benchmarks across Work Orders and sessions.
+pub fn classify_task_category(title: &str, spec: &str, files_hint: &[String]) -> &'static str {
+    let hay = format!(
+        "{} {} {}",
+        title.to_ascii_lowercase(),
+        spec.chars().take(400).collect::<String>().to_ascii_lowercase(),
+        files_hint.join(" ").to_ascii_lowercase()
+    );
+    if hay.contains(".test.")
+        || hay.contains(".spec.")
+        || hay.contains("_test.")
+        || hay.contains("unit test")
+        || hay.contains("vitest")
+        || hay.contains("testes")
+        || hay.contains("tests/")
+    {
+        "tests"
+    } else if hay.contains("fix")
+        || hay.contains("bug")
+        || hay.contains("corrig")
+        || hay.contains("erro")
+        || hay.contains("broken")
+        || hay.contains("crash")
+    {
+        "bugfix"
+    } else if hay.contains("refactor")
+        || hay.contains("refator")
+        || hay.contains("polish")
+        || hay.contains("cleanup")
+        || hay.contains("simplif")
+        || hay.contains("migrat")
+    {
+        "refactor"
+    } else if hay.contains(".ps1")
+        || hay.contains(".sh")
+        || hay.contains("scripts/")
+        || hay.contains("script")
+        || hay.contains("cli")
+        || hay.contains("automati")
+    {
+        "script"
+    } else if hay.contains(".md") && !hay.contains(".ts") && !hay.contains(".rs") && !hay.contains(".php") {
+        "docs"
+    } else if hay.contains("add ")
+        || hay.contains("create ")
+        || hay.contains("implement")
+        || hay.contains("feature")
+        || hay.contains("cria")
+        || hay.contains("adicion")
+    {
+        "feature"
+    } else {
+        "other"
+    }
+}
+
+pub fn count_diff_lines(diff: &str) -> (i64, i64) {
+    let mut added = 0i64;
+    let mut removed = 0i64;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Transparent empirical quality score (0..=100) for a local Work Order:
+/// - 45% verify_cmd pass rate
+/// - 25% real code delivery (non-empty diff when edits expected, not failed)
+/// - 20% execution efficiency (low tool errors & reasonable step count)
+/// - 10% clean application/completion bonus
+pub fn compute_work_order_quality_score(
+    status: &str,
+    verify_passed: Option<bool>,
+    diff_lines: i64,
+    steps_taken: i64,
+    max_steps: i64,
+    tool_errors: i64,
+    expected_edits: bool,
+) -> i64 {
+    if status == "queued" || status == "running" {
+        return 0;
+    }
+    let verify_pts: f64 = match verify_passed {
+        Some(true) => 45.0,
+        Some(false) => 5.0,
+        None => {
+            if status == "succeeded" || status == "applied" {
+                32.0
+            } else {
+                8.0
+            }
+        }
+    };
+    let delivery_pts: f64 = if diff_lines > 0 {
+        25.0
+    } else if !expected_edits && (status == "succeeded" || status == "applied") {
+        20.0
+    } else {
+        0.0
+    };
+    let step_ratio = if max_steps > 0 {
+        (steps_taken as f64) / (max_steps as f64)
+    } else {
+        0.5
+    };
+    let step_penalty = if step_ratio >= 0.95 { 10.0 } else if step_ratio > 0.75 { 5.0 } else { 0.0 };
+    let err_penalty = (tool_errors as f64 * 3.5).min(14.0);
+    let efficiency_pts = (20.0 - step_penalty - err_penalty).max(0.0);
+    let completion_pts = match status {
+        "applied" => 10.0,
+        "succeeded" => 8.0,
+        "escalated" => 4.0,
+        _ => 0.0,
+    };
+    let mut total = (verify_pts + delivery_pts + efficiency_pts + completion_pts).round() as i64;
+    if status == "failed" {
+        total = total.min(48);
+    }
+    total.clamp(0, 100)
+}
+
+/// Backfills newly added v2.0 quality/category/diff metrics on historical Work Orders once on boot.
+pub fn backfill_historical_work_orders(db: &Db, default_model: &str) -> Result<usize> {
+    let all = db.list_work_orders(500)?;
+    let mut updated = 0usize;
+    for mut wo in all {
+        if wo.status == "running" || wo.status == "queued" {
+            continue;
+        }
+        let needs_score = wo.quality_score == 0;
+        let needs_model = wo.local_model.trim().is_empty();
+        let needs_cat = wo.task_category.trim().is_empty() || wo.task_category == "other";
+        if !needs_score && !needs_model && !needs_cat {
+            continue;
+        }
+        if needs_model {
+            wo.local_model = if wo.assigned_engine != "local" {
+                wo.assigned_engine.clone()
+            } else {
+                default_model.to_string()
+            };
+        }
+        if needs_cat {
+            wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
+        }
+        let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
+        wo.diff_lines_added = added;
+        wo.diff_lines_removed = removed;
+        if wo.duration_ms == 0 {
+            if let (Some(s), Some(f)) = (wo.started_at.as_deref(), wo.finished_at.as_deref()) {
+                if let (Ok(ts), Ok(tf)) = (
+                    chrono::DateTime::parse_from_rfc3339(s),
+                    chrono::DateTime::parse_from_rfc3339(f),
+                ) {
+                    wo.duration_ms = (tf - ts).num_milliseconds().max(0);
+                }
+            }
+        }
+        wo.quality_score = compute_work_order_quality_score(
+            &wo.status,
+            wo.verify_passed,
+            wo.diff_lines_added + wo.diff_lines_removed,
+            wo.steps_taken,
+            wo.max_steps,
+            wo.tool_errors,
+            !wo.files_hint.is_empty(),
+        );
+        db.update_work_order(&wo)?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+/// Pillar 6: Strictly bounded 1-round diff audit ("2ª Opinião") using either the free local GPU
+/// or a cross-provider frontier CLI (`claude` / `codex` / `gemini`), strictly focused on real
+/// runtime, logic, and security bugs (zero cosmetic nitpicks, zero infinite debate loops).
+pub async fn audit_work_order_diff(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    wo_id: &str,
+    reviewer: &str,
+) -> Result<Value> {
+    let mut wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} não encontrado"))?;
+    let diff = wo
+        .git_diff
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| anyhow!("Este Work Order não tem diff para auditar."))?;
+
+    let reviewer_clean = match reviewer.trim().to_ascii_lowercase().as_str() {
+        "claude" | "codex" | "gemini" => reviewer.trim().to_ascii_lowercase(),
+        _ => "local".to_string(),
+    };
+
+    let prompt = format!(
+        r#"You are a strict, pragmatic senior engineer performing a ONE-ROUND code diff audit.
+Focus ONLY on real runtime bugs, logic flaws, broken scoping/concurrency, missing error handling, or security issues.
+Do NOT comment on formatting, naming style, or cosmetic nitpicks.
+Respond ONLY with valid JSON in Portuguese (pt-BR) matching:
+{{"verdict":"clean|warnings|critical","summary":"1-2 frases objetivas","findings":[{{"severity":"critical|warning","file":"caminho","line":"linha ou trecho","issue":"problema concreto","fix":"como corrigir em 1 frase"}}]}}
+
+Work Order: {}
+Spec: {}
+Verify Passed: {:?}
+
+Unified Diff:
+```diff
+{}
+```"#,
+        wo.title,
+        truncate(&wo.spec, 1200),
+        wo.verify_passed,
+        truncate(diff, 7500)
+    );
+
+    let t0 = Instant::now();
+    let raw_reply = if reviewer_clean == "local" {
+        let msgs = vec![
+            json!({"role": "system", "content": "Responda estritamente em JSON válido, sem markdown fora do JSON."}),
+            json!({"role": "user", "content": prompt}),
+        ];
+        let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1400).await?;
+        resp.content
+    } else {
+        providers::run_subscription_cli(cfg, &reviewer_clean, &prompt, Some(&wo.repo_path)).await?
+    };
+
+    let parsed = extract_json_object(&raw_reply).unwrap_or_else(|| {
+        json!({
+            "verdict": "warnings",
+            "summary": truncate(raw_reply.trim(), 320),
+            "findings": []
+        })
+    });
+
+    let report = json!({
+        "reviewer": reviewer_clean,
+        "reviewer_model": if reviewer_clean == "local" { cfg.local_engine.model.clone() } else { reviewer_clean.clone() },
+        "audited_at": Utc::now().to_rfc3339(),
+        "duration_ms": t0.elapsed().as_millis() as u64,
+        "verdict": parsed.get("verdict").and_then(|v| v.as_str()).unwrap_or("warnings"),
+        "summary": parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("Auditoria concluída."),
+        "findings": parsed.get("findings").cloned().unwrap_or_else(|| json!([]))
+    });
+
+    wo.audit_report = Some(serde_json::to_string(&report)?);
+    db.update_work_order(&wo)?;
+    let _ = db.log_event(
+        "audit",
+        &reviewer_clean,
+        &format!("Auditoria 1-rodada ({}): {}", reviewer_clean, wo.title),
+        report["summary"].as_str().unwrap_or("Concluída"),
+        0,
+        0,
+    );
+    emit(tx, "work_order_updated", json!({"id": wo.id, "audited": true}));
+    Ok(report)
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        serde_json::from_str::<Value>(&trimmed[start..=end]).ok().filter(|v| v.is_object())
+    } else {
+        None
+    }
 }
 
 fn worker_tool_schemas() -> Vec<Value> {
@@ -1839,5 +2650,45 @@ mod tests {
             .args(["worktree", "remove", "--force", linked_wt.to_str().unwrap()])
             .output();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scope_gate_and_completeness_gate_prevent_false_positives_and_oversized_specs() {
+        let dir = std::env::temp_dir().join(format!("equinox_gates_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big_file = dir.join("BigWidget.vue");
+        let big_body: String = (0..700).map(|i| format!("// line {i}\n")).collect();
+        std::fs::write(&big_file, big_body).unwrap();
+
+        // Oversized >3 files -> rejected immediately
+        let too_many = vec!["a.js".into(), "b.js".into(), "c.js".into(), "d.js".into()];
+        assert!(assess_local_scope(dir.to_str().unwrap(), "short spec", &too_many).is_some());
+
+        // Large file (>600 lines) with complex spec (>1100 chars) -> rejected immediately
+        let long_spec = "Step 1... ".repeat(150);
+        assert!(
+            assess_local_scope(dir.to_str().unwrap(), &long_spec, &["BigWidget.vue".into()])
+                .is_some()
+        );
+
+        // Focused 1-file micro-slice -> allowed
+        assert!(
+            assess_local_scope(dir.to_str().unwrap(), "Add unit test for sum()", &["calc.test.js".into()])
+                .is_none()
+        );
+
+        // Completeness Gate: catches missing new test file & partial 1-of-4 completion!
+        let mut touched = HashSet::new();
+        touched.insert("BigWidget.vue".to_string());
+        let hints = vec![
+            "BigWidget.vue".to_string(),
+            "locales/pt-BR.json".to_string(),
+            "__tests__/BigWidget.compacto.test.js".to_string(),
+        ];
+        let (missing_all, missing_tests) = missing_required_files(&dir, &hints, &touched, "");
+        assert_eq!(missing_all.len(), 2);
+        assert_eq!(missing_tests, vec!["__tests__/BigWidget.compacto.test.js".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

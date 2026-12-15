@@ -55,6 +55,15 @@ pub struct RoutingConfig {
     /// When true, PreToolUse & SessionStart hooks actively redirect code/test edits to the local GPU
     #[serde(default = "default_enforce_hooks")]
     pub enforce_hooks: bool,
+    /// When true, runs the free local GPU Idle Analyst when PC & GPU are idle
+    #[serde(default = "default_idle_insights_enabled")]
+    pub idle_insights_enabled: bool,
+    /// Minutes of inactivity required before auto-running Idle Insights
+    #[serde(default = "default_idle_insights_min_idle_mins")]
+    pub idle_insights_min_idle_mins: u64,
+    /// Minimum hours between automatic Idle Insights reports
+    #[serde(default = "default_idle_insights_cooldown_hours")]
+    pub idle_insights_cooldown_hours: u64,
 }
 
 fn default_offload_mode() -> String {
@@ -71,6 +80,18 @@ fn default_min_free_ram_mb() -> u64 {
 
 fn default_enforce_hooks() -> bool {
     true
+}
+
+fn default_idle_insights_enabled() -> bool {
+    true
+}
+
+fn default_idle_insights_min_idle_mins() -> u64 {
+    10
+}
+
+fn default_idle_insights_cooldown_hours() -> u64 {
+    6
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +133,9 @@ impl Default for EquinoxConfig {
                 max_concurrent_local_jobs: default_max_concurrent_local_jobs(),
                 min_free_ram_mb: default_min_free_ram_mb(),
                 enforce_hooks: default_enforce_hooks(),
+                idle_insights_enabled: default_idle_insights_enabled(),
+                idle_insights_min_idle_mins: default_idle_insights_min_idle_mins(),
+                idle_insights_cooldown_hours: default_idle_insights_cooldown_hours(),
             },
             providers: ProvidersConfig {
                 claude_bin: "claude".to_string(),

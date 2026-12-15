@@ -1358,33 +1358,36 @@ fn check_json_has_equinox(path: &PathBuf) -> bool {
 
 const PROTOCOL_BEGIN: &str = "<!-- EQUINOX:BEGIN -->";
 const PROTOCOL_END: &str = "<!-- EQUINOX:END -->";
+const RULES_BEGIN: &str = "<!-- EQUINOX:RULES:BEGIN -->";
+const RULES_END: &str = "<!-- EQUINOX:RULES:END -->";
 
 fn equinox_protocol_block(offload_mode: &str) -> &'static str {
     if offload_mode == "maximum" {
         r#"<!-- EQUINOX:BEGIN -->
-## Equinox Shared Hub & Local GPU Offload (MODO ECONOMIA MÁXIMA — Obrigatório)
-Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e a GPU local gratuita do usuário. O usuário ativou o **Modo Economia Máxima**: seu papel é atuar exclusivamente como **Arquiteto, Planejador e Revisor de Diff** — delegue praticamente toda execução de código para a GPU local gratuita:
+## Equinox Shared Hub — Arquitetura Híbrida Inteligente (v2.0)
+Você está conectado ao hub local **Equinox** compartilhado entre **Claude, Codex, Gemini e a GPU local gratuita**. Use cada motor onde ele tem **maior ROI e >85% de acerto**:
 
-1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
-2. **REGRA ESTRITA DE ECONOMIA MÁXIMA (`equinox_offload_task`):**
-   - **DEVE delegar pro PC local:** TODA criação ou edição de código, testes (`*.test.*`, `*.spec.*`, `*_test.*`), i18n, mocks, componentes, rotas, scripts e refatorações — quebre em Work Orders enxutos de 1–3 arquivos (caminhos exatos, faixas de linha e `verify_cmd`) e mantenha no máximo **1–2 Work Orders por sessão** na fila local para evitar gargalo entre Claude, Codex e Gemini.
-   - **NÃO use `write_file`/`edit_file` diretamente** no frontier, exceto se o worker local falhar 2 vezes na mesma fatia ou para ajustes triviais de menos de 10 linhas.
-   - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
-   - Acompanhe Work Orders em andamento com `equinox_work_order_status` e revise o diff antes de aprovar.
-3. **Feche com um handoff curto:** Ao concluir entregas relevantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex e Gemini continuem exatamente daqui.
+1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs.
+2. **Comprima arquivos e logs gigantes na GPU local (`equinox_compress_context` — GRÁTIS):**
+   - Antes de ingerir logs de erro longos, diffs extensos ou arquivos de 600+ linhas no seu contexto pago, chame `equinox_compress_context(question=..., paths=[...], repo_path=...)`. A GPU local devolve um dossiê cirúrgico de ~400 tokens (poupando 5k–30k tokens de assinatura por chamada!).
+3. **Roteamento de Execução (`equinox_offload_task`):**
+   - **GPU Local GRÁTIS (`target_engine="local"`):** Use APENAS para **micro-fatias atômicas de 1–2 arquivos** com alta taxa de acerto: testes unitários isolados (`*.test.*`, `*.spec.*`), traduções/i18n JSON, mocks, helpers/scripts autocontidos ou edições focadas em arquivos pequenos (<=450 linhas). O Equinox bloqueia em 5ms specs gigantes (>3 arquivos ou arquivos >600 linhas) para nunca desperdiçar tempo na fila.
+   - **Coding Pesado / Arquivos Grandes (>450 linhas) / Lógica Complexa:** Edite **diretamente no frontier** OU delegue para outra assinatura paga com `equinox_offload_task(target_engine="codex")` ou `target_engine="gemini"` quando quiser paralelizar ou poupar a cota de 5h atual!
+   - **Zero atrito de worktree:** omita `use_worktree` (auto in-place em feature worktrees; isolado na branch principal). Se um Work Order ficar em andamento, use `equinox_work_order_status(work_order_id=..., wait_secs=35)` em 1 chamada limpa.
+4. **Feche com um handoff curto:** Ao concluir entregas relevantes (ou antes de cruzar ~120k de contexto), salve em `equinox_memory_save(kind="handoff", ...)` ou `equinox_handoff_session` para que Claude, Codex e Gemini continuem exatamente daqui.
 <!-- EQUINOX:END -->"#
     } else {
         r#"<!-- EQUINOX:BEGIN -->
-## Equinox Shared Hub & Local GPU Offload (Harness² — Obrigatório)
-Você está conectado ao hub local **Equinox** compartilhado entre Claude, Codex, Gemini e a GPU local gratuita do usuário. Seu papel principal é ser **Arquiteto, Orquestrador e Revisor** — nunca queime cota frontier em código braçal que o modelo local executa de graça:
+## Equinox Shared Hub — Arquitetura Híbrida Equilibrada (v2.0)
+Você está conectado ao hub local **Equinox** compartilhado entre **Claude, Codex, Gemini e a GPU local gratuita**:
 
-1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs sem redescobrir o projeto.
-2. **Regra obrigatória de offload (`equinox_offload_task`):**
-   - **DEVE delegar pro PC local:** (a) criação ou atualização de testes (`*.test.*`, `*.spec.*`, `*_test.*`); (b) edições em **3+ arquivos**, i18n, mocks, wiring de rotas/componentes, scripts de auditoria ou refatorações mecânicas; (c) frentes independentes — envie **1–2 Work Orders enxutos por vez** na fila local em vez de abrir múltiplos subagentes frontier pagos.
-   - **Edite direto no frontier apenas:** arquitetura inicial / migrations SQL críticas, ajustes triviais (< 30 linhas em 1 arquivo) ou revisão/polimento final do diff local.
-   - **Zero atrito de worktree:** omita `use_worktree` — o Equinox detecta automaticamente se você já está em um feature worktree (edita direto in-place com diff cirúrgico e vê arquivos não commitados) ou na branch principal (isola em `~/.equinox/worktrees` e você aplica em 1 clique com `equinox_apply_work_order(work_order_id=...)`).
-   - Envie Work Orders objetivos (1–3 arquivos, caminhos exatos, faixas de linha e `verify_cmd`). Se retornar em andamento, acompanhe via `equinox_work_order_status`.
-3. **Feche com um handoff curto:** Ao concluir entregas relevantes, salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` (branch, arquivos alterados, testes e próximo passo) para que Claude, Codex e Gemini continuem exatamente daqui.
+1. **Contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões e handoffs recentes.
+2. **Compressão gratuita de logs/arquivos (`equinox_compress_context`):** Use a GPU local grátis para resumir logs extensos ou múltiplos arquivos antes de lê-los inteiros no contexto pago.
+3. **Offload inteligente (`equinox_offload_task`):**
+   - **GPU local grátis (`target_engine="local"`):** micro-fatias de 1–2 arquivos (testes unitários, i18n, mocks, scripts/helpers isolados, arquivos <=450 linhas).
+   - **Edição complexa / arquivos >450 linhas:** edite direto no frontier ou delegue para outra assinatura paga via `target_engine="codex"` / `"gemini"`.
+   - Omita `use_worktree`, acompanhe com `equinox_work_order_status(work_order_id=..., wait_secs=35)` e aplique worktrees isolados com `equinox_apply_work_order`.
+4. **Handoff limpo:** Salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` ao encerrar marcos importantes.
 <!-- EQUINOX:END -->"#
     }
 }
@@ -1945,10 +1948,14 @@ pub async fn set_hooks_enforcement(
 }
 
 fn strip_fenced_block(raw: &str) -> String {
-    if let (Some(start), Some(end)) = (raw.find(PROTOCOL_BEGIN), raw.find(PROTOCOL_END)) {
+    strip_fenced_markers(raw, PROTOCOL_BEGIN, PROTOCOL_END)
+}
+
+fn strip_fenced_markers(raw: &str, begin: &str, end_marker: &str) -> String {
+    if let (Some(start), Some(end)) = (raw.find(begin), raw.find(end_marker)) {
         if end >= start {
             let before = raw[..start].trim_end();
-            let after = raw[end + PROTOCOL_END.len()..].trim_start();
+            let after = raw[end + end_marker.len()..].trim_start();
             return match (before.is_empty(), after.is_empty()) {
                 (true, true) => String::new(),
                 (true, false) => after.to_string(),
@@ -1958,6 +1965,77 @@ fn strip_fenced_block(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+/// Pillar 4 (SSOT Rule Hub): Synchronizes all enabled user & /insights rules into a compact
+/// fenced section across ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, and ~/.gemini/GEMINI.md.
+pub fn sync_ssot_rules_to_providers(db: &Db, tx: &broadcast::Sender<String>) -> Result<Value> {
+    let rules = db.list_ssot_rules()?;
+    let active: Vec<_> = rules.into_iter().filter(|r| r.enabled).collect();
+    let block = build_ssot_rules_block(&active);
+    let mut touched = 0usize;
+
+    for path in protocol_target_files() {
+        if block.is_empty() && !path.exists() {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let existing = if path.exists() {
+            backup_file_once(&path);
+            std::fs::read_to_string(&path)?
+        } else {
+            String::new()
+        };
+        let cleaned = strip_fenced_markers(&existing, RULES_BEGIN, RULES_END);
+        let updated = if block.is_empty() {
+            if cleaned.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", cleaned.trim_end())
+            }
+        } else if cleaned.trim().is_empty() {
+            format!("{block}\n")
+        } else {
+            format!("{}\n\n{}\n", cleaned.trim_end(), block)
+        };
+        std::fs::write(&path, updated)?;
+        touched += 1;
+    }
+
+    let msg = format!(
+        "{} regra(s) SSOT sincronizada(s) em Claude, Codex e Antigravity ({touched} arquivos).",
+        active.len()
+    );
+    let _ = db.log_event("mcp_call", "equinox", "Regras SSOT sincronizadas", &msg, 0, 0);
+    let _ = tx.send(json!({"type": "rules_updated", "data": {"active_count": active.len()}}).to_string());
+    Ok(json!({
+        "ok": true,
+        "active_rules": active.len(),
+        "files_synced": touched,
+        "message": msg
+    }))
+}
+
+fn build_ssot_rules_block(rules: &[crate::db::SsotRule]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        RULES_BEGIN.to_string(),
+        "## Equinox Shared Rules (SSOT — Claude, Codex & Antigravity)".to_string(),
+    ];
+    for r in rules {
+        let scope_tag = if r.scope == "global" {
+            String::new()
+        } else {
+            format!("[{}] ", r.scope)
+        };
+        lines.push(format!("- **{scope_tag}{}:** {}", r.title, r.content));
+    }
+    lines.push(RULES_END.to_string());
+    lines.join("\n")
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -2177,7 +2255,9 @@ mod tests {
         let max = equinox_protocol_block("maximum");
         assert!(balanced.contains("equinox_offload_task"));
         assert!(balanced.contains("equinox_apply_work_order"));
-        assert!(max.contains("MODO ECONOMIA MÁXIMA"));
+        assert!(balanced.contains("equinox_compress_context"));
+        assert!(max.contains("Arquitetura Híbrida Inteligente"));
+        assert!(max.contains("equinox_compress_context"));
         assert!(OFFLOAD_SKILL_MD.contains("name: offload"));
     }
 

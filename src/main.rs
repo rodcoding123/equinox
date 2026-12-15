@@ -5,6 +5,7 @@ mod catalog;
 mod config;
 mod db;
 mod hooks;
+mod insights;
 mod llm;
 mod mcp;
 mod notify;
@@ -120,6 +121,11 @@ async fn main() -> Result<()> {
             if let Ok(reaped) = db.reap_orphaned_work_orders() {
                 if reaped > 0 {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
+                }
+            }
+            if let Ok(backfilled) = worker::backfill_historical_work_orders(&db, &cfg.local_engine.model) {
+                if backfilled > 0 {
+                    tracing::info!("Backfilled v2.0 benchmark/quality metrics on {backfilled} historical Work Order(s)");
                 }
             }
             let engine = LocalEngineManager::new(&cfg.local_engine);

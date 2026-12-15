@@ -2,6 +2,7 @@ use crate::bootstrap;
 use crate::brain;
 use crate::config::{self, EquinoxConfig, LocalEngineConfig};
 use crate::db::{Db, NewMemory};
+use crate::insights;
 use crate::llm::LocalEngineManager;
 use crate::mcp;
 use crate::providers;
@@ -68,8 +69,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/work-orders/{id}", get(get_work_order))
         .route("/api/work-orders/{id}/apply", post(apply_work_order))
         .route("/api/work-orders/{id}/escalate", post(escalate_work_order))
+        .route("/api/work-orders/{id}/audit", post(audit_work_order_diff))
         .route("/api/queue/status", get(get_queue_status))
         .route("/api/queue/config", post(update_queue_config))
+        // Equinox v2.0: Real-Repo Benchmarks, Context Diet, Attention Radar, Idle Insights & SSOT Rules
+        .route("/api/benchmarks", get(get_benchmarks))
+        .route("/api/context-diet", get(get_context_diet))
+        .route("/api/context/compress", post(compress_context_api))
+        .route("/api/attention-radar", get(get_attention_radar))
+        .route("/api/insights", get(get_insights_overview))
+        .route("/api/insights/generate", post(generate_insights_now))
+        .route("/api/insights/config", post(update_insights_config))
+        .route("/api/insights/latest/html", get(get_latest_insights_html))
+        .route("/api/insights/{id}/html", get(get_insights_html_by_id))
+        .route("/api/rules", get(list_ssot_rules).post(create_ssot_rule))
+        .route("/api/rules/sync", post(sync_ssot_rules))
+        .route("/api/rules/{id}/toggle", patch(toggle_ssot_rule))
+        .route("/api/rules/{id}", delete(delete_ssot_rule))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -975,4 +991,311 @@ async fn serve_embedded_ui(uri: Uri) -> Response {
 
 fn err_json(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({"error": msg}))).into_response()
+}
+
+// ============================================================================
+// EQUINOX v2.0 HANDLERS (Benchmarks, Context Diet, Attention, Insights, SSOT, Audit)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct BenchmarkQuery {
+    days: Option<u32>,
+    category: Option<String>,
+}
+
+async fn get_benchmarks(
+    State(state): State<AppState>,
+    Query(q): Query<BenchmarkQuery>,
+) -> impl IntoResponse {
+    let days = q.days.unwrap_or(7).clamp(1, 90);
+    let db = state.db.clone();
+    let cat = q.category.clone();
+    match tokio::task::spawn_blocking(move || insights::compute_benchmark_report(&db, days, cat.as_deref())).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_context_diet(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || insights::audit_context_diet(&db)).await {
+        Ok(audit) => (StatusCode::OK, Json(audit)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_attention_radar(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || insights::compute_attention_radar(&db)).await {
+        Ok(radar) => (StatusCode::OK, Json(radar)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_insights_overview(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let history = state.db.list_insight_reports(12).unwrap_or_default();
+    let latest_full: Option<insights::FullInsightReport> = history
+        .first()
+        .and_then(|row| serde_json::from_str(&row.payload_json).ok());
+    let history_meta: Vec<Value> = history
+        .iter()
+        .map(|h| {
+            json!({
+                "id": h.id,
+                "window_days": h.window_days,
+                "generated_by_model": h.generated_by_model,
+                "trigger_source": h.trigger_source,
+                "headline": h.headline,
+                "html_path": h.html_path,
+                "created_at": h.created_at
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "latest": latest_full,
+        "history": history_meta,
+        "config": {
+            "idle_insights_enabled": cfg.routing.idle_insights_enabled,
+            "idle_insights_min_idle_mins": cfg.routing.idle_insights_min_idle_mins,
+            "idle_insights_cooldown_hours": cfg.routing.idle_insights_cooldown_hours,
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+struct GenerateInsightsBody {
+    days: Option<u32>,
+}
+
+async fn generate_insights_now(
+    State(state): State<AppState>,
+    Json(body): Json<GenerateInsightsBody>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let days = body.days.unwrap_or(7).clamp(1, 30);
+    match insights::generate_insight_report(
+        &state.db,
+        &cfg,
+        &state.engine,
+        &state.tx,
+        days,
+        "manual",
+    )
+    .await
+    {
+        Ok(rep) => (StatusCode::OK, Json(rep)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct InsightsConfigBody {
+    idle_insights_enabled: Option<bool>,
+    idle_insights_min_idle_mins: Option<u64>,
+    idle_insights_cooldown_hours: Option<u64>,
+}
+
+async fn update_insights_config(
+    State(state): State<AppState>,
+    Json(body): Json<InsightsConfigBody>,
+) -> impl IntoResponse {
+    let mut cfg = state.cfg.write().await;
+    if let Some(en) = body.idle_insights_enabled {
+        cfg.routing.idle_insights_enabled = en;
+    }
+    if let Some(m) = body.idle_insights_min_idle_mins {
+        cfg.routing.idle_insights_min_idle_mins = m.clamp(5, 120);
+    }
+    if let Some(h) = body.idle_insights_cooldown_hours {
+        cfg.routing.idle_insights_cooldown_hours = h.clamp(1, 72);
+    }
+    if let Err(e) = cfg.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "idle_insights_enabled": cfg.routing.idle_insights_enabled,
+            "idle_insights_min_idle_mins": cfg.routing.idle_insights_min_idle_mins,
+            "idle_insights_cooldown_hours": cfg.routing.idle_insights_cooldown_hours,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_latest_insights_html(State(state): State<AppState>) -> Response {
+    match state.db.latest_insight_report() {
+        Ok(Some(row)) => serve_insight_row_html(&row),
+        _ => {
+            // Generate a fast deterministic report on the fly so the HTML button ALWAYS works!
+            let bm = insights::compute_benchmark_report(&state.db, 7, None);
+            let diet = insights::audit_context_diet(&state.db);
+            let narr = insights::build_deterministic_narrative(&bm, &diet);
+            let full = insights::FullInsightReport {
+                id: "live".into(),
+                window_days: 7,
+                generated_by_model: "equinox-live".into(),
+                trigger_source: "manual".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                html_path: None,
+                benchmark: bm,
+                context_diet: diet,
+                narrative: narr,
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                insights::render_insights_html(&full),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_insights_html_by_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_insight_report(&id) {
+        Ok(Some(row)) => serve_insight_row_html(&row),
+        _ => (StatusCode::NOT_FOUND, "Relatório não encontrado").into_response(),
+    }
+}
+
+fn serve_insight_row_html(row: &crate::db::InsightReportRow) -> Response {
+    if let Some(ref p) = row.html_path {
+        if let Ok(html) = std::fs::read_to_string(p) {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                html,
+            )
+                .into_response();
+        }
+    }
+    if let Ok(full) = serde_json::from_str::<insights::FullInsightReport>(&row.payload_json) {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            insights::render_insights_html(&full),
+        )
+            .into_response();
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, "Falha ao renderizar HTML").into_response()
+}
+
+// ---------- SSOT Rule Hub Handlers ----------
+
+async fn list_ssot_rules(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_ssot_rules() {
+        Ok(rules) => (StatusCode::OK, Json(json!({ "rules": rules }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateRuleBody {
+    title: String,
+    content: String,
+    scope: Option<String>,
+    source: Option<String>,
+}
+
+async fn create_ssot_rule(
+    State(state): State<AppState>,
+    Json(body): Json<CreateRuleBody>,
+) -> impl IntoResponse {
+    if body.title.trim().is_empty() || body.content.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Título e conteúdo são obrigatórios.".into());
+    }
+    let rule = match state.db.insert_ssot_rule(
+        &body.title,
+        &body.content,
+        body.scope.as_deref().unwrap_or("global"),
+        body.source.as_deref().unwrap_or("user"),
+    ) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let sync = setup::sync_ssot_rules_to_providers(&state.db, &state.tx).ok();
+    (StatusCode::CREATED, Json(json!({ "rule": rule, "sync": sync }))).into_response()
+}
+
+async fn toggle_ssot_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ToggleBoolBody>,
+) -> impl IntoResponse {
+    match state.db.toggle_ssot_rule(&id, body.enabled) {
+        Ok(true) => {
+            let sync = setup::sync_ssot_rules_to_providers(&state.db, &state.tx).ok();
+            (StatusCode::OK, Json(json!({ "ok": true, "sync": sync }))).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Regra não encontrada".into()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_ssot_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_ssot_rule(&id) {
+        Ok(true) => {
+            let sync = setup::sync_ssot_rules_to_providers(&state.db, &state.tx).ok();
+            (StatusCode::OK, Json(json!({ "ok": true, "sync": sync }))).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Regra não encontrada".into()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn sync_ssot_rules(State(state): State<AppState>) -> impl IntoResponse {
+    match setup::sync_ssot_rules_to_providers(&state.db, &state.tx) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+// ---------- Pillar 6: 1-Round Bounded Diff Audit ----------
+
+#[derive(Deserialize)]
+struct AuditDiffBody {
+    reviewer: Option<String>,
+}
+
+async fn audit_work_order_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AuditDiffBody>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let reviewer = body.reviewer.as_deref().unwrap_or("local");
+    match worker::audit_work_order_diff(
+        &state.db,
+        &cfg,
+        &state.engine,
+        &state.tx,
+        &id,
+        reviewer,
+    )
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn compress_context_api(
+    State(state): State<AppState>,
+    Json(req): Json<worker::CompressContextReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match worker::compress_context(&state.db, &cfg, &state.engine, &state.tx, req).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }

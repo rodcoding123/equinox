@@ -7,11 +7,14 @@ import {
   Pencil,
   Play,
   Plus,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import {
   api,
+  DiffAuditReport,
   fmtCronHuman,
+  fmtModelName,
   fmtTime,
   fmtTokens,
   QueueStatus,
@@ -46,6 +49,9 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
   const [expandedWoId, setExpandedWoId] = useState<string | null>(null);
   const [stepsByWo, setStepsByWo] = useState<Record<string, WorkOrderStep[]>>({});
   const [expandedStepsWoId, setExpandedStepsWoId] = useState<string | null>(null);
+  const [auditReviewer, setAuditReviewer] = useState<'local' | 'claude' | 'codex' | 'gemini'>('local');
+  const [auditingWoId, setAuditingWoId] = useState<string | null>(null);
+  const [auditByWo, setAuditByWo] = useState<Record<string, DiffAuditReport>>({});
 
   async function toggleSteps(woId: string) {
     if (expandedStepsWoId === woId) {
@@ -72,6 +78,7 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
   const [cRepo, setCRepo] = useState('');
   const [cSpec, setCSpec] = useState('');
   const [cVerify, setCVerify] = useState('');
+  const [cEngine, setCEngine] = useState<'local' | 'codex' | 'gemini' | 'claude'>('local');
 
   async function loadAll() {
     try {
@@ -173,27 +180,43 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
     if (!cTitle.trim() || !cRepo.trim() || !cSpec.trim()) return;
     setBusyId('new-code');
     try {
-      const wo = await api.workOrderDispatch({
+      const wo = await api.workOrderCreateWithEngine({
         title: cTitle.trim(),
         repo_path: cRepo.trim(),
         spec: cSpec.trim(),
-        files_hint: [],
         verify_cmd: cVerify.trim() || undefined,
-        use_worktree: true,
-        requested_by: 'dashboard',
+        target_engine: cEngine,
       });
       setCTitle('');
       setCSpec('');
       setCVerify('');
       setShowNewCode(false);
       setExpandedWoId(wo.id);
-      onToast('Tarefa enviada para sua IA local em cópia isolada do projeto.');
+      onToast(
+        cEngine === 'local'
+          ? 'Micro-tarefa enviada para sua GPU local gratuita.'
+          : `Tarefa enviada diretamente para a assinatura ${cEngine.toUpperCase()}.`
+      );
       await loadAll();
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao criar tarefa.');
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleAuditWo(woId: string) {
+    setAuditingWoId(woId);
+    try {
+      const rep = await api.workOrderAudit(woId, auditReviewer);
+      setAuditByWo((prev) => ({ ...prev, [woId]: rep }));
+      onToast(`Auditoria 1-rodada concluída (${rep.verdict}) via ${rep.reviewer_model}.`);
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Falha ao auditar diff.');
+    } finally {
+      setAuditingWoId(null);
     }
   }
 
@@ -652,21 +675,42 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                   required
                 />
               </div>
-              <div className="eq-field">
-                <label className="eq-label">Comando para testar depois (opcional)</label>
-                <input
-                  className="eq-input mono"
-                  placeholder="Ex: npm test  ou  cargo test"
-                  value={cVerify}
-                  onChange={(e) => setCVerify(e.target.value)}
-                />
+              <div className="eq-grid-2">
+                <div className="eq-field">
+                  <label className="eq-label">Comando para testar depois (opcional)</label>
+                  <input
+                    className="eq-input mono"
+                    placeholder="Ex: npm test  ou  cargo test"
+                    value={cVerify}
+                    onChange={(e) => setCVerify(e.target.value)}
+                  />
+                </div>
+                <div className="eq-field">
+                  <label className="eq-label">Motor de execução</label>
+                  <select
+                    className="eq-input"
+                    value={cEngine}
+                    onChange={(e) =>
+                      setCEngine(e.target.value as 'local' | 'codex' | 'gemini' | 'claude')
+                    }
+                  >
+                    <option value="local">GPU Local grátis (micro-fatias 1–2 arqs)</option>
+                    <option value="codex">Codex CLI (assinatura · código pesado)</option>
+                    <option value="gemini">Gemini CLI (assinatura · código pesado)</option>
+                    <option value="claude">Claude CLI (assinatura · código pesado)</option>
+                  </select>
+                </div>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="eq-btn soft" onClick={() => setShowNewCode(false)}>
                   Cancelar
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busyId === 'new-code'}>
-                  {busyId === 'new-code' ? 'Enviando…' : 'Executar grátis no PC'}
+                  {busyId === 'new-code'
+                    ? 'Enviando…'
+                    : cEngine === 'local'
+                      ? 'Executar grátis no PC'
+                      : `Delegar para ${cEngine.toUpperCase()}`}
                 </button>
               </div>
             </form>
@@ -680,6 +724,19 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
           ) : (
             workOrders.map((wo) => {
               const open = expandedWoId === wo.id;
+              const parsedAudit: DiffAuditReport | null =
+                auditByWo[wo.id] ??
+                (wo.audit_report
+                  ? (() => {
+                      try {
+                        return JSON.parse(wo.audit_report) as DiffAuditReport;
+                      } catch {
+                        return null;
+                      }
+                    })()
+                  : null);
+              const qScore = wo.quality_score ?? 0;
+              const qClass = qScore >= 75 ? 'high' : qScore >= 50 ? 'mid' : 'low';
               return (
                 <div key={wo.id} className="eq-card">
                   <div className="eq-card-head" style={{ marginBottom: 8 }}>
@@ -687,32 +744,53 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                       <div className="eq-row-name" style={{ fontSize: 15.5 }}>
                         {wo.title}
                       </div>
-                      <div className="eq-row-hint">
-                        {wo.repo_path} · {wo.steps_taken} passos
-                        <span className="eq-pill gray" style={{ marginLeft: 8 }}>
-                          via {wo.requested_by}
+                      <div className="eq-row-hint" style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                        <span>
+                          {wo.repo_path} · {wo.steps_taken} passos
+                          {wo.duration_ms > 0 ? ` · ${(wo.duration_ms / 1000).toFixed(0)}s` : ''}
                         </span>
+                        <span className="eq-pill gray">via {wo.requested_by}</span>
+                        {wo.local_model && (
+                          <span className="eq-pill blue mono" style={{ fontSize: 11.5 }}>
+                            {fmtModelName(wo.local_model)}
+                          </span>
+                        )}
+                        {wo.task_category && wo.task_category !== 'other' && (
+                          <span className="eq-pill gray">{wo.task_category}</span>
+                        )}
+                        {(wo.diff_lines_added > 0 || wo.diff_lines_removed > 0) && (
+                          <span className="eq-pill gray mono" style={{ fontSize: 11.5 }}>
+                            +{wo.diff_lines_added} / -{wo.diff_lines_removed}
+                          </span>
+                        )}
                         {wo.frontier_tokens_saved > 0 && (
-                          <span className="eq-pill green" style={{ marginLeft: 6 }}>
+                          <span className="eq-pill green">
                             ~{fmtTokens(wo.frontier_tokens_saved)} tok poupados
                           </span>
                         )}
                       </div>
                     </div>
-                    <span
-                      className={`eq-pill ${
-                        wo.status === 'succeeded' || wo.status === 'applied'
-                          ? 'green'
-                          : wo.status === 'running' || wo.status === 'queued'
-                            ? 'amber'
-                            : wo.status === 'failed'
-                              ? 'red'
-                              : 'blue'
-                      }`}
-                    >
-                      {wo.status === 'succeeded' && <CheckCircle2 size={13} />}
-                      {humanWoStatus(wo.status)}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {qScore > 0 && (
+                        <span className={`eq-score-badge ${qClass}`} title="Nota empírica do Work Order (0–100)">
+                          {qScore}/100
+                        </span>
+                      )}
+                      <span
+                        className={`eq-pill ${
+                          wo.status === 'succeeded' || wo.status === 'applied'
+                            ? 'green'
+                            : wo.status === 'running' || wo.status === 'queued'
+                              ? 'amber'
+                              : wo.status === 'failed'
+                                ? 'red'
+                                : 'blue'
+                        }`}
+                      >
+                        {wo.status === 'succeeded' && <CheckCircle2 size={13} />}
+                        {humanWoStatus(wo.status)}
+                      </span>
+                    </div>
                   </div>
 
                   {(wo.summary || wo.error) && (
@@ -721,7 +799,7 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                     {wo.git_diff && (
                       <button
                         className="eq-btn soft sm"
@@ -729,6 +807,34 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                       >
                         {open ? 'Ocultar alterações' : 'Ver alterações'}
                       </button>
+                    )}
+                    {wo.git_diff && (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <select
+                          className="eq-input"
+                          style={{ padding: '4px 9px', fontSize: 12, width: 'auto', height: 30 }}
+                          value={auditReviewer}
+                          onChange={(e) =>
+                            setAuditReviewer(
+                              e.target.value as 'local' | 'claude' | 'codex' | 'gemini'
+                            )
+                          }
+                          aria-label="Revisor da auditoria 1-rodada"
+                        >
+                          <option value="local">Auditar: GPU Local (grátis)</option>
+                          <option value="claude">Auditar: Claude</option>
+                          <option value="codex">Auditar: Codex</option>
+                          <option value="gemini">Auditar: Gemini</option>
+                        </select>
+                        <button
+                          className="eq-btn sm"
+                          disabled={auditingWoId === wo.id}
+                          onClick={() => handleAuditWo(wo.id)}
+                        >
+                          <ShieldCheck size={13} />
+                          {auditingWoId === wo.id ? 'Auditando…' : 'Auditar Diff (2ª Opinião)'}
+                        </button>
+                      </div>
                     )}
                     {wo.worktree_path && wo.git_diff && wo.status !== 'applied' && (
                       <button
@@ -752,6 +858,63 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
                       {expandedStepsWoId === wo.id ? 'Ocultar passos' : 'Ver passos'}
                     </button>
                   </div>
+
+                  {parsedAudit && (
+                    <div className="eq-audit-box">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <strong style={{ fontSize: 13 }}>Auditoria 1-Rodada</strong>
+                          <span
+                            className={`eq-pill ${
+                              parsedAudit.verdict === 'clean'
+                                ? 'green'
+                                : parsedAudit.verdict === 'critical'
+                                  ? 'red'
+                                  : 'amber'
+                            }`}
+                          >
+                            {parsedAudit.verdict === 'clean'
+                              ? 'Limpo'
+                              : parsedAudit.verdict === 'critical'
+                                ? 'Bug Crítico'
+                                : 'Atenção'}
+                          </span>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                            via {fmtModelName(parsedAudit.reviewer_model)} · {(parsedAudit.duration_ms / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                      </div>
+                      <div style={{ fontSize: 13, color: 'var(--eq-ink-1)', marginTop: 6 }}>
+                        {parsedAudit.summary}
+                      </div>
+                      {parsedAudit.findings && parsedAudit.findings.length > 0 && (
+                        <div>
+                          {parsedAudit.findings.map((f, idx) => (
+                            <div key={idx} className="eq-audit-finding">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                                <span
+                                  className={`eq-pill ${f.severity === 'critical' ? 'red' : 'amber'}`}
+                                  style={{ padding: '1px 7px', fontSize: 11 }}
+                                >
+                                  {f.severity === 'critical' ? 'Crítico' : 'Alerta'}
+                                </span>
+                                <code style={{ fontSize: 11.5 }}>
+                                  {f.file}
+                                  {f.line ? `:${f.line}` : ''}
+                                </code>
+                              </div>
+                              <div>{f.issue}</div>
+                              {f.fix && (
+                                <div style={{ color: 'var(--eq-green)', marginTop: 3 }}>
+                                  Correção: {f.fix}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {expandedStepsWoId === wo.id && (
                     <div className="eq-output-box" style={{ marginTop: 12, maxHeight: 240, overflowY: 'auto' }}>

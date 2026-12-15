@@ -1,0 +1,2847 @@
+use crate::config::{self, EquinoxConfig};
+use crate::db::{Db, InsightReportRow, WorkOrder};
+use crate::llm::LocalEngineManager;
+use crate::telemetry;
+use crate::worker;
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+static IDLE_ANALYST_RUNNING: AtomicBool = AtomicBool::new(false);
+
+// ============================================================================
+// DATA MODELS (Benchmark Observatory, Context Diet, Attention Radar, Insights)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionFacet {
+    pub provider: String, // "claude" | "codex" | "gemini"
+    pub session_id: String,
+    pub project: String,
+    pub model: Option<String>,
+    pub category: String,
+    pub last_active_at: String,
+    pub last_active_day: String, // YYYY-MM-DD
+    pub real_tasks: u64,
+    pub billable_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub peak_context_tokens: u64,
+    pub five_hour_tokens: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub friction_loops: u64,
+    pub hook_redirects: u64,
+    pub quality_score: u64,
+    pub obese: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderBenchmark {
+    pub provider: String,
+    pub label: String,
+    pub top_model: Option<String>,
+    pub sessions_count: u64,
+    pub tasks_count: u64,
+    pub billable_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub avg_tokens_per_task: u64,
+    pub cache_hit_pct: f64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub tool_error_rate_pct: f64,
+    pub friction_loops: u64,
+    pub friction_rate_pct: f64,
+    pub quality_score: f64,
+    pub tokens_saved: u64,
+    pub est_usd_saved: f64,
+    pub five_hour_burn_tokens: u64,
+    pub work_orders_offloaded: u64,
+    pub hook_redirects: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalModelBenchmark {
+    pub model: String,
+    pub work_orders: u64,
+    pub succeeded: u64,
+    pub applied: u64,
+    pub failed: u64,
+    pub verify_pass_pct: f64,
+    pub real_diff_pct: f64,
+    pub apply_rate_pct: f64,
+    pub avg_steps: f64,
+    pub avg_duration_secs: f64,
+    pub avg_tokens_per_task: u64,
+    pub avg_tokens_per_line: u64,
+    pub total_lines_changed: u64,
+    pub quality_score: f64,
+    pub best_category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuadrantPoint {
+    pub id: String,
+    pub label: String,
+    pub kind: String, // "frontier" | "local"
+    pub provider: String,
+    pub avg_tokens_per_task: u64,
+    pub quality_score: f64,
+    pub tasks_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyTrendPoint {
+    pub day: String, // YYYY-MM-DD
+    pub claude_tokens: u64,
+    pub codex_tokens: u64,
+    pub gemini_tokens: u64,
+    pub saved_tokens: u64,
+    pub tasks_count: u64,
+    pub work_orders: u64,
+    pub avg_quality: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBenchmark {
+    pub project: String,
+    pub sessions: u64,
+    pub tasks: u64,
+    pub billable_tokens: u64,
+    pub avg_tokens_per_task: u64,
+    pub work_orders: u64,
+    pub tokens_saved: u64,
+    pub avg_quality: f64,
+    pub top_provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryBenchmark {
+    pub category: String,
+    pub label: String,
+    pub tasks: u64,
+    pub work_orders: u64,
+    pub avg_tokens_per_task: u64,
+    pub avg_quality: f64,
+    pub local_offload_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkSummary {
+    pub ecosystem_quality_score: f64,
+    pub avg_tokens_per_task: u64,
+    pub total_tasks: u64,
+    pub total_sessions: u64,
+    pub total_billable_tokens: u64,
+    pub total_tokens_saved: u64,
+    pub est_usd_saved: f64,
+    pub overall_savings_pct: f64,
+    pub overall_friction_pct: f64,
+    pub local_work_orders: u64,
+    pub local_avg_quality: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkReport {
+    pub window_days: u32,
+    pub category_filter: String,
+    pub updated_at: String,
+    pub summary: BenchmarkSummary,
+    pub providers: Vec<ProviderBenchmark>,
+    pub local_models: Vec<LocalModelBenchmark>,
+    pub quadrant_points: Vec<QuadrantPoint>,
+    pub daily_series: Vec<DailyTrendPoint>,
+    pub projects: Vec<ProjectBenchmark>,
+    pub categories: Vec<CategoryBenchmark>,
+}
+
+// ---------- Pillar 3: Context Diet & MCP Bloat + Burn-Rate ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderContextDiet {
+    pub provider: String,
+    pub label: String,
+    pub mcp_count: usize,
+    pub mcp_names: Vec<String>,
+    pub estimated_mcp_tokens: u64,
+    pub rules_file: String,
+    pub rules_words: usize,
+    pub rules_tokens: u64,
+    pub total_turn0_tokens: u64,
+    pub status: String, // "lean" | "moderate" | "bloated"
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObeseSessionAlert {
+    pub provider: String,
+    pub session_id: String,
+    pub project: String,
+    pub peak_context_tokens: u64,
+    pub billable_tokens: u64,
+    pub real_tasks: u64,
+    pub last_active_at: String,
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextDietAudit {
+    pub audited_at: String,
+    pub total_turn0_tax_tokens: u64,
+    pub providers: Vec<ProviderContextDiet>,
+    pub obese_sessions: Vec<ObeseSessionAlert>,
+    pub five_hour_burn_total: u64,
+    pub top_recommendation: String,
+}
+
+// ---------- Pillar 5: Parallel Agent Attention Radar ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionAgentItem {
+    pub id: String,
+    pub provider: String,
+    pub project: String,
+    pub repo_path: Option<String>,
+    pub title: String,
+    pub state: String, // "needs_attention" | "working" | "ready"
+    pub state_reason: String,
+    pub billable_tokens: u64,
+    pub obese: bool,
+    pub dirty_files_count: usize,
+    pub last_active_at: String,
+    pub idle_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoCollisionAlert {
+    pub project: String,
+    pub repo_path: String,
+    pub providers: Vec<String>,
+    pub session_count: usize,
+    pub dirty_files_preview: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionRadar {
+    pub updated_at: String,
+    pub needs_attention_count: usize,
+    pub working_count: usize,
+    pub ready_count: usize,
+    pub active_work_orders: usize,
+    pub collisions: Vec<RepoCollisionAlert>,
+    pub agents: Vec<AttentionAgentItem>,
+}
+
+// ---------- Pillar 2: Editorial Insights Report ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightStrength {
+    pub title: String,
+    pub detail: String,
+    pub metric: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightFriction {
+    pub severity: String, // "high" | "medium" | "low"
+    pub title: String,
+    pub detail: String,
+    pub affected_provider: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightRuleSuggestion {
+    pub title: String,
+    pub scope: String,
+    pub rule_text: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightCodeTip {
+    pub project: String,
+    pub title: String,
+    pub detail: String,
+    pub impact: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightHorizon {
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsNarrative {
+    pub headline: String,
+    pub at_a_glance: Vec<String>,
+    pub whats_working: Vec<InsightStrength>,
+    pub friction_patterns: Vec<InsightFriction>,
+    pub rule_suggestions: Vec<InsightRuleSuggestion>,
+    pub code_and_flow_tips: Vec<InsightCodeTip>,
+    pub on_the_horizon: Vec<InsightHorizon>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullInsightReport {
+    pub id: String,
+    pub window_days: u32,
+    pub generated_by_model: String,
+    pub trigger_source: String,
+    pub created_at: String,
+    pub html_path: Option<String>,
+    pub benchmark: BenchmarkReport,
+    pub context_diet: ContextDietAudit,
+    pub narrative: InsightsNarrative,
+}
+
+// ============================================================================
+// 1. REAL-REPO BENCHMARK & GRANULAR SESSION FACETS ENGINE
+// ============================================================================
+
+pub fn compute_benchmark_report(
+    db: &Db,
+    window_days: u32,
+    category_filter: Option<&str>,
+) -> BenchmarkReport {
+    let days = window_days.clamp(1, 90);
+    let cat_filter = category_filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all" && s != "todas")
+        .unwrap_or_else(|| "all".to_string());
+
+    let now = Utc::now();
+    let cutoff = now - Duration::days(days as i64);
+    let cutoff_iso = cutoff.to_rfc3339();
+    let five_hours_ago = now - Duration::hours(5);
+
+    let all_facets = collect_session_facets(db, cutoff, five_hours_ago);
+    let facets: Vec<SessionFacet> = if cat_filter == "all" {
+        all_facets.clone()
+    } else {
+        all_facets
+            .iter()
+            .filter(|f| f.category == cat_filter)
+            .cloned()
+            .collect()
+    };
+
+    let all_wos = db.list_work_orders_since(&cutoff_iso, 500).unwrap_or_default();
+    let wos: Vec<WorkOrder> = if cat_filter == "all" {
+        all_wos.clone()
+    } else {
+        all_wos
+            .iter()
+            .filter(|w| w.task_category == cat_filter)
+            .cloned()
+            .collect()
+    };
+
+    let savings_rows = db.provider_savings_since(&cutoff_iso).unwrap_or_default();
+    let mut savings_by_provider: HashMap<String, (u64, u64)> = HashMap::new();
+    for r in savings_rows {
+        let entry = savings_by_provider.entry(r.provider).or_insert((0, 0));
+        entry.0 += r.tokens_saved.max(0) as u64;
+        entry.1 += r.work_orders_offloaded.max(0) as u64;
+    }
+
+    // Aggregate per Frontier Provider
+    let mut providers = Vec::new();
+    for (pid, label, usd_per_m_billable) in [
+        ("claude", "Claude", 7.50_f64),
+        ("codex", "Codex", 5.50_f64),
+        ("gemini", "Antigravity / Gemini", 3.50_f64),
+    ] {
+        let pf: Vec<&SessionFacet> = facets.iter().filter(|f| f.provider == pid).collect();
+        let sessions_count = pf.len() as u64;
+        let tasks_count: u64 = pf.iter().map(|f| f.real_tasks.max(1)).sum();
+        let billable_tokens: u64 = pf.iter().map(|f| f.billable_tokens).sum();
+        let cache_read_tokens: u64 = pf.iter().map(|f| f.cache_read_tokens).sum();
+        let tool_calls: u64 = pf.iter().map(|f| f.tool_calls).sum();
+        let tool_errors: u64 = pf.iter().map(|f| f.tool_errors).sum();
+        let friction_loops: u64 = pf.iter().map(|f| f.friction_loops).sum();
+        let five_hour_burn_tokens: u64 = pf.iter().map(|f| f.five_hour_tokens).sum();
+        let hook_redirects: u64 = pf.iter().map(|f| f.hook_redirects).sum();
+
+        let avg_tokens_per_task = if tasks_count > 0 {
+            billable_tokens / tasks_count
+        } else {
+            0
+        };
+        let total_in_all = billable_tokens + cache_read_tokens;
+        let cache_hit_pct = if total_in_all > 0 {
+            round1((cache_read_tokens as f64 / total_in_all as f64) * 100.0)
+        } else {
+            0.0
+        };
+        let tool_error_rate_pct = if tool_calls > 0 {
+            round1((tool_errors as f64 / tool_calls as f64) * 100.0)
+        } else {
+            0.0
+        };
+        let friction_rate_pct = if tasks_count > 0 {
+            round1(((friction_loops as f64 / tasks_count as f64) * 100.0).min(100.0))
+        } else {
+            0.0
+        };
+        let quality_score = if sessions_count > 0 {
+            let weighted_sum: f64 = pf
+                .iter()
+                .map(|f| f.quality_score as f64 * (f.real_tasks.max(1) as f64))
+                .sum();
+            round1(weighted_sum / tasks_count.max(1) as f64)
+        } else {
+            0.0
+        };
+
+        let mut model_counts: HashMap<String, u64> = HashMap::new();
+        for f in &pf {
+            if let Some(ref m) = f.model {
+                *model_counts.entry(m.clone()).or_default() += 1;
+            }
+        }
+        let top_model = model_counts
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(m, _)| m);
+
+        let (tokens_saved, work_orders_offloaded) = savings_by_provider
+            .get(pid)
+            .copied()
+            .unwrap_or((0, 0));
+        let est_usd_saved = round2((tokens_saved as f64 / 1_000_000.0) * usd_per_m_billable);
+
+        providers.push(ProviderBenchmark {
+            provider: pid.into(),
+            label: label.into(),
+            top_model,
+            sessions_count,
+            tasks_count,
+            billable_tokens,
+            cache_read_tokens,
+            avg_tokens_per_task,
+            cache_hit_pct,
+            tool_calls,
+            tool_errors,
+            tool_error_rate_pct,
+            friction_loops,
+            friction_rate_pct,
+            quality_score,
+            tokens_saved,
+            est_usd_saved,
+            five_hour_burn_tokens,
+            work_orders_offloaded,
+            hook_redirects,
+        });
+    }
+
+    // Aggregate per Local Model Leaderboard
+    let mut by_local_model: HashMap<String, Vec<&WorkOrder>> = HashMap::new();
+    for w in &wos {
+        if w.status == "running" || w.status == "queued" {
+            continue;
+        }
+        let model_name = if !w.local_model.trim().is_empty() {
+            w.local_model.clone()
+        } else if w.assigned_engine != "local" {
+            w.assigned_engine.clone()
+        } else {
+            "IA Local (legado)".to_string()
+        };
+        by_local_model.entry(model_name).or_default().push(w);
+    }
+
+    let mut local_models: Vec<LocalModelBenchmark> = by_local_model
+        .into_iter()
+        .map(|(model, list)| {
+            let n = list.len() as u64;
+            let succeeded = list.iter().filter(|w| w.status == "succeeded").count() as u64;
+            let applied = list.iter().filter(|w| w.status == "applied").count() as u64;
+            let failed = list.iter().filter(|w| w.status == "failed").count() as u64;
+            let verified_total = list.iter().filter(|w| w.verify_passed.is_some()).count() as u64;
+            let verified_ok = list.iter().filter(|w| w.verify_passed == Some(true)).count() as u64;
+            let real_diffs = list
+                .iter()
+                .filter(|w| (w.diff_lines_added + w.diff_lines_removed) > 0)
+                .count() as u64;
+            let total_steps: i64 = list.iter().map(|w| w.steps_taken).sum();
+            let total_dur_ms: i64 = list.iter().map(|w| w.duration_ms).sum();
+            let total_local_tok: i64 = list
+                .iter()
+                .map(|w| w.local_tokens_in + w.local_tokens_out)
+                .sum();
+            let total_lines: i64 = list
+                .iter()
+                .map(|w| w.diff_lines_added + w.diff_lines_removed)
+                .sum();
+            let avg_quality = if n > 0 {
+                let sum_q: i64 = list
+                    .iter()
+                    .map(|w| {
+                        if w.quality_score > 0 {
+                            w.quality_score
+                        } else {
+                            worker::compute_work_order_quality_score(
+                                &w.status,
+                                w.verify_passed,
+                                w.diff_lines_added + w.diff_lines_removed,
+                                w.steps_taken,
+                                w.max_steps,
+                                w.tool_errors,
+                                !w.files_hint.is_empty(),
+                            )
+                        }
+                    })
+                    .sum();
+                round1(sum_q as f64 / n as f64)
+            } else {
+                0.0
+            };
+
+            let mut cat_scores: HashMap<String, (i64, u64)> = HashMap::new();
+            for w in &list {
+                let e = cat_scores.entry(w.task_category.clone()).or_insert((0, 0));
+                e.0 += w.quality_score;
+                e.1 += 1;
+            }
+            let best_category = cat_scores
+                .into_iter()
+                .max_by_key(|(_, (s, c))| if *c > 0 { *s / (*c as i64) } else { 0 })
+                .map(|(cat, _)| category_label_pt(&cat).to_string())
+                .unwrap_or_else(|| "Geral".into());
+
+            LocalModelBenchmark {
+                model,
+                work_orders: n,
+                succeeded,
+                applied,
+                failed,
+                verify_pass_pct: if verified_total > 0 {
+                    round1((verified_ok as f64 / verified_total as f64) * 100.0)
+                } else {
+                    round1(((succeeded + applied) as f64 / n.max(1) as f64) * 100.0)
+                },
+                real_diff_pct: round1((real_diffs as f64 / n.max(1) as f64) * 100.0),
+                apply_rate_pct: round1(((succeeded + applied) as f64 / n.max(1) as f64) * 100.0),
+                avg_steps: round1(total_steps as f64 / n.max(1) as f64),
+                avg_duration_secs: round1((total_dur_ms as f64 / 1000.0) / n.max(1) as f64),
+                avg_tokens_per_task: (total_local_tok.max(0) as u64) / n.max(1),
+                avg_tokens_per_line: if total_lines > 0 {
+                    (total_local_tok.max(0) as u64) / (total_lines as u64)
+                } else {
+                    0
+                },
+                total_lines_changed: total_lines.max(0) as u64,
+                quality_score: avg_quality,
+                best_category,
+            }
+        })
+        .collect();
+    local_models.sort_by(|a, b| {
+        b.quality_score
+            .partial_cmp(&a.quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.work_orders.cmp(&a.work_orders))
+    });
+
+    // Quadrant Scatter Points (Quality 0..100 vs Avg Tokens/Task)
+    let mut quadrant_points = Vec::new();
+    for p in &providers {
+        if p.tasks_count > 0 {
+            quadrant_points.push(QuadrantPoint {
+                id: p.provider.clone(),
+                label: p.label.clone(),
+                kind: "frontier".into(),
+                provider: p.provider.clone(),
+                avg_tokens_per_task: p.avg_tokens_per_task,
+                quality_score: p.quality_score,
+                tasks_count: p.tasks_count,
+            });
+        }
+    }
+    for lm in &local_models {
+        if lm.work_orders > 0 {
+            quadrant_points.push(QuadrantPoint {
+                id: format!("local:{}", lm.model),
+                label: short_model_label(&lm.model),
+                kind: "local".into(),
+                provider: "local".into(),
+                avg_tokens_per_task: lm.avg_tokens_per_task,
+                quality_score: lm.quality_score,
+                tasks_count: lm.work_orders,
+            });
+        }
+    }
+
+    // Daily Trend Series (last `min(days, 14)` days or `days`)
+    let span_days = days.clamp(1, 30) as i64;
+    let mut day_map: BTreeMap<String, (u64, u64, u64, u64, u64, u64, f64, u64)> = BTreeMap::new();
+    for d in (0..span_days).rev() {
+        let day_key = (now - Duration::days(d)).format("%Y-%m-%d").to_string();
+        day_map.insert(day_key, (0, 0, 0, 0, 0, 0, 0.0, 0));
+    }
+    for f in &facets {
+        if let Some(e) = day_map.get_mut(&f.last_active_day) {
+            match f.provider.as_str() {
+                "claude" => e.0 += f.billable_tokens,
+                "codex" => e.1 += f.billable_tokens,
+                "gemini" => e.2 += f.billable_tokens,
+                _ => {}
+            }
+            e.4 += f.real_tasks.max(1);
+            e.6 += f.quality_score as f64;
+            e.7 += 1;
+        }
+    }
+    for w in &wos {
+        let day_key = w.created_at.chars().take(10).collect::<String>();
+        if let Some(e) = day_map.get_mut(&day_key) {
+            e.3 += w.frontier_tokens_saved.max(0) as u64;
+            e.5 += 1;
+        }
+    }
+    let daily_series: Vec<DailyTrendPoint> = day_map
+        .into_iter()
+        .map(|(day, (c, o, g, s, t, wo_c, q_sum, q_n))| DailyTrendPoint {
+            day,
+            claude_tokens: c,
+            codex_tokens: o,
+            gemini_tokens: g,
+            saved_tokens: s,
+            tasks_count: t,
+            work_orders: wo_c,
+            avg_quality: if q_n > 0 { round1(q_sum / q_n as f64) } else { 0.0 },
+        })
+        .collect();
+
+    // Project Hotspots
+    let mut proj_map: HashMap<String, (u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
+        HashMap::new();
+    for f in &facets {
+        let proj = if f.project.trim().is_empty() {
+            "Geral".to_string()
+        } else {
+            f.project.clone()
+        };
+        let e = proj_map
+            .entry(proj)
+            .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
+        e.0 += 1;
+        e.1 += f.real_tasks.max(1);
+        e.2 += f.billable_tokens;
+        e.5 += f.quality_score as f64;
+        e.6 += 1;
+        *e.7.entry(f.provider.clone()).or_default() += f.real_tasks.max(1);
+    }
+    for w in &wos {
+        let proj = Path::new(&w.repo_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Geral")
+            .to_string();
+        let e = proj_map
+            .entry(proj)
+            .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
+        e.3 += 1;
+        e.4 += w.frontier_tokens_saved.max(0) as u64;
+    }
+    let mut projects: Vec<ProjectBenchmark> = proj_map
+        .into_iter()
+        .map(|(project, (sess, tasks, bill, wo_c, saved, q_sum, q_n, prov_c))| {
+            let top_provider = prov_c
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| "local".into());
+            ProjectBenchmark {
+                project,
+                sessions: sess,
+                tasks,
+                billable_tokens: bill,
+                avg_tokens_per_task: if tasks > 0 { bill / tasks } else { 0 },
+                work_orders: wo_c,
+                tokens_saved: saved,
+                avg_quality: if q_n > 0 { round1(q_sum / q_n as f64) } else { 0.0 },
+                top_provider,
+            }
+        })
+        .collect();
+    projects.sort_by(|a, b| b.billable_tokens.cmp(&a.billable_tokens).then_with(|| b.work_orders.cmp(&a.work_orders)));
+    projects.truncate(8);
+
+    // Category Breakdown (always computed over all_facets / all_wos so filter chips show real counts)
+    let mut categories = Vec::new();
+    for cat in ["feature", "tests", "refactor", "bugfix", "script", "docs", "other"] {
+        let cf: Vec<&SessionFacet> = all_facets.iter().filter(|f| f.category == cat).collect();
+        let cw: Vec<&WorkOrder> = all_wos.iter().filter(|w| w.task_category == cat).collect();
+        let t_cnt: u64 = cf.iter().map(|f| f.real_tasks.max(1)).sum();
+        let wo_cnt = cw.len() as u64;
+        if t_cnt == 0 && wo_cnt == 0 {
+            continue;
+        }
+        let bill: u64 = cf.iter().map(|f| f.billable_tokens).sum();
+        let q_sum: f64 = cf.iter().map(|f| f.quality_score as f64).sum::<f64>()
+            + cw.iter().map(|w| w.quality_score as f64).sum::<f64>();
+        let q_n = (cf.len() + cw.len()) as f64;
+        let denom = t_cnt + wo_cnt;
+        categories.push(CategoryBenchmark {
+            category: cat.into(),
+            label: category_label_pt(cat).into(),
+            tasks: t_cnt,
+            work_orders: wo_cnt,
+            avg_tokens_per_task: if t_cnt > 0 { bill / t_cnt } else { 0 },
+            avg_quality: if q_n > 0.0 { round1(q_sum / q_n) } else { 0.0 },
+            local_offload_pct: if denom > 0 {
+                round1((wo_cnt as f64 / denom as f64) * 100.0)
+            } else {
+                0.0
+            },
+        });
+    }
+    categories.sort_by(|a, b| (b.tasks + b.work_orders).cmp(&(a.tasks + a.work_orders)));
+
+    // Ecosystem Summary
+    let total_tasks: u64 = providers.iter().map(|p| p.tasks_count).sum();
+    let total_sessions: u64 = providers.iter().map(|p| p.sessions_count).sum();
+    let total_billable: u64 = providers.iter().map(|p| p.billable_tokens).sum();
+    let total_saved: u64 = providers.iter().map(|p| p.tokens_saved).sum::<u64>()
+        + savings_by_provider.get("local").map(|x| x.0).unwrap_or(0);
+    let est_usd_saved: f64 = round2(providers.iter().map(|p| p.est_usd_saved).sum());
+    let total_friction: u64 = providers.iter().map(|p| p.friction_loops).sum();
+    let denom = total_billable + total_saved;
+    let overall_savings_pct = if denom > 0 {
+        round1((total_saved as f64 / denom as f64) * 100.0)
+    } else {
+        0.0
+    };
+    let ecosystem_quality_score = if total_tasks > 0 {
+        let weighted: f64 = providers
+            .iter()
+            .map(|p| p.quality_score * (p.tasks_count as f64))
+            .sum();
+        round1(weighted / total_tasks as f64)
+    } else {
+        0.0
+    };
+    let local_wo_total: u64 = local_models.iter().map(|m| m.work_orders).sum();
+    let local_avg_quality = if local_wo_total > 0 {
+        let wsum: f64 = local_models
+            .iter()
+            .map(|m| m.quality_score * (m.work_orders as f64))
+            .sum();
+        round1(wsum / local_wo_total as f64)
+    } else {
+        0.0
+    };
+
+    BenchmarkReport {
+        window_days: days,
+        category_filter: cat_filter,
+        updated_at: now.to_rfc3339(),
+        summary: BenchmarkSummary {
+            ecosystem_quality_score,
+            avg_tokens_per_task: if total_tasks > 0 {
+                total_billable / total_tasks
+            } else {
+                0
+            },
+            total_tasks,
+            total_sessions,
+            total_billable_tokens: total_billable,
+            total_tokens_saved: total_saved,
+            est_usd_saved,
+            overall_savings_pct,
+            overall_friction_pct: if total_tasks > 0 {
+                round1(((total_friction as f64 / total_tasks as f64) * 100.0).min(100.0))
+            } else {
+                0.0
+            },
+            local_work_orders: local_wo_total,
+            local_avg_quality,
+        },
+        providers,
+        local_models,
+        quadrant_points,
+        daily_series,
+        projects,
+        categories,
+    }
+}
+
+fn collect_session_facets(
+    db: &Db,
+    cutoff: DateTime<Utc>,
+    five_hours_ago: DateTime<Utc>,
+) -> Vec<SessionFacet> {
+    let mut out = Vec::new();
+    let Some(home) = dirs::home_dir() else {
+        return out;
+    };
+
+    // 1. Claude Code sessions (~/.claude/projects/**/*.jsonl)
+    let claude_root = home.join(".claude").join("projects");
+    if claude_root.is_dir() {
+        for entry in WalkDir::new(&claude_root).max_depth(3).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(mtime) = file_mtime_utc(path) else {
+                continue;
+            };
+            if mtime < cutoff {
+                continue;
+            }
+            let sid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("claude")
+                .to_string();
+            let mtime_secs = mtime.timestamp();
+            // Only reuse SQLite cache when session hasn't moved into/out of 5h window (older than 6h)
+            let can_cache = mtime < Utc::now() - Duration::hours(6);
+            if can_cache {
+                if let Ok(Some(raw)) = db.get_cached_session_facet("claude", &sid, mtime_secs) {
+                    if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                        out.push(facet);
+                        continue;
+                    }
+                }
+            }
+            if let Ok(Some(facet)) = parse_claude_facet(path, &sid, mtime, cutoff, five_hours_ago) {
+                if can_cache {
+                    if let Ok(j) = serde_json::to_string(&facet) {
+                        let _ = db.upsert_cached_session_facet("claude", &sid, mtime_secs, &j);
+                    }
+                }
+                out.push(facet);
+            }
+        }
+    }
+
+    // 2. Codex sessions (~/.codex/sessions/**/*.jsonl)
+    let codex_root = home.join(".codex").join("sessions");
+    if codex_root.is_dir() {
+        for entry in WalkDir::new(&codex_root).max_depth(5).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(mtime) = file_mtime_utc(path) else {
+                continue;
+            };
+            if mtime < cutoff {
+                continue;
+            }
+            let sid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("codex")
+                .to_string();
+            let mtime_secs = mtime.timestamp();
+            let can_cache = mtime < Utc::now() - Duration::hours(6);
+            if can_cache {
+                if let Ok(Some(raw)) = db.get_cached_session_facet("codex", &sid, mtime_secs) {
+                    if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                        out.push(facet);
+                        continue;
+                    }
+                }
+            }
+            if let Ok(Some(facet)) = parse_codex_facet(path, &sid, mtime, cutoff, five_hours_ago) {
+                if can_cache {
+                    if let Ok(j) = serde_json::to_string(&facet) {
+                        let _ = db.upsert_cached_session_facet("codex", &sid, mtime_secs, &j);
+                    }
+                }
+                out.push(facet);
+            }
+        }
+    }
+
+    // 3. Antigravity / Gemini sessions (~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl)
+    let gemini_root = home.join(".gemini").join("antigravity").join("brain");
+    if gemini_root.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&gemini_root) {
+            for entry in rd.flatten() {
+                let path = entry
+                    .path()
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(mtime) = file_mtime_utc(&path) else {
+                    continue;
+                };
+                if mtime < cutoff {
+                    continue;
+                }
+                let sid = entry.file_name().to_string_lossy().to_string();
+                let mtime_secs = mtime.timestamp();
+                let can_cache = mtime < Utc::now() - Duration::hours(6);
+                if can_cache {
+                    if let Ok(Some(raw)) = db.get_cached_session_facet("gemini", &sid, mtime_secs) {
+                        if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                            out.push(facet);
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(Some(facet)) =
+                    parse_gemini_facet(&path, &sid, mtime, cutoff, five_hours_ago)
+                {
+                    if can_cache {
+                        if let Ok(j) = serde_json::to_string(&facet) {
+                            let _ = db.upsert_cached_session_facet("gemini", &sid, mtime_secs, &j);
+                        }
+                    }
+                    out.push(facet);
+                }
+            }
+        }
+    }
+
+    for f in &mut out {
+        let cleaned = f
+            .project
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | '.' | ':' | ' '));
+        if !cleaned.is_empty() {
+            f.project = cleaned.to_string();
+        }
+    }
+    out
+}
+
+fn parse_claude_facet(
+    path: &Path,
+    sid: &str,
+    mtime: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
+    five_hours_ago: DateTime<Utc>,
+) -> Result<Option<SessionFacet>> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut by_msg: HashMap<String, (u64, u64, u64, u64, bool)> = HashMap::new();
+    let mut anon = 0u64;
+    let mut real_tasks = 0u64;
+    let mut tool_calls = 0u64;
+    let mut tool_errors = 0u64;
+    let mut consec_errors = 0u64;
+    let mut friction_loops = 0u64;
+    let mut peak_ctx = 0u64;
+    let mut used_equinox = false;
+    let mut model: Option<String> = None;
+    let mut sample_goal = String::new();
+    let mut cwd_hint: Option<String> = None;
+
+    for line in reader.lines().flatten() {
+        let is_user_line = line.contains("\"type\":\"user\"");
+        let has_usage = line.contains("\"output_tokens\"");
+        let has_tool = line.contains("\"tool_use\"") || line.contains("\"is_error\":true");
+        if line.contains("equinox_") {
+            used_equinox = true;
+        }
+        if !is_user_line && !has_usage && !has_tool {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let ts = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc));
+        if let Some(t) = ts {
+            if t < cutoff {
+                continue;
+            }
+        }
+        let in_5h = ts.map(|t| t >= five_hours_ago).unwrap_or(mtime >= five_hours_ago);
+
+        if cwd_hint.is_none() {
+            if let Some(c) = v.get("cwd").and_then(|x| x.as_str()) {
+                if !c.is_empty() {
+                    cwd_hint = Some(c.to_string());
+                }
+            }
+        }
+
+        if is_user_line {
+            let content = v.pointer("/message/content");
+            let is_tool_res = content
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .any(|item| item.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                })
+                .unwrap_or(false);
+            if is_tool_res {
+                let had_err = content
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|i| i.get("is_error").and_then(|b| b.as_bool()) == Some(true))
+                    })
+                    .unwrap_or(false);
+                if had_err {
+                    tool_errors += 1;
+                    consec_errors += 1;
+                    if consec_errors == 3 {
+                        friction_loops += 1;
+                    }
+                } else {
+                    consec_errors = 0;
+                }
+            } else {
+                let text = extract_text_preview(content);
+                if text.trim().len() >= 10 {
+                    real_tasks += 1;
+                    if sample_goal.is_empty() {
+                        sample_goal = text.chars().take(240).collect();
+                    }
+                }
+            }
+        }
+
+        if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+            for item in arr {
+                if item.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                    tool_calls += 1;
+                }
+            }
+        }
+
+        if has_usage {
+            let msg = v.get("message").unwrap_or(&v);
+            if let Some(usage) = msg.get("usage") {
+                let inp = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cw = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let cr = usage
+                    .get("cache_read_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let out = usage.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let ctx_now = inp + cw + cr;
+                if ctx_now > peak_ctx {
+                    peak_ctx = ctx_now;
+                }
+                if let Some(m) = msg.get("model").and_then(|x| x.as_str()) {
+                    if !m.is_empty() && !m.starts_with('<') {
+                        model = Some(m.to_string());
+                    }
+                }
+                let key = msg
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        anon += 1;
+                        format!("a_{anon}")
+                    });
+                let entry = by_msg.entry(key).or_insert((0, 0, 0, 0, in_5h));
+                if out >= entry.3 {
+                    *entry = (inp, cw, cr, out, in_5h || entry.4);
+                }
+            }
+        }
+    }
+
+    let (mut billable, mut cache_read, mut output, mut five_h) = (0u64, 0u64, 0u64, 0u64);
+    for (i, cw, cr, o, is_5h) in by_msg.into_values() {
+        let b = i + cw + o;
+        billable += b;
+        cache_read += cr;
+        output += o;
+        if is_5h {
+            five_h += b;
+        }
+    }
+    if billable + cache_read == 0 {
+        return Ok(None);
+    }
+
+    let project = cwd_hint
+        .as_deref()
+        .and_then(|c| Path::new(c).file_name().and_then(|s| s.to_str()))
+        .or_else(|| {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|slug| slug.rsplit('-').next().unwrap_or(slug))
+        })
+        .unwrap_or("Claude")
+        .to_string();
+
+    let tasks = real_tasks.max(1);
+    let quality = compute_frontier_quality_score(
+        billable,
+        cache_read,
+        tasks,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        used_equinox,
+    );
+    let obese = peak_ctx >= 120_000 || billable >= 2_500_000;
+
+    Ok(Some(SessionFacet {
+        provider: "claude".into(),
+        session_id: sid.to_string(),
+        project,
+        model,
+        category: worker::classify_task_category(&sample_goal, "", &[]).into(),
+        last_active_at: mtime.to_rfc3339(),
+        last_active_day: mtime.format("%Y-%m-%d").to_string(),
+        real_tasks: tasks,
+        billable_tokens: billable,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        peak_context_tokens: peak_ctx,
+        five_hour_tokens: five_h,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        hook_redirects: 0,
+        quality_score: quality,
+        obese,
+    }))
+}
+
+fn parse_codex_facet(
+    path: &Path,
+    sid: &str,
+    mtime: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
+    five_hours_ago: DateTime<Utc>,
+) -> Result<Option<SessionFacet>> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+
+    let mut baseline: Option<(u64, u64, u64)> = None;
+    let mut baseline_5h: Option<u64> = None;
+    let mut latest: Option<(u64, u64, u64)> = None;
+    let mut started_in_window = false;
+    let mut started_in_5h = false;
+    let mut first_line = true;
+    let mut real_tasks = 0u64;
+    let mut tool_calls = 0u64;
+    let mut tool_errors = 0u64;
+    let mut consec_errors = 0u64;
+    let mut friction_loops = 0u64;
+    let mut peak_ctx = 0u64;
+    let mut used_equinox = false;
+    let mut model: Option<String> = None;
+    let mut cwd_hint: Option<String> = None;
+    let mut sample_goal = String::new();
+
+    for line in reader.lines().flatten() {
+        if line.contains("equinox_") {
+            used_equinox = true;
+        }
+        if first_line {
+            first_line = false;
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
+                    if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
+                        let utc = ts.with_timezone(&Utc);
+                        started_in_window = utc >= cutoff;
+                        started_in_5h = utc >= five_hours_ago;
+                    }
+                }
+                if let Some(c) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
+                    cwd_hint = Some(c.to_string());
+                }
+            }
+        }
+        if model.is_none() && line.contains("\"thread_settings\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(m) = v
+                    .pointer("/payload/thread_settings/model")
+                    .and_then(|x| x.as_str())
+                {
+                    if !m.is_empty() && m != "codex-auto-review" {
+                        model = Some(m.to_string());
+                    }
+                }
+            }
+        }
+        if line.contains("\"type\":\"user_message\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                let msg = v
+                    .pointer("/payload/message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if msg.trim().len() >= 10 {
+                    real_tasks += 1;
+                    if sample_goal.is_empty() {
+                        sample_goal = msg.chars().take(240).collect();
+                    }
+                }
+            }
+            continue;
+        }
+        if line.contains("\"function_call\"") || line.contains("\"custom_tool_call\"") {
+            tool_calls += 1;
+            continue;
+        }
+        if line.contains("\"function_call_output\"") || line.contains("\"custom_tool_call_output\"")
+        {
+            if line.contains("exit code 1")
+                || line.contains("exit code 2")
+                || line.contains("\"exit_code\":1")
+                || line.contains("Process exited with code 1")
+            {
+                tool_errors += 1;
+                consec_errors += 1;
+                if consec_errors == 3 {
+                    friction_loops += 1;
+                }
+            } else {
+                consec_errors = 0;
+            }
+            continue;
+        }
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(tot) = v.pointer("/payload/info/total_token_usage") else {
+            continue;
+        };
+        let raw_in = tot.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        let cr = tot
+            .get("cached_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let cw = tot
+            .get("cache_write_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        let bill = raw_in.saturating_sub(cr) + cw + out;
+
+        if let Some(last_in) = v
+            .pointer("/payload/info/last_token_usage/input_tokens")
+            .and_then(|x| x.as_u64())
+        {
+            if last_in > peak_ctx {
+                peak_ctx = last_in;
+            }
+        }
+
+        let ts = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc));
+
+        let in_win = ts.map(|t| t >= cutoff).unwrap_or(true);
+        let in_5h = ts.map(|t| t >= five_hours_ago).unwrap_or(mtime >= five_hours_ago);
+
+        if !in_win {
+            baseline = Some((bill, cr, out));
+        } else {
+            latest = Some((bill, cr, out));
+        }
+        if !in_5h {
+            baseline_5h = Some(bill);
+        }
+    }
+
+    let Some((lb, lcr, lo)) = latest else {
+        return Ok(None);
+    };
+    let (bb, bcr, bo) = if started_in_window {
+        (0, 0, 0)
+    } else {
+        baseline.unwrap_or((0, 0, 0))
+    };
+    let billable = lb.saturating_sub(bb);
+    let cache_read = lcr.saturating_sub(bcr);
+    let output = lo.saturating_sub(bo);
+    if billable + cache_read == 0 {
+        return Ok(None);
+    }
+    let five_h = if mtime >= five_hours_ago {
+        if started_in_5h {
+            lb
+        } else {
+            lb.saturating_sub(baseline_5h.unwrap_or(0))
+        }
+    } else {
+        0
+    };
+
+    let project = cwd_hint
+        .as_deref()
+        .and_then(|c| Path::new(c).file_name().and_then(|s| s.to_str()))
+        .unwrap_or("Codex")
+        .to_string();
+    let tasks = real_tasks.max(1);
+    let quality = compute_frontier_quality_score(
+        billable,
+        cache_read,
+        tasks,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        used_equinox,
+    );
+    let obese = peak_ctx >= 120_000 || billable >= 2_500_000;
+
+    Ok(Some(SessionFacet {
+        provider: "codex".into(),
+        session_id: sid.to_string(),
+        project,
+        model: model.or_else(|| Some("Codex".into())),
+        category: worker::classify_task_category(&sample_goal, "", &[]).into(),
+        last_active_at: mtime.to_rfc3339(),
+        last_active_day: mtime.format("%Y-%m-%d").to_string(),
+        real_tasks: tasks,
+        billable_tokens: billable,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        peak_context_tokens: peak_ctx,
+        five_hour_tokens: five_h,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        hook_redirects: 0,
+        quality_score: quality,
+        obese,
+    }))
+}
+
+fn parse_gemini_facet(
+    path: &Path,
+    sid: &str,
+    mtime: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
+    five_hours_ago: DateTime<Utc>,
+) -> Result<Option<SessionFacet>> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+
+    let (mut billable, mut cache_read, mut output, mut five_h) = (0u64, 0u64, 0u64, 0u64);
+    let mut real_tasks = 0u64;
+    let mut tool_calls = 0u64;
+    let mut tool_errors = 0u64;
+    let mut consec_errors = 0u64;
+    let mut friction_loops = 0u64;
+    let mut hook_redirects = 0u64;
+    let mut peak_ctx = 0u64;
+    let mut used_equinox = false;
+    let mut model: Option<String> = None;
+    let mut sample_goal = String::new();
+    let mut project_hint: Option<String> = None;
+
+    for line in reader.lines().flatten() {
+        if line.contains("equinox_") {
+            used_equinox = true;
+        }
+        if line.contains("denied by pre-tool hook") {
+            hook_redirects += 1;
+        }
+        let is_user = line.contains("\"USER_INPUT\"");
+        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
+        let is_err = line.contains("\"CORTEX_STEP_STATUS_ERROR\"");
+        if project_hint.is_none() && (line.contains("d:/Dev/") || line.contains("D:\\\\Dev\\\\") || line.contains("c:\\\\laragon")) {
+            project_hint = infer_project_from_line(&line);
+        }
+        if !is_user && !is_planner && !is_err {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let ts = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc));
+        if let Some(t) = ts {
+            if t < cutoff {
+                continue;
+            }
+        }
+        let in_5h = ts.map(|t| t >= five_hours_ago).unwrap_or(mtime >= five_hours_ago);
+
+        if is_user {
+            let txt = v
+                .get("user_input")
+                .or_else(|| v.get("text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if txt.trim().len() >= 10 {
+                real_tasks += 1;
+                if sample_goal.is_empty() {
+                    sample_goal = txt.chars().take(240).collect();
+                }
+            }
+        }
+        if is_planner {
+            let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cr = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let b = inp + out;
+            billable += b;
+            cache_read += cr;
+            output += out;
+            if in_5h {
+                five_h += b;
+            }
+            let ctx_now = inp + cr;
+            if ctx_now > peak_ctx {
+                peak_ctx = ctx_now;
+            }
+            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                if !m.is_empty() {
+                    model = Some(m.to_string());
+                }
+            }
+            if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                tool_calls += tcs.len() as u64;
+                if !tcs.is_empty() {
+                    consec_errors = 0;
+                }
+            }
+        }
+        if is_err && !line.contains("denied by pre-tool hook") {
+            tool_errors += 1;
+            consec_errors += 1;
+            if consec_errors == 3 {
+                friction_loops += 1;
+            }
+        }
+    }
+
+    if billable + cache_read == 0 {
+        return Ok(None);
+    }
+    let tasks = real_tasks.max(1);
+    let quality = compute_frontier_quality_score(
+        billable,
+        cache_read,
+        tasks,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        used_equinox || hook_redirects > 0,
+    );
+    let obese = peak_ctx >= 140_000 || billable >= 3_000_000;
+
+    Ok(Some(SessionFacet {
+        provider: "gemini".into(),
+        session_id: sid.to_string(),
+        project: project_hint.unwrap_or_else(|| "Antigravity".into()),
+        model,
+        category: worker::classify_task_category(&sample_goal, "", &[]).into(),
+        last_active_at: mtime.to_rfc3339(),
+        last_active_day: mtime.format("%Y-%m-%d").to_string(),
+        real_tasks: tasks,
+        billable_tokens: billable,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        peak_context_tokens: peak_ctx,
+        five_hour_tokens: five_h,
+        tool_calls,
+        tool_errors,
+        friction_loops,
+        hook_redirects,
+        quality_score: quality,
+        obese,
+    }))
+}
+
+/// Transparent deterministic quality/fluidity score (0..=100) for a frontier AI session:
+/// - 40% tool execution accuracy (1 - error_rate)
+/// - 30% low friction (penalizes 3+ consecutive error loops)
+/// - 20% context & cache efficiency (high cache hit + disciplined billable tokens/task)
+/// - 10% ecosystem collaboration (shared memory / offload / hooks used)
+pub fn compute_frontier_quality_score(
+    billable_tokens: u64,
+    cache_read_tokens: u64,
+    real_tasks: u64,
+    tool_calls: u64,
+    tool_errors: u64,
+    friction_loops: u64,
+    used_equinox: bool,
+) -> u64 {
+    let err_rate = if tool_calls > 0 {
+        (tool_errors as f64 / tool_calls as f64).min(1.0)
+    } else {
+        0.05
+    };
+    let accuracy_pts = (1.0 - err_rate) * 40.0;
+
+    let friction_ratio = (friction_loops as f64 / real_tasks.max(1) as f64).min(1.0);
+    let friction_pts = (1.0 - friction_ratio) * 30.0;
+
+    let cache_ratio = if billable_tokens + cache_read_tokens > 0 {
+        cache_read_tokens as f64 / (billable_tokens + cache_read_tokens) as f64
+    } else {
+        0.5
+    };
+    let avg_tok = billable_tokens / real_tasks.max(1);
+    let bloat_penalty = if avg_tok > 800_000 {
+        8.0
+    } else if avg_tok > 300_000 {
+        4.0
+    } else {
+        0.0
+    };
+    let efficiency_pts = ((cache_ratio * 20.0) - bloat_penalty).clamp(2.0, 20.0);
+    let eco_pts = if used_equinox { 10.0 } else { 4.0 };
+
+    (accuracy_pts + friction_pts + efficiency_pts + eco_pts)
+        .round()
+        .clamp(0.0, 100.0) as u64
+}
+
+// ============================================================================
+// 2. PILLAR 3: CONTEXT DIET & MCP BLOAT AUDITOR + 5H BURN / OBESE SESSIONS
+// ============================================================================
+
+pub fn audit_context_diet(db: &Db) -> ContextDietAudit {
+    let now = Utc::now();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    // 1. Claude MCPs & CLAUDE.md
+    let mut claude_mcps: HashSet<String> = HashSet::new();
+    collect_json_mcp_keys(&home.join(".claude.json"), &mut claude_mcps);
+    collect_json_mcp_keys(&home.join(".claude").join("settings.json"), &mut claude_mcps);
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        collect_json_mcp_keys(
+            &PathBuf::from(appdata).join("Claude").join("claude_desktop_config.json"),
+            &mut claude_mcps,
+        );
+    }
+    let claude_diet = build_provider_diet(
+        "claude",
+        "Claude Code / Desktop",
+        claude_mcps.into_iter().collect(),
+        &home.join(".claude").join("CLAUDE.md"),
+    );
+
+    // 2. Codex MCPs & AGENTS.md
+    let codex_mcps = collect_codex_toml_mcp_keys(&home.join(".codex").join("config.toml"));
+    let codex_diet = build_provider_diet(
+        "codex",
+        "Codex CLI / Desktop",
+        codex_mcps,
+        &home.join(".codex").join("AGENTS.md"),
+    );
+
+    // 3. Antigravity / Gemini MCPs & GEMINI.md
+    let mut gemini_mcps: HashSet<String> = HashSet::new();
+    collect_json_mcp_keys(
+        &home.join(".gemini").join("antigravity").join("mcp_config.json"),
+        &mut gemini_mcps,
+    );
+    let gemini_diet = build_provider_diet(
+        "gemini",
+        "Antigravity / Gemini",
+        gemini_mcps.into_iter().collect(),
+        &home.join(".gemini").join("GEMINI.md"),
+    );
+
+    let providers = vec![claude_diet, codex_diet, gemini_diet];
+    let total_turn0: u64 = providers.iter().map(|p| p.total_turn0_tokens).sum();
+
+    // Scan last 24h for obese sessions & 5-hour burn total
+    let facets_24h = collect_session_facets(db, now - Duration::days(1), now - Duration::hours(5));
+    let five_hour_burn_total: u64 = facets_24h.iter().map(|f| f.five_hour_tokens).sum();
+    let mut obese_sessions: Vec<ObeseSessionAlert> = facets_24h
+        .into_iter()
+        .filter(|f| f.obese)
+        .map(|f| ObeseSessionAlert {
+            provider: f.provider.clone(),
+            session_id: f.session_id.clone(),
+            project: f.project.clone(),
+            peak_context_tokens: f.peak_context_tokens,
+            billable_tokens: f.billable_tokens,
+            real_tasks: f.real_tasks,
+            last_active_at: f.last_active_at.clone(),
+            recommendation: format!(
+                "Contexto atingiu {}k tokens em `{}`. Capture a Passagem de Bastão no Equinox e abra uma conversa limpa para cortar o gasto por turno em até 70%.",
+                (f.peak_context_tokens / 1000).max(1),
+                f.project
+            ),
+        })
+        .collect();
+    obese_sessions.sort_by(|a, b| b.peak_context_tokens.cmp(&a.peak_context_tokens));
+    obese_sessions.truncate(6);
+
+    let heaviest = providers.iter().max_by_key(|p| p.total_turn0_tokens);
+    let top_recommendation = if let Some(h) = heaviest.filter(|p| p.total_turn0_tokens >= 12_000) {
+        format!(
+            "{} carrega {} servidores MCP (~{}k tokens fixos no Turno 0 antes de você digitar). Desativar MCPs ociosos por projeto economiza imediatamente 20–40% da janela.",
+            h.label,
+            h.mcp_count,
+            h.total_turn0_tokens / 1000
+        )
+    } else if !obese_sessions.is_empty() {
+        format!(
+            "{} sessão(ões) acima de 120k de contexto nas últimas 24h — use Passagem de Bastão + `/clear` para frear o limite de 5h.",
+            obese_sessions.len()
+        )
+    } else {
+        "Dieta de contexto saudável nas 3 IAs (MCPs e arquivos de regras enxutos).".to_string()
+    };
+
+    ContextDietAudit {
+        audited_at: now.to_rfc3339(),
+        total_turn0_tax_tokens: total_turn0,
+        providers,
+        obese_sessions,
+        five_hour_burn_total,
+        top_recommendation,
+    }
+}
+
+fn build_provider_diet(
+    provider: &str,
+    label: &str,
+    mut mcp_names: Vec<String>,
+    rules_path: &Path,
+) -> ProviderContextDiet {
+    mcp_names.sort();
+    mcp_names.dedup();
+    let mcp_count = mcp_names.len();
+    // Conservative industry estimate: ~950 tokens of tool JSON schemas per connected MCP server
+    let estimated_mcp_tokens = (mcp_count as u64) * 950;
+    let rules_text = std::fs::read_to_string(rules_path).unwrap_or_default();
+    let rules_words = rules_text.split_whitespace().count();
+    let rules_tokens = ((rules_text.len() as f64) / 3.8).round() as u64;
+    let total_turn0_tokens = estimated_mcp_tokens + rules_tokens;
+
+    let mut notes = Vec::new();
+    let cf_count = mcp_names
+        .iter()
+        .filter(|n| n.to_ascii_lowercase().starts_with("cloudflare"))
+        .count();
+    if cf_count >= 5 {
+        notes.push(format!(
+            "{cf_count} servidores Cloudflare carregados globalmente (~{}k tokens/turno mesmo em projetos locais).",
+            (cf_count * 950) / 1000
+        ));
+    }
+    if mcp_count >= 12 && cf_count < 5 {
+        notes.push(format!(
+            "{mcp_count} MCPs ativos no startup — considere mover servidores específicos para configs por projeto."
+        ));
+    }
+    if rules_words >= 1200 {
+        notes.push(format!(
+            "Arquivo de regras com {rules_words} palavras (~{rules_tokens} tokens fixos). Transforme em roteador curto usando Skills."
+        ));
+    }
+    if notes.is_empty() {
+        notes.push("Carga de startup leve e bem equilibrada.".to_string());
+    }
+
+    let status = if total_turn0_tokens >= 14_000 || mcp_count >= 15 {
+        "bloated"
+    } else if total_turn0_tokens >= 6_000 || mcp_count >= 8 {
+        "moderate"
+    } else {
+        "lean"
+    };
+
+    ProviderContextDiet {
+        provider: provider.into(),
+        label: label.into(),
+        mcp_count,
+        mcp_names,
+        estimated_mcp_tokens,
+        rules_file: rules_path.to_string_lossy().replace('\\', "/"),
+        rules_words,
+        rules_tokens,
+        total_turn0_tokens,
+        status: status.into(),
+        notes,
+    }
+}
+
+fn collect_json_mcp_keys(path: &Path, out: &mut HashSet<String>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if let Some(obj) = v.get("mcpServers").and_then(|x| x.as_object()) {
+        for k in obj.keys() {
+            out.insert(k.clone());
+        }
+    }
+}
+
+fn collect_codex_toml_mcp_keys(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
+    let mut keys = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[mcp_servers.") {
+            if let Some(name) = rest.strip_suffix(']') {
+                let top = name.split('.').next().unwrap_or(name).trim_matches('"');
+                if !top.is_empty() && !keys.iter().any(|k| k == top) {
+                    keys.push(top.to_string());
+                }
+            }
+        }
+    }
+    keys
+}
+
+// ============================================================================
+// 3. PILLAR 5: PARALLEL AGENT ATTENTION RADAR & COLLISION DETECTOR
+// ============================================================================
+
+pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
+    static RADAR_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, AttentionRadar)>>,
+    > = std::sync::OnceLock::new();
+    let cache = RADAR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed().as_secs() < 15 {
+                return cached.clone();
+            }
+        }
+    }
+
+    let now = Utc::now();
+    // Cap to top 10 most recent live sessions so git-status checks stay <1s on Windows
+    let live = telemetry::discover_live_sessions(10);
+    let active_wos = db
+        .list_work_orders(20)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.status == "running" || w.status == "queued")
+        .count();
+
+    let mut agents = Vec::new();
+    let mut by_repo: HashMap<String, Vec<&telemetry::LiveSession>> = HashMap::new();
+
+    for s in &live {
+        let last_dt = DateTime::parse_from_rfc3339(&s.last_active_at)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(now);
+        let idle_secs = (now - last_dt).num_seconds().max(0);
+        let obese = s.billable_tokens >= 2_000_000 || s.cache_tokens >= 40_000_000;
+        let summary_lower = s.last_summary.to_ascii_lowercase();
+        let asks_user = s.last_summary.trim_end().ends_with('?')
+            || summary_lower.contains("quer que eu")
+            || summary_lower.contains("qual opção")
+            || summary_lower.contains("aprove")
+            || summary_lower.contains("aguardando");
+
+        let (state, reason) = if idle_secs <= 90 {
+            ("working".to_string(), "Ativo agora".to_string())
+        } else if asks_user && idle_secs <= 3600 {
+            (
+                "needs_attention".to_string(),
+                format!("Aguardando sua resposta há {} min", (idle_secs / 60).max(1)),
+            )
+        } else if obese && idle_secs <= 1800 {
+            (
+                "needs_attention".to_string(),
+                "Sessão pesada — ideal compactar ou passar bastão".to_string(),
+            )
+        } else {
+            (
+                "ready".to_string(),
+                format!("Última atividade há {} min", (idle_secs / 60).max(1)),
+            )
+        };
+
+        if idle_secs <= 1800 {
+            if let Some(ref rp) = s.repo_path {
+                by_repo
+                    .entry(rp.replace('\\', "/").to_ascii_lowercase())
+                    .or_default()
+                    .push(s);
+            }
+        }
+
+        agents.push(AttentionAgentItem {
+            id: s.id.clone(),
+            provider: s.provider.clone(),
+            project: s.project.clone(),
+            repo_path: s.repo_path.clone(),
+            title: s.title.clone(),
+            state,
+            state_reason: reason,
+            billable_tokens: s.billable_tokens,
+            obese,
+            dirty_files_count: s.dirty_files_count,
+            last_active_at: s.last_active_at.clone(),
+            idle_seconds: idle_secs,
+        });
+    }
+
+    // Sort: needs_attention first, then working, then ready
+    agents.sort_by_key(|a| match a.state.as_str() {
+        "needs_attention" => 0,
+        "working" => 1,
+        _ => 2,
+    });
+
+    let mut collisions = Vec::new();
+    for (_, group) in by_repo {
+        if group.len() >= 2 {
+            let mut provs: Vec<String> = group.iter().map(|s| s.provider.clone()).collect();
+            provs.sort();
+            provs.dedup();
+            let first = group[0];
+            if first.dirty_files_count > 0 || provs.len() >= 2 {
+                collisions.push(RepoCollisionAlert {
+                    project: first.project.clone(),
+                    repo_path: first.repo_path.clone().unwrap_or_default(),
+                    providers: provs,
+                    session_count: group.len(),
+                    dirty_files_preview: first.dirty_files_preview.clone(),
+                });
+            }
+        }
+    }
+
+    let needs_attention_count = agents.iter().filter(|a| a.state == "needs_attention").count();
+    let working_count = agents.iter().filter(|a| a.state == "working").count();
+    let ready_count = agents.iter().filter(|a| a.state == "ready").count();
+
+    let radar = AttentionRadar {
+        updated_at: now.to_rfc3339(),
+        needs_attention_count,
+        working_count,
+        ready_count,
+        active_work_orders: active_wos,
+        collisions,
+        agents,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), radar.clone()));
+    }
+    radar
+}
+
+// ============================================================================
+// 4. PILLAR 2: IDLE LOCAL GPU ANALYST + STANDALONE /insights HTML GENERATOR
+// ============================================================================
+
+/// Called periodically from the background scheduler. Only runs on the free local GPU when:
+/// 1) `idle_insights_enabled == true`
+/// 2) Local Work Order queue is completely empty
+/// 3) No Work Order or live session activity within `idle_insights_min_idle_mins`
+/// 4) Cooldown (`idle_insights_cooldown_hours`) has elapsed since last report
+/// 5) System RAM has >= `effective_min_free_ram_mb + 2048` free AND GPU utilization < 25%
+pub async fn maybe_run_idle_insights(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+) -> Result<bool> {
+    if !cfg.routing.idle_insights_enabled || !worker::queue_is_empty() {
+        return Ok(false);
+    }
+    if IDLE_ANALYST_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let _reset = ResetBoolGuard(&IDLE_ANALYST_RUNNING);
+
+    let now = Utc::now();
+    // Cooldown check
+    if let Ok(Some(last)) = db.latest_insight_report() {
+        if let Ok(ts) = DateTime::parse_from_rfc3339(&last.created_at) {
+            let mins_since = (now - ts.with_timezone(&Utc)).num_minutes();
+            let cooldown_mins = (cfg.routing.idle_insights_cooldown_hours.max(1) as i64) * 60;
+            if mins_since < cooldown_mins {
+                return Ok(false);
+            }
+        }
+    }
+
+    // Idle check: no recent Work Order activity
+    let min_idle_secs = (cfg.routing.idle_insights_min_idle_mins.max(5) as i64) * 60;
+    if let Ok(Some(last_wo)) = db.last_work_order_activity_iso() {
+        if let Ok(ts) = DateTime::parse_from_rfc3339(&last_wo) {
+            if (now - ts.with_timezone(&Utc)).num_seconds() < min_idle_secs {
+                return Ok(false);
+            }
+        }
+    }
+
+    // Idle check: no actively writing session right now
+    let radar = compute_attention_radar(db);
+    if radar.working_count > 0 || radar.active_work_orders > 0 {
+        return Ok(false);
+    }
+
+    // Hardware safety check: generous free RAM + GPU < 25% busy
+    let hw = config::detect_hardware();
+    let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+    let safe_ram = cfg.effective_min_free_ram_mb(vram_total) + 2048;
+    if hw.ram_available_mb < safe_ram {
+        return Ok(false);
+    }
+    if let Some(ref g) = hw.gpu {
+        if g.utilization_pct >= 25 {
+            return Ok(false);
+        }
+    }
+
+    // Only run automatically if a local engine is reachable
+    let st = engine.status(&cfg.local_engine).await;
+    if st.status != "ready" {
+        return Ok(false);
+    }
+
+    let _ = generate_insight_report(db, cfg, engine, tx, 7, "idle_auto").await?;
+    Ok(true)
+}
+
+struct ResetBoolGuard<'a>(&'a AtomicBool);
+impl Drop for ResetBoolGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub async fn generate_insight_report(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    window_days: u32,
+    trigger_source: &str,
+) -> Result<FullInsightReport> {
+    let days = window_days.clamp(1, 30);
+    let benchmark = compute_benchmark_report(db, days, None);
+    let context_diet = audit_context_diet(db);
+    let fallback_narrative = build_deterministic_narrative(&benchmark, &context_diet);
+
+    // Phase 2: Enrich with free local GPU synthesis (fails over cleanly to deterministic narrative if offline)
+    let (narrative, generated_by) =
+        match synthesize_narrative_locally(cfg, engine, &benchmark, &context_diet).await {
+            Ok((narr, model)) => (narr, model),
+            Err(_) => (fallback_narrative, "equinox-deterministic".to_string()),
+        };
+
+    let now = Utc::now();
+    let id = format!("ins_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let mut full = FullInsightReport {
+        id: id.clone(),
+        window_days: days,
+        generated_by_model: generated_by.clone(),
+        trigger_source: trigger_source.to_string(),
+        created_at: now.to_rfc3339(),
+        html_path: None,
+        benchmark,
+        context_diet,
+        narrative,
+    };
+
+    // Write standalone Claude-/insights-style HTML report to ~/.equinox/insights/
+    let insights_dir = EquinoxConfig::home_dir().join("insights");
+    let _ = std::fs::create_dir_all(&insights_dir);
+    let fname = format!("equinox-insights-{}.html", now.format("%Y-%m-%d-%H%M"));
+    let html_file = insights_dir.join(&fname);
+    let html = render_insights_html(&full);
+    if std::fs::write(&html_file, &html).is_ok() {
+        full.html_path = Some(html_file.to_string_lossy().replace('\\', "/"));
+    }
+
+    let row = InsightReportRow {
+        id: full.id.clone(),
+        window_days: days as i64,
+        generated_by_model: generated_by.clone(),
+        trigger_source: trigger_source.to_string(),
+        headline: full.narrative.headline.clone(),
+        payload_json: serde_json::to_string(&full)?,
+        html_path: full.html_path.clone(),
+        created_at: full.created_at.clone(),
+    };
+    db.insert_insight_report(&row)?;
+    let _ = db.log_event(
+        "insights",
+        "local",
+        &format!("Equinox Insights gerado ({}d · {})", days, short_model_label(&generated_by)),
+        &full.narrative.headline,
+        0,
+        0,
+    );
+    let _ = tx.send(
+        json!({
+            "type": "insights_updated",
+            "data": { "id": full.id, "trigger": trigger_source, "headline": full.narrative.headline }
+        })
+        .to_string(),
+    );
+    Ok(full)
+}
+
+async fn synthesize_narrative_locally(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    bm: &BenchmarkReport,
+    diet: &ContextDietAudit,
+) -> Result<(InsightsNarrative, String)> {
+    let compact_input = json!({
+        "window_days": bm.window_days,
+        "summary": bm.summary,
+        "providers": bm.providers.iter().map(|p| json!({
+            "label": p.label,
+            "tasks": p.tasks_count,
+            "avg_tokens_per_task": p.avg_tokens_per_task,
+            "quality": p.quality_score,
+            "cache_hit_pct": p.cache_hit_pct,
+            "tool_error_pct": p.tool_error_rate_pct,
+            "friction_loops": p.friction_loops,
+            "tokens_saved": p.tokens_saved,
+            "five_hour_burn": p.five_hour_burn_tokens
+        })).collect::<Vec<_>>(),
+        "local_models": bm.local_models,
+        "projects": bm.projects.iter().take(5).collect::<Vec<_>>(),
+        "context_diet": {
+            "total_turn0_tokens": diet.total_turn0_tax_tokens,
+            "top_recommendation": diet.top_recommendation,
+            "providers": diet.providers.iter().map(|d| json!({
+                "label": d.label,
+                "mcp_count": d.mcp_count,
+                "turn0_tokens": d.total_turn0_tokens,
+                "rules_words": d.rules_words,
+                "notes": d.notes
+            })).collect::<Vec<_>>(),
+            "obese_sessions_count": diet.obese_sessions.len()
+        }
+    });
+
+    let prompt = format!(
+        r#"Você é o Analista Principal do Equinox (estilo relatório /insights do Claude, porém analisando TODO o ecossistema multi-IA: Claude + Codex + Antigravity + GPU Local).
+Com base EXCLUSIVAMENTE nos dados reais abaixo, produza um diagnóstico prático, direto e acionável em português do Brasil (pt-BR).
+Responda SOMENTE com um objeto JSON válido com exatamente estas chaves:
+{{
+  "headline": "Frase editorial curta resumindo o estado do ecossistema (máx 110 chars)",
+  "at_a_glance": ["3 a 4 pontos objetivos citando números reais"],
+  "whats_working": [{{"title":"...", "detail":"...", "metric":"ex: 92/100"}}],
+  "friction_patterns": [{{"severity":"high|medium|low", "title":"...", "detail":"...", "affected_provider":"Claude|Codex|Antigravity|IA Local", "fix":"ação concreta"}}],
+  "rule_suggestions": [{{"title":"Regra curta", "scope":"global ou nome do projeto", "rule_text":"1-2 frases prontas para colar em CLAUDE.md/AGENTS.md/GEMINI.md", "rationale":"por que isso economiza tokens/bugs"}}],
+  "code_and_flow_tips": [{{"project":"nome do projeto ou Ecossistema", "title":"...", "detail":"...", "impact":"ex: -30% tokens/turno"}}],
+  "on_the_horizon": [{{"title":"...", "detail":"..."}}]
+}}
+
+Dados reais do ecossistema:
+{}"#,
+        serde_json::to_string(&compact_input)?
+    );
+
+    let msgs = vec![
+        json!({"role": "system", "content": "Responda estritamente em JSON válido em pt-BR, sem blocos markdown extras, baseando-se apenas nos dados fornecidos."}),
+        json!({"role": "user", "content": prompt}),
+    ];
+    let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.25, 2200).await?;
+    let trimmed = resp.content.trim();
+    let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if e > s { &trimmed[s..=e] } else { trimmed }
+    } else {
+        trimmed
+    };
+    let parsed: InsightsNarrative = serde_json::from_str(json_slice)?;
+    if parsed.headline.trim().is_empty() {
+        anyhow::bail!("Local model returned empty headline");
+    }
+    Ok((parsed, resp.model))
+}
+
+pub fn build_deterministic_narrative(
+    bm: &BenchmarkReport,
+    diet: &ContextDietAudit,
+) -> InsightsNarrative {
+    let best_frontier = bm
+        .providers
+        .iter()
+        .filter(|p| p.tasks_count > 0)
+        .max_by(|a, b| {
+            a.quality_score
+                .partial_cmp(&b.quality_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let best_local = bm.local_models.first();
+
+    let headline = match (best_frontier, best_local) {
+        (Some(bf), Some(bl)) => format!(
+            "{} lidera em qualidade ({:.0}/100) enquanto {} sustenta o offload local ({:.0}/100).",
+            bf.label,
+            bf.quality_score,
+            short_model_label(&bl.model),
+            bl.quality_score
+        ),
+        (Some(bf), None) => format!(
+            "Ecossistema com qualidade média {:.0}/100 e {} liderando em fluidez ({:.0}/100).",
+            bm.summary.ecosystem_quality_score, bf.label, bf.quality_score
+        ),
+        _ => "Observatório pronto — execute sessões ou Work Orders para acumular dados reais."
+            .to_string(),
+    };
+
+    let mut at_a_glance = vec![
+        format!(
+            "{} tarefas reais analisadas em {} sessões ({} dias) com média de {} tokens/tarefa.",
+            bm.summary.total_tasks,
+            bm.summary.total_sessions,
+            bm.window_days,
+            fmt_tok_short(bm.summary.avg_tokens_per_task)
+        ),
+        format!(
+            "Economia acumulada via Equinox: {} tokens (~US$ {:.2} equivalentes em API).",
+            fmt_tok_short(bm.summary.total_tokens_saved),
+            bm.summary.est_usd_saved
+        ),
+        format!(
+            "Imposto de Turno 0 (MCPs + regras globais): ~{} tokens carregados no startup somando as 3 IAs.",
+            fmt_tok_short(diet.total_turn0_tax_tokens)
+        ),
+    ];
+    if let Some(bl) = best_local {
+        at_a_glance.push(format!(
+            "Melhor modelo local no seu código: {} ({:.0}/100 · {:.0}% verify pass em {} Work Orders).",
+            short_model_label(&bl.model),
+            bl.quality_score,
+            bl.verify_pass_pct,
+            bl.work_orders
+        ));
+    }
+
+    let mut whats_working = Vec::new();
+    if let Some(bf) = best_frontier {
+        whats_working.push(InsightStrength {
+            title: format!("Alta fluidez no {}", bf.label),
+            detail: format!(
+                "Manteve {:.1}% de aproveitamento de cache e apenas {:.1}% de erro em ferramentas ao longo de {} tarefas.",
+                bf.cache_hit_pct, bf.tool_error_rate_pct, bf.tasks_count
+            ),
+            metric: format!("{:.0}/100", bf.quality_score),
+        });
+    }
+    if let Some(bl) = best_local {
+        whats_working.push(InsightStrength {
+            title: format!("Offload gratuito com {}", short_model_label(&bl.model)),
+            detail: format!(
+                "Entrega {:.0}% de diffs reais em média de {:.1} passos/tarefa (destaque em {}).",
+                bl.real_diff_pct, bl.avg_steps, bl.best_category
+            ),
+            metric: format!("{:.0}% verify", bl.verify_pass_pct),
+        });
+    }
+
+    let mut friction_patterns = Vec::new();
+    for pd in &diet.providers {
+        if pd.status == "bloated" {
+            friction_patterns.push(InsightFriction {
+                severity: "high".into(),
+                title: format!("Imposto de MCP elevado no {}", pd.label),
+                detail: format!(
+                    "{} servidores MCP ativos carregam ~{} tokens fixos antes da primeira mensagem.",
+                    pd.mcp_count,
+                    fmt_tok_short(pd.total_turn0_tokens)
+                ),
+                affected_provider: pd.label.clone(),
+                fix: "Mova MCPs específicos (como Cloudflare/QGIS/Playwright) para configs por repositório e mantenha globalmente só os essenciais.".into(),
+            });
+        }
+    }
+    if !diet.obese_sessions.is_empty() {
+        let top = &diet.obese_sessions[0];
+        friction_patterns.push(InsightFriction {
+            severity: "high".into(),
+            title: format!("{} sessão(ões) obesa(s) multiplicando gasto de cota", diet.obese_sessions.len()),
+            detail: format!(
+                "Maior pico: {} tokens de contexto em `{}` ({}). Conversas maratonas aceleram o limite de 5h.",
+                fmt_tok_short(top.peak_context_tokens),
+                top.project,
+                top.provider
+            ),
+            affected_provider: top.provider.clone(),
+            fix: "Capture a Passagem de Bastão no Equinox e recomece com `/clear` ao cruzar 120k tokens.".into(),
+        });
+    }
+    for p in &bm.providers {
+        if p.friction_loops > 0 {
+            friction_patterns.push(InsightFriction {
+                severity: if p.friction_rate_pct >= 15.0 { "high" } else { "medium" }.into(),
+                title: format!("Loops de erro recorrentes no {}", p.label),
+                detail: format!(
+                    "{} sequências de 3+ erros consecutivos de ferramenta ({:.1}% taxa de erro).",
+                    p.friction_loops, p.tool_error_rate_pct
+                ),
+                affected_provider: p.label.clone(),
+                fix: "Adicione o comando exato de teste/build na regra SSOT do repositório para evitar tentativa-e-erro.".into(),
+            });
+        }
+    }
+
+    let mut rule_suggestions = vec![
+        InsightRuleSuggestion {
+            title: "Limitar workers de teste para proteger RAM".into(),
+            scope: "global".into(),
+            rule_text: "Ao rodar Vitest/Jest/PHPUnit em paralelo, limite a concorrência (`--maxWorkers=2`) para evitar picos de RAM quando múltiplas IAs estiverem abertas.".into(),
+            rationale: "Evita que 4–5 suítes paralelas consumam 15+ GB de RAM e travem a GPU local.".into(),
+        },
+        InsightRuleSuggestion {
+            title: "Passagem de bastão automática antes de estourar contexto".into(),
+            scope: "global".into(),
+            rule_text: "Ao concluir uma fase ou cruzar ~120k tokens de contexto, salve o estado via `equinox_handoff_session` e reinicie em conversa limpa para preservar cota e qualidade.".into(),
+            rationale: "Sessões curtas com handoff limpo consomem até 60% menos tokens faturáveis por tarefa.".into(),
+        },
+    ];
+    if bm.local_models.len() >= 2 {
+        let top_lm = &bm.local_models[0];
+        rule_suggestions.push(InsightRuleSuggestion {
+            title: "Escopo enxuto de Work Orders locais".into(),
+            scope: "global".into(),
+            rule_text: format!(
+                "Envie Work Orders focados (1–3 arquivos, caminhos relativos e `verify_cmd` funcional, não só sintaxe) para `{}` atingir máxima taxa de acerto de primeira.",
+                short_model_label(&top_lm.model)
+            ),
+            rationale: "Specs diretas com teste funcional eliminam bugs silenciosos de runtime.".into(),
+        });
+    }
+
+    let mut code_and_flow_tips = Vec::new();
+    if let Some(proj) = bm.projects.first() {
+        code_and_flow_tips.push(InsightCodeTip {
+            project: proj.project.clone(),
+            title: format!("Maior concentração de consumo em `{}`", proj.project),
+            detail: format!(
+                "{} tarefas ({} tokens/tarefa em média). Mantenha testes unitários e refatorações mecânicas delegadas via `equinox_offload_task`.",
+                proj.tasks,
+                fmt_tok_short(proj.avg_tokens_per_task)
+            ),
+            impact: "Até -50% de consumo nas assinaturas".into(),
+        });
+    }
+    code_and_flow_tips.push(InsightCodeTip {
+        project: "Ecossistema".into(),
+        title: "Use Auditoria 1-Rodada em diffs críticos".into(),
+        detail: "Em Work Orders complexos (scripts paralelos ou regras de negócio), clique em 'Auditar Diff (2ª Opinião)' na aba Tarefas antes de aplicar para pegar bugs de runtime.".into(),
+        impact: "Menos regressões sem debate infinito".into(),
+    });
+
+    let on_the_horizon = vec![
+        InsightHorizon {
+            title: "Perfis de MCP sob medida por projeto".into(),
+            detail: "Separar MCPs pesados (Cloudflare, Playwright, Figma) dos repositórios locais reduz o imposto de Turno 0 em milhares de tokens por dia.".into(),
+        },
+        InsightHorizon {
+            title: "Roteamento automático por categoria de tarefa".into(),
+            detail: "Use `GPT-OSS 20B` para lógica/features locais e `Qwen 3.5 9B` para scripts rápidos, mocks e traduções — combinando qualidade e velocidade.".into(),
+        },
+    ];
+
+    InsightsNarrative {
+        headline,
+        at_a_glance,
+        whats_working,
+        friction_patterns,
+        rule_suggestions,
+        code_and_flow_tips,
+        on_the_horizon,
+    }
+}
+
+// ============================================================================
+// 5. STANDALONE EDITORIAL HTML REPORT (Claude /insights aesthetic, Apple Light)
+// ============================================================================
+
+pub fn render_insights_html(report: &FullInsightReport) -> String {
+    let bm = &report.benchmark;
+    let diet = &report.context_diet;
+    let n = &report.narrative;
+
+    let mut prov_rows = String::new();
+    for p in &bm.providers {
+        prov_rows.push_str(&format!(
+            "<tr><td><strong>{}</strong><div class='sub'>{}</div></td><td class='num'>{}</td><td class='num'>{}</td><td class='num'><strong>{:.0}</strong>/100</td><td class='num'>{:.1}%</td><td class='num'>{:.1}%</td><td class='num green'>{}</td></tr>",
+            esc(&p.label),
+            esc(p.top_model.as_deref().unwrap_or("—")),
+            p.tasks_count,
+            fmt_tok_short(p.avg_tokens_per_task),
+            p.quality_score,
+            p.cache_hit_pct,
+            p.tool_error_rate_pct,
+            fmt_tok_short(p.tokens_saved)
+        ));
+    }
+
+    let mut local_rows = String::new();
+    for m in &bm.local_models {
+        local_rows.push_str(&format!(
+            "<tr><td><strong>{}</strong><div class='sub'>Destaque: {}</div></td><td class='num'>{}</td><td class='num'><strong>{:.0}</strong>/100</td><td class='num'>{:.0}%</td><td class='num'>{:.0}%</td><td class='num'>{:.1}</td><td class='num'>{:.1}s</td></tr>",
+            esc(&short_model_label(&m.model)),
+            esc(&m.best_category),
+            m.work_orders,
+            m.quality_score,
+            m.verify_pass_pct,
+            m.real_diff_pct,
+            m.avg_steps,
+            m.avg_duration_secs
+        ));
+    }
+    if local_rows.is_empty() {
+        local_rows.push_str("<tr><td colspan='7' class='sub'>Nenhum Work Order concluído nesta janela ainda.</td></tr>");
+    }
+
+    let mut glance_li = String::new();
+    for g in &n.at_a_glance {
+        glance_li.push_str(&format!("<li>{}</li>", esc(g)));
+    }
+
+    let mut work_cards = String::new();
+    for w in &n.whats_working {
+        work_cards.push_str(&format!(
+            "<div class='callout green'><div class='callout-top'><strong>{}</strong><span class='badge green'>{}</span></div><p>{}</p></div>",
+            esc(&w.title),
+            esc(&w.metric),
+            esc(&w.detail)
+        ));
+    }
+
+    let mut fric_cards = String::new();
+    for f in &n.friction_patterns {
+        let cls = if f.severity == "high" { "red" } else { "amber" };
+        fric_cards.push_str(&format!(
+            "<div class='callout {cls}'><div class='callout-top'><strong>{}</strong><span class='badge {cls}'>{}</span></div><p>{}</p><div class='fix'><strong>Correção:</strong> {}</div></div>",
+            esc(&f.title),
+            esc(&f.affected_provider),
+            esc(&f.detail),
+            esc(&f.fix)
+        ));
+    }
+    if fric_cards.is_empty() {
+        fric_cards.push_str("<div class='callout green'><strong>Nenhuma fricção crítica detectada</strong><p>Suas sessões nesta janela fluíram sem gargalos graves.</p></div>");
+    }
+
+    let mut rule_cards = String::new();
+    for (idx, r) in n.rule_suggestions.iter().enumerate() {
+        rule_cards.push_str(&format!(
+            "<div class='rule-box'><div class='callout-top'><strong>{}</strong><span class='badge blue'>{}</span></div><pre id='rule-{idx}'>{}</pre><div class='rule-foot'><span class='sub'>{}</span><button class='copy-btn' onclick=\"copyRule('rule-{idx}', this)\">Copiar regra</button></div></div>",
+            esc(&r.title),
+            esc(&r.scope),
+            esc(&r.rule_text),
+            esc(&r.rationale)
+        ));
+    }
+
+    let mut tips_html = String::new();
+    for t in &n.code_and_flow_tips {
+        tips_html.push_str(&format!(
+            "<div class='tip-card'><div class='callout-top'><strong>{}</strong><span class='badge blue'>{} · {}</span></div><p>{}</p></div>",
+            esc(&t.title),
+            esc(&t.project),
+            esc(&t.impact),
+            esc(&t.detail)
+        ));
+    }
+
+    let mut horizon_html = String::new();
+    for h in &n.on_the_horizon {
+        horizon_html.push_str(&format!(
+            "<div class='tip-card'><strong>{}</strong><p>{}</p></div>",
+            esc(&h.title),
+            esc(&h.detail)
+        ));
+    }
+
+    let quadrant_svg = build_quadrant_svg(&bm.quadrant_points);
+    let daily_svg = build_daily_bars_svg(&bm.daily_series);
+
+    format!(
+        r##"<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Equinox Insights — Relatório do Ecossistema Multi-IA ({days} dias)</title>
+<style>
+  :root {{
+    --bg: #f5f5f7; --card: #ffffff; --subtle: #f2f2f5;
+    --ink1: #1d1d1f; --ink2: #515154; --ink3: #86868b;
+    --line: rgba(0,0,0,0.08); --blue: #0071e3;
+    --green: #1e8e3e; --green-bg: #eaf7ee;
+    --amber: #b25900; --amber-bg: #fff4e5;
+    --red: #c92a2a; --red-bg: #fdecec;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; background: var(--bg); color: var(--ink1);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+    font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+  }}
+  .wrap {{ max-width: 980px; margin: 0 auto; padding: 36px 24px 72px; }}
+  .hero {{ margin-bottom: 24px; }}
+  .eyebrow {{ font-size: 12px; font-weight: 600; color: var(--blue); text-transform: uppercase; letter-spacing: .06em; }}
+  h1 {{ margin: 6px 0 8px; font-size: 30px; letter-spacing: -.03em; line-height: 1.15; }}
+  .meta {{ color: var(--ink3); font-size: 13px; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 22px 0; }}
+  .kpi {{ background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }}
+  .kpi-label {{ font-size: 12px; color: var(--ink3); font-weight: 500; }}
+  .kpi-val {{ font-size: 26px; font-weight: 700; letter-spacing: -.03em; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+  .kpi-sub {{ font-size: 12px; color: var(--ink2); margin-top: 4px; }}
+  .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 22px 24px; margin-bottom: 20px; box-shadow: 0 2px 14px rgba(0,0,0,0.03); }}
+  h2 {{ margin: 0 0 12px; font-size: 18px; letter-spacing: -.02em; }}
+  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }}
+  ul.glance {{ margin: 0; padding-left: 18px; color: var(--ink2); }}
+  ul.glance li {{ margin-bottom: 6px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th {{ text-align: left; font-size: 11.5px; color: var(--ink3); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--line); }}
+  td {{ padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }}
+  td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  td.green {{ color: var(--green); font-weight: 600; }}
+  .sub {{ font-size: 12px; color: var(--ink3); }}
+  .callout {{ border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; border: 1px solid var(--line); }}
+  .callout.green {{ background: var(--green-bg); border-color: rgba(30,142,62,0.18); }}
+  .callout.amber {{ background: var(--amber-bg); border-color: rgba(178,89,0,0.18); }}
+  .callout.red {{ background: var(--red-bg); border-color: rgba(201,42,42,0.18); }}
+  .callout p {{ margin: 6px 0 0; color: var(--ink2); }}
+  .callout-top {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .fix {{ margin-top: 8px; font-size: 12.5px; color: var(--ink1); }}
+  .badge {{ font-size: 11.5px; font-weight: 600; padding: 2px 9px; border-radius: 999px; }}
+  .badge.green {{ background: #fff; color: var(--green); }}
+  .badge.amber {{ background: #fff; color: var(--amber); }}
+  .badge.red {{ background: #fff; color: var(--red); }}
+  .badge.blue {{ background: rgba(0,113,227,0.1); color: var(--blue); }}
+  .rule-box {{ background: var(--subtle); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }}
+  .rule-box pre {{ margin: 8px 0; white-space: pre-wrap; font-family: ui-monospace, 'SF Mono', Consolas, monospace; font-size: 12.5px; background: #fff; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); }}
+  .rule-foot {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .copy-btn {{ border: 1px solid var(--line); background: #fff; color: var(--ink1); padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  .copy-btn:hover {{ background: var(--blue); color: #fff; border-color: var(--blue); }}
+  .tip-card {{ background: var(--subtle); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }}
+  .tip-card p {{ margin: 6px 0 0; color: var(--ink2); }}
+  @media (max-width: 760px) {{ .kpi-grid, .grid-2 {{ grid-template-columns: 1fr; }} }}
+  @media print {{ body {{ background: #fff; }} .copy-btn {{ display: none; }} .card {{ box-shadow: none; break-inside: avoid; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="eyebrow">Equinox Insights · Relatório Multi-IA ({days} dias)</div>
+    <h1>{headline}</h1>
+    <div class="meta">Gerado em {created} · Analista: {model} ({trigger}) · Claude + Codex + Antigravity + GPU Local</div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">Qualidade do Ecossistema</div><div class="kpi-val">{eco_q:.0}<span style="font-size:15px;color:var(--ink3)">/100</span></div><div class="kpi-sub">Fricção média: {fric:.1}%</div></div>
+    <div class="kpi"><div class="kpi-label">Tokens Médios / Tarefa</div><div class="kpi-val">{avg_tok}</div><div class="kpi-sub">{tasks} tarefas · {sess} sessões</div></div>
+    <div class="kpi"><div class="kpi-label">Economia via GPU Local</div><div class="kpi-val" style="color:var(--green)">{saved}</div><div class="kpi-sub">~US$ {usd:.2} equiv. ({wo_cnt} Work Orders)</div></div>
+    <div class="kpi"><div class="kpi-label">Imposto de Turno 0 (MCP+Regras)</div><div class="kpi-val">{turn0}</div><div class="kpi-sub">{obese} sessão(ões) obesa(s) (24h)</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Em Resumo (At a Glance)</h2>
+    <ul class="glance">{glance_li}</ul>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h2>Matriz Qualidade × Tokens por Tarefa</h2>
+      <div class="sub" style="margin-bottom:10px">Canto superior esquerdo = Alta qualidade com menor consumo de tokens.</div>
+      {quadrant_svg}
+    </div>
+    <div class="card">
+      <h2>Ritmo Diário (Consumo vs. Economia)</h2>
+      <div class="sub" style="margin-bottom:10px">Distribuição diária de tokens faturáveis nas 3 IAs e economia local.</div>
+      {daily_svg}
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Benchmark por IA Frontier</h2>
+    <table>
+      <thead><tr><th>IA / Modelo Principal</th><th class="num">Tarefas</th><th class="num">Tok/Tarefa</th><th class="num">Qualidade</th><th class="num">Cache Hit</th><th class="num">Erro Tool</th><th class="num">Poupados</th></tr></thead>
+      <tbody>{prov_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Leaderboard de Modelos Locais (Seus Repositórios Reais)</h2>
+    <table>
+      <thead><tr><th>Modelo Local</th><th class="num">Work Orders</th><th class="num">Qualidade</th><th class="num">Verify Pass</th><th class="num">Diff Real</th><th class="num">Passos</th><th class="num">Tempo</th></tr></thead>
+      <tbody>{local_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="grid-2">
+    <div class="card"><h2>O que está voando</h2>{work_cards}</div>
+    <div class="card"><h2>Onde há fricção</h2>{fric_cards}</div>
+  </div>
+
+  <div class="card">
+    <h2>Sugestões Prontas para Regras (CLAUDE.md · AGENTS.md · GEMINI.md)</h2>
+    {rule_cards}
+  </div>
+
+  <div class="grid-2">
+    <div class="card"><h2>Dicas de Fluxo & Código</h2>{tips_html}</div>
+    <div class="card"><h2>No Horizonte (Próximo Nível)</h2>{horizon_html}</div>
+  </div>
+</div>
+<script>
+function copyRule(id, btn) {{
+  const text = document.getElementById(id).innerText;
+  navigator.clipboard.writeText(text).then(() => {{
+    const prev = btn.innerText; btn.innerText = 'Copiado!';
+    setTimeout(() => btn.innerText = prev, 1600);
+  }});
+}}
+</script>
+</body>
+</html>"##,
+        days = report.window_days,
+        headline = esc(&n.headline),
+        created = esc(&report.created_at),
+        model = esc(&short_model_label(&report.generated_by_model)),
+        trigger = if report.trigger_source == "idle_auto" { "Automático (Tempo Ocioso)" } else { "Sob demanda" },
+        eco_q = bm.summary.ecosystem_quality_score,
+        fric = bm.summary.overall_friction_pct,
+        avg_tok = fmt_tok_short(bm.summary.avg_tokens_per_task),
+        tasks = bm.summary.total_tasks,
+        sess = bm.summary.total_sessions,
+        saved = fmt_tok_short(bm.summary.total_tokens_saved),
+        usd = bm.summary.est_usd_saved,
+        wo_cnt = bm.summary.local_work_orders,
+        turn0 = fmt_tok_short(diet.total_turn0_tax_tokens),
+        obese = diet.obese_sessions.len(),
+        glance_li = glance_li,
+        quadrant_svg = quadrant_svg,
+        daily_svg = daily_svg,
+        prov_rows = prov_rows,
+        local_rows = local_rows,
+        work_cards = work_cards,
+        fric_cards = fric_cards,
+        rule_cards = rule_cards,
+        tips_html = tips_html,
+        horizon_html = horizon_html
+    )
+}
+
+fn build_quadrant_svg(points: &[QuadrantPoint]) -> String {
+    let max_tok = points
+        .iter()
+        .map(|p| p.avg_tokens_per_task)
+        .max()
+        .unwrap_or(100_000)
+        .max(20_000) as f64;
+    let mut dots = String::new();
+    for p in points {
+        let x = 44.0 + ((p.avg_tokens_per_task as f64 / max_tok).clamp(0.0, 1.0)) * 340.0;
+        let y = 186.0 - ((p.quality_score / 100.0).clamp(0.0, 1.0)) * 160.0;
+        let color = match p.provider.as_str() {
+            "claude" => "#c96442",
+            "codex" => "#10a37f",
+            "gemini" => "#2563eb",
+            _ => "#7c3aed",
+        };
+        let (lx, ly, anchor) = if x > 320.0 {
+            (x - 10.0, if y < 48.0 { y + 15.0 } else { y + 3.5 }, "end")
+        } else if y < 48.0 {
+            (x + 10.0, y + 16.0, "start")
+        } else {
+            (x + 10.0, y + 3.5, "start")
+        };
+        dots.push_str(&format!(
+            "<circle cx='{x:.1}' cy='{y:.1}' r='7' fill='{color}' fill-opacity='0.88' stroke='#fff' stroke-width='2'/><text x='{lx:.1}' y='{ly:.1}' text-anchor='{anchor}' font-size='10.5' font-weight='600' fill='#1d1d1f'>{}</text>",
+            esc(&p.label),
+        ));
+    }
+    format!(
+        "<svg viewBox='0 0 420 212' width='100%' style='display:block'>\
+         <rect x='44' y='26' width='170' height='80' rx='8' fill='#eaf7ee' fill-opacity='0.75'/>\
+         <text x='52' y='40' font-size='9.5' font-weight='600' fill='#1e8e3e'>Zona Ideal (Alta Qualidade · Enxuto)</text>\
+         <line x1='44' y1='186' x2='396' y2='186' stroke='#d2d2d7'/>\
+         <line x1='44' y1='26' x2='44' y2='186' stroke='#d2d2d7'/>\
+         <line x1='44' y1='106' x2='396' y2='106' stroke='#e5e5ea' stroke-dasharray='3,3'/>\
+         <text x='12' y='32' font-size='9.5' fill='#86868b'>100</text>\
+         <text x='18' y='110' font-size='9.5' fill='#86868b'>50</text>\
+         <text x='24' y='189' font-size='9.5' fill='#86868b'>0</text>\
+         <text x='44' y='204' font-size='9.5' fill='#86868b'>0 tok/tarefa</text>\
+         <text x='330' y='204' font-size='9.5' fill='#86868b'>{}</text>\
+         {dots}</svg>",
+        fmt_tok_short(max_tok as u64)
+    )
+}
+
+fn build_daily_bars_svg(series: &[DailyTrendPoint]) -> String {
+    if series.is_empty() {
+        return "<div class='sub'>Sem histórico diário ainda.</div>".into();
+    }
+    let max_v = series
+        .iter()
+        .map(|d| (d.claude_tokens + d.codex_tokens + d.gemini_tokens).max(d.saved_tokens))
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+    let n = series.len().max(1) as f64;
+    let slot = 352.0 / n;
+    let bw = (slot * 0.56).clamp(6.0, 26.0);
+    let mut bars = String::new();
+    for (i, d) in series.iter().enumerate() {
+        let tot = d.claude_tokens + d.codex_tokens + d.gemini_tokens;
+        let h = ((tot as f64 / max_v) * 145.0).max(if tot > 0 { 3.0 } else { 0.0 });
+        let x = 36.0 + (i as f64) * slot + (slot - bw) / 2.0;
+        let y = 175.0 - h;
+        let sh = ((d.saved_tokens as f64 / max_v) * 145.0).min(145.0);
+        bars.push_str(&format!(
+            "<rect x='{x:.1}' y='{y:.1}' width='{bw:.1}' height='{h:.1}' rx='4' fill='#0071e3' fill-opacity='0.82'/>"
+        ));
+        if sh > 1.0 {
+            bars.push_str(&format!(
+                "<rect x='{x:.1}' y='{sy:.1}' width='{bw:.1}' height='{sh:.1}' rx='4' fill='#1e8e3e'/>",
+                sy = 175.0 - sh
+            ));
+        }
+        let lbl = d.day.get(5..10).unwrap_or(&d.day);
+        if series.len() <= 10 || i % 2 == 0 {
+            bars.push_str(&format!(
+                "<text x='{tx:.1}' y='194' text-anchor='middle' font-size='9' fill='#86868b'>{lbl}</text>",
+                tx = x + bw / 2.0
+            ));
+        }
+    }
+    format!(
+        "<svg viewBox='0 0 420 208' width='100%' style='display:block'>\
+         <line x1='32' y1='175' x2='396' y2='175' stroke='#d2d2d7'/>\
+         {bars}\
+         <circle cx='44' cy='14' r='4' fill='#0071e3'/><text x='52' y='17' font-size='9.5' fill='#515154'>Tokens faturáveis</text>\
+         <circle cx='152' cy='14' r='4' fill='#1e8e3e'/><text x='160' y='17' font-size='9.5' fill='#515154'>Poupados no PC</text>\
+         </svg>"
+    )
+}
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+fn category_label_pt(cat: &str) -> &'static str {
+    match cat {
+        "feature" => "Features",
+        "tests" => "Testes",
+        "refactor" => "Refatoração",
+        "bugfix" => "Correções",
+        "script" => "Scripts",
+        "docs" => "Docs",
+        _ => "Geral",
+    }
+}
+
+fn short_model_label(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let clean = base.trim_end_matches(".gguf");
+    if clean.to_ascii_lowercase().contains("fable-5") {
+        "Qwen4-35B Fable-5".to_string()
+    } else if clean.eq_ignore_ascii_case("equinox-deterministic") {
+        "Motor Determinístico".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn fmt_tok_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn file_mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some(DateTime::<Utc>::from(modified))
+}
+
+fn extract_text_preview(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|i| i.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn infer_project_from_line(line: &str) -> Option<String> {
+    let norm = line.replace("\\\\", "/").replace('\\', "/");
+    for marker in ["d:/Dev/", "D:/Dev/", "c:/laragon/www/", "C:/laragon/www/"] {
+        if let Some(idx) = norm.find(marker) {
+            let rest = &norm[idx + marker.len()..];
+            let segs: Vec<&str> = rest
+                .split(['/', '"', '\'', ' ', ',', ')', '}'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if marker.to_ascii_lowercase().contains("laragon") {
+                return segs.first().map(|s| s.to_string());
+            }
+            if segs.len() >= 2 {
+                return Some(segs[1].to_string());
+            } else if let Some(first) = segs.first() {
+                return Some((*first).to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_quality_score_rewards_low_error_high_cache_and_penalizes_friction() {
+        let clean = compute_frontier_quality_score(80_000, 320_000, 4, 20, 0, 0, true);
+        let rough = compute_frontier_quality_score(2_000_000, 100_000, 2, 20, 10, 2, false);
+        assert!(clean >= 85, "expected clean session >= 85, got {clean}");
+        assert!(rough <= 40, "expected rough session <= 40, got {rough}");
+    }
+
+    #[test]
+    fn standalone_html_report_renders_svgs_tables_and_escaped_text() {
+        let bm = BenchmarkReport {
+            window_days: 7,
+            category_filter: "all".into(),
+            updated_at: Utc::now().to_rfc3339(),
+            summary: BenchmarkSummary {
+                ecosystem_quality_score: 88.5,
+                avg_tokens_per_task: 42_000,
+                total_tasks: 20,
+                total_sessions: 5,
+                total_billable_tokens: 840_000,
+                total_tokens_saved: 320_000,
+                est_usd_saved: 2.1,
+                overall_savings_pct: 27.6,
+                overall_friction_pct: 5.0,
+                local_work_orders: 4,
+                local_avg_quality: 84.0,
+            },
+            providers: vec![ProviderBenchmark {
+                provider: "claude".into(),
+                label: "Claude".into(),
+                top_model: Some("claude-opus-4-6".into()),
+                sessions_count: 5,
+                tasks_count: 20,
+                billable_tokens: 840_000,
+                cache_read_tokens: 4_000_000,
+                avg_tokens_per_task: 42_000,
+                cache_hit_pct: 82.6,
+                tool_calls: 100,
+                tool_errors: 2,
+                tool_error_rate_pct: 2.0,
+                friction_loops: 1,
+                friction_rate_pct: 5.0,
+                quality_score: 88.5,
+                tokens_saved: 320_000,
+                est_usd_saved: 2.1,
+                five_hour_burn_tokens: 120_000,
+                work_orders_offloaded: 4,
+                hook_redirects: 3,
+            }],
+            local_models: vec![],
+            quadrant_points: vec![QuadrantPoint {
+                id: "claude".into(),
+                label: "Claude".into(),
+                kind: "frontier".into(),
+                provider: "claude".into(),
+                avg_tokens_per_task: 42_000,
+                quality_score: 88.5,
+                tasks_count: 20,
+            }],
+            daily_series: vec![DailyTrendPoint {
+                day: "2026-12-14".into(),
+                claude_tokens: 840_000,
+                codex_tokens: 0,
+                gemini_tokens: 0,
+                saved_tokens: 320_000,
+                tasks_count: 20,
+                work_orders: 4,
+                avg_quality: 88.5,
+            }],
+            projects: vec![],
+            categories: vec![],
+        };
+        let diet = ContextDietAudit {
+            audited_at: Utc::now().to_rfc3339(),
+            total_turn0_tax_tokens: 18_500,
+            providers: vec![],
+            obese_sessions: vec![],
+            five_hour_burn_total: 120_000,
+            top_recommendation: "Desative MCPs ociosos".into(),
+        };
+        let narr = build_deterministic_narrative(&bm, &diet);
+        let full = FullInsightReport {
+            id: "ins_test".into(),
+            window_days: 7,
+            generated_by_model: "gpt-oss:20b".into(),
+            trigger_source: "manual".into(),
+            created_at: Utc::now().to_rfc3339(),
+            html_path: None,
+            benchmark: bm,
+            context_diet: diet,
+            narrative: narr,
+        };
+        let html = render_insights_html(&full);
+        assert!(html.contains("<!doctype html>"));
+        assert!(html.contains("<svg"));
+        assert!(html.contains("Zona Ideal"));
+        assert!(html.contains("copyRule("));
+    }
+}

@@ -1480,11 +1480,12 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
         .map(|s| {
             s.lines()
                 .filter_map(|l| {
-                    if l.len() > 3 {
-                        Some(l[3..].trim().trim_matches('"').to_string())
-                    } else {
-                        None
-                    }
+                    let trimmed = l.trim_start();
+                    // `git status --porcelain` lines have 1-2 status chars followed by whitespace and path.
+                    // Using `split_once(' ')` avoids slicing off the first letter when `run_git` trims leading space.
+                    let (_, rest) = trimmed.split_once(char::is_whitespace)?;
+                    let clean = rest.trim().trim_matches('"');
+                    if clean.is_empty() { None } else { Some(clean.to_string()) }
                 })
                 .collect()
         })

@@ -73,6 +73,8 @@ pub struct HookEnvSnapshot {
     pub available_ram_mb: u64,
     pub required_free_ram_mb: u64,
     pub recent_failed_wo: bool,
+    /// True when editing an existing non-test file with >450 lines (frontier excels here; local models fail ~80%)
+    pub any_large_existing_file: bool,
 }
 
 /// Top-level CLI entrypoint for `equinox hook <event> --provider <gemini|claude|codex>`.
@@ -554,13 +556,22 @@ pub fn evaluate_pre_tool(
         return PreToolDecision::Allow;
     }
 
+    // Hybrid Architecture Guard 4: NEVER bully frontier into offloading large-file surgery (>450 lines)
+    // or 4+ multi-file coordinated refactors to a local GPU worker (empirical success <25% -> negative ROI).
+    if env.any_large_existing_file && !any_test_file {
+        return PreToolDecision::Allow;
+    }
+    if code_targets.len() > 2 && !any_test_file {
+        return PreToolDecision::Allow;
+    }
+
     let primary_file = code_targets[0].clone();
     let basename = Path::new(&primary_file)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&primary_file);
     let mode_title = if mode == "maximum" {
-        "Modo Economia Máxima"
+        "Modo Híbrido Econômico"
     } else {
         "Modo Equilibrado"
     };
@@ -571,13 +582,14 @@ pub fn evaluate_pre_tool(
     let files_hint_json = serde_json::to_string(&code_targets).unwrap_or_else(|_| "[]".into());
 
     let reason = format!(
-        "[Equinox Hook — {mode_title}] Edição direta em `{basename}` (~{} linhas via {}) redirecionada para poupar tokens da sua assinatura.\n\
-         AÇÃO OBRIGATÓRIA: delegue esta implementação para a GPU local gratuita (`{}`) usando a ferramenta MCP `equinox_offload_task` com:\n\
+        "[Equinox Hook — {mode_title}] Micro-fatia em `{basename}` (~{} linhas via {}) ideal para offload gratuito.\n\
+         AÇÃO RECOMENDADA: delegue via `equinox_offload_task` com:\n\
          - `repo_path`: \"{repo_hint}\"\n\
          - `files_hint`: {files_hint_json}\n\
-         - `spec`: instruções exatas (linhas, assinaturas e critérios de aceitação) + `verify_cmd`\n\
-         - omita `use_worktree` (detecção automática).\n\
-         Se `equinox_offload_task` falhar nesta fatia, este hook libera edição direta automaticamente por 10 min. Ajustes cirúrgicos (< {SMALL_EDIT_MAX_LINES_MAXIMUM} linhas) continuam liberados.",
+         - `spec`: instruções objetivas (1–2 arquivos, âncoras exatas e `verify_cmd`)\n\
+         - para lógica complexa, use `target_engine: \"codex\"` ou `\"gemini\"` (outra assinatura paga); para micro-fatias (testes/i18n/helpers), deixe `target_engine: \"local\"` (GPU grátis `{}`).\n\
+         - para ler logs/arquivos grandes sem gastar contexto pago, use `equinox_compress_context`.\n\
+         Se `equinox_offload_task` falhar nesta fatia, edição direta libera automaticamente por 10 min. Arquivos grandes (>450 linhas) e ajustes (< {SMALL_EDIT_MAX_LINES_MAXIMUM} linhas) já passam direto.",
         inspection.changed_lines,
         provider.label(),
         cfg.local_engine.model
@@ -634,12 +646,39 @@ fn probe_hook_env(
         })
         .unwrap_or(false);
 
+    let any_large_existing_file = inspection.target_paths.iter().any(|p| {
+        if is_test_file(p) {
+            return false;
+        }
+        let candidate = Path::new(p);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(cwd) = inspection.cwd.as_deref() {
+            Path::new(cwd).join(p)
+        } else {
+            candidate.to_path_buf()
+        };
+        if resolved.is_file() {
+            if let Ok(meta) = std::fs::metadata(&resolved) {
+                // Fast check: > 24KB (~500 lines) or exact line count > 450
+                if meta.len() > 24_000 {
+                    return true;
+                }
+            }
+            if let Ok(text) = std::fs::read_to_string(&resolved) {
+                return text.lines().count() > 450;
+            }
+        }
+        false
+    });
+
     HookEnvSnapshot {
         local_endpoint_online,
         local_model_on_disk,
         available_ram_mb,
         required_free_ram_mb,
         recent_failed_wo,
+        any_large_existing_file,
     }
 }
 
@@ -852,6 +891,7 @@ mod tests {
             available_ram_mb: 16384,
             required_free_ram_mb: 3072,
             recent_failed_wo: false,
+            any_large_existing_file: false,
         }
     }
 
@@ -890,7 +930,7 @@ mod tests {
                 assert!(primary_file.ends_with("booking.ts"));
                 assert_eq!(changed_lines, 28);
                 assert!(reason.contains("equinox_offload_task"));
-                assert!(reason.contains("Modo Economia Máxima"));
+                assert!(reason.contains("Modo Híbrido"));
             }
             PreToolDecision::Allow => panic!("expected Deny for 28-line ts file in maximum mode"),
         }
@@ -1070,9 +1110,18 @@ mod tests {
             available_ram_mb: 16384,
             required_free_ram_mb: 3072,
             recent_failed_wo: false,
+            any_large_existing_file: false,
         };
         assert_eq!(
             evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &no_local),
+            PreToolDecision::Allow
+        );
+
+        // 2b. Hybrid Architecture Guard: large existing non-test file (>450 lines) passes directly to frontier!
+        let mut large_file_env = ready_env();
+        large_file_env.any_large_existing_file = true;
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &large_file_env),
             PreToolDecision::Allow
         );
 
@@ -1086,6 +1135,7 @@ mod tests {
             available_ram_mb: 6000,
             required_free_ram_mb: 15000,
             recent_failed_wo: false,
+            any_large_existing_file: false,
         };
         assert_eq!(
             evaluate_pre_tool(&managed_cfg, &HookProvider::Claude, &insp, &low_ram),
@@ -1120,6 +1170,14 @@ mod tests {
             git_diff: None,
             summary: None,
             error: None,
+            local_model: "gpt-oss:20b".into(),
+            task_category: "feature".into(),
+            duration_ms: 0,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            tool_errors: 0,
+            quality_score: 0,
+            audit_report: None,
             created_at: now.clone(),
             started_at: Some(now.clone()),
             finished_at: None,
