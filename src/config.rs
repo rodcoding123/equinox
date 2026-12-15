@@ -10,6 +10,45 @@ pub struct EquinoxConfig {
     pub local_engine: LocalEngineConfig,
     pub routing: RoutingConfig,
     pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub remote: RemoteConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_remote_token")]
+    pub token: String,
+    #[serde(default = "default_remote_pin")]
+    pub pin: String,
+    #[serde(default = "default_ombro_notifications")]
+    pub ombro_notifications: bool,
+}
+
+fn default_remote_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn default_remote_pin() -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let num = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
+    format!("{num:06}")
+}
+
+fn default_ombro_notifications() -> bool {
+    true
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: default_remote_token(),
+            pin: default_remote_pin(),
+            ombro_notifications: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +219,7 @@ impl Default for EquinoxConfig {
                 codex_bin: "codex".to_string(),
                 gemini_bin: "gemini".to_string(),
             },
+            remote: RemoteConfig::default(),
         }
     }
 }

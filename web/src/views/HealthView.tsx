@@ -1,0 +1,734 @@
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  ChevronRight,
+  ExternalLink,
+  FileSpreadsheet,
+  FlaskConical,
+  Layers,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  BenchmarkReport,
+  ContextDietAudit,
+  DistillCorrectionsResponse,
+  FilterExecution,
+  FilterStats,
+  fmtTokens,
+  GatewayOverview,
+  InsightsOverviewPayload,
+  KaizenDashboard,
+  SessionWaterfallReport,
+} from '../api';
+import {
+  DailyTrendChart,
+  KaizenWeeklyChart,
+  QuadrantScatterChart,
+  SessionWaterfallChart,
+} from '../components/InsightCharts';
+
+export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | null;
+
+interface Props {
+  refreshTick: number;
+  requestedDrawer: HealthDrawer;
+  onClearRequestedDrawer: () => void;
+  onToast: (msg: string) => void;
+}
+
+export function HealthView({
+  refreshTick,
+  requestedDrawer,
+  onClearRequestedDrawer,
+  onToast,
+}: Props) {
+  const [days, setDays] = useState<7 | 30>(7);
+  const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
+  const [drawer, setDrawer] = useState<HealthDrawer>(null);
+
+  const [bench, setBench] = useState<BenchmarkReport | null>(null);
+  const [diet, setDiet] = useState<ContextDietAudit | null>(null);
+  const [gateway, setGateway] = useState<GatewayOverview | null>(null);
+  const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
+  const [kaizen, setKaizen] = useState<KaizenDashboard | null>(null);
+  const [insights, setInsights] = useState<InsightsOverviewPayload | null>(null);
+
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // Filter live tester state (inside drawer only)
+  const [testCmd, setTestCmd] = useState('git status');
+  const [testRes, setTestRes] = useState<FilterExecution | null>(null);
+
+  // Waterfall state (inside drawer only)
+  const [waterfall, setWaterfall] = useState<SessionWaterfallReport | null>(null);
+  const [loadingWf, setLoadingWf] = useState(false);
+
+  // Kaizen / Distiller state (inside drawer only)
+  const [distill, setDistill] = useState<DistillCorrectionsResponse | null>(null);
+  const [expTitle, setExpTitle] = useState('');
+  const [expHyp, setExpHyp] = useState('');
+
+  useEffect(() => {
+    if (requestedDrawer) {
+      setDrawer(requestedDrawer);
+      onClearRequestedDrawer();
+    }
+  }, [requestedDrawer, onClearRequestedDrawer]);
+
+  async function loadAll() {
+    const [b, d, g, f, k, ins] = await Promise.all([
+      api.benchmarks(days).catch(() => null),
+      api.contextDiet().catch(() => null),
+      api.mcpGateway().catch(() => null),
+      api.filterStats().catch(() => null),
+      api.kaizenDashboard().catch(() => null),
+      api.insightsOverview().catch(() => null),
+    ]);
+    if (b) setBench(b);
+    if (d) setDiet(d);
+    if (g) setGateway(g);
+    if (f) setFilterStats(f);
+    if (k) setKaizen(k);
+    if (ins) setInsights(ins);
+  }
+
+  useEffect(() => {
+    loadAll();
+  }, [days, refreshTick]);
+
+  async function openWaterfall(provider: string, sessionId: string) {
+    setDrawer('waterfall');
+    setLoadingWf(true);
+    try {
+      const wf = await api.sessionWaterfall(provider, sessionId);
+      setWaterfall(wf);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao abrir Raio-X da sessão.');
+    } finally {
+      setLoadingWf(false);
+    }
+  }
+
+  async function handleToggleFilter(next: boolean) {
+    setBusy('filter_toggle');
+    try {
+      await api.filterConfig(next);
+      setFilterStats((prev) => (prev ? { ...prev, cli_filter_enabled: next } : prev));
+      onToast(next ? 'Modo enxuto no terminal ativado.' : 'Modo enxuto pausado.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao alterar filtro.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handlePreviewFilter(e: React.FormEvent) {
+    e.preventDefault();
+    if (!testCmd.trim()) return;
+    setBusy('filter_preview');
+    try {
+      const res = await api.filterPreview(testCmd.trim());
+      setTestRes(res);
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao testar comando.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleGatewayAbsorb(provider: string) {
+    setBusy(`abs_${provider}`);
+    try {
+      const r = await api.mcpGatewayAbsorb(provider);
+      onToast(r.message || 'Ferramentas movidas para carregamento sob demanda (backup salvo).');
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao ativar modo leve.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleGatewayRestore(provider: string) {
+    setBusy(`rest_${provider}`);
+    try {
+      const r = await api.mcpGatewayRestore(provider);
+      onToast(r.message || 'Backup restaurado com sucesso.');
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao restaurar backup.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDistill() {
+    setBusy('distill');
+    try {
+      const r = await api.kaizenDistillCorrections();
+      setDistill(r);
+      onToast(`${r.proposals.length} sugestão(ões) extraída(s) das suas conversas.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao analisar correções.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCreateExp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!expTitle.trim() || !expHyp.trim()) return;
+    setBusy('exp');
+    try {
+      await api.kaizenCreateExperiment({
+        title: expTitle.trim(),
+        hypothesis: expHyp.trim(),
+        kind: 'prompt',
+      });
+      setExpTitle('');
+      setExpHyp('');
+      onToast('Experimento iniciado — o Equinox vai comparar Antes × Depois.');
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao criar experimento.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const avgQuality = bench ? Math.round(bench.summary.ecosystem_quality_score) : 0;
+  const avgTokTask = bench ? Math.round(bench.summary.avg_tokens_per_task) : 0;
+  const totalSaved = bench ? bench.summary.total_tokens_saved : 0;
+  const obeseCount = diet?.obese_sessions.length ?? 0;
+
+  return (
+    <div>
+      {/* Calm Header */}
+      <div className="st-page-head">
+        <div>
+          <h1 className="st-h1">Saúde</h1>
+          <p className="st-sub">
+            {kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
+          </p>
+        </div>
+        <div className="eq-seg">
+          <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
+            7 dias
+          </button>
+          <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
+            30 dias
+          </button>
+        </div>
+      </div>
+
+      {/* Unified 3-KPI Hairline Strip */}
+      <div className="st-strip">
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Qualidade média</span>
+            <span className="eq-pill green">{avgQuality}/100</span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 24 }}>{avgQuality}</div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>{bench?.summary.total_tasks ?? 0} tarefas medidas</span>
+          </div>
+        </div>
+
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Custo médio por tarefa</span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 24 }}>{fmtTokens(avgTokTask)}</div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>tokens faturáveis / tarefa</span>
+          </div>
+        </div>
+
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Economia acumulada</span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 24 }}>{fmtTokens(totalSaved)}</div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>GPU local + filtro + cache</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Single Calm Chart Stage (1 chart at a time — ZERO visual noise!) */}
+      <section className="st-section">
+        <div className="st-panel-pad">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+            <div style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}>
+              {chartTab === 'weekly'
+                ? 'Evolução semanal de eficiência'
+                : chartTab === 'quadrant'
+                  ? 'Qualidade × tokens por tarefa'
+                  : 'Ritmo diário por assinatura'}
+            </div>
+            <div className="eq-seg">
+              <button className={`eq-seg-btn ${chartTab === 'weekly' ? 'active' : ''}`} onClick={() => setChartTab('weekly')}>
+                Semanal
+              </button>
+              <button className={`eq-seg-btn ${chartTab === 'quadrant' ? 'active' : ''}`} onClick={() => setChartTab('quadrant')}>
+                Qualidade × Custo
+              </button>
+              <button className={`eq-seg-btn ${chartTab === 'daily' ? 'active' : ''}`} onClick={() => setChartTab('daily')}>
+                Diário
+              </button>
+            </div>
+          </div>
+
+          {chartTab === 'weekly' && <KaizenWeeklyChart weeks={kaizen?.weekly_trend ?? []} />}
+          {chartTab === 'quadrant' && <QuadrantScatterChart points={bench?.quadrant_points ?? []} />}
+          {chartTab === 'daily' && <DailyTrendChart series={bench?.daily_series ?? []} />}
+        </div>
+      </section>
+
+      {/* 5 Clean macOS-Style Action & Diagnosis Rows (Click -> Slide-Over Drawer!) */}
+      <section className="st-section">
+        <div className="st-section-head">
+          <span className="st-section-label">Otimizações & diagnósticos</span>
+        </div>
+
+        <div className="st-panel">
+          {/* Row 1: Meta-MCP Gateway */}
+          <div className="st-row clickable" onClick={() => setDrawer('gateway')}>
+            <div className="st-row-left">
+              <div className="st-row-icon"><Layers size={15} /></div>
+              <div>
+                <div className="st-row-title">Conexões leves sob demanda</div>
+                <div className="st-row-sub">
+                  {gateway
+                    ? `${gateway.total_servers} ferramentas detectadas · ~${fmtTokens(gateway.potential_additional_savings)} tok/turno recuperáveis`
+                    : 'Carregue ferramentas só quando precisar, sem gastar o Turno 0.'}
+                </div>
+              </div>
+            </div>
+            <div className="st-row-right">
+              {gateway && gateway.potential_additional_savings > 1000 && (
+                <span className="eq-pill green">-{fmtTokens(gateway.potential_additional_savings)} tok</span>
+              )}
+              <ChevronRight size={15} color="var(--eq-ink-4)" />
+            </div>
+          </div>
+
+          {/* Row 2: CLI Filter */}
+          <div className="st-row clickable" onClick={() => setDrawer('filter')}>
+            <div className="st-row-left">
+              <div className="st-row-icon"><Terminal size={15} /></div>
+              <div>
+                <div className="st-row-title">Modo enxuto no terminal</div>
+                <div className="st-row-sub">
+                  Corta 60–90% de ruído em logs de teste e git mantendo 100% dos erros
+                  {filterStats && filterStats.commands_7d > 0
+                    ? ` · ${filterStats.commands_7d} comandos nos últimos 7d`
+                    : ''}
+                </div>
+              </div>
+            </div>
+            <div className="st-row-right" onClick={(e) => e.stopPropagation()}>
+              <button
+                className={`eq-switch ${filterStats?.cli_filter_enabled ? 'on' : ''}`}
+                disabled={busy === 'filter_toggle'}
+                onClick={() => handleToggleFilter(!(filterStats?.cli_filter_enabled ?? true))}
+                aria-label="Alternar modo enxuto no terminal"
+              />
+              <ChevronRight size={15} color="var(--eq-ink-4)" onClick={() => setDrawer('filter')} />
+            </div>
+          </div>
+
+          {/* Row 3: Heavy Sessions / Waterfall X-Ray */}
+          <div className="st-row clickable" onClick={() => setDrawer('waterfall')}>
+            <div className="st-row-left">
+              <div className="st-row-icon"><Activity size={15} /></div>
+              <div>
+                <div className="st-row-title">Raio-X de conversas pesadas</div>
+                <div className="st-row-sub">
+                  {obeseCount > 0
+                    ? `${obeseCount} conversa(s) passaram de 120k tokens — veja o turno exato do salto.`
+                    : 'Nenhuma conversa obesa detectada nos últimos dias.'}
+                </div>
+              </div>
+            </div>
+            <div className="st-row-right">
+              {obeseCount > 0 && <span className="eq-pill amber">{obeseCount}</span>}
+              <ChevronRight size={15} color="var(--eq-ink-4)" />
+            </div>
+          </div>
+
+          {/* Row 4: Kaizen & Correction Distiller */}
+          <div className="st-row clickable" onClick={() => setDrawer('kaizen')}>
+            <div className="st-row-left">
+              <div className="st-row-icon"><FlaskConical size={15} /></div>
+              <div>
+                <div className="st-row-title">Melhorias & aprendizado contínuo</div>
+                <div className="st-row-sub">
+                  Experimentos Antes × Depois, extrator automático das suas correções e higiene da memória.
+                </div>
+              </div>
+            </div>
+            <div className="st-row-right">
+              <span className="eq-pill gray">{kaizen?.experiments.length ?? 0} exp</span>
+              <ChevronRight size={15} color="var(--eq-ink-4)" />
+            </div>
+          </div>
+
+          {/* Row 5: Editorial Local GPU Insights Report */}
+          <div className="st-row clickable" onClick={() => setDrawer('report')}>
+            <div className="st-row-left">
+              <div className="st-row-icon"><FileSpreadsheet size={15} /></div>
+              <div>
+                <div className="st-row-title">Relatório completo da IA local</div>
+                <div className="st-row-sub">
+                  {insights?.latest
+                    ? insights.latest.narrative.headline
+                    : 'Análise editorial gerada gratuitamente no tempo ocioso da sua GPU.'}
+                </div>
+              </div>
+            </div>
+            <div className="st-row-right">
+              <ChevronRight size={15} color="var(--eq-ink-4)" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* =========================================================
+          SLIDE-OVER DRAWERS (Progressive Disclosure — 1 at a time!)
+          ========================================================= */}
+
+      {/* DRAWER 1: Gateway */}
+      {drawer === 'gateway' && (
+        <div className="st-backdrop" onClick={() => setDrawer(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <div>
+                <h3 className="st-drawer-title">Conexões leves sob demanda</h3>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                  Substitui dezenas de ferramentas fixas no Turno 0 por 3 buscas sob demanda (com backup automático).
+                </div>
+              </div>
+              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {gateway && (
+                <>
+                  <div className="st-strip" style={{ marginBottom: 0 }}>
+                    <div className="st-strip-cell">
+                      <div className="st-cell-meta">Turno 0 atual</div>
+                      <div className="st-hero-num" style={{ fontSize: 22, marginTop: 4 }}>
+                        ~{fmtTokens(gateway.current_eager_turn0_tokens)}
+                      </div>
+                    </div>
+                    <div className="st-strip-cell">
+                      <div className="st-cell-meta">Com modo leve</div>
+                      <div className="st-hero-num" style={{ fontSize: 22, marginTop: 4, color: 'var(--eq-green)' }}>
+                        ~{fmtTokens(gateway.gateway_meta_tokens)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="st-panel">
+                    {gateway.providers.map((p) => (
+                      <div key={p.provider} className="st-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="st-row-title">{p.label}</div>
+                          <div className="st-row-sub">
+                            {p.eager_count} ativas (~{fmtTokens(p.eager_tokens_est)} tok) · {p.absorbed_count} no modo leve
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {p.eager_count > 0 && (
+                            <button
+                              className="eq-btn primary sm"
+                              disabled={busy === `abs_${p.provider}`}
+                              onClick={() => handleGatewayAbsorb(p.provider)}
+                            >
+                              Ativar modo leve
+                            </button>
+                          )}
+                          {p.absorbed_count > 0 && (
+                            <button
+                              className="eq-btn soft sm"
+                              disabled={busy === `rest_${p.provider}`}
+                              onClick={() => handleGatewayRestore(p.provider)}
+                            >
+                              <RotateCcw size={12} /> Restaurar
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DRAWER 2: Terminal Filter */}
+      {drawer === 'filter' && (
+        <div className="st-backdrop" onClick={() => setDrawer(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Modo enxuto no terminal</h3>
+              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="st-panel-pad">
+                <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
+                  Teste qualquer comando (`git status`, `git log -n 15`, `cargo test`) para ver quanto ruído o filtro remove em menos de 5 ms.
+                </div>
+                <form onSubmit={handlePreviewFilter} style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="eq-input mono"
+                    value={testCmd}
+                    onChange={(e) => setTestCmd(e.target.value)}
+                    placeholder="git status"
+                  />
+                  <button className="eq-btn primary sm" type="submit" disabled={busy === 'filter_preview'}>
+                    <Play size={12} /> Testar
+                  </button>
+                </form>
+              </div>
+              {testRes && (
+                <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="eq-pill green">-{Math.round(testRes.result.reduction_pct)}% de ruído</span>
+                    <span className="eq-pill gray">{testRes.result.raw_chars} → {testRes.result.filtered_chars} chars</span>
+                    <span className="eq-pill gray">~{testRes.result.tokens_saved} tokens poupados</span>
+                  </div>
+                  <pre className="eq-code-box">{testRes.result.filtered_output}</pre>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DRAWER 3: Waterfall X-Ray */}
+      {drawer === 'waterfall' && (
+        <div className="st-backdrop" onClick={() => setDrawer(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Raio-X de conversas pesadas</h3>
+              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="st-panel">
+                {(diet?.obese_sessions ?? []).length === 0 ? (
+                  <div className="eq-empty">Nenhuma conversa acima de 120k tokens encontrada.</div>
+                ) : (
+                  diet!.obese_sessions.slice(0, 8).map((s) => (
+                    <div
+                      key={`${s.provider}-${s.session_id}`}
+                      className="st-row clickable"
+                      onClick={() => openWaterfall(s.provider, s.session_id)}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="st-row-title">{s.project} · {s.provider}</div>
+                        <div className="st-row-sub">
+                          Pico ~{fmtTokens(s.peak_context_tokens)} tok ·{' '}
+                          {s.real_tasks === 1 ? '1 tarefa' : `${s.real_tasks} tarefas`}
+                        </div>
+                      </div>
+                      <button className="eq-btn soft sm">Ver turnos</button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {loadingWf && <div className="eq-empty">Reconstruindo turnos…</div>}
+              {!loadingWf && waterfall && (
+                <div className="st-panel-pad">
+                  <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 4 }}>
+                    {waterfall.provider} · pico {fmtTokens(waterfall.peak_context_tokens)}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
+                    {waterfall.culprit_summary}
+                  </div>
+                  <SessionWaterfallChart turns={waterfall.turns} />
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DRAWER 4: Kaizen + Distiller + Brain Hygiene */}
+      {drawer === 'kaizen' && (
+        <div className="st-backdrop" onClick={() => setDrawer(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Melhorias & aprendizado contínuo</h3>
+              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {/* Quick Actions */}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button className="eq-btn primary sm" onClick={handleDistill} disabled={busy === 'distill'}>
+                  <Sparkles size={12} /> {busy === 'distill' ? 'Analisando…' : 'Extrair regras das minhas correções'}
+                </button>
+                <button
+                  className="eq-btn soft sm"
+                  onClick={async () => {
+                    const r = await api.kaizenBrainHygiene();
+                    onToast(`Higiene: ${r.duplicates_removed} duplicata(s), ${r.stale_archived} nota(s) antiga(s).`);
+                  }}
+                >
+                  <Trash2 size={12} /> Limpar memória
+                </button>
+                <button
+                  className="eq-btn soft sm"
+                  onClick={async () => {
+                    await api.kaizenEvaluate();
+                    onToast('Experimentos avaliados com dados atuais.');
+                    await loadAll();
+                  }}
+                >
+                  Avaliar experimentos
+                </button>
+              </div>
+
+              {distill && distill.proposals.length > 0 && (
+                <div className="st-panel">
+                  {distill.proposals.map((prop, i) => (
+                    <div key={i} className="st-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="st-row-title">{prop.title}</div>
+                        <div className="st-row-sub">{prop.rule_text}</div>
+                      </div>
+                      <button
+                        className="eq-btn soft sm"
+                        onClick={async () => {
+                          await api.ruleCreate({ title: prop.title, content: prop.rule_text, scope: 'global' });
+                          await api.rulesSync();
+                          onToast('Regra salva e sincronizada para Claude, Codex e Antigravity.');
+                        }}
+                      >
+                        Aplicar
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* New Experiment */}
+              <form onSubmit={handleCreateExp} className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="st-section-label">Novo experimento (Antes × Depois)</div>
+                <input className="eq-input" placeholder="Título (ex: Comprimir logs antes de ler)" value={expTitle} onChange={(e) => setExpTitle(e.target.value)} required />
+                <input className="eq-input" placeholder="Hipótese (ex: Reduzir tokens/tarefa em 25%)" value={expHyp} onChange={(e) => setExpHyp(e.target.value)} required />
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button className="eq-btn primary sm" type="submit" disabled={busy === 'exp'}>Registrar baseline</button>
+                </div>
+              </form>
+
+              {/* Existing Experiments */}
+              {(kaizen?.experiments ?? []).length > 0 && (
+                <div className="st-panel">
+                  {kaizen!.experiments.map((ex) => (
+                    <div key={ex.id} className="st-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="st-row-title">{ex.title}</div>
+                        <div className="st-row-sub">
+                          Baseline: {fmtTokens(ex.baseline_avg_tokens)} tok/tarefa · {ex.status}
+                        </div>
+                      </div>
+                      {ex.status !== 'reverted' && (
+                        <button
+                          className="eq-btn soft sm"
+                          onClick={async () => {
+                            await api.kaizenRevert(ex.id);
+                            onToast('Experimento revertido.');
+                            await loadAll();
+                          }}
+                        >
+                          <RotateCcw size={12} /> Reverter
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DRAWER 5: Editorial Insights Report */}
+      {drawer === 'report' && (
+        <div className="st-backdrop" onClick={() => setDrawer(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Relatório completo da IA local</h3>
+              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  className="eq-btn primary sm"
+                  disabled={busy === 'gen_ins'}
+                  onClick={async () => {
+                    setBusy('gen_ins');
+                    try {
+                      await api.insightsGenerate(days);
+                      onToast('Novo relatório gerado na GPU local.');
+                      await loadAll();
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  <Sparkles size={12} /> {busy === 'gen_ins' ? 'Gerando…' : 'Gerar agora na GPU'}
+                </button>
+                {insights?.latest && (
+                  <a
+                    className="eq-btn soft sm"
+                    href="/api/insights/latest/html"
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <ExternalLink size={12} /> Abrir versão HTML
+                  </a>
+                )}
+              </div>
+
+              {insights?.latest ? (
+                <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ fontSize: 16, fontWeight: 600 }}>{insights.latest.narrative.headline}</div>
+                  {insights.latest.narrative.at_a_glance.length > 0 && (
+                    <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)', lineHeight: 1.55 }}>
+                      {insights.latest.narrative.at_a_glance.join(' · ')}
+                    </div>
+                  )}
+                  {insights.latest.narrative.friction_patterns.length > 0 && (
+                    <div>
+                      <div className="st-section-label" style={{ marginBottom: 6 }}>Principais gargalos</div>
+                      {insights.latest.narrative.friction_patterns.slice(0, 4).map((fp, idx) => (
+                        <div key={idx} style={{ fontSize: 13, marginBottom: 6 }}>
+                          <strong>{fp.title}:</strong> <span style={{ color: 'var(--eq-ink-2)' }}>{fp.detail}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="eq-empty">Clique em "Gerar agora na GPU" para criar seu primeiro relatório.</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

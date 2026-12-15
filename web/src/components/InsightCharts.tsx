@@ -621,7 +621,8 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           return (
             <g>
               <line x1={padL} y1={y120} x2={w - padR} y2={y120} stroke="#c92a2a" strokeDasharray="4 3" strokeOpacity={0.55} />
-              <text x={w - padR} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="#c92a2a" fontWeight="600">
+              <rect x={w - padR - 114} y={y120 - 15} width={114} height={14} rx={4} fill="#ffffff" fillOpacity={0.92} />
+              <text x={w - padR - 4} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="#c92a2a" fontWeight="600">
                 120k (limite saudável)
               </text>
             </g>

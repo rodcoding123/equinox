@@ -1,25 +1,42 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, OverviewPayload, SetupStatus } from './api';
-import { OverviewView } from './views/OverviewView';
-import { InsightsView } from './views/InsightsView';
-import { ProvidersView } from './views/ProvidersView';
-import { TasksHubView } from './views/TasksHubView';
-import { BrainView } from './views/BrainView';
+import { Command, Settings, Smartphone } from 'lucide-react';
+import {
+  api,
+  getRemoteToken,
+  OverviewPayload,
+  setRemoteToken,
+  SetupStatus,
+} from './api';
+import { NowView } from './views/NowView';
+import { FlowView } from './views/FlowView';
+import { HealthDrawer, HealthView } from './views/HealthView';
+import { OmbroHud } from './components/OmbroHud';
+import { SettingsTab, StudioSettingsModal } from './components/StudioSettingsModal';
+import { CommandPalette } from './components/CommandPalette';
 
-export type Tab = 'home' | 'insights' | 'ais' | 'tasks' | 'memory';
+export type Tab = 'now' | 'flow' | 'health';
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>('home');
+  const [tab, setTab] = useState<Tab>('now');
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [setup, setSetup] = useState<SetupStatus | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
+
+  // Mobile Remote PIN Pairing Gate
+  const [needsPairing, setNeedsPairing] = useState(false);
+  const [pairPin, setPairPin] = useState('');
+  const [pairErr, setPairErr] = useState<string | null>(null);
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 4200);
+    }, 3800);
   }, []);
 
   const loadCore = useCallback(async () => {
@@ -27,9 +44,47 @@ export default function App() {
       const [ov, st] = await Promise.all([api.overview(), api.setupStatus()]);
       setOverview(ov);
       setSetup(st);
+      setNeedsPairing(false);
     } catch {
-      // daemon restarting
+      // handled by auth-required event if remote 401
     }
+  }, []);
+
+  // Auto-pair if phone scanned QR link `/?remote=1&pin=123456`
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const pinFromUrl = params.get('pin');
+    if (pinFromUrl && /^\d{6}$/.test(pinFromUrl)) {
+      api
+        .remotePair(pinFromUrl)
+        .then((res) => {
+          setRemoteToken(res.token);
+          window.history.replaceState({}, '', '/');
+          setNeedsPairing(false);
+          setRefreshTick((n) => n + 1);
+        })
+        .catch(() => {
+          setPairPin(pinFromUrl);
+          setNeedsPairing(true);
+        });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onAuthReq = () => setNeedsPairing(true);
+    window.addEventListener('equinox:auth-required', onAuthReq);
+    return () => window.removeEventListener('equinox:auth-required', onAuthReq);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   useEffect(() => {
@@ -40,12 +95,58 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [tab]);
 
-  // Live SSE updates from Equinox
   useEffect(() => {
-    const es = new EventSource('/api/events');
+    const tok = getRemoteToken();
+    const url = tok ? `/api/events?token=${encodeURIComponent(tok)}` : '/api/events';
+    const es = new EventSource(url);
     es.onmessage = () => setRefreshTick((n) => n + 1);
     return () => es.close();
-  }, []);
+  }, [needsPairing]);
+
+  async function handlePairSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setPairErr(null);
+    try {
+      const res = await api.remotePair(pairPin.trim());
+      setRemoteToken(res.token);
+      setNeedsPairing(false);
+      setRefreshTick((n) => n + 1);
+      showToast('Celular pareado com o Equinox.');
+    } catch (err) {
+      setPairErr(err instanceof Error ? err.message : 'PIN inválido.');
+    }
+  }
+
+  if (needsPairing) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 20 }}>
+        <div className="st-modal" style={{ maxWidth: 380 }}>
+          <div className="st-drawer-head">
+            <div className="st-brand">
+              <div className="st-brand-mark" />
+              <span className="st-brand-name">Equinox Remote</span>
+            </div>
+          </div>
+          <form onSubmit={handlePairSubmit} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)' }}>
+              Digite o PIN de 6 dígitos exibido em <strong>Ajustes → Celular (QR)</strong> no seu computador.
+            </div>
+            <input
+              className="eq-input mono"
+              style={{ fontSize: 22, textAlign: 'center', letterSpacing: '0.2em' }}
+              placeholder="000000"
+              maxLength={6}
+              value={pairPin}
+              onChange={(e) => setPairPin(e.target.value)}
+              autoFocus
+            />
+            {pairErr && <div style={{ fontSize: 12.5, color: 'var(--eq-red)' }}>{pairErr}</div>}
+            <button className="eq-btn primary" type="submit">Conectar celular</button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   const localReady = setup?.local_ready ?? overview?.engine.status === 'ready';
   const localStandby = !localReady && overview?.engine.status === 'idle_unloaded';
@@ -53,72 +154,72 @@ export default function App() {
 
   return (
     <div>
-      <header className="eq-nav-bar">
-        <div className="eq-nav-inner">
-          <div className="eq-logo" onClick={() => setTab('home')}>
-            <div className="eq-logo-icon" aria-hidden="true" />
-            <span className="eq-logo-name">Equinox</span>
+      {/* Floating Maestri-Inspired Frosted Pill Topbar */}
+      <div className="st-top-wrap">
+        <header className="st-float-bar">
+          <div className="st-brand" onClick={() => setTab('now')}>
+            <div className="st-brand-mark" aria-hidden="true" />
+            <span className="st-brand-name">Equinox</span>
           </div>
 
-          <nav className="eq-tabs" aria-label="Navegação principal">
-            <button
-              className={`eq-tab ${tab === 'home' ? 'active' : ''}`}
-              onClick={() => setTab('home')}
-            >
-              Início
+          <nav className="st-nav" aria-label="Navegação principal">
+            <button className={`st-nav-btn ${tab === 'now' ? 'active' : ''}`} onClick={() => setTab('now')}>
+              Agora
             </button>
-            <button
-              className={`eq-tab ${tab === 'insights' ? 'active' : ''}`}
-              onClick={() => setTab('insights')}
-            >
-              Insights
+            <button className={`st-nav-btn ${tab === 'flow' ? 'active' : ''}`} onClick={() => setTab('flow')}>
+              Fluxo
             </button>
-            <button
-              className={`eq-tab ${tab === 'ais' ? 'active' : ''}`}
-              onClick={() => setTab('ais')}
-            >
-              Minhas IAs
-            </button>
-            <button
-              className={`eq-tab ${tab === 'tasks' ? 'active' : ''}`}
-              onClick={() => setTab('tasks')}
-            >
-              Tarefas
-            </button>
-            <button
-              className={`eq-tab ${tab === 'memory' ? 'active' : ''}`}
-              onClick={() => setTab('memory')}
-            >
-              Memória
+            <button className={`st-nav-btn ${tab === 'health' ? 'active' : ''}`} onClick={() => setTab('health')}>
+              Saúde
             </button>
           </nav>
 
-          <button
-            className="eq-status-pill"
-            onClick={() => setTab('ais')}
-            title="Clique para gerenciar sua IA local"
-          >
-            <span
-              className={`eq-dot ${localReady || localStandby ? 'green' : installing ? 'amber' : 'gray'}`}
-            />
-            {localReady
-              ? 'IA Local ativa'
-              : localStandby
-                ? 'IA Local pronta'
-                : installing
-                  ? 'Baixando IA…'
-                  : 'Ativar IA Local'}
-          </button>
-        </div>
-      </header>
+          <div className="st-actions">
+            <button className="st-kbd-btn" onClick={() => setCmdOpen(true)} title="Atalhos rápidos (Ctrl+K)">
+              <Command size={12} /> K
+            </button>
 
-      <main className="eq-container">
-        {tab === 'home' &&
+            <button
+              className="st-pill-btn"
+              onClick={() => setSettingsTab('local')}
+              title="Gerenciar GPU local e modelos"
+            >
+              <span
+                className={`eq-dot ${localReady || localStandby ? 'green' : installing ? 'amber' : 'gray'}`}
+              />
+              {localReady ? 'GPU ativa' : installing ? 'Baixando…' : 'GPU local'}
+            </button>
+
+            <button
+              className="st-icon-btn"
+              onClick={() => setSettingsTab('remote')}
+              title="Parear celular (QR Code)"
+            >
+              <Smartphone size={14} />
+            </button>
+
+            <button
+              className="st-icon-btn"
+              onClick={() => setSettingsTab('connections')}
+              title="Ajustes (Conexões, Memória, Regras)"
+            >
+              <Settings size={14} />
+            </button>
+          </div>
+        </header>
+      </div>
+
+      {/* Main Content */}
+      <main className="st-main">
+        {tab === 'now' &&
           (overview && setup ? (
-            <OverviewView
+            <NowView
               overview={overview}
               setup={setup}
+              refreshTick={refreshTick}
               onNavigate={setTab}
+              onOpenSettings={(s) => setSettingsTab(s ?? 'connections')}
+              onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
               onRefresh={() => setRefreshTick((n) => n + 1)}
               onToast={showToast}
             />
@@ -126,39 +227,52 @@ export default function App() {
             <div className="eq-empty">Abrindo Equinox…</div>
           ))}
 
-        {tab === 'insights' && (
-          <InsightsView
-            refreshTick={refreshTick}
-            onToast={showToast}
-          />
-        )}
-
-        {tab === 'ais' && (
-          <ProvidersView
-            setup={setup}
+        {tab === 'flow' && (
+          <FlowView
             refreshTick={refreshTick}
             onRefresh={() => setRefreshTick((n) => n + 1)}
             onToast={showToast}
           />
         )}
 
-        {tab === 'tasks' && (
-          <TasksHubView
+        {tab === 'health' && (
+          <HealthView
             refreshTick={refreshTick}
-            onRefresh={() => setRefreshTick((n) => n + 1)}
-            onToast={showToast}
-          />
-        )}
-
-        {tab === 'memory' && (
-          <BrainView
-            refreshTick={refreshTick}
+            requestedDrawer={requestedHealthDrawer}
+            onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
             onToast={showToast}
           />
         )}
       </main>
 
-      {toast && <div className="eq-toast">{toast}</div>}
+      {/* Bottom-Right Floating Ombro Companion */}
+      <OmbroHud
+        refreshTick={refreshTick}
+        onNavigateFlow={() => setTab('flow')}
+        onToast={showToast}
+      />
+
+      {/* macOS-Style Preferences Modal Sheet */}
+      {settingsTab && (
+        <StudioSettingsModal
+          initialTab={settingsTab}
+          setup={setup}
+          onClose={() => setSettingsTab(null)}
+          onRefresh={() => setRefreshTick((n) => n + 1)}
+          onToast={showToast}
+        />
+      )}
+
+      {/* Spotlight Ctrl+K Command Palette */}
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        onNavigate={setTab}
+        onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
+        onOpenSettings={(s) => setSettingsTab(s)}
+      />
+
+      {toast && <div className="st-toast">{toast}</div>}
     </div>
   );
 }

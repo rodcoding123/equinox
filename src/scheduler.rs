@@ -485,6 +485,18 @@ pub fn spawn_scheduler_loop(
             }
             last_tick_minute = minute_key;
 
+            // v4.0: Equinox Ombro watcher — notifies natively when a session newly needs attention
+            {
+                let db_o = db.clone();
+                let cfg_o = cfg.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::ombro::maybe_notify_ombro_changes(&db_o, &cfg_o);
+                    })
+                    .await;
+                });
+            }
+
             // Pillar 2: Idle-Time Free Local GPU Analyst (checks every 2 minutes; runs only when PC/GPU are truly idle)
             if now_local.minute() % 2 == 0 {
                 let db_i = db.clone();

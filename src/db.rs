@@ -379,6 +379,29 @@ pub struct NewSessionHandoff {
     pub resume_prompt: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionTemplateStep {
+    pub title: String,
+    pub role: String,
+    pub spec_template: String,
+    pub assigned_engine: String,
+    #[serde(default)]
+    pub depends_on_indices: Vec<usize>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub built_in: bool,
+    pub steps: Vec<MissionTemplateStep>,
+    pub created_at: String,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -703,6 +726,16 @@ impl Db {
                 position_idx INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mission_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'squad',
+                built_in INTEGER NOT NULL DEFAULT 0,
+                steps_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
@@ -2665,6 +2698,62 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((cnt, saved))
+    }
+
+    // ---------- MISSION TEMPLATES (PARTITURAS) ----------
+
+    pub fn list_mission_templates(&self) -> Result<Vec<MissionTemplate>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, category, built_in, steps_json, created_at
+             FROM mission_templates ORDER BY built_in DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw_steps: String = r.get(5)?;
+            Ok(MissionTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                category: r.get(3)?,
+                built_in: r.get::<_, i64>(4)? != 0,
+                steps: serde_json::from_str(&raw_steps).unwrap_or_default(),
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn upsert_mission_template(&self, tpl: &MissionTemplate) -> Result<()> {
+        let steps_json = serde_json::to_string(&tpl.steps)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mission_templates (id, name, description, category, built_in, steps_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               category = excluded.category,
+               steps_json = excluded.steps_json",
+            params![
+                tpl.id,
+                tpl.name,
+                tpl.description,
+                tpl.category,
+                if tpl.built_in { 1 } else { 0 },
+                steps_json,
+                tpl.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mission_template(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM mission_templates WHERE id = ?1 AND built_in = 0",
+            params![id],
+        )?;
+        Ok(changed > 0)
     }
 }
 

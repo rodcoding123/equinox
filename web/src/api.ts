@@ -933,10 +933,103 @@ export interface ProvidersPayload {
   qwen4_bootstrap: Qwen4BootstrapPlan;
 }
 
+export interface OmbroItem {
+  id: string;
+  provider: string;
+  project: string;
+  state: 'needs_you' | 'running' | 'ready' | 'inbox' | 'lease' | string;
+  title: string;
+  detail: string;
+  age_label: string;
+}
+
+export interface OmbroSnapshot {
+  generated_at: string;
+  mood: 'calm' | 'working' | 'attention' | string;
+  headline_pt: string;
+  suggested_next_pt: string;
+  needs_you_count: number;
+  running_count: number;
+  ready_count: number;
+  unread_inbox_count: number;
+  active_leases_count: number;
+  coolest_provider: string;
+  used_local_gpu: boolean;
+  model_used: string | null;
+  items: OmbroItem[];
+}
+
+export interface MissionTemplateStep {
+  title: string;
+  role: string;
+  spec_template: string;
+  assigned_engine: string;
+  depends_on_indices: number[];
+  verify_cmd?: string | null;
+}
+
+export interface MissionTemplate {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  built_in: boolean;
+  steps: MissionTemplateStep[];
+  created_at: string;
+}
+
+export interface ProjectNote {
+  name: string;
+  path: string;
+  content: string;
+  updated_at: string;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  listening_all_interfaces: boolean;
+  port: number;
+  pin: string;
+  lan_ip: string | null;
+  tailscale_ip: string | null;
+  preferred_url: string;
+  pair_url: string;
+  qr_svg: string;
+  ombro_notifications: boolean;
+  hint_pt: string;
+}
+
+const REMOTE_TOKEN_KEY = 'equinox_remote_token';
+
+export function getRemoteToken(): string | null {
+  try {
+    return localStorage.getItem(REMOTE_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setRemoteToken(token: string | null) {
+  try {
+    if (token) localStorage.setItem(REMOTE_TOKEN_KEY, token);
+    else localStorage.removeItem(REMOTE_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getRemoteToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) ?? {}),
+  };
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const resp = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers,
   });
   const text = await resp.text();
   let data: unknown = {};
@@ -946,6 +1039,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     data = { error: text };
   }
   if (!resp.ok) {
+    if (resp.status === 401) {
+      window.dispatchEvent(new CustomEvent('equinox:auth-required'));
+    }
     const errMsg =
       typeof data === 'object' && data !== null && 'error' in data
         ? String((data as { error: unknown }).error)
@@ -1177,6 +1273,11 @@ export const api = {
     }),
   handoffComplete: (id: string) =>
     req<{ ok: boolean }>(`/api/handoffs/${id}/complete`, { method: 'POST', body: '{}' }),
+  handoffClaim: (id: string, claimed_by: string) =>
+    req<{ handoff: SessionHandoff; markdown: string }>(`/api/handoffs/${id}/claim`, {
+      method: 'POST',
+      body: JSON.stringify({ claimed_by }),
+    }),
   handoffDelete: (id: string) =>
     req<{ ok: boolean }>(`/api/handoffs/${id}`, { method: 'DELETE' }),
   queueStatus: () => req<QueueStatus>('/api/queue/status'),
@@ -1349,6 +1450,44 @@ export const api = {
     }),
   orchestratorMissionDelete: (id: string) =>
     req<{ ok: boolean }>(`/api/orchestrator/missions/${id}`, { method: 'DELETE' }),
+  // v4.0 Studio: Ombro, Partituras, Connected .md Notes & Remote PWA
+  ombroGet: () => req<OmbroSnapshot>('/api/ombro'),
+  ombroRefreshGpu: () => req<OmbroSnapshot>('/api/ombro/refresh', { method: 'POST', body: '{}' }),
+  templatesList: () => req<{ items: MissionTemplate[] }>('/api/orchestrator/templates'),
+  templateSave: (body: {
+    name: string;
+    description: string;
+    category?: string;
+    steps: MissionTemplateStep[];
+  }) => req<MissionTemplate>('/api/orchestrator/templates', { method: 'POST', body: JSON.stringify(body) }),
+  templateLaunch: (id: string, body: { repo_path: string; goal: string; title?: string }) =>
+    req<MissionWithNodes>(`/api/orchestrator/templates/${id}/launch`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  templateDelete: (id: string) =>
+    req<{ ok: boolean }>(`/api/orchestrator/templates/${id}`, { method: 'DELETE' }),
+  notesList: (repo_path?: string) => {
+    const qs = repo_path ? `?repo_path=${encodeURIComponent(repo_path)}` : '';
+    return req<{ items: ProjectNote[] }>(`/api/orchestrator/notes${qs}`);
+  },
+  noteSave: (body: { repo_path?: string; name: string; content: string }) =>
+    req<ProjectNote>('/api/orchestrator/notes', { method: 'POST', body: JSON.stringify(body) }),
+  noteDelete: (name: string, repo_path?: string) => {
+    const qs = repo_path ? `?repo_path=${encodeURIComponent(repo_path)}` : '';
+    return req<{ ok: boolean }>(`/api/orchestrator/notes/${encodeURIComponent(name)}${qs}`, {
+      method: 'DELETE',
+    });
+  },
+  remoteStatus: () => req<RemoteStatus>('/api/remote/status'),
+  remoteConfig: (body: { enabled?: boolean; ombro_notifications?: boolean }) =>
+    req<RemoteStatus>('/api/remote/config', { method: 'POST', body: JSON.stringify(body) }),
+  remoteRotate: () => req<RemoteStatus>('/api/remote/rotate', { method: 'POST', body: '{}' }),
+  remotePair: (pin: string) =>
+    req<{ ok: boolean; token: string }>('/api/remote/pair', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    }),
 };
 
 export function fmtTokens(n: number): string {

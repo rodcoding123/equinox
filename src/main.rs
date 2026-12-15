@@ -12,8 +12,10 @@ mod llm;
 mod mcp;
 mod mcp_gateway;
 mod notify;
+mod ombro;
 mod orchestrator;
 mod providers;
+mod remote;
 mod router;
 mod scheduler;
 mod setup;
@@ -79,6 +81,72 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
+    /// CLI-First: print compact Shared Brain + active leases + unread inbox (~0 Turn-0 MCP schema cost)
+    Context {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value = "cli")]
+        provider: String,
+    },
+    /// CLI-First: print Equinox Ombro live status brief in 3 lines
+    Ombro {
+        #[arg(long)]
+        gpu: bool,
+    },
+    /// CLI-First: acquire advisory file leases or list active leases
+    Lease {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<String>,
+        #[arg(long, default_value = "cli")]
+        provider: String,
+        #[arg(long, default_value_t = 30)]
+        ttl: i64,
+    },
+    /// CLI-First: read or send asynchronous messages between Claude, Codex, and Gemini
+    Inbox {
+        #[arg(long, default_value = "all")]
+        provider: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, default_value = "global")]
+        project: String,
+    },
+    /// CLI-First: dispatch a Work Order to the running Equinox daemon (local GPU or peer CLI)
+    Offload {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long, default_value = "local")]
+        engine: String,
+        #[arg(long)]
+        verify: Option<String>,
+        #[arg(long, default_value = "cli")]
+        by: String,
+    },
+    /// CLI-First: capture a structured cross-provider session handoff (git branch + diff-stat)
+    Handoff {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long, default_value = "cli")]
+        from: String,
+        #[arg(long, default_value = "any")]
+        to: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "Continuar próxima etapa")]
+        next: String,
+    },
 }
 
 #[tokio::main]
@@ -111,13 +179,15 @@ async fn main() -> Result<()> {
 
             if let Some(h) = host {
                 cfg.server.host = h;
+            } else if cfg.remote.enabled && cfg.server.host == "127.0.0.1" {
+                cfg.server.host = "0.0.0.0".to_string();
             }
             if let Some(p) = port {
                 cfg.server.port = p;
             }
 
             let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
-            let url = format!("http://{addr}");
+            let url = format!("http://127.0.0.1:{}", cfg.server.port);
 
             // Single-instance check: if Equinox is already serving on this port, open browser and exit cleanly!
             let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -254,6 +324,168 @@ async fn main() -> Result<()> {
             println!("{msg}");
         }
         Commands::Hook { .. } | Commands::Filter { .. } => unreachable!(),
+        Commands::Context { scope, provider } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let digest = brain::build_compact_digest(&db, scope.as_deref(), &provider, 3200)?;
+            println!("{}", digest.markdown);
+        }
+        Commands::Ombro { gpu } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let engine = LocalEngineManager::new(&cfg.local_engine);
+            let snap = ombro::build_ombro_snapshot(&db, &cfg, &engine, gpu).await;
+            println!("[{}] {}", snap.mood.to_uppercase(), snap.headline_pt);
+            println!("Sugestão : {}", snap.suggested_next_pt);
+            println!(
+                "Ativos   : {} rodando · {} atenção · {} recados · mais folgado: {}",
+                snap.running_count, snap.needs_you_count, snap.unread_inbox_count, snap.coolest_provider
+            );
+        }
+        Commands::Lease {
+            repo,
+            files,
+            provider,
+            ttl,
+        } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let (tx, _) = broadcast::channel::<String>(8);
+            if files.is_empty() {
+                let active = db.list_active_leases(repo.as_deref())?;
+                if active.is_empty() {
+                    println!("Nenhum arquivo reservado.");
+                } else {
+                    for l in active {
+                        println!(
+                            "[{}] {} -> {} ({}) expira {}",
+                            l.id, l.holder_provider, l.file_pattern, l.repo_path, l.expires_at
+                        );
+                    }
+                }
+            } else {
+                let repo_path = repo.unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| ".".into())
+                });
+                let res = orchestrator::acquire_file_leases(
+                    &db,
+                    &tx,
+                    orchestrator::AcquireLeaseReq {
+                        repo_path,
+                        files,
+                        holder_provider: provider,
+                        holder_session: Some("cli".into()),
+                        reason: Some("CLI lease".into()),
+                        ttl_mins: Some(ttl),
+                    },
+                )?;
+                println!(
+                    "Reservados: {} | Conflitos: {}",
+                    res.acquired.len(),
+                    res.conflicts.len()
+                );
+                for c in res.conflicts {
+                    println!(
+                        "  CONFLITO: {} já está reservado por {} ({})",
+                        c.requested_file, c.held_by_provider, c.reason
+                    );
+                }
+            }
+        }
+        Commands::Inbox {
+            provider,
+            to,
+            subject,
+            body,
+            project,
+        } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let (tx, _) = broadcast::channel::<String>(8);
+            if let (Some(target), Some(subj), Some(text)) = (to, subject, body) {
+                let msg = orchestrator::send_agent_message(
+                    &db,
+                    &tx,
+                    orchestrator::SendAgentMsgReq {
+                        from_provider: provider,
+                        to_provider: target,
+                        project: Some(project),
+                        subject: subj,
+                        body: text,
+                        thread_id: None,
+                    },
+                )?;
+                println!("Enviado [{}] {} -> {}: {}", msg.id, msg.from_provider, msg.to_provider, msg.subject);
+            } else {
+                let target = if provider == "all" { None } else { Some(provider.as_str()) };
+                let msgs = db.list_agent_messages(target, false, 15)?;
+                if msgs.is_empty() {
+                    println!("Inbox vazia.");
+                } else {
+                    for m in msgs {
+                        println!(
+                            "[{}] ({}) {} -> {}: {} — {}",
+                            m.status, m.project, m.from_provider, m.to_provider, m.subject, m.body
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Offload {
+            title,
+            spec,
+            repo,
+            engine,
+            verify,
+            by,
+        } => {
+            let url = format!("{}/api/work-orders", cfg.base_url());
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()?;
+            let resp = client
+                .post(&url)
+                .json(&serde_json::json!({
+                    "title": title,
+                    "spec": spec,
+                    "repo_path": repo,
+                    "target_engine": engine,
+                    "verify_cmd": verify,
+                    "requested_by": by,
+                }))
+                .send()
+                .await?;
+            let text = resp.text().await?;
+            println!("{text}");
+        }
+        Commands::Handoff {
+            project,
+            repo,
+            from,
+            to,
+            summary,
+            next,
+        } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let (tx, _) = broadcast::channel::<String>(8);
+            let saved = telemetry::capture_session_handoff(
+                &db,
+                &tx,
+                telemetry::CaptureHandoffReq {
+                    live_session_id: None,
+                    source_provider: Some(from),
+                    source_session_id: None,
+                    target_provider: Some(to),
+                    project: Some(project),
+                    repo_path: Some(repo),
+                    title: None,
+                    objective: Some(summary.clone()),
+                    completed_summary: Some(summary),
+                    pending_next_steps: Some(next),
+                    touched_files: vec![],
+                    auto_wip_commit: false,
+                },
+            )?;
+            println!("Handoff salvo: {} (branch: {:?})", saved.id, saved.git_branch);
+        }
         Commands::ImportTasks => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let summary = scheduler::import_external_tasks(&db)?;

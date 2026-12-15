@@ -8,15 +8,18 @@ use crate::kaizen;
 use crate::llm::LocalEngineManager;
 use crate::mcp;
 use crate::mcp_gateway;
+use crate::ombro;
 use crate::orchestrator;
 use crate::providers;
+use crate::remote;
 use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
 use crate::setup::{self, InstallJobState};
 use crate::telemetry::{self, CaptureHandoffReq};
 use crate::worker::{self, DispatchWorkOrderReq};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -119,6 +122,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/orchestrator/missions/plan", post(plan_orchestrator_mission))
         .route("/api/orchestrator/missions/{id}/dispatch", post(dispatch_orchestrator_mission_wave))
         .route("/api/orchestrator/missions/{id}", delete(delete_orchestrator_mission))
+        // Equinox v4.0 Studio: Ombro Live Watcher, Partituras, Connected .md Notes & Mobile Remote PWA
+        .route("/api/ombro", get(get_ombro_snapshot))
+        .route("/api/ombro/refresh", post(refresh_ombro_with_gpu))
+        .route("/api/orchestrator/templates", get(list_mission_templates).post(save_mission_template))
+        .route("/api/orchestrator/templates/{id}/launch", post(launch_mission_template))
+        .route("/api/orchestrator/templates/{id}", delete(delete_mission_template))
+        .route("/api/orchestrator/notes", get(list_project_notes).post(save_project_note))
+        .route("/api/orchestrator/notes/{name}", delete(delete_project_note))
+        .route("/api/remote/status", get(get_remote_status))
+        .route("/api/remote/config", post(update_remote_config))
+        .route("/api/remote/rotate", post(rotate_remote_credentials))
+        .route("/api/remote/pair", post(pair_remote_device))
+        .route("/manifest.webmanifest", get(serve_pwa_manifest))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -155,8 +171,55 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/config/local-engine", put(update_local_engine_config))
         // Embedded Web UI
         .fallback(serve_embedded_ui)
+        .layer(middleware::from_fn_with_state(state.clone(), remote_auth_guard))
         .layer(cors)
         .with_state(state)
+}
+
+/// Zero-friction on desktop loopback (127.0.0.1 / localhost); enforces Bearer token for LAN/Tailscale mobile requests.
+async fn remote_auth_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if !path.starts_with("/api/") || path == "/api/remote/pair" {
+        return next.run(req).await;
+    }
+    let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    if remote::is_loopback_host(host_hdr) {
+        return next.run(req).await;
+    }
+    let cfg = state.cfg.read().await.clone();
+    if !cfg.remote.enabled {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "Acesso remoto desativado no Equinox desktop.".into(),
+        );
+    }
+    let auth_ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|t| t == cfg.remote.token)
+        .unwrap_or(false)
+        || req
+            .uri()
+            .query()
+            .map(|q| {
+                q.split('&').any(|pair| {
+                    pair.strip_prefix("token=")
+                        .map(|t| t == cfg.remote.token)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+    if auth_ok {
+        next.run(req).await
+    } else {
+        err_json(StatusCode::UNAUTHORIZED, "Pareamento remoto necessário.".into())
+    }
 }
 
 async fn mcp_http_handler(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
@@ -1651,4 +1714,180 @@ async fn delete_orchestrator_mission(
         Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+// ---------- EQUINOX v4.0 STUDIO: OMBRO, PARTITURAS, PROJECT NOTES & REMOTE PWA ----------
+
+async fn get_ombro_snapshot(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let snap = ombro::build_ombro_snapshot(&state.db, &cfg, &state.engine, false).await;
+    Json(snap)
+}
+
+async fn refresh_ombro_with_gpu(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let snap = ombro::build_ombro_snapshot(&state.db, &cfg, &state.engine, true).await;
+    Json(snap)
+}
+
+async fn list_mission_templates(State(state): State<AppState>) -> impl IntoResponse {
+    match orchestrator::ensure_default_templates(&state.db) {
+        Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn save_mission_template(
+    State(state): State<AppState>,
+    Json(req): Json<orchestrator::SaveTemplateReq>,
+) -> impl IntoResponse {
+    match orchestrator::save_custom_template(&state.db, req) {
+        Ok(tpl) => (StatusCode::CREATED, Json(tpl)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn launch_mission_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<orchestrator::LaunchTemplateReq>,
+) -> impl IntoResponse {
+    match orchestrator::launch_template(&state.db, &state.tx, &id, req) {
+        Ok(mission) => (StatusCode::CREATED, Json(mission)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_mission_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_mission_template(&id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NotesQuery {
+    repo_path: Option<String>,
+}
+
+async fn list_project_notes(Query(q): Query<NotesQuery>) -> impl IntoResponse {
+    match orchestrator::list_project_notes(q.repo_path.as_deref()) {
+        Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveNoteBody {
+    repo_path: Option<String>,
+    name: String,
+    content: String,
+}
+
+async fn save_project_note(Json(body): Json<SaveNoteBody>) -> impl IntoResponse {
+    match orchestrator::save_project_note(body.repo_path.as_deref(), &body.name, &body.content) {
+        Ok(note) => (StatusCode::OK, Json(note)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_project_note(
+    Path(name): Path<String>,
+    Query(q): Query<NotesQuery>,
+) -> impl IntoResponse {
+    match orchestrator::delete_project_note(q.repo_path.as_deref(), &name) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn get_remote_status(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    Json(remote::build_remote_status(&cfg))
+}
+
+#[derive(Deserialize)]
+struct RemoteConfigBody {
+    enabled: Option<bool>,
+    ombro_notifications: Option<bool>,
+}
+
+async fn update_remote_config(
+    State(state): State<AppState>,
+    Json(body): Json<RemoteConfigBody>,
+) -> impl IntoResponse {
+    let mut cfg = state.cfg.write().await;
+    if let Some(en) = body.enabled {
+        cfg.remote.enabled = en;
+        if en && cfg.server.host == "127.0.0.1" {
+            cfg.server.host = "0.0.0.0".to_string();
+        } else if !en && cfg.server.host == "0.0.0.0" {
+            cfg.server.host = "127.0.0.1".to_string();
+        }
+    }
+    if let Some(notif) = body.ombro_notifications {
+        cfg.remote.ombro_notifications = notif;
+    }
+    let _ = cfg.save();
+    let status = remote::build_remote_status(&cfg);
+    drop(cfg);
+    (StatusCode::OK, Json(status)).into_response()
+}
+
+async fn rotate_remote_credentials(State(state): State<AppState>) -> impl IntoResponse {
+    let mut cfg = state.cfg.write().await;
+    let (pin, token) = remote::generate_fresh_pin_and_token();
+    cfg.remote.pin = pin;
+    cfg.remote.token = token;
+    let _ = cfg.save();
+    let status = remote::build_remote_status(&cfg);
+    drop(cfg);
+    (StatusCode::OK, Json(status)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RemotePairBody {
+    pin: String,
+}
+
+async fn pair_remote_device(
+    State(state): State<AppState>,
+    Json(body): Json<RemotePairBody>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    if !cfg.remote.enabled {
+        return err_json(StatusCode::FORBIDDEN, "Acesso remoto desativado.".into());
+    }
+    if body.pin.trim() == cfg.remote.pin {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "token": cfg.remote.token,
+            })),
+        )
+            .into_response()
+    } else {
+        err_json(StatusCode::UNAUTHORIZED, "PIN incorreto.".into())
+    }
+}
+
+async fn serve_pwa_manifest() -> impl IntoResponse {
+    let manifest = json!({
+        "name": "Equinox Studio",
+        "short_name": "Equinox",
+        "description": "Suas IAs trabalhando juntas — controle remoto e Ombro ao vivo",
+        "start_url": "/?remote=1",
+        "display": "standalone",
+        "background_color": "#fafafa",
+        "theme_color": "#111111"
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/manifest+json")],
+        manifest.to_string(),
+    )
 }

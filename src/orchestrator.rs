@@ -1,5 +1,7 @@
 use crate::config::EquinoxConfig;
-use crate::db::{AgentFileLease, AgentMessage, Db, Mission, MissionNode};
+use crate::db::{
+    AgentFileLease, AgentMessage, Db, Mission, MissionNode, MissionTemplate, MissionTemplateStep,
+};
 use crate::llm::LocalEngineManager;
 use crate::worker::{self, DispatchWorkOrderReq};
 use anyhow::{Result, anyhow};
@@ -7,6 +9,7 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -434,6 +437,335 @@ pub fn recompute_mission_statuses(db: &Db, mission_id: &str) -> Result<Vec<Missi
     Ok(nodes)
 }
 
+// ---------- PARTITURAS (REUSABLE MISSION TEMPLATES) ----------
+
+pub fn ensure_default_templates(db: &Db) -> Result<Vec<MissionTemplate>> {
+    let existing = db.list_mission_templates()?;
+    if existing.iter().any(|t| t.built_in) {
+        return Ok(existing);
+    }
+    let now = Utc::now().to_rfc3339();
+    let defaults = vec![
+        MissionTemplate {
+            id: "tpl_squad_feature".into(),
+            name: "Squad Feature Completa".into(),
+            description: "Claude arquiteta, GPU local escreve testes isolados a custo zero e Codex faz o polimento final.".into(),
+            category: "feature".into(),
+            built_in: true,
+            steps: vec![
+                MissionTemplateStep {
+                    title: "Arquitetura & implementação".into(),
+                    role: "Arquiteto".into(),
+                    spec_template: "Projetar e implementar o núcleo da funcionalidade: {goal}".into(),
+                    assigned_engine: "claude".into(),
+                    depends_on_indices: vec![],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Testes unitários & mocks".into(),
+                    role: "Testador Local".into(),
+                    spec_template: "Criar testes unitários isolados cobrindo casos felizes e de borda para: {goal}".into(),
+                    assigned_engine: "local".into(),
+                    depends_on_indices: vec![0],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Revisão & acabamento".into(),
+                    role: "Revisor".into(),
+                    spec_template: "Revisar o diff completo, eliminar regressões e fechar handoff de: {goal}".into(),
+                    assigned_engine: "codex".into(),
+                    depends_on_indices: vec![0, 1],
+                    verify_cmd: None,
+                },
+            ],
+            created_at: now.clone(),
+        },
+        MissionTemplate {
+            id: "tpl_bug_hunt".into(),
+            name: "Caça-Bug Cirúrgico".into(),
+            description: "GPU local comprime logs e reproduz o erro, Claude corrige a causa raiz e a GPU local cria teste de regressão.".into(),
+            category: "bugfix".into(),
+            built_in: true,
+            steps: vec![
+                MissionTemplateStep {
+                    title: "Triagem & reprodução".into(),
+                    role: "Analista Local".into(),
+                    spec_template: "Isolar o arquivo/linha exata e reproduzir o bug descrito em: {goal}".into(),
+                    assigned_engine: "local".into(),
+                    depends_on_indices: vec![],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Correção na causa raiz".into(),
+                    role: "Especialista".into(),
+                    spec_template: "Aplicar correção mínima e segura na causa raiz de: {goal}".into(),
+                    assigned_engine: "claude".into(),
+                    depends_on_indices: vec![0],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Teste de regressão".into(),
+                    role: "Testador Local".into(),
+                    spec_template: "Adicionar teste de regressão automatizado garantindo que o bug nunca volte: {goal}".into(),
+                    assigned_engine: "local".into(),
+                    depends_on_indices: vec![1],
+                    verify_cmd: None,
+                },
+            ],
+            created_at: now.clone(),
+        },
+        MissionTemplate {
+            id: "tpl_pr_audit".into(),
+            name: "Auditoria de PR & Segurança".into(),
+            description: "Revisão cruzada entre Codex, Antigravity e resumo final na GPU local sem gastar contexto duplo.".into(),
+            category: "review".into(),
+            built_in: true,
+            steps: vec![
+                MissionTemplateStep {
+                    title: "Revisão de código & segurança".into(),
+                    role: "Auditor".into(),
+                    spec_template: "Auditar segurança, tratamento de erro e edge cases do diff em: {goal}".into(),
+                    assigned_engine: "codex".into(),
+                    depends_on_indices: vec![],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Validação de impacto & UX".into(),
+                    role: "Revisor de Sistema".into(),
+                    spec_template: "Checar impacto arquitetural, performance e contratos públicos para: {goal}".into(),
+                    assigned_engine: "gemini".into(),
+                    depends_on_indices: vec![],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Checklist consolidado".into(),
+                    role: "Relator Local".into(),
+                    spec_template: "Consolidar achados em checklist curto e objetivo com prioridades para: {goal}".into(),
+                    assigned_engine: "local".into(),
+                    depends_on_indices: vec![0, 1],
+                    verify_cmd: None,
+                },
+            ],
+            created_at: now.clone(),
+        },
+        MissionTemplate {
+            id: "tpl_safe_refactor".into(),
+            name: "Refatoração Segura".into(),
+            description: "Primeiro blinda o comportamento com testes na GPU local, depois o Codex refatora com confiança.".into(),
+            category: "refactor".into(),
+            built_in: true,
+            steps: vec![
+                MissionTemplateStep {
+                    title: "Testes de caracterização".into(),
+                    role: "Guardião Local".into(),
+                    spec_template: "Escrever testes garantindo o comportamento atual antes de mexer em: {goal}".into(),
+                    assigned_engine: "local".into(),
+                    depends_on_indices: vec![],
+                    verify_cmd: None,
+                },
+                MissionTemplateStep {
+                    title: "Refatoração limpa".into(),
+                    role: "Engenheiro".into(),
+                    spec_template: "Simplificar e modularizar o código mantendo 100% dos testes verdes: {goal}".into(),
+                    assigned_engine: "codex".into(),
+                    depends_on_indices: vec![0],
+                    verify_cmd: None,
+                },
+            ],
+            created_at: now,
+        },
+    ];
+    for tpl in &defaults {
+        let _ = db.upsert_mission_template(tpl);
+    }
+    db.list_mission_templates()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveTemplateReq {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    pub steps: Vec<MissionTemplateStep>,
+}
+
+pub fn save_custom_template(db: &Db, req: SaveTemplateReq) -> Result<MissionTemplate> {
+    if req.name.trim().is_empty() || req.steps.is_empty() {
+        return Err(anyhow!("Informe nome e pelo menos 1 etapa na Partitura."));
+    }
+    let tpl = MissionTemplate {
+        id: format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..8]),
+        name: req.name.trim().to_string(),
+        description: req.description.trim().to_string(),
+        category: req
+            .category
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "custom".into()),
+        built_in: false,
+        steps: req.steps,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_mission_template(&tpl)?;
+    Ok(tpl)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaunchTemplateReq {
+    pub repo_path: String,
+    pub goal: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+pub fn launch_template(
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    template_id: &str,
+    req: LaunchTemplateReq,
+) -> Result<MissionWithNodes> {
+    let list = ensure_default_templates(db)?;
+    let tpl = list
+        .into_iter()
+        .find(|t| t.id == template_id)
+        .ok_or_else(|| anyhow!("Partitura `{template_id}` não encontrada."))?;
+    let goal = req.goal.trim();
+    if goal.is_empty() {
+        return Err(anyhow!("Descreva o objetivo da missão."));
+    }
+    let mission_title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{} · {}", tpl.name, goal.chars().take(42).collect::<String>()));
+    let nodes = tpl
+        .steps
+        .into_iter()
+        .map(|s| NewMissionNodeInput {
+            title: s.title,
+            spec: s.spec_template.replace("{goal}", goal),
+            files_hint: vec![],
+            verify_cmd: s.verify_cmd,
+            assigned_engine: Some(s.assigned_engine),
+            depends_on_indices: s.depends_on_indices,
+        })
+        .collect();
+    create_mission_with_nodes(
+        db,
+        tx,
+        CreateMissionReq {
+            title: mission_title,
+            objective: goal.to_string(),
+            repo_path: req.repo_path,
+            nodes,
+        },
+    )
+}
+
+// ---------- CONNECTED PROJECT MARKDOWN NOTES (REAL .MD ON DISK) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectNote {
+    pub name: String,
+    pub path: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
+fn notes_dir_for(repo_path: Option<&str>) -> PathBuf {
+    if let Some(raw) = repo_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(raw);
+        if p.is_dir() {
+            return p.join(".equinox").join("notes");
+        }
+    }
+    EquinoxConfig::home_dir().join("notes")
+}
+
+fn sanitize_note_filename(name: &str) -> Result<String> {
+    let base = name
+        .trim()
+        .trim_end_matches(".md")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .replace(' ', "-");
+    if base.is_empty() {
+        return Err(anyhow!("Nome de nota inválido."));
+    }
+    Ok(format!("{base}.md"))
+}
+
+pub fn list_project_notes(repo_path: Option<&str>) -> Result<Vec<ProjectNote>> {
+    let dir = notes_dir_for(repo_path);
+    if !dir.is_dir() {
+        return Ok(vec![]);
+    }
+    let mut notes = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("nota.md")
+                .to_string();
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let updated_at = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .map(chrono::DateTime::<Utc>::from)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            notes.push(ProjectNote {
+                name,
+                path: path.to_string_lossy().to_string(),
+                content,
+                updated_at,
+            });
+        }
+    }
+    notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(notes)
+}
+
+pub fn save_project_note(
+    repo_path: Option<&str>,
+    name: &str,
+    content: &str,
+) -> Result<ProjectNote> {
+    let dir = notes_dir_for(repo_path);
+    std::fs::create_dir_all(&dir)?;
+    let fname = sanitize_note_filename(name)?;
+    let full = dir.join(&fname);
+    std::fs::write(&full, content)?;
+    Ok(ProjectNote {
+        name: fname,
+        path: full.to_string_lossy().to_string(),
+        content: content.to_string(),
+        updated_at: Utc::now().to_rfc3339(),
+    })
+}
+
+pub fn delete_project_note(repo_path: Option<&str>, name: &str) -> Result<bool> {
+    let dir = notes_dir_for(repo_path);
+    let fname = sanitize_note_filename(name)?;
+    let full = dir.join(&fname);
+    if full.is_file() {
+        std::fs::remove_file(full)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 pub fn list_missions_with_nodes(db: &Db, limit: usize) -> Result<Vec<MissionWithNodes>> {
     let missions = db.list_missions(limit)?;
     let mut out = Vec::new();
@@ -654,6 +986,35 @@ mod tests {
 
         let recomputed = recompute_mission_statuses(&db, &m.mission.id).unwrap();
         assert_eq!(recomputed[1].status, "ready");
+
+        // Partituras seeding & 1-click launch + connected .md project notes
+        let templates = ensure_default_templates(&db).unwrap();
+        assert!(templates.len() >= 4);
+        let launched = launch_template(
+            &db,
+            &tx,
+            "tpl_squad_feature",
+            LaunchTemplateReq {
+                repo_path: dir.to_string_lossy().to_string(),
+                goal: "Adicionar exportação CSV".into(),
+                title: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(launched.nodes.len(), 3);
+        assert_eq!(launched.nodes[0].assigned_engine, "claude");
+        assert_eq!(launched.nodes[1].assigned_engine, "local");
+
+        let saved_note = save_project_note(
+            Some(&dir.to_string_lossy()),
+            "arquitetura-csv",
+            "# Plano CSV\nUsar streaming.",
+        )
+        .unwrap();
+        assert_eq!(saved_note.name, "arquitetura-csv.md");
+        let notes = list_project_notes(Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(delete_project_note(Some(&dir.to_string_lossy()), "arquitetura-csv").unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
