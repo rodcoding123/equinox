@@ -407,6 +407,258 @@ export interface SsotRule {
   updated_at: string;
 }
 
+// ---------- Equinox v3.0 Types ----------
+
+export interface FilterStats {
+  cli_filter_enabled: boolean;
+  commands_7d: number;
+  tokens_saved_7d: number;
+  commands_30d: number;
+  tokens_saved_30d: number;
+}
+
+export interface FilterResult {
+  category: string;
+  filtered_output: string;
+  raw_chars: number;
+  filtered_chars: number;
+  est_raw_tokens: number;
+  est_filtered_tokens: number;
+  tokens_saved: number;
+  reduction_pct: number;
+  full_log_path: string | null;
+}
+
+export interface FilterExecution {
+  command: string;
+  exit_code: number;
+  result: FilterResult;
+}
+
+export interface McpGatewayServer {
+  id: string;
+  name: string;
+  source_provider: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  enabled: boolean;
+  absorbed: boolean;
+  tool_count: number;
+  est_tokens_saved: number;
+  last_indexed_at: string | null;
+  created_at: string;
+}
+
+export interface ProviderGatewaySummary {
+  provider: string;
+  label: string;
+  config_path: string;
+  eager_count: number;
+  absorbed_count: number;
+  eager_tokens_est: number;
+  saved_tokens_est: number;
+}
+
+export interface GatewayOverview {
+  total_servers: number;
+  absorbed_servers: number;
+  indexed_tools: number;
+  current_eager_turn0_tokens: number;
+  gateway_meta_tokens: number;
+  saved_turn0_tokens: number;
+  potential_additional_savings: number;
+  providers: ProviderGatewaySummary[];
+  servers: McpGatewayServer[];
+}
+
+export interface QuotaRadarItem {
+  provider: string;
+  label: string;
+  five_hour_tokens: number;
+  five_hour_cap: number;
+  usage_pct: number;
+  burn_rate_per_hour: number;
+  eta_minutes_to_limit: number | null;
+  status: 'calm' | 'warm' | 'hot' | 'critical' | string;
+  recommended_switch: string | null;
+}
+
+export interface QuotaRadarReport {
+  updated_at: string;
+  items: QuotaRadarItem[];
+  coolest_provider: string;
+  advice_pt: string;
+}
+
+export interface WaterfallTurn {
+  turn_no: number;
+  label: string;
+  input_tokens: number;
+  output_tokens: number;
+  delta_tokens: number;
+  cumulative_context: number;
+  tools: string[];
+  had_error: boolean;
+  is_spike: boolean;
+}
+
+export interface SessionWaterfallReport {
+  provider: string;
+  session_id: string;
+  peak_context_tokens: number;
+  total_turns: number;
+  spike_turn: number | null;
+  culprit_summary: string;
+  turns: WaterfallTurn[];
+}
+
+export interface KaizenWeekPoint {
+  week_label: string;
+  tasks: number;
+  billable_tokens: number;
+  avg_tokens_per_task: number;
+  tokens_saved: number;
+  avg_quality: number;
+}
+
+export interface KaizenExperiment {
+  id: string;
+  title: string;
+  kind: string;
+  hypothesis: string;
+  linked_rule_id: string | null;
+  status: 'active' | 'validated' | 'regressed' | 'reverted' | string;
+  baseline_avg_tokens: number;
+  baseline_quality: number;
+  baseline_friction: number;
+  current_avg_tokens: number;
+  current_quality: number;
+  current_friction: number;
+  delta_tokens_pct: number;
+  delta_quality: number;
+  verdict_note: string;
+  started_at: string;
+  evaluated_at: string | null;
+}
+
+export interface AutoResearchModelScore {
+  model: string;
+  overall_score: number;
+  accuracy_pct: number;
+  zero_refusal_pct: number;
+  avg_latency_ms: number;
+  est_tok_per_sec: number;
+  vram_clean: boolean;
+  tasks_passed: number;
+  tasks_total: number;
+  notes: string;
+}
+
+export interface AutoResearchResult {
+  id: string;
+  trigger_source: string;
+  created_at: string;
+  tasks_count: number;
+  winner_model: string;
+  summary_pt: string;
+  models: AutoResearchModelScore[];
+}
+
+export interface KaizenDashboard {
+  updated_at: string;
+  efficiency_streak_label: string;
+  weekly_trend: KaizenWeekPoint[];
+  experiments: KaizenExperiment[];
+  validated_count: number;
+  active_count: number;
+  regressed_count: number;
+  latest_autoresearch: AutoResearchResult | null;
+  cli_filter_commands_7d: number;
+  cli_filter_tokens_saved_7d: number;
+}
+
+export interface DistilledProposal {
+  title: string;
+  scope: string;
+  kind: string;
+  rule_text: string;
+  evidence_count: number;
+  sample_quotes: string[];
+  rationale: string;
+}
+
+export interface DistillCorrectionsResponse {
+  scanned_sessions: number;
+  corrections_found: number;
+  generated_by_model: string;
+  proposals: DistilledProposal[];
+}
+
+export interface AgentFileLease {
+  id: string;
+  repo_path: string;
+  file_pattern: string;
+  holder_provider: string;
+  holder_session: string;
+  reason: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  from_provider: string;
+  to_provider: string;
+  project: string;
+  subject: string;
+  body: string;
+  thread_id: string;
+  status: string;
+  created_at: string;
+}
+
+export interface Mission {
+  id: string;
+  title: string;
+  objective: string;
+  repo_path: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MissionNode {
+  id: string;
+  mission_id: string;
+  title: string;
+  spec: string;
+  files_hint: string[];
+  verify_cmd: string | null;
+  assigned_engine: string;
+  depends_on: string[];
+  status: 'blocked' | 'ready' | 'running' | 'done' | 'failed' | string;
+  work_order_id: string | null;
+  output_summary: string | null;
+  position_idx: number;
+}
+
+export interface MissionWithNodes {
+  mission: Mission;
+  nodes: MissionNode[];
+  progress_pct: number;
+  ready_count: number;
+  running_count: number;
+  done_count: number;
+}
+
+export interface OrchestratorOverview {
+  leases: AgentFileLease[];
+  messages: AgentMessage[];
+  missions: MissionWithNodes[];
+}
+
 export interface WorkOrderStep {
   id: number;
   work_order_id: string;
@@ -990,6 +1242,113 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  // Equinox v3.0 APIs
+  filterStats: () => req<FilterStats>('/api/filter/stats'),
+  filterPreview: (command: string, cwd?: string) =>
+    req<FilterExecution>('/api/filter/preview', {
+      method: 'POST',
+      body: JSON.stringify({ command, cwd }),
+    }),
+  filterConfig: (enabled: boolean) =>
+    req<{ ok: boolean; cli_filter_enabled: boolean }>('/api/filter/config', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  mcpGateway: () => req<GatewayOverview>('/api/mcp-gateway'),
+  mcpGatewayScan: () => req<GatewayOverview>('/api/mcp-gateway/scan', { method: 'POST', body: '{}' }),
+  mcpGatewayIndex: (id: string) =>
+    req<{ ok: boolean; tool_count: number }>(`/api/mcp-gateway/index/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  mcpGatewayAbsorb: (provider: string, server_names?: string[]) =>
+    req<{ provider: string; absorbed_names: string[]; est_turn0_tokens_freed: number; message: string }>(
+      '/api/mcp-gateway/absorb',
+      { method: 'POST', body: JSON.stringify({ provider, server_names }) }
+    ),
+  mcpGatewayRestore: (provider: string) =>
+    req<{ provider: string; restored_names: string[]; message: string }>(
+      '/api/mcp-gateway/restore',
+      { method: 'POST', body: JSON.stringify({ provider }) }
+    ),
+  quotaRadar: () => req<QuotaRadarReport>('/api/quota-radar'),
+  sessionWaterfall: (provider: string, session_id: string) =>
+    req<SessionWaterfallReport>(
+      `/api/insights/session-waterfall?provider=${encodeURIComponent(provider)}&session_id=${encodeURIComponent(session_id)}`
+    ),
+  kaizenDashboard: () => req<KaizenDashboard>('/api/kaizen'),
+  kaizenCreateExperiment: (body: {
+    title: string;
+    kind?: string;
+    hypothesis: string;
+    rule_content?: string;
+    rule_scope?: string;
+  }) =>
+    req<KaizenExperiment>('/api/kaizen/experiments', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  kaizenEvaluate: () =>
+    req<{ experiments: KaizenExperiment[] }>('/api/kaizen/experiments/evaluate', {
+      method: 'POST',
+      body: '{}',
+    }),
+  kaizenRevert: (id: string) =>
+    req<KaizenExperiment>(`/api/kaizen/experiments/${id}/revert`, { method: 'POST', body: '{}' }),
+  kaizenDistillCorrections: () =>
+    req<DistillCorrectionsResponse>('/api/kaizen/distill-corrections', {
+      method: 'POST',
+      body: '{}',
+    }),
+  kaizenBrainHygiene: () =>
+    req<{ message: string; duplicates_removed: number; stale_archived: number }>(
+      '/api/kaizen/brain-hygiene',
+      { method: 'POST', body: '{}' }
+    ),
+  autoresearchRun: () =>
+    req<AutoResearchResult>('/api/kaizen/autoresearch/run', { method: 'POST', body: '{}' }),
+  orchestratorOverview: () => req<OrchestratorOverview>('/api/orchestrator/overview'),
+  orchestratorLeaseAcquire: (body: {
+    repo_path: string;
+    files: string[];
+    holder_provider: string;
+    reason?: string;
+    ttl_mins?: number;
+  }) =>
+    req<{ acquired: AgentFileLease[]; conflicts: Array<{ requested_file: string; held_by_provider: string; reason: string }> }>(
+      '/api/orchestrator/leases',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  orchestratorLeaseRelease: (id: string) =>
+    req<{ ok: boolean }>(`/api/orchestrator/leases/${id}`, { method: 'DELETE' }),
+  orchestratorMessageSend: (body: {
+    from_provider: string;
+    to_provider: string;
+    project?: string;
+    subject: string;
+    body: string;
+  }) =>
+    req<AgentMessage>('/api/orchestrator/messages', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  orchestratorMessageAck: (id: string) =>
+    req<{ ok: boolean }>(`/api/orchestrator/messages/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'ack' }),
+    }),
+  orchestratorMissionPlan: (body: { title: string; objective: string; repo_path: string }) =>
+    req<MissionWithNodes>('/api/orchestrator/missions/plan', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  orchestratorMissionDispatch: (id: string) =>
+    req<{ dispatched: MissionNode[] }>(`/api/orchestrator/missions/${id}/dispatch`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  orchestratorMissionDelete: (id: string) =>
+    req<{ ok: boolean }>(`/api/orchestrator/missions/${id}`, { method: 'DELETE' }),
 };
 
 export function fmtTokens(n: number): string {

@@ -118,6 +118,11 @@ pub fn build_compact_digest(
         }
     }
 
+    let orch_snippet = crate::orchestrator::build_orchestrator_context_snippet(db, caller_provider);
+    if !orch_snippet.is_empty() {
+        md.push_str(&orch_snippet);
+    }
+
     if md.len() > max_chars {
         let mut end = max_chars;
         while !md.is_char_boundary(end) && end > 0 {

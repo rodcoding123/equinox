@@ -84,6 +84,45 @@ pub fn queue_position(wo_id: &str) -> Option<usize> {
         .map(|idx| idx + 1)
 }
 
+pub fn is_tracked_in_queue(wo_id: &str) -> bool {
+    queue_state()
+        .inner
+        .lock()
+        .map(|g| {
+            g.running_ids.iter().any(|id| id == wo_id)
+                || g.queued_ids.iter().any(|id| id == wo_id)
+        })
+        .unwrap_or(false)
+}
+
+/// Hard local SLA: if a Work Order is still `queued` or `running` in SQLite but is NOT tracked
+/// by the active in-memory queue (or exceeded 210s wall-clock), fail it immediately so no
+/// frontier agent ever wastes minutes polling a dead/stalled worker.
+pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
+    if (wo.status != "queued" && wo.status != "running") || wo.assigned_engine != "local" {
+        return false;
+    }
+    let ref_ts = wo.started_at.as_deref().unwrap_or(&wo.created_at);
+    let age_secs = chrono::DateTime::parse_from_rfc3339(ref_ts)
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
+        .unwrap_or(0);
+    let tracked = is_tracked_in_queue(&wo.id);
+    if (!tracked && age_secs >= 25) || age_secs >= 210 {
+        wo.status = "failed".to_string();
+        wo.error = Some(if !tracked {
+            "Worker local órfão/interrompido (não está mais na fila ativa) — não espere; conclua esta fatia direto no frontier.".to_string()
+        } else {
+            format!(
+                "SLA local excedido ({age_secs}s > 210s) — interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
+            )
+        });
+        wo.finished_at = Some(Utc::now().to_rfc3339());
+        let _ = db.update_work_order(wo);
+        return true;
+    }
+    false
+}
+
 struct QueueSlotGuard {
     wo_id: String,
     tx: broadcast::Sender<String>,
@@ -189,9 +228,21 @@ async fn acquire_local_queue_slot(
 ) -> Result<QueueSlotGuard> {
     let qs = queue_state();
     let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
+    // Fast-fail Queue Depth Gate (<5ms): never let agents stack 3+ serial jobs behind a 1-slot
+    // local GPU (which creates 7-13 minute polling loops in Claude/Codex/Gemini).
+    let max_total_in_flight = (max_conc + 1).max(2);
     let initial_pos = {
         let mut g = qs.inner.lock().unwrap();
-        if !g.queued_ids.iter().any(|x| x == wo_id) {
+        let already = g.queued_ids.iter().any(|x| x == wo_id) || g.running_ids.iter().any(|x| x == wo_id);
+        let current_total = g.queued_ids.len() + g.running_ids.len();
+        if !already && current_total >= max_total_in_flight {
+            return Err(anyhow!(
+                "Fila local ocupada ({} rodando, {} aguardando — ETA >90s). Para evitar espera longa: edite esta fatia direto no frontier OU use `target_engine=\"codex\"` / `\"gemini\"` em vez de empilhar 3+ jobs locais.",
+                g.running_ids.len(),
+                g.queued_ids.len()
+            ));
+        }
+        if !already {
             g.queued_ids.push_back(wo_id.to_string());
         }
         g.queued_ids.len() + g.running_ids.len()
@@ -822,14 +873,36 @@ Rules:
         wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
     }
 
+    const LOCAL_HARD_SLA_SECS: u64 = 150;
     for step in 1..=wo.max_steps {
+        let elapsed_secs = wo_started_at.elapsed().as_secs();
+        if elapsed_secs >= LOCAL_HARD_SLA_SECS {
+            wo.error = Some(format!(
+                "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
+                wo.steps_taken
+            ));
+            wo.status = "failed".to_string();
+            let _ = db.add_work_order_step(
+                &wo.id,
+                step,
+                "guard",
+                Some("sla_timeout"),
+                "Hard SLA wall-clock cap (150s)",
+                wo.error.as_deref().unwrap_or("SLA timeout"),
+                0,
+            );
+            break;
+        }
+        let remaining_sla = Duration::from_secs((LOCAL_HARD_SLA_SECS - elapsed_secs).max(15));
         let t0 = Instant::now();
-        let resp = match engine
-            .chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 6144)
-            .await
+        let resp = match tokio::time::timeout(
+            remaining_sla,
+            engine.chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 6144),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 wo.error = Some(e.to_string());
                 wo.status = "failed".to_string();
                 let _ = db.add_work_order_step(
@@ -839,6 +912,23 @@ Rules:
                     None,
                     "Invoke local model",
                     &format!("ERROR: {e}"),
+                    t0.elapsed().as_millis() as i64,
+                );
+                break;
+            }
+            Err(_) => {
+                let msg = format!(
+                    "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
+                );
+                wo.error = Some(msg.clone());
+                wo.status = "failed".to_string();
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    step,
+                    "guard",
+                    Some("sla_timeout"),
+                    "Hard SLA wall-clock cap (150s)",
+                    &msg,
                     t0.elapsed().as_millis() as i64,
                 );
                 break;

@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import {
   DailyTrendPoint,
+  KaizenWeekPoint,
   ProviderContextDiet,
   QuadrantPoint,
+  QuotaRadarItem,
+  WaterfallTurn,
   fmtTokens,
 } from '../api';
 
@@ -191,45 +194,61 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           Tokens médios por tarefa (escala log → menor é mais econômico)
         </text>
 
-        {/* Points */}
-        {points.map((pt, i) => {
-          const cx = xPos(pt.avg_tokens_per_task);
-          const cy = yPos(pt.quality_score);
-          const radius = 6.5 + Math.sqrt(pt.tasks_count / maxTasks) * 9.5;
-          const color = providerColor(pt.provider, pt.kind);
-          const isHovered = hoverIdx === i;
-          return (
-            <g
-              key={pt.id}
-              style={{ cursor: 'pointer' }}
-              onMouseEnter={() => setHoverIdx(i)}
-              onMouseLeave={() => setHoverIdx(null)}
-            >
-              {isHovered && (
-                <circle cx={cx} cy={cy} r={radius + 5} fill={color} fillOpacity={0.14} />
-              )}
-              <circle
-                cx={cx}
-                cy={cy}
-                r={radius}
-                fill={color}
-                fillOpacity={pt.kind === 'local' ? 0.85 : 0.8}
-                stroke="#ffffff"
-                strokeWidth={2}
-              />
-              <text
-                x={cx > padL + plotW * 0.78 ? cx + radius : cx}
-                y={cy < padT + 26 ? cy + radius + 13 : cy - radius - 5}
-                textAnchor={cx > padL + plotW * 0.78 ? 'end' : 'middle'}
-                fontSize={10.5}
-                fontWeight="600"
-                fill="#1d1d1f"
+        {/* Points with collision-free labels */}
+        {(() => {
+          const placed: { x: number; y: number }[] = [];
+          return points.map((pt, i) => {
+            const cx = xPos(pt.avg_tokens_per_task);
+            const cy = yPos(pt.quality_score);
+            const radius = 6.5 + Math.sqrt(pt.tasks_count / maxTasks) * 9.5;
+            const color = providerColor(pt.provider, pt.kind);
+            const isHovered = hoverIdx === i;
+            const shortLabel = pt.label.includes('Antigravity')
+              ? 'Gemini'
+              : pt.label.length > 16
+                ? `${pt.label.slice(0, 15)}…`
+                : pt.label;
+            const lx = cx > padL + plotW * 0.78 ? cx + radius : cx;
+            let ly = cy < padT + 26 ? cy + radius + 13 : cy - radius - 5;
+            for (const prev of placed) {
+              if (Math.abs(prev.x - lx) < 68 && Math.abs(prev.y - ly) < 14) {
+                ly = ly < cy ? cy + radius + 14 : prev.y + 14;
+              }
+            }
+            placed.push({ x: lx, y: ly });
+            return (
+              <g
+                key={pt.id}
+                style={{ cursor: 'pointer' }}
+                onMouseEnter={() => setHoverIdx(i)}
+                onMouseLeave={() => setHoverIdx(null)}
               >
-                {pt.label.length > 20 ? `${pt.label.slice(0, 19)}…` : pt.label}
-              </text>
-            </g>
-          );
-        })}
+                {isHovered && (
+                  <circle cx={cx} cy={cy} r={radius + 5} fill={color} fillOpacity={0.14} />
+                )}
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={radius}
+                  fill={color}
+                  fillOpacity={pt.kind === 'local' ? 0.85 : 0.8}
+                  stroke="#ffffff"
+                  strokeWidth={2}
+                />
+                <text
+                  x={lx}
+                  y={ly}
+                  textAnchor={cx > padL + plotW * 0.78 ? 'end' : 'middle'}
+                  fontSize={10.5}
+                  fontWeight="600"
+                  fill="#1d1d1f"
+                >
+                  {shortLabel}
+                </text>
+              </g>
+            );
+          });
+        })()}
       </svg>
 
       <div className="eq-legend-row">
@@ -489,5 +508,215 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
         );
       })}
     </div>
+  );
+}
+
+export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+      {items.map((item) => {
+        const barColor =
+          item.status === 'critical'
+            ? '#c92a2a'
+            : item.status === 'hot'
+              ? '#b25900'
+              : item.status === 'warm'
+                ? '#0071e3'
+                : '#1e8e3e';
+        const pillCls =
+          item.status === 'critical'
+            ? 'red'
+            : item.status === 'hot'
+              ? 'amber'
+              : item.status === 'warm'
+                ? 'blue'
+                : 'green';
+        const etaText =
+          item.eta_minutes_to_limit === null
+            ? 'Ritmo leve'
+            : item.eta_minutes_to_limit === 0
+              ? 'No limite!'
+              : item.eta_minutes_to_limit >= 60
+                ? `ETA ~${Math.floor(item.eta_minutes_to_limit / 60)}h${String(item.eta_minutes_to_limit % 60).padStart(2, '0')}`
+                : `ETA ~${item.eta_minutes_to_limit} min`;
+
+        return (
+          <div
+            key={item.provider}
+            style={{
+              background: 'var(--eq-subtle)',
+              borderRadius: 'var(--eq-r-md)',
+              padding: '13px 15px',
+              border: '1px solid var(--eq-line)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <strong style={{ fontSize: 13.5 }}>{item.label}</strong>
+              <span className={`eq-pill ${pillCls}`} style={{ padding: '2px 8px', fontSize: 11.5 }}>
+                {item.usage_pct.toFixed(0)}% · {etaText}
+              </span>
+            </div>
+            <div style={{ height: 8, borderRadius: 999, background: 'rgba(0,0,0,0.07)', overflow: 'hidden', marginBottom: 7 }}>
+              <div
+                style={{
+                  width: `${Math.min(100, Math.max(2, item.usage_pct))}%`,
+                  height: '100%',
+                  background: barColor,
+                  borderRadius: 999,
+                }}
+              />
+            </div>
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+              {fmtTokens(item.five_hour_tokens)} / {fmtTokens(item.five_hour_cap)} · {fmtTokens(item.burn_rate_per_hour)}/h
+            </div>
+            {item.recommended_switch && (
+              <div style={{ fontSize: 11.5, color: 'var(--eq-amber)', marginTop: 4, fontWeight: 500 }}>
+                Sugestão: desviar próximas tarefas para {item.recommended_switch}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  if (!turns.length) {
+    return <div className="eq-empty" style={{ padding: 16 }}>Sem eventos de turno disponíveis para esta sessão.</div>;
+  }
+
+  const w = 540;
+  const h = 190;
+  const padL = 48;
+  const padR = 14;
+  const padT = 16;
+  const padB = 26;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxCtx = Math.max(120_000, ...turns.map((t) => t.cumulative_context));
+  const step = plotW / Math.max(turns.length, 1);
+  const bw = Math.min(20, Math.max(4, step * 0.65));
+  const hovered = hoverIdx !== null ? turns[hoverIdx] : null;
+  const hoverX = hoverIdx !== null ? ((padL + hoverIdx * step + step / 2) / w) * 100 : 50;
+
+  return (
+    <div className="eq-chart-wrap">
+      {hovered && (
+        <div
+          className="eq-chart-tooltip"
+          style={{ left: `${Math.min(82, Math.max(18, hoverX))}%`, top: '14%' }}
+        >
+          <div style={{ fontWeight: 600 }}>{hovered.label}</div>
+          <div>
+            Contexto: <b>{fmtTokens(hovered.cumulative_context)}</b> (salto +{fmtTokens(hovered.delta_tokens)})
+          </div>
+          {hovered.had_error && <div style={{ color: '#fca5a5' }}>Teve erro de ferramenta neste turno</div>}
+        </div>
+      )}
+      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+        {(() => {
+          const y120 = padT + (1 - 120_000 / maxCtx) * plotH;
+          return (
+            <g>
+              <line x1={padL} y1={y120} x2={w - padR} y2={y120} stroke="#c92a2a" strokeDasharray="4 3" strokeOpacity={0.55} />
+              <text x={w - padR} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="#c92a2a" fontWeight="600">
+                120k (limite saudável)
+              </text>
+            </g>
+          );
+        })()}
+        {[0, 0.5, 1].map((frac) => {
+          const y = padT + (1 - frac) * plotH;
+          return (
+            <g key={frac}>
+              <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(0,0,0,0.06)" />
+              <text x={padL - 6} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+                {fmtTokens(Math.round(maxCtx * frac))}
+              </text>
+            </g>
+          );
+        })}
+        {turns.map((t, i) => {
+          const barH = Math.max(2, (t.cumulative_context / maxCtx) * plotH);
+          const x = padL + i * step + (step - bw) / 2;
+          const y = padT + plotH - barH;
+          const fill = t.is_spike ? '#c92a2a' : t.cumulative_context >= 120_000 ? '#b25900' : '#0071e3';
+          return (
+            <g
+              key={t.turn_no}
+              style={{ cursor: 'pointer' }}
+              onMouseEnter={() => setHoverIdx(i)}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              <rect x={x} y={y} width={bw} height={barH} rx={2.5} fill={fill} fillOpacity={hoverIdx === i ? 1 : 0.82} />
+              {t.had_error && <circle cx={x + bw / 2} cy={Math.max(padT + 4, y - 5)} r={3} fill="#c92a2a" />}
+            </g>
+          );
+        })}
+        <text x={padL + plotW / 2} y={h - 5} textAnchor="middle" fontSize={9.5} fill="#86868b">
+          Evolução do contexto por turno (barra vermelha = maior salto de tokens)
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
+  if (!weeks.length) {
+    return <div className="eq-empty" style={{ padding: 14 }}>Coletando histórico semanal Kaizen…</div>;
+  }
+  const w = 480;
+  const h = 175;
+  const padL = 46;
+  const padR = 20;
+  const padT = 18;
+  const padB = 28;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxTok = Math.max(20_000, ...weeks.map((wk) => wk.avg_tokens_per_task));
+  const step = plotW / Math.max(weeks.length, 1);
+  const bw = Math.min(44, step * 0.45);
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+      {[0, 0.5, 1].map((frac) => {
+        const y = padT + (1 - frac) * plotH;
+        return (
+          <g key={frac}>
+            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(0,0,0,0.06)" strokeDasharray="3 3" />
+            <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+              {fmtTokens(Math.round(maxTok * frac))}
+            </text>
+          </g>
+        );
+      })}
+      {weeks.map((wk, i) => {
+        const cx = padL + i * step + step / 2;
+        const bh = Math.max(4, (wk.avg_tokens_per_task / maxTok) * plotH);
+        const y = padT + plotH - bh;
+        const isLatest = i === weeks.length - 1;
+        return (
+          <g key={wk.week_label}>
+            <rect
+              x={cx - bw / 2}
+              y={y}
+              width={bw}
+              height={bh}
+              rx={5}
+              fill={isLatest ? '#1e8e3e' : '#0071e3'}
+              fillOpacity={isLatest ? 0.9 : 0.72}
+            />
+            <text x={cx} y={y - 5} textAnchor="middle" fontSize={10} fontWeight="600" fill="#1d1d1f">
+              {fmtTokens(wk.avg_tokens_per_task)} · Q{Math.round(wk.avg_quality)}
+            </text>
+            <text x={cx} y={h - 8} textAnchor="middle" fontSize={10} fill="#515154">
+              {wk.week_label}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
   );
 }

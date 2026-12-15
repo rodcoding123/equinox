@@ -268,8 +268,8 @@ async fn dispatch_tool_call(
             let wait_timeout_secs = args
                 .get("wait_timeout_secs")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(5, 180);
+                .unwrap_or(85)
+                .clamp(5, 160);
             let wo = worker::create_work_order(db, &cfg, req)
                 .map_err(|e| (-32000, e.to_string()))?;
 
@@ -355,14 +355,15 @@ async fn dispatch_tool_call(
             let wait_secs = args
                 .get("wait_secs")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(45);
+                .unwrap_or(35)
+                .min(60);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
             let wo = loop {
-                let cur = db
+                let mut cur = db
                     .get_work_order(id)
                     .map_err(|e| (-32000, e.to_string()))?
                     .ok_or((-32000, format!("Work order `{id}` not found")))?;
+                worker::fail_if_stale_orphan(db, &mut cur);
                 if (cur.status != "queued" && cur.status != "running")
                     || std::time::Instant::now() >= deadline
                 {
@@ -373,8 +374,15 @@ async fn dispatch_tool_call(
             let steps = db
                 .list_work_order_steps(id)
                 .map_err(|e| (-32000, e.to_string()))?;
+            let guidance = if wo.status == "queued" || wo.status == "running" {
+                "Still running under 150s hard SLA cap. Call equinox_work_order_status(wait_secs=45) AT MOST ONCE more — NEVER set sleep/timers or polling loops; if it fails or exceeds SLA, finish directly in frontier."
+            } else if wo.status == "failed" {
+                "Work Order failed — do NOT retry the same spec on local GPU; finish directly in frontier or split/delegate via target_engine='codex'/'gemini'."
+            } else {
+                "Completed."
+            };
             Ok(tool_text_ok(
-                &serde_json::to_string_pretty(&json!({"work_order": wo, "steps": steps})).unwrap(),
+                &serde_json::to_string_pretty(&json!({"work_order": wo, "steps": steps, "guidance": guidance})).unwrap(),
             ))
         }
         "equinox_apply_work_order" => {
@@ -520,6 +528,156 @@ async fn dispatch_tool_call(
                 res.summary
             )))
         }
+        "equinox_run_filtered" => {
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing required argument `command`".to_string()))?;
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let provider = args
+                .get("caller_provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("frontier_mcp");
+            let db_c = db.clone();
+            let cmd_s = command.to_string();
+            let cwd_s = cwd.map(String::from);
+            let prov_s = provider.to_string();
+            let exec = tokio::task::spawn_blocking(move || {
+                crate::filter::run_filtered_command(&cmd_s, cwd_s.as_deref(), &prov_s, Some(&db_c))
+            })
+            .await
+            .map_err(|e| (-32000, e.to_string()))?
+            .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&format!(
+                "[equinox-filter: exit={} · -{}% ({} tokens saved)]\n{}",
+                exec.exit_code,
+                exec.result.reduction_pct,
+                exec.result.tokens_saved,
+                exec.result.filtered_output
+            )))
+        }
+        "equinox_mcp_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let server = args.get("server").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 50) as usize;
+            let tools = db
+                .search_mcp_gateway_tools(query, server, limit)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let compact: Vec<Value> = tools
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "server": t.server_name,
+                        "tool": t.tool_name,
+                        "description": t.description
+                    })
+                })
+                .collect();
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&compact).unwrap()))
+        }
+        "equinox_mcp_schema" => {
+            let server = args
+                .get("server")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `server`".to_string()))?;
+            let tool = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `tool`".to_string()))?;
+            let row = db
+                .get_mcp_gateway_tool(server, tool)
+                .map_err(|e| (-32000, e.to_string()))?
+                .ok_or((-32000, format!("Tool `{server}.{tool}` not indexed in Meta-MCP Gateway")))?;
+            Ok(tool_text_ok(&format!(
+                "Server: `{}`\nTool: `{}`\nDescription: {}\nInputSchema:\n{}",
+                row.server_name, row.tool_name, row.description, row.input_schema_json
+            )))
+        }
+        "equinox_mcp_call" => {
+            let server = args
+                .get("server")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `server`".to_string()))?;
+            let tool = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `tool`".to_string()))?;
+            let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let res = crate::mcp_gateway::call_gateway_tool(db, server, tool, call_args)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&res).unwrap()))
+        }
+        "equinox_lease_files" => {
+            let req = crate::orchestrator::AcquireLeaseReq {
+                repo_path: args
+                    .get("repo_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `repo_path`".to_string()))?
+                    .to_string(),
+                files: args
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                holder_provider: args
+                    .get("holder_provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("frontier")
+                    .to_string(),
+                holder_session: args.get("holder_session").and_then(|v| v.as_str()).map(String::from),
+                reason: args.get("reason").and_then(|v| v.as_str()).map(String::from),
+                ttl_mins: args.get("ttl_mins").and_then(|v| v.as_i64()),
+            };
+            let res = crate::orchestrator::acquire_file_leases(db, tx, req)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&res).unwrap()))
+        }
+        "equinox_release_lease" => {
+            let id = args
+                .get("lease_id")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `lease_id`".to_string()))?;
+            let ok = db.delete_file_lease(id).map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&json!({"released": ok, "lease_id": id}).to_string()))
+        }
+        "equinox_agent_send" => {
+            let req = crate::orchestrator::SendAgentMsgReq {
+                from_provider: args
+                    .get("from_provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("frontier")
+                    .to_string(),
+                to_provider: args
+                    .get("to_provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all")
+                    .to_string(),
+                project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                subject: args
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `subject`".to_string()))?
+                    .to_string(),
+                body: args
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `body`".to_string()))?
+                    .to_string(),
+                thread_id: args.get("thread_id").and_then(|v| v.as_str()).map(String::from),
+            };
+            let saved = crate::orchestrator::send_agent_message(db, tx, req)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&saved).unwrap()))
+        }
+        "equinox_agent_inbox" => {
+            let provider = args.get("provider").and_then(|v| v.as_str());
+            let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            let msgs = db
+                .list_agent_messages(provider, unread_only, 20)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&msgs).unwrap()))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -580,33 +738,33 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_offload_task",
-            "description": "Harness² Local GPU Offload ($0 frontier cost): dispatch granular implementation, tests, i18n, mocks, UI/API wiring, or refactoring Work Orders (1-3 files each) to the user's local LLM worker. Supports parallel fan-out via wait=false. Omit use_worktree for smart auto-mode (in-place scoped diff inside linked feature worktrees; isolated ~/.equinox/worktrees on main repos, apply in 1 call via equinox_apply_work_order).",
+            "description": "Harness² Offload: dispatch ONE atomic micro-slice (1-2 files, <=450 lines, <=2800 char spec: unit tests, i18n, mocks, helpers) to the free local GPU ($0), OR delegate heavy multi-file coding via target_engine='codex'/'gemini'/'claude'. Default wait=true waits up to 85s and returns the full diff in ONE call (zero polling). Hard local SLA is 150s and queue cap is 2 jobs — NEVER stack 3+ local jobs or use sleep/timers to poll; if local fails/busy, finish directly in frontier.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "spec": { "type": "string", "description": "Detailed step-by-step specification with exact file paths, approximate line ranges, and acceptance criteria" },
+                    "spec": { "type": "string", "description": "Detailed step-by-step specification (<=2800 chars for local) with exact file paths, line ranges, and acceptance criteria" },
                     "repo_path": { "type": "string", "description": "Absolute path to target repository, linked worktree, or subdirectory (e.g. repo/web)" },
                     "files_hint": { "type": "array", "items": { "type": "string" } },
                     "verify_cmd": { "type": "string", "description": "Test/lint/build command to validate edits" },
-                    "use_worktree": { "type": "boolean", "description": "Optional. Omit for smart auto-mode (in-place when already inside a linked feature worktree; isolated worktree on main checkouts). Set false to edit uncommitted files directly, true to force isolation." },
+                    "use_worktree": { "type": "boolean", "description": "Optional. Omit for smart auto-mode (in-place inside linked feature worktrees; isolated worktree on main repos)." },
                     "requested_by": { "type": "string", "description": "Calling provider (claude | codex | gemini)" },
-                    "target_engine": { "type": "string", "enum": ["local", "codex", "gemini", "claude"], "description": "Execution engine: 'local' (default, free local GPU — best for atomic 1-2 file slices, tests, i18n, mocks) or 'codex'/'gemini'/'claude' (delegate heavy multi-file coding to a sibling paid subscription CLI)" },
+                    "target_engine": { "type": "string", "enum": ["local", "codex", "gemini", "claude"], "description": "Execution engine: 'local' (default, free local GPU for atomic 1-2 file slices) or 'codex'/'gemini'/'claude' (delegate heavy coding to a sibling paid CLI)" },
                     "max_steps": { "type": "integer" },
-                    "wait": { "type": "boolean", "description": "Wait up to wait_timeout_secs before returning async handle (default true; set false to launch 2-3 Work Orders in parallel on the local GPU)" },
-                    "wait_timeout_secs": { "type": "integer", "description": "Max seconds to wait synchronously before returning work_order_id for polling (default 50)" }
+                    "wait": { "type": "boolean", "description": "Wait synchronously up to wait_timeout_secs and return the full diff in one call (default true — strongly recommended; avoid wait=false polling loops)" },
+                    "wait_timeout_secs": { "type": "integer", "description": "Max seconds to wait synchronously (default 85, max 160)" }
                 },
                 "required": ["title", "spec", "repo_path"]
             }
         },
         {
             "name": "equinox_work_order_status",
-            "description": "Inspect status, step trace, verification output, and unified git diff of an Equinox Work Order. Pass wait_secs (up to 45) to wait cleanly until completion instead of polling repeatedly.",
+            "description": "Long-poll status, step trace, verification output, and unified diff of an Equinox Work Order. Defaults to wait_secs=35 (max 60) so you finish in ONE call without timers or repeated polling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "work_order_id": { "type": "string" },
-                    "wait_secs": { "type": "integer", "description": "Optional seconds (0-45) to wait for queued/running Work Order to finish before returning (default 0)" }
+                    "wait_secs": { "type": "integer", "description": "Seconds (0-60) to wait for queued/running Work Order to finish before returning (default 35)" }
                 },
                 "required": ["work_order_id"]
             }
@@ -698,6 +856,108 @@ fn mcp_tool_definitions() -> Value {
                     "caller_provider": { "type": "string", "description": "claude | codex | gemini" }
                 },
                 "required": ["question"]
+            }
+        },
+        {
+            "name": "equinox_run_filtered",
+            "description": "RTK-style deterministic CLI token killer (<5ms, 0 GPU): runs git/vitest/cargo/build commands and strips noisy passing lines/progress bars while preserving 100% of errors and stack traces — saving 60%-90% output tokens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "caller_provider": { "type": "string" }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "equinox_mcp_search",
+            "description": "Meta-MCP Gateway (Lazy Tool Loading): search indexed backend MCP tools across all absorbed servers without paying Turn-0 schema bloat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "server": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "equinox_mcp_schema",
+            "description": "Meta-MCP Gateway: fetch the exact JSON inputSchema for one specific backend tool on demand.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" }
+                },
+                "required": ["server", "tool"]
+            }
+        },
+        {
+            "name": "equinox_mcp_call",
+            "description": "Meta-MCP Gateway: execute any absorbed backend MCP tool on demand.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["server", "tool"]
+            }
+        },
+        {
+            "name": "equinox_lease_files",
+            "description": "MCP Agent Mail advisory file leases: reserve files/globs before editing in parallel repos so sibling AIs (Claude/Codex/Gemini) see active leases and avoid overwrites.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "holder_provider": { "type": "string" },
+                    "holder_session": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "ttl_mins": { "type": "integer" }
+                },
+                "required": ["repo_path", "files", "holder_provider"]
+            }
+        },
+        {
+            "name": "equinox_release_lease",
+            "description": "Release an active Equinox advisory file lease by lease_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "lease_id": { "type": "string" } },
+                "required": ["lease_id"]
+            }
+        },
+        {
+            "name": "equinox_agent_send",
+            "description": "Send an asynchronous structured message to a sibling AI provider (claude | codex | gemini | local | all) in Equinox Agent Inbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_provider": { "type": "string" },
+                    "to_provider": { "type": "string" },
+                    "project": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["from_provider", "to_provider", "subject", "body"]
+            }
+        },
+        {
+            "name": "equinox_agent_inbox",
+            "description": "Read unread/recent asynchronous messages left by sibling AI providers (Claude, Codex, Gemini) in Equinox Agent Inbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "unread_only": { "type": "boolean" }
+                }
             }
         }
     ])

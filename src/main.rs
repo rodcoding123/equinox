@@ -4,11 +4,15 @@ mod brain;
 mod catalog;
 mod config;
 mod db;
+mod filter;
 mod hooks;
 mod insights;
+mod kaizen;
 mod llm;
 mod mcp;
+mod mcp_gateway;
 mod notify;
+mod orchestrator;
 mod providers;
 mod router;
 mod scheduler;
@@ -68,6 +72,13 @@ enum Commands {
         #[arg(long, default_value = "gemini")]
         provider: String,
     },
+    /// RTK-style deterministic CLI output token filter (<5ms, 0 GPU) for git/vitest/cargo/build commands
+    Filter {
+        #[arg(long, default_value = "claude")]
+        provider: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -77,6 +88,10 @@ async fn main() -> Result<()> {
     // Fast path for deterministic CLI hooks: ZERO tracing output, fails open on any error.
     if let Some(Commands::Hook { event, provider }) = cli.command {
         let code = hooks::run_hook_cli(&event, &provider);
+        std::process::exit(code);
+    }
+    if let Some(Commands::Filter { provider, cmd }) = cli.command {
+        let code = filter::run_filter_cli(&provider, &cmd);
         std::process::exit(code);
     }
 
@@ -238,7 +253,7 @@ async fn main() -> Result<()> {
             let msg = setup::install_app_shortcut()?;
             println!("{msg}");
         }
-        Commands::Hook { .. } => unreachable!(),
+        Commands::Hook { .. } | Commands::Filter { .. } => unreachable!(),
         Commands::ImportTasks => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let summary = scheduler::import_external_tasks(&db)?;

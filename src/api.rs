@@ -2,9 +2,13 @@ use crate::bootstrap;
 use crate::brain;
 use crate::config::{self, EquinoxConfig, LocalEngineConfig};
 use crate::db::{Db, NewMemory};
+use crate::filter;
 use crate::insights;
+use crate::kaizen;
 use crate::llm::LocalEngineManager;
 use crate::mcp;
+use crate::mcp_gateway;
+use crate::orchestrator;
 use crate::providers;
 use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
@@ -86,6 +90,35 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/sync", post(sync_ssot_rules))
         .route("/api/rules/{id}/toggle", patch(toggle_ssot_rule))
         .route("/api/rules/{id}", delete(delete_ssot_rule))
+        // Equinox v3.0: RTK CLI Filter, Meta-MCP Gateway, 5h Quota ETA & Session Waterfall
+        .route("/api/filter/stats", get(get_filter_stats))
+        .route("/api/filter/preview", post(preview_filter_command))
+        .route("/api/filter/config", post(update_filter_config))
+        .route("/api/mcp-gateway", get(get_mcp_gateway))
+        .route("/api/mcp-gateway/scan", post(scan_mcp_gateway))
+        .route("/api/mcp-gateway/index/{id}", post(index_mcp_gateway_server))
+        .route("/api/mcp-gateway/absorb", post(absorb_mcp_gateway))
+        .route("/api/mcp-gateway/restore", post(restore_mcp_gateway))
+        .route("/api/quota-radar", get(get_quota_radar))
+        .route("/api/insights/session-waterfall", get(get_session_waterfall))
+        // Equinox v3.0: Kaizen PDCA Engine, Correction Distiller, Brain Hygiene & AutoResearch
+        .route("/api/kaizen", get(get_kaizen_dashboard))
+        .route("/api/kaizen/experiments", post(create_kaizen_experiment))
+        .route("/api/kaizen/experiments/evaluate", post(evaluate_kaizen_experiments))
+        .route("/api/kaizen/experiments/{id}/revert", post(revert_kaizen_experiment))
+        .route("/api/kaizen/distill-corrections", post(distill_kaizen_corrections))
+        .route("/api/kaizen/brain-hygiene", post(run_brain_hygiene))
+        .route("/api/kaizen/autoresearch/run", post(run_autoresearch_now))
+        // Equinox v3.0: Orchestrator (File Leases, Agent Inbox & Mission DAG Board)
+        .route("/api/orchestrator/overview", get(get_orchestrator_overview))
+        .route("/api/orchestrator/leases", post(acquire_orchestrator_leases))
+        .route("/api/orchestrator/leases/{id}", delete(release_orchestrator_lease))
+        .route("/api/orchestrator/messages", post(send_orchestrator_message))
+        .route("/api/orchestrator/messages/{id}", patch(ack_orchestrator_message))
+        .route("/api/orchestrator/missions", post(create_orchestrator_mission))
+        .route("/api/orchestrator/missions/plan", post(plan_orchestrator_mission))
+        .route("/api/orchestrator/missions/{id}/dispatch", post(dispatch_orchestrator_mission_wave))
+        .route("/api/orchestrator/missions/{id}", delete(delete_orchestrator_mission))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -586,7 +619,8 @@ async fn list_work_orders(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn get_work_order(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match state.db.get_work_order(&id) {
-        Ok(Some(wo)) => {
+        Ok(Some(mut wo)) => {
+            worker::fail_if_stale_orphan(&state.db, &mut wo);
             let steps = state.db.list_work_order_steps(&id).unwrap_or_default();
             (StatusCode::OK, Json(json!({"work_order": wo, "steps": steps}))).into_response()
         }
@@ -1297,5 +1331,324 @@ async fn compress_context_api(
     match worker::compress_context(&state.db, &cfg, &state.engine, &state.tx, req).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+// ---------- Equinox v3.0: RTK CLI Filter, Meta-MCP Gateway, 5h Quota Radar & Waterfall ----------
+
+async fn get_filter_stats(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let (cmds_7d, saved_7d) = state.db.filter_savings_stats(7).unwrap_or((0, 0));
+    let (cmds_30d, saved_30d) = state.db.filter_savings_stats(30).unwrap_or((0, 0));
+    Json(json!({
+        "cli_filter_enabled": cfg.routing.cli_filter_enabled,
+        "commands_7d": cmds_7d,
+        "tokens_saved_7d": saved_7d,
+        "commands_30d": cmds_30d,
+        "tokens_saved_30d": saved_30d,
+    }))
+}
+
+#[derive(Deserialize)]
+struct FilterPreviewBody {
+    command: String,
+    cwd: Option<String>,
+}
+
+async fn preview_filter_command(
+    State(state): State<AppState>,
+    Json(body): Json<FilterPreviewBody>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    let cmd = body.command;
+    let cwd = body.cwd;
+    match tokio::task::spawn_blocking(move || {
+        filter::run_filtered_command(&cmd, cwd.as_deref(), "dashboard", Some(&db))
+    })
+    .await
+    {
+        Ok(Ok(exec)) => (StatusCode::OK, Json(exec)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn update_filter_config(
+    State(state): State<AppState>,
+    Json(body): Json<ToggleBoolBody>,
+) -> impl IntoResponse {
+    let mut cfg = state.cfg.write().await;
+    cfg.routing.cli_filter_enabled = body.enabled;
+    if let Err(e) = cfg.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "cli_filter_enabled": cfg.routing.cli_filter_enabled })),
+    )
+        .into_response()
+}
+
+async fn get_mcp_gateway(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || mcp_gateway::get_gateway_overview(&db)).await {
+        Ok(Ok(ov)) => (StatusCode::OK, Json(ov)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn scan_mcp_gateway(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || mcp_gateway::scan_provider_mcps(&db)).await {
+        Ok(Ok(ov)) => (StatusCode::OK, Json(ov)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn index_mcp_gateway_server(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match mcp_gateway::index_gateway_server(&state.db, &id).await {
+        Ok(count) => (StatusCode::OK, Json(json!({ "ok": true, "tool_count": count }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GatewayProviderBody {
+    provider: String,
+    server_names: Option<Vec<String>>,
+}
+
+async fn absorb_mcp_gateway(
+    State(state): State<AppState>,
+    Json(body): Json<GatewayProviderBody>,
+) -> impl IntoResponse {
+    match mcp_gateway::absorb_provider_mcps(&state.db, &state.tx, &body.provider, body.server_names) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn restore_mcp_gateway(
+    State(state): State<AppState>,
+    Json(body): Json<GatewayProviderBody>,
+) -> impl IntoResponse {
+    match mcp_gateway::restore_provider_mcps(&state.db, &state.tx, &body.provider) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn get_quota_radar(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    let cfg = state.cfg.read().await.clone();
+    match tokio::task::spawn_blocking(move || insights::compute_quota_radar(&db, &cfg)).await {
+        Ok(rep) => (StatusCode::OK, Json(rep)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WaterfallQuery {
+    provider: String,
+    session_id: String,
+}
+
+async fn get_session_waterfall(Query(q): Query<WaterfallQuery>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || {
+        insights::compute_session_waterfall(&q.provider, &q.session_id)
+    })
+    .await
+    {
+        Ok(Ok(rep)) => (StatusCode::OK, Json(rep)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ---------- Equinox v3.0: Kaizen PDCA Engine & AutoResearch ----------
+
+async fn get_kaizen_dashboard(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || kaizen::compute_kaizen_dashboard(&db)).await {
+        Ok(dash) => (StatusCode::OK, Json(dash)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn create_kaizen_experiment(
+    State(state): State<AppState>,
+    Json(req): Json<kaizen::CreateExperimentReq>,
+) -> impl IntoResponse {
+    match kaizen::create_experiment(&state.db, &state.tx, req) {
+        Ok(exp) => (StatusCode::CREATED, Json(exp)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn evaluate_kaizen_experiments(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || kaizen::evaluate_all_experiments(&db)).await {
+        Ok(Ok(list)) => (StatusCode::OK, Json(json!({ "experiments": list }))).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn revert_kaizen_experiment(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match kaizen::revert_experiment(&state.db, &state.tx, &id) {
+        Ok(exp) => (StatusCode::OK, Json(exp)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn distill_kaizen_corrections(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match kaizen::distill_user_corrections(&state.db, &cfg, &state.engine).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn run_brain_hygiene(State(state): State<AppState>) -> impl IntoResponse {
+    match kaizen::run_brain_hygiene(&state.db) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn run_autoresearch_now(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match kaizen::run_autoresearch_shootout(&state.db, &cfg, &state.engine, &state.tx, "manual")
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+// ---------- Equinox v3.0: Orchestrator (File Leases, Agent Inbox & Mission DAG) ----------
+
+async fn get_orchestrator_overview(State(state): State<AppState>) -> impl IntoResponse {
+    let leases = state.db.list_active_leases(None).unwrap_or_default();
+    let messages = state.db.list_agent_messages(None, false, 30).unwrap_or_default();
+    let missions = orchestrator::list_missions_with_nodes(&state.db, 15).unwrap_or_default();
+    Json(json!({
+        "leases": leases,
+        "messages": messages,
+        "missions": missions,
+    }))
+}
+
+async fn acquire_orchestrator_leases(
+    State(state): State<AppState>,
+    Json(req): Json<orchestrator::AcquireLeaseReq>,
+) -> impl IntoResponse {
+    match orchestrator::acquire_file_leases(&state.db, &state.tx, req) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn release_orchestrator_lease(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_file_lease(&id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn send_orchestrator_message(
+    State(state): State<AppState>,
+    Json(req): Json<orchestrator::SendAgentMsgReq>,
+) -> impl IntoResponse {
+    match orchestrator::send_agent_message(&state.db, &state.tx, req) {
+        Ok(msg) => (StatusCode::CREATED, Json(msg)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AckMsgBody {
+    status: Option<String>,
+}
+
+async fn ack_orchestrator_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AckMsgBody>,
+) -> impl IntoResponse {
+    let st = body.status.as_deref().unwrap_or("ack");
+    match state.db.mark_agent_message_status(&id, st) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn create_orchestrator_mission(
+    State(state): State<AppState>,
+    Json(req): Json<orchestrator::CreateMissionReq>,
+) -> impl IntoResponse {
+    match orchestrator::create_mission_with_nodes(&state.db, &state.tx, req) {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlanMissionBody {
+    title: String,
+    objective: String,
+    repo_path: String,
+}
+
+async fn plan_orchestrator_mission(
+    State(state): State<AppState>,
+    Json(body): Json<PlanMissionBody>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match orchestrator::plan_mission_beads(
+        &state.db,
+        &cfg,
+        &state.engine,
+        &state.tx,
+        &body.title,
+        &body.objective,
+        &body.repo_path,
+    )
+    .await
+    {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn dispatch_orchestrator_mission_wave(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match orchestrator::dispatch_ready_wave(&state.db, &cfg, &state.engine, &state.tx, &id).await {
+        Ok(dispatched) => (StatusCode::OK, Json(json!({ "dispatched": dispatched }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_orchestrator_mission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_mission(&id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

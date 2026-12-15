@@ -64,6 +64,19 @@ pub struct RoutingConfig {
     /// Minimum hours between automatic Idle Insights reports
     #[serde(default = "default_idle_insights_cooldown_hours")]
     pub idle_insights_cooldown_hours: u64,
+    /// When true, RTK-style deterministic CLI token filtering wraps safe read/test/git commands in hooks
+    #[serde(default = "default_cli_filter_enabled")]
+    pub cli_filter_enabled: bool,
+    /// When true, allows idle local GPU AutoResearch benchmark runs (max 1x / 72h when PC idle >= 20m)
+    #[serde(default = "default_autoresearch_idle_enabled")]
+    pub autoresearch_idle_enabled: bool,
+    /// Estimated 5-hour billable token budget per provider for Quota Burn Velocity ETA radar
+    #[serde(default = "default_five_hour_cap_claude")]
+    pub five_hour_cap_claude: u64,
+    #[serde(default = "default_five_hour_cap_codex")]
+    pub five_hour_cap_codex: u64,
+    #[serde(default = "default_five_hour_cap_gemini")]
+    pub five_hour_cap_gemini: u64,
 }
 
 fn default_offload_mode() -> String {
@@ -92,6 +105,26 @@ fn default_idle_insights_min_idle_mins() -> u64 {
 
 fn default_idle_insights_cooldown_hours() -> u64 {
     6
+}
+
+fn default_cli_filter_enabled() -> bool {
+    true
+}
+
+fn default_autoresearch_idle_enabled() -> bool {
+    true
+}
+
+fn default_five_hour_cap_claude() -> u64 {
+    3_000_000
+}
+
+fn default_five_hour_cap_codex() -> u64 {
+    3_500_000
+}
+
+fn default_five_hour_cap_gemini() -> u64 {
+    45_000_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +169,11 @@ impl Default for EquinoxConfig {
                 idle_insights_enabled: default_idle_insights_enabled(),
                 idle_insights_min_idle_mins: default_idle_insights_min_idle_mins(),
                 idle_insights_cooldown_hours: default_idle_insights_cooldown_hours(),
+                cli_filter_enabled: default_cli_filter_enabled(),
+                autoresearch_idle_enabled: default_autoresearch_idle_enabled(),
+                five_hour_cap_claude: default_five_hour_cap_claude(),
+                five_hour_cap_codex: default_five_hour_cap_codex(),
+                five_hour_cap_gemini: default_five_hour_cap_gemini(),
             },
             providers: ProvidersConfig {
                 claude_bin: "claude".to_string(),

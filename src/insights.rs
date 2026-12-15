@@ -2742,6 +2742,435 @@ fn infer_project_from_line(line: &str) -> Option<String> {
     None
 }
 
+// ============================================================================
+// 5. v3.0: 5-HOUR ROLLING QUOTA RADAR (ccusage-style) & SESSION WATERFALL X-RAY
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaRadarItem {
+    pub provider: String,
+    pub label: String,
+    pub five_hour_tokens: u64,
+    pub five_hour_cap: u64,
+    pub usage_pct: f64,
+    pub burn_rate_per_hour: u64,
+    pub eta_minutes_to_limit: Option<u64>,
+    pub status: String, // "calm" | "warm" | "hot" | "critical"
+    pub recommended_switch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaRadarReport {
+    pub updated_at: String,
+    pub items: Vec<QuotaRadarItem>,
+    pub coolest_provider: String,
+    pub advice_pt: String,
+}
+
+pub fn compute_quota_radar(db: &Db, cfg: &EquinoxConfig) -> QuotaRadarReport {
+    let bm = compute_benchmark_report(db, 1, None);
+    let mut items = Vec::new();
+    for p in &bm.providers {
+        let cap = match p.provider.as_str() {
+            "claude" => cfg.routing.five_hour_cap_claude.max(500_000),
+            "codex" => cfg.routing.five_hour_cap_codex.max(500_000),
+            _ => cfg.routing.five_hour_cap_gemini.max(2_000_000),
+        };
+        let burn = p.five_hour_burn_tokens;
+        let usage_pct = round1(((burn as f64 / cap as f64) * 100.0).min(100.0));
+        // Estimate burn velocity assuming active work spread across ~2.5h of the 5h window
+        let burn_per_hr = if burn > 0 { (burn as f64 / 2.5) as u64 } else { 0 };
+        let eta_mins = if burn >= cap {
+            Some(0)
+        } else if burn_per_hr > 50_000 {
+            let rem = cap.saturating_sub(burn) as f64;
+            Some(((rem / burn_per_hr as f64) * 60.0).round() as u64)
+        } else {
+            None
+        };
+        let status = if usage_pct >= 85.0 {
+            "critical"
+        } else if usage_pct >= 65.0 {
+            "hot"
+        } else if usage_pct >= 35.0 {
+            "warm"
+        } else {
+            "calm"
+        };
+        items.push(QuotaRadarItem {
+            provider: p.provider.clone(),
+            label: p.label.clone(),
+            five_hour_tokens: burn,
+            five_hour_cap: cap,
+            usage_pct,
+            burn_rate_per_hour: burn_per_hr,
+            eta_minutes_to_limit: eta_mins,
+            status: status.to_string(),
+            recommended_switch: None,
+        });
+    }
+
+    let coolest = items
+        .iter()
+        .min_by(|a, b| a.usage_pct.partial_cmp(&b.usage_pct).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|i| i.label.clone())
+        .unwrap_or_else(|| "Codex".into());
+
+    for item in &mut items {
+        if item.usage_pct >= 65.0 && item.label != coolest {
+            item.recommended_switch = Some(coolest.clone());
+        }
+    }
+
+    let hottest = items
+        .iter()
+        .max_by(|a, b| a.usage_pct.partial_cmp(&b.usage_pct).unwrap_or(std::cmp::Ordering::Equal));
+    let advice_pt = match hottest {
+        Some(h) if h.usage_pct >= 80.0 => format!(
+            "{} está em {:.0}% do bloco de 5h — desvie tarefas pesadas para {} (mais folga agora) e use `equinox_compress_context` + Filtro RTK.",
+            h.label, h.usage_pct, coolest
+        ),
+        Some(h) if h.usage_pct >= 55.0 => format!(
+            "{} em {:.0}% da janela 5h. Ritmo sob controle; {} está mais livre para paralelizar.",
+            h.label, h.usage_pct, coolest
+        ),
+        _ => format!(
+            "Todas as 3 assinaturas com folga confortável no bloco 5h ({} com menor uso atual).",
+            coolest
+        ),
+    };
+
+    QuotaRadarReport {
+        updated_at: Utc::now().to_rfc3339(),
+        items,
+        coolest_provider: coolest,
+        advice_pt,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaterfallTurn {
+    pub turn_no: usize,
+    pub label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub delta_tokens: u64,
+    pub cumulative_context: u64,
+    pub tools: Vec<String>,
+    pub had_error: bool,
+    pub is_spike: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionWaterfallReport {
+    pub provider: String,
+    pub session_id: String,
+    pub peak_context_tokens: u64,
+    pub total_turns: usize,
+    pub spike_turn: Option<usize>,
+    pub culprit_summary: String,
+    pub turns: Vec<WaterfallTurn>,
+}
+
+pub fn compute_session_waterfall(provider: &str, session_id: &str) -> Result<SessionWaterfallReport> {
+    let pid = provider.trim().to_ascii_lowercase();
+    let Some(home) = dirs::home_dir() else {
+        anyhow::bail!("Home dir indisponível");
+    };
+
+    let mut turns: Vec<WaterfallTurn> = Vec::new();
+    if pid == "claude" {
+        let root = home.join(".claude").join("projects");
+        let target = WalkDir::new(&root)
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                e.path().is_file()
+                    && e.path()
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s == session_id)
+                        .unwrap_or(false)
+            })
+            .map(|e| e.into_path());
+        if let Some(path) = target {
+            if let Ok(file) = File::open(&path) {
+                let reader = BufReader::new(file);
+                let mut prev_ctx = 0u64;
+                let mut pending_tools: Vec<String> = Vec::new();
+                let mut pending_err = false;
+                let mut turn_no = 0usize;
+                for line in reader.lines().map_while(Result::ok) {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+                        for block in arr {
+                            if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                                if let Some(n) = block.get("name").and_then(|s| s.as_str()) {
+                                    if !pending_tools.contains(&n.to_string()) {
+                                        pending_tools.push(n.to_string());
+                                    }
+                                }
+                            }
+                            if block.get("is_error").and_then(|b| b.as_bool()) == Some(true) {
+                                pending_err = true;
+                            }
+                        }
+                    }
+                    if let Some(u) = v.pointer("/message/usage") {
+                        let inp = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cw = u.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cr = u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let out = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ctx = inp + cw + cr;
+                        if ctx == 0 && out == 0 {
+                            continue;
+                        }
+                        turn_no += 1;
+                        let delta = ctx.saturating_sub(prev_ctx);
+                        let label = if pending_tools.is_empty() {
+                            format!("Turno #{turn_no}")
+                        } else {
+                            format!("#{turn_no} · {}", pending_tools.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                        };
+                        turns.push(WaterfallTurn {
+                            turn_no,
+                            label,
+                            input_tokens: inp + cw,
+                            output_tokens: out,
+                            delta_tokens: delta,
+                            cumulative_context: ctx,
+                            tools: std::mem::take(&mut pending_tools),
+                            had_error: pending_err,
+                            is_spike: false,
+                        });
+                        prev_ctx = ctx;
+                        pending_err = false;
+                    }
+                }
+            }
+        }
+    } else if pid == "codex" {
+        let root = home.join(".codex").join("sessions");
+        let target = WalkDir::new(&root)
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                e.path().is_file()
+                    && e.path()
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.contains(session_id))
+                        .unwrap_or(false)
+            })
+            .map(|e| e.into_path());
+        if let Some(path) = target {
+            if let Ok(file) = File::open(&path) {
+                let reader = BufReader::new(file);
+                let mut prev_ctx = 0u64;
+                let mut pending_tools: Vec<String> = Vec::new();
+                let mut pending_err = false;
+                let mut turn_no = 0usize;
+                for line in reader.lines().map_while(Result::ok) {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if v.pointer("/payload/type").and_then(|s| s.as_str()) == Some("function_call") {
+                        if let Some(n) = v.pointer("/payload/name").and_then(|s| s.as_str()) {
+                            if !pending_tools.contains(&n.to_string()) {
+                                pending_tools.push(n.to_string());
+                            }
+                        }
+                    }
+                    if v.pointer("/payload/type").and_then(|s| s.as_str()) == Some("function_call_output") {
+                        if let Some(out) = v.pointer("/payload/output").and_then(|s| s.as_str()) {
+                            if out.contains("Exit code: 1") || out.contains("error") {
+                                pending_err = true;
+                            }
+                        }
+                    }
+                    if v.pointer("/payload/type").and_then(|s| s.as_str()) == Some("token_count") {
+                        if let Some(last) = v.pointer("/payload/info/last_token_usage") {
+                            let inp = last.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let out = last.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if inp == 0 && out == 0 {
+                                continue;
+                            }
+                            turn_no += 1;
+                            let delta = inp.saturating_sub(prev_ctx);
+                            let label = if pending_tools.is_empty() {
+                                format!("Turno #{turn_no}")
+                            } else {
+                                format!("#{turn_no} · {}", pending_tools.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                            };
+                            turns.push(WaterfallTurn {
+                                turn_no,
+                                label,
+                                input_tokens: inp,
+                                output_tokens: out,
+                                delta_tokens: delta,
+                                cumulative_context: inp,
+                                tools: std::mem::take(&mut pending_tools),
+                                had_error: pending_err,
+                                is_spike: false,
+                            });
+                            prev_ctx = inp;
+                            pending_err = false;
+                        }
+                    }
+                }
+            }
+        }
+    } else if pid == "gemini" || pid == "antigravity" {
+        let brain_dir = home.join(".gemini").join("antigravity").join("brain");
+        let direct = brain_dir
+            .join(session_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let target = if direct.is_file() {
+            Some(direct)
+        } else {
+            std::fs::read_dir(&brain_dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.flatten().find_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(session_id) || session_id.starts_with(&name) {
+                            let p = entry
+                                .path()
+                                .join(".system_generated")
+                                .join("logs")
+                                .join("transcript.jsonl");
+                            if p.is_file() { Some(p) } else { None }
+                        } else {
+                            None
+                        }
+                    })
+                })
+        };
+        if let Some(path) = target {
+            if let Ok(file) = File::open(&path) {
+                let reader = BufReader::new(file);
+                let mut prev_ctx = 0u64;
+                let mut turn_no = 0usize;
+                let mut pending_err = false;
+                for line in reader.lines().map_while(Result::ok) {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if v.get("exit_code").and_then(|x| x.as_i64()).map(|c| c != 0).unwrap_or(false)
+                        || v.get("status").and_then(|x| x.as_str()) == Some("ERROR")
+                    {
+                        pending_err = true;
+                    }
+                    if v.get("type").and_then(|t| t.as_str()) == Some("PLANNER_RESPONSE") {
+                        let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cr = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let out = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ctx = inp + cr;
+                        if ctx == 0 && out == 0 {
+                            continue;
+                        }
+                        let mut tools_used: Vec<String> = Vec::new();
+                        if let Some(arr) = v.get("tool_calls").and_then(|t| t.as_array()) {
+                            for tc in arr {
+                                if let Some(n) = tc.get("name").and_then(|s| s.as_str()) {
+                                    if !tools_used.contains(&n.to_string()) {
+                                        tools_used.push(n.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        turn_no += 1;
+                        let delta = ctx.saturating_sub(prev_ctx);
+                        let label = if tools_used.is_empty() {
+                            format!("Turno #{turn_no}")
+                        } else {
+                            format!(
+                                "#{turn_no} · {}",
+                                tools_used.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+                            )
+                        };
+                        turns.push(WaterfallTurn {
+                            turn_no,
+                            label,
+                            input_tokens: inp,
+                            output_tokens: out,
+                            delta_tokens: delta,
+                            cumulative_context: ctx,
+                            tools: tools_used,
+                            had_error: pending_err,
+                            is_spike: false,
+                        });
+                        prev_ctx = ctx;
+                        pending_err = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Downsample if > 48 turns keeping spike turns
+    let mut peak = 0u64;
+    let mut max_delta = 0u64;
+    let mut spike_idx: Option<usize> = None;
+    for (idx, t) in turns.iter().enumerate() {
+        peak = peak.max(t.cumulative_context);
+        if idx > 0 && t.delta_tokens > max_delta {
+            max_delta = t.delta_tokens;
+            spike_idx = Some(idx);
+        }
+    }
+    if let Some(si) = spike_idx {
+        if max_delta >= 12_000 {
+            turns[si].is_spike = true;
+        }
+    }
+
+    let culprit_summary = if let Some(si) = spike_idx {
+        let t = &turns[si];
+        let tools_s = if t.tools.is_empty() {
+            "leitura/mensagem longa".to_string()
+        } else {
+            t.tools.join(", ")
+        };
+        format!(
+            "Maior salto no Turno #{}: +{} tokens ({}) elevando o contexto para {}.",
+            t.turn_no,
+            fmt_tok_short(t.delta_tokens),
+            tools_s,
+            fmt_tok_short(t.cumulative_context)
+        )
+    } else if turns.is_empty() {
+        "Sessão sem log granular de turnos (ex.: protobuf compactado do Antigravity ou arquivo movido).".to_string()
+    } else {
+        format!("Crescimento gradual até pico de {} em {} turnos.", fmt_tok_short(peak), turns.len())
+    };
+
+    // Keep last 40 turns + spike turn if very long
+    if turns.len() > 40 {
+        let step = (turns.len() / 36).max(1);
+        turns = turns
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| t.is_spike || *i == 0 || i % step == 0)
+            .map(|(_, t)| t)
+            .collect();
+    }
+
+    Ok(SessionWaterfallReport {
+        provider: pid,
+        session_id: session_id.to_string(),
+        peak_context_tokens: peak,
+        total_turns: turns.len(),
+        spike_turn: spike_idx.map(|i| i + 1),
+        culprit_summary,
+        turns,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -495,6 +495,16 @@ pub fn spawn_scheduler_loop(
                     let _ = crate::insights::maybe_run_idle_insights(&db_i, &cfg_i, &eng_i, &tx_i).await;
                 });
             }
+            // v3.0: Idle AutoResearch local model shootout (checks every 15 min; runs at most 1x / 72h when PC idle >= 20m)
+            if now_local.minute() % 15 == 0 {
+                let db_a = db.clone();
+                let cfg_a = cfg.clone();
+                let eng_a = engine.clone();
+                let tx_a = tx.clone();
+                tokio::spawn(async move {
+                    crate::kaizen::maybe_run_idle_autoresearch(&db_a, &cfg_a, &eng_a, &tx_a).await;
+                });
+            }
 
             if let Ok(tasks) = db.list_tasks() {
                 for task in tasks.into_iter().filter(|t| t.enabled && t.schedule != "manual") {

@@ -6,18 +6,25 @@ import {
   CheckCircle2,
   ExternalLink,
   Flame,
+  Gauge,
   Layers,
   Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   AttentionRadar,
   BenchmarkReport,
   ContextDietAudit,
+  FilterStats,
+  GatewayOverview,
   InsightsOverviewPayload,
+  KaizenDashboard,
+  QuotaRadarReport,
+  SessionWaterfallReport,
   SsotRule,
   api,
   fmtModelName,
@@ -28,8 +35,10 @@ import {
   DailyTrendChart,
   QuadrantScatterChart,
   QualityRing,
-  Turn0DietBars,
+  QuotaEtaBars,
+  SessionWaterfallChart,
 } from '../components/InsightCharts';
+import { EconomyPanel, KaizenPanel } from '../components/EconomyKaizenPanels';
 
 interface Props {
   refreshTick: number;
@@ -46,6 +55,7 @@ const CATEGORIES = [
 ];
 
 export function InsightsView({ refreshTick, onToast }: Props) {
+  const [subTab, setSubTab] = useState<'benchmark' | 'economy' | 'kaizen'>('benchmark');
   const [days, setDays] = useState<1 | 7 | 30>(7);
   const [category, setCategory] = useState<string>('all');
   const [bm, setBm] = useState<BenchmarkReport | null>(null);
@@ -53,6 +63,12 @@ export function InsightsView({ refreshTick, onToast }: Props) {
   const [radar, setRadar] = useState<AttentionRadar | null>(null);
   const [insights, setInsights] = useState<InsightsOverviewPayload | null>(null);
   const [rules, setRules] = useState<SsotRule[]>([]);
+  const [quota, setQuota] = useState<QuotaRadarReport | null>(null);
+  const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
+  const [gateway, setGateway] = useState<GatewayOverview | null>(null);
+  const [kaizen, setKaizen] = useState<KaizenDashboard | null>(null);
+  const [waterfall, setWaterfall] = useState<SessionWaterfallReport | null>(null);
+  const [loadingWaterfall, setLoadingWaterfall] = useState(false);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [busyRule, setBusyRule] = useState<string | null>(null);
@@ -65,24 +81,44 @@ export function InsightsView({ refreshTick, onToast }: Props) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [b, d, r, ins, rl] = await Promise.all([
+      const [b, d, r, ins, rl, qr, fs, gw, kz] = await Promise.all([
         api.benchmarks(days, category),
         api.contextDiet(),
         api.attentionRadar(),
         api.insightsOverview(),
         api.rulesList(),
+        api.quotaRadar().catch(() => null),
+        api.filterStats().catch(() => null),
+        api.mcpGateway().catch(() => null),
+        api.kaizenDashboard().catch(() => null),
       ]);
       setBm(b);
       setDiet(d);
       setRadar(r);
       setInsights(ins);
       setRules(rl.rules);
+      if (qr) setQuota(qr);
+      if (fs) setFilterStats(fs);
+      if (gw) setGateway(gw);
+      if (kz) setKaizen(kz);
     } catch {
       // ignore transient reload errors
     } finally {
       setLoading(false);
     }
   }, [days, category]);
+
+  const handleOpenWaterfall = async (provider: string, sessionId: string) => {
+    setLoadingWaterfall(true);
+    try {
+      const rep = await api.sessionWaterfall(provider, sessionId);
+      setWaterfall(rep);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Não foi possível abrir Raio-X da sessão.');
+    } finally {
+      setLoadingWaterfall(false);
+    }
+  };
 
   useEffect(() => {
     loadAll();
@@ -247,6 +283,60 @@ export function InsightsView({ refreshTick, onToast }: Props) {
         </div>
       </div>
 
+      {/* v3.0 Sub-Navigation Pills */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, gap: 10, flexWrap: 'wrap' }}>
+        <div className="eq-seg">
+          <button
+            className={`eq-seg-btn ${subTab === 'benchmark' ? 'active' : ''}`}
+            onClick={() => setSubTab('benchmark')}
+          >
+            Benchmark & Cota 5h
+          </button>
+          <button
+            className={`eq-seg-btn ${subTab === 'economy' ? 'active' : ''}`}
+            onClick={() => setSubTab('economy')}
+          >
+            Economia (RTK & MCP)
+          </button>
+          <button
+            className={`eq-seg-btn ${subTab === 'kaizen' ? 'active' : ''}`}
+            onClick={() => setSubTab('kaizen')}
+          >
+            Kaizen (PDCA & Insights)
+          </button>
+        </div>
+        {filterStats && filterStats.tokens_saved_7d > 0 && (
+          <span className="eq-pill green">
+            RTK poupou {fmtTokens(filterStats.tokens_saved_7d)} tok (7d)
+          </span>
+        )}
+      </div>
+
+      {/* Session Waterfall X-Ray Drawer (opens on demand from any Obese Session) */}
+      {(loadingWaterfall || waterfall) && (
+        <section className="eq-card" style={{ borderColor: 'var(--eq-blue)' }}>
+          <div className="eq-card-head" style={{ marginBottom: 10 }}>
+            <div>
+              <h2 className="eq-section-title">
+                Raio-X Waterfall de Sessão{' '}
+                {waterfall && (
+                  <span className="eq-pill blue" style={{ marginLeft: 8 }}>
+                    {waterfall.provider} · pico {fmtTokens(waterfall.peak_context_tokens)}
+                  </span>
+                )}
+              </h2>
+              <p className="eq-section-desc">
+                {loadingWaterfall ? 'Analisando crescimento turno a turno…' : waterfall?.culprit_summary}
+              </p>
+            </div>
+            <button className="eq-btn soft sm" onClick={() => setWaterfall(null)}>
+              <X size={14} /> Fechar
+            </button>
+          </div>
+          {waterfall && <SessionWaterfallChart turns={waterfall.turns} />}
+        </section>
+      )}
+
       {/* 4-Card KPI Hero */}
       {sum && (
         <div className="eq-kpi-grid">
@@ -306,7 +396,26 @@ export function InsightsView({ refreshTick, onToast }: Props) {
         </div>
       )}
 
-      {/* Pillar 5: Parallel Agent Attention Radar */}
+      {/* TAB 1: BENCHMARK & QUOTA 5H */}
+      {subTab === 'benchmark' && (
+        <>
+          {/* v3.0 5-Hour Rolling Quota Radar + ETA */}
+          {quota && (
+            <section className="eq-card">
+              <div className="eq-card-head">
+                <div>
+                  <h2 className="eq-section-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Gauge size={17} /> Radar de Bloco 5h & Previsão de Limite (ETA)
+                  </h2>
+                  <p className="eq-section-desc">{quota.advice_pt}</p>
+                </div>
+                <span className="eq-pill green">Mais livre agora: {quota.coolest_provider}</span>
+              </div>
+              <QuotaEtaBars items={quota.items} />
+            </section>
+          )}
+
+          {/* Pillar 5: Parallel Agent Attention Radar */}
       {radar && (
         <section className="eq-card">
           <div className="eq-card-head">
@@ -617,30 +726,17 @@ export function InsightsView({ refreshTick, onToast }: Props) {
         </section>
       )}
 
-      {/* Pillar 3: Context Diet & MCP Auditor */}
-      {diet && (
-        <section className="eq-card">
-          <div className="eq-card-head">
-            <div>
-              <h2 className="eq-section-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Flame size={17} /> Dieta de Contexto & Auditor de MCP
-              </h2>
-              <p className="eq-section-desc">
-                Tokens pagos antes mesmo da 1ª pergunta (schemas MCP + arquivos de regras) e sessões obesas acima de 120k.
-              </p>
-            </div>
-          </div>
-
-          <div className="eq-callout warn" style={{ marginBottom: 14, fontSize: 13 }}>
-            <strong>Diagnóstico principal:</strong> {diet.top_recommendation}
-          </div>
-
-          <Turn0DietBars providers={diet.providers} />
-
-          {diet.obese_sessions.length > 0 && (
-            <div style={{ marginTop: 18 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 8 }}>
-                Sessões Obesas detectadas (&gt;120k contexto)
+          {diet && diet.obese_sessions.length > 0 && (
+            <section className="eq-card">
+              <div className="eq-card-head">
+                <div>
+                  <h2 className="eq-section-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Flame size={17} /> Sessões Obesas (&gt;120k contexto)
+                  </h2>
+                  <p className="eq-section-desc">
+                    Clique em &quot;Raio-X Turnos&quot; para abrir o gráfico Waterfall e ver exatamente qual leitura ou comando inflou o contexto.
+                  </p>
+                </div>
               </div>
               <div className="eq-settings-group">
                 {diet.obese_sessions.slice(0, 5).map((s) => (
@@ -648,27 +744,45 @@ export function InsightsView({ refreshTick, onToast }: Props) {
                     <div>
                       <div className="eq-row-name">
                         {s.project}{' '}
-                        <span className="eq-pill gray" style={{ marginLeft: 6 }}>
-                          {s.provider}
-                        </span>
+                        <span className="eq-pill gray" style={{ marginLeft: 6 }}>{s.provider}</span>
                         <span className="eq-pill red" style={{ marginLeft: 6 }}>
                           pico {fmtTokens(s.peak_context_tokens)} tok
                         </span>
                       </div>
                       <div className="eq-row-hint">{s.recommendation}</div>
                     </div>
-                    <div className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                      {s.real_tasks} tarefas
-                    </div>
+                    <button
+                      className="eq-btn soft sm"
+                      onClick={() => handleOpenWaterfall(s.provider, s.session_id)}
+                    >
+                      Raio-X Turnos
+                    </button>
                   </div>
                 ))}
               </div>
-            </div>
+            </section>
           )}
-        </section>
+        </>
       )}
 
-      {/* Pillar 2: Editorial /insights Report + Idle Analyst */}
+      {/* TAB 2: ECONOMIA (RTK CLI FILTER & META-MCP GATEWAY) */}
+      {subTab === 'economy' && (
+        <EconomyPanel
+          filterStats={filterStats}
+          gateway={gateway}
+          diet={diet}
+          onRefresh={loadAll}
+          onToast={onToast}
+          onOpenWaterfall={handleOpenWaterfall}
+        />
+      )}
+
+      {/* TAB 3: KAIZEN (PDCA, DISTILLER, AUTORESEARCH, /INSIGHTS & SSOT) */}
+      {subTab === 'kaizen' && (
+        <>
+          <KaizenPanel kaizen={kaizen} onRefresh={loadAll} onToast={onToast} />
+
+          {/* Pillar 2: Editorial /insights Report + Idle Analyst */}
       <section className="eq-card">
         <div className="eq-card-head">
           <div>
@@ -989,6 +1103,8 @@ export function InsightsView({ refreshTick, onToast }: Props) {
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

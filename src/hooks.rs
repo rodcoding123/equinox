@@ -109,6 +109,46 @@ fn read_stdin_capped(limit: usize) -> String {
 }
 
 fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value) -> i32 {
+    // v3.0 RTK-style transparent CLI token filtering on Claude Code Bash calls (safe read/test/git allowlist)
+    if cfg.routing.cli_filter_enabled && matches!(provider, HookProvider::Claude) {
+        let tname = payload
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if tname.eq_ignore_ascii_case("bash") {
+            if let Some(cmd) = payload
+                .get("tool_input")
+                .and_then(|ti| ti.get("command"))
+                .and_then(|v| v.as_str())
+            {
+                if crate::filter::should_auto_wrap_command(cmd) {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let exe_s = exe.to_string_lossy().replace('\\', "/");
+                        let wrapped = format!("\"{exe_s}\" filter --provider claude -- {cmd}");
+                        let mut new_input = payload
+                            .get("tool_input")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        if let Some(obj) = new_input.as_object_mut() {
+                            obj.insert("command".to_string(), json!(wrapped));
+                        }
+                        println!(
+                            "{}",
+                            json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "allow",
+                                    "updatedInput": new_input
+                                }
+                            })
+                        );
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
     let inspection = parse_tool_inspection(provider, payload);
     if !inspection.is_edit_tool {
         return emit_allow(provider, "pre-tool");

@@ -65,7 +65,7 @@ impl Drop for InFlightGuard {
 impl LocalEngineManager {
     pub fn new(cfg: &LocalEngineConfig) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(65))
             .build()
             .expect("reqwest client");
         Self {
@@ -233,7 +233,9 @@ impl LocalEngineManager {
             bin_owned
         };
 
-        let port = parse_port_from_url(&cfg.endpoint).unwrap_or(8080);
+        // Never hijack Ollama's reserved port 11434 when spawning managed llama-server
+        let raw_port = parse_port_from_url(&cfg.endpoint).unwrap_or(8080);
+        let port = if raw_port == 11434 { 8080 } else { raw_port };
 
         {
             let mut st = self.inner.write().await;
@@ -379,9 +381,77 @@ impl LocalEngineManager {
         false
     }
 
-    /// Resolves an active (endpoint, model) — starting managed llama-server on demand if configured.
+    /// Attempts to start Ollama silently in the background when configured on :11434 and offline
+    /// (for example right after an Ollama auto-update closes the tray daemon).
+    async fn try_start_ollama(&self) -> bool {
+        let _start_guard = self.start_lock.lock().await;
+        let probe = Client::builder()
+            .timeout(Duration::from_millis(900))
+            .build()
+            .unwrap_or_else(|_| self.client.clone());
+        if probe
+            .get("http://127.0.0.1:11434/api/tags")
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+
+        let mut candidates: Vec<String> = vec!["ollama".to_string()];
+        #[cfg(windows)]
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let p = std::path::PathBuf::from(local_app)
+                .join("Programs")
+                .join("Ollama")
+                .join("ollama.exe");
+            if p.is_file() {
+                candidates.insert(0, p.to_string_lossy().to_string());
+            }
+        }
+
+        let mut spawned = false;
+        for bin in candidates {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.arg("serve")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000 | 0x00000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+            }
+            if cmd.spawn().is_ok() {
+                spawned = true;
+                break;
+            }
+        }
+        if !spawned {
+            return false;
+        }
+
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if probe
+                .get("http://127.0.0.1:11434/api/tags")
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves an active (endpoint, model) — auto-starting Ollama on :11434 or managed llama-server on demand.
     pub async fn ensure_ready(&self, cfg: &LocalEngineConfig) -> Result<(String, String)> {
         let backends = self.probe_backends(cfg).await;
+        let wants_ollama = cfg.endpoint.contains(":11434") && cfg.mode != "managed_llama_server";
+
         // Prefer configured endpoint if online
         if let Some(b) = backends.iter().find(|b| b.name == "configured" && b.online) {
             let model = pick_preferred_model(&b.models, &cfg.model);
@@ -393,7 +463,27 @@ impl LocalEngineManager {
             return Ok((b.endpoint.clone(), model));
         }
 
-        // If managed model_path is configured, start llama-server on demand
+        // If user selected Ollama (:11434), auto-start Ollama on demand instead of hijacking :11434 with llama-server!
+        if wants_ollama {
+            if self.try_start_ollama().await {
+                let re_probed = self.probe_backends(cfg).await;
+                if let Some(b) = re_probed.iter().find(|b| b.name == "configured" && b.online) {
+                    let model = pick_preferred_model(&b.models, &cfg.model);
+                    let mut st = self.inner.write().await;
+                    st.last_used = Some(Instant::now());
+                    st.status = "ready".to_string();
+                    st.active_endpoint = b.endpoint.clone();
+                    st.active_model = model.clone();
+                    st.last_error = None;
+                    return Ok((b.endpoint.clone(), model));
+                }
+            }
+            return Err(anyhow!(
+                "Ollama (127.0.0.1:11434) está offline e não pôde ser iniciado automaticamente. Abra o Ollama ou conclua esta fatia direto no frontier sem reenviar."
+            ));
+        }
+
+        // If managed model_path is configured (and endpoint is not Ollama :11434), start llama-server on demand
         if (cfg.mode == "managed_llama_server" || cfg.mode == "auto")
             && cfg
                 .model_path
@@ -421,7 +511,7 @@ impl LocalEngineManager {
         }
 
         Err(anyhow!(
-            "No local LLM engine reachable (probed {}, :8080, :1234, :11434). Start llama-server / LM Studio / Ollama or configure model_path for on-demand launch.",
+            "No local LLM engine reachable (probed {}, :8080, :1234, :11434). Start Ollama / llama-server / LM Studio or finish this slice directly in frontier.",
             cfg.endpoint
         ))
     }
@@ -437,7 +527,8 @@ impl LocalEngineManager {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(self.in_flight.clone());
         let (endpoint, model) = self.ensure_ready(cfg).await?;
-        let is_ollama = endpoint.contains(":11434");
+        let managed_llama_active = self.inner.read().await.managed.is_some();
+        let is_ollama = endpoint.contains(":11434") && !managed_llama_active;
 
         let primary = self
             .chat_once(cfg, &endpoint, &model, is_ollama, messages, tools, temperature, max_tokens)
@@ -538,7 +629,7 @@ impl LocalEngineManager {
                     "num_predict": capped_predict,
                 }
             });
-            if !is_coding_agent && max_tokens <= 512 {
+            if !is_coding_agent {
                 if model_lower.contains("gpt-oss") {
                     p["think"] = json!("low");
                 } else {

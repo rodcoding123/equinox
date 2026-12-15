@@ -118,6 +118,123 @@ pub struct SsotRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGatewayServer {
+    pub id: String,
+    pub name: String,
+    pub source_provider: String, // "claude" | "codex" | "gemini" | "manual"
+    pub transport: String,       // "stdio" | "http"
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_json: String,
+    pub url: Option<String>,
+    pub headers_json: String,
+    pub enabled: bool,
+    pub absorbed: bool,
+    pub tool_count: i64,
+    pub est_tokens_saved: i64,
+    pub last_indexed_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGatewayTool {
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub description: String,
+    pub input_schema_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KaizenExperiment {
+    pub id: String,
+    pub title: String,
+    pub kind: String, // "rule_ssot" | "mcp_diet" | "cli_filter" | "model_switch" | "workflow"
+    pub hypothesis: String,
+    pub action_payload_json: String,
+    pub linked_rule_id: Option<String>,
+    pub status: String, // "active" | "validated" | "regressed" | "reverted"
+    pub baseline_avg_tokens: i64,
+    pub baseline_quality: f64,
+    pub baseline_friction: f64,
+    pub current_avg_tokens: i64,
+    pub current_quality: f64,
+    pub current_friction: f64,
+    pub delta_tokens_pct: f64,
+    pub delta_quality: f64,
+    pub verdict_note: String,
+    pub started_at: String,
+    pub evaluated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoResearchRunRow {
+    pub id: String,
+    pub trigger_source: String,
+    pub models_tested_json: String,
+    pub tasks_count: i64,
+    pub winner_model: String,
+    pub results_json: String,
+    pub summary_pt: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentFileLease {
+    pub id: String,
+    pub repo_path: String,
+    pub file_pattern: String,
+    pub holder_provider: String,
+    pub holder_session: String,
+    pub reason: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub from_provider: String,
+    pub to_provider: String,
+    pub project: String,
+    pub subject: String,
+    pub body: String,
+    pub thread_id: String,
+    pub status: String, // "unread" | "read" | "ack"
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mission {
+    pub id: String,
+    pub title: String,
+    pub objective: String,
+    pub repo_path: String,
+    pub status: String, // "active" | "done" | "paused"
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionNode {
+    pub id: String,
+    pub mission_id: String,
+    pub title: String,
+    pub spec: String,
+    pub files_hint: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub assigned_engine: String, // "local" | "codex" | "gemini" | "claude" | "script"
+    pub depends_on: Vec<String>,
+    pub status: String, // "blocked" | "ready" | "running" | "done" | "failed"
+    pub work_order_id: Option<String>,
+    pub output_summary: Option<String>,
+    pub position_idx: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkOrderStep {
     pub id: i64,
     pub work_order_id: String,
@@ -478,12 +595,125 @@ impl Db {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS mcp_gateway_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_provider TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                command TEXT,
+                args_json TEXT NOT NULL DEFAULT '[]',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                url TEXT,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                absorbed INTEGER NOT NULL DEFAULT 0,
+                tool_count INTEGER NOT NULL DEFAULT 0,
+                est_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                last_indexed_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_gateway_tools (
+                server_id TEXT NOT NULL REFERENCES mcp_gateway_servers(id) ON DELETE CASCADE,
+                server_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                input_schema_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (server_id, tool_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS kaizen_experiments (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                hypothesis TEXT NOT NULL,
+                action_payload_json TEXT NOT NULL DEFAULT '{}',
+                linked_rule_id TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                baseline_avg_tokens INTEGER NOT NULL DEFAULT 0,
+                baseline_quality REAL NOT NULL DEFAULT 0,
+                baseline_friction REAL NOT NULL DEFAULT 0,
+                current_avg_tokens INTEGER NOT NULL DEFAULT 0,
+                current_quality REAL NOT NULL DEFAULT 0,
+                current_friction REAL NOT NULL DEFAULT 0,
+                delta_tokens_pct REAL NOT NULL DEFAULT 0,
+                delta_quality REAL NOT NULL DEFAULT 0,
+                verdict_note TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                evaluated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS autoresearch_runs (
+                id TEXT PRIMARY KEY,
+                trigger_source TEXT NOT NULL,
+                models_tested_json TEXT NOT NULL,
+                tasks_count INTEGER NOT NULL,
+                winner_model TEXT NOT NULL,
+                results_json TEXT NOT NULL,
+                summary_pt TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_file_leases (
+                id TEXT PRIMARY KEY,
+                repo_path TEXT NOT NULL,
+                file_pattern TEXT NOT NULL,
+                holder_provider TEXT NOT NULL,
+                holder_session TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_messages (
+                id TEXT PRIMARY KEY,
+                from_provider TEXT NOT NULL,
+                to_provider TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT 'global',
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'unread',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS missions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mission_nodes (
+                id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                files_hint TEXT NOT NULL DEFAULT '[]',
+                verify_cmd TEXT,
+                assigned_engine TEXT NOT NULL DEFAULT 'local',
+                depends_on TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'ready',
+                work_order_id TEXT,
+                output_summary TEXT,
+                position_idx INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
             CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON session_handoffs(project, status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_insights_created ON insight_reports(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_leases_expires ON agent_file_leases(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_agent_msgs_to ON agent_messages(to_provider, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_mission_nodes_mid ON mission_nodes(mission_id, position_idx);
             "#,
         )?;
 
@@ -1867,6 +2097,574 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute("DELETE FROM ssot_rules WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    // ---------- v3.0: META-MCP GATEWAY ----------
+
+    pub fn upsert_mcp_gateway_server(&self, s: &McpGatewayServer) -> Result<()> {
+        let args_json = serde_json::to_string(&s.args)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mcp_gateway_servers (
+                id, name, source_provider, transport, command, args_json, env_json, url, headers_json,
+                enabled, absorbed, tool_count, est_tokens_saved, last_indexed_at, created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(id) DO UPDATE SET
+                transport=excluded.transport, command=excluded.command, args_json=excluded.args_json,
+                env_json=excluded.env_json, url=excluded.url, headers_json=excluded.headers_json,
+                enabled=excluded.enabled, absorbed=excluded.absorbed, tool_count=excluded.tool_count,
+                est_tokens_saved=excluded.est_tokens_saved, last_indexed_at=excluded.last_indexed_at",
+            params![
+                s.id,
+                s.name,
+                s.source_provider,
+                s.transport,
+                s.command,
+                args_json,
+                s.env_json,
+                s.url,
+                s.headers_json,
+                if s.enabled { 1 } else { 0 },
+                if s.absorbed { 1 } else { 0 },
+                s.tool_count,
+                s.est_tokens_saved,
+                s.last_indexed_at,
+                s.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_gateway_servers(&self) -> Result<Vec<McpGatewayServer>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, source_provider, transport, command, args_json, env_json, url, headers_json,
+                    enabled, absorbed, tool_count, est_tokens_saved, last_indexed_at, created_at
+             FROM mcp_gateway_servers ORDER BY absorbed DESC, source_provider ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let args_raw: String = r.get(5)?;
+            Ok(McpGatewayServer {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                source_provider: r.get(2)?,
+                transport: r.get(3)?,
+                command: r.get(4)?,
+                args: serde_json::from_str(&args_raw).unwrap_or_default(),
+                env_json: r.get(6)?,
+                url: r.get(7)?,
+                headers_json: r.get(8)?,
+                enabled: r.get::<_, i64>(9)? != 0,
+                absorbed: r.get::<_, i64>(10)? != 0,
+                tool_count: r.get(11)?,
+                est_tokens_saved: r.get(12)?,
+                last_indexed_at: r.get(13)?,
+                created_at: r.get(14)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn replace_mcp_gateway_tools(&self, server_id: &str, tools: &[McpGatewayTool]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mcp_gateway_tools WHERE server_id = ?1", params![server_id])?;
+        for t in tools {
+            conn.execute(
+                "INSERT INTO mcp_gateway_tools (server_id, server_name, tool_name, description, input_schema_json, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![t.server_id, t.server_name, t.tool_name, t.description, t.input_schema_json, t.updated_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn search_mcp_gateway_tools(
+        &self,
+        query: &str,
+        server_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<McpGatewayTool>> {
+        let q = query.trim().to_ascii_lowercase();
+        let sf = server_filter.map(|s| s.trim().to_ascii_lowercase());
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.server_id, t.server_name, t.tool_name, t.description, t.input_schema_json, t.updated_at
+             FROM mcp_gateway_tools t
+             JOIN mcp_gateway_servers s ON s.id = t.server_id
+             WHERE s.enabled = 1
+             ORDER BY t.server_name ASC, t.tool_name ASC",
+        )?;
+        let all: Vec<McpGatewayTool> = stmt
+            .query_map([], |r| {
+                Ok(McpGatewayTool {
+                    server_id: r.get(0)?,
+                    server_name: r.get(1)?,
+                    tool_name: r.get(2)?,
+                    description: r.get(3)?,
+                    input_schema_json: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let terms: Vec<&str> = q.split_whitespace().filter(|w| !w.is_empty()).collect();
+        let mut scored: Vec<(i32, McpGatewayTool)> = all
+            .into_iter()
+            .filter_map(|t| {
+                if let Some(ref sname) = sf {
+                    if !sname.is_empty() && !t.server_name.to_ascii_lowercase().contains(sname) {
+                        return None;
+                    }
+                }
+                if terms.is_empty() {
+                    return Some((1, t));
+                }
+                let hay = format!(
+                    "{} {} {}",
+                    t.server_name.to_ascii_lowercase(),
+                    t.tool_name.to_ascii_lowercase(),
+                    t.description.to_ascii_lowercase()
+                );
+                let mut score = 0i32;
+                for term in &terms {
+                    if t.tool_name.to_ascii_lowercase().contains(term) {
+                        score += 5;
+                    } else if t.server_name.to_ascii_lowercase().contains(term) {
+                        score += 3;
+                    } else if hay.contains(term) {
+                        score += 1;
+                    }
+                }
+                if score > 0 { Some((score, t)) } else { None }
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.tool_name.cmp(&b.1.tool_name)));
+        Ok(scored.into_iter().take(limit).map(|(_, t)| t).collect())
+    }
+
+    pub fn get_mcp_gateway_tool(&self, server_name: &str, tool_name: &str) -> Result<Option<McpGatewayTool>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT server_id, server_name, tool_name, description, input_schema_json, updated_at
+             FROM mcp_gateway_tools
+             WHERE lower(server_name) = lower(?1) AND lower(tool_name) = lower(?2)
+             LIMIT 1",
+        )?;
+        let res = stmt
+            .query_row(params![server_name, tool_name], |r| {
+                Ok(McpGatewayTool {
+                    server_id: r.get(0)?,
+                    server_name: r.get(1)?,
+                    tool_name: r.get(2)?,
+                    description: r.get(3)?,
+                    input_schema_json: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .optional()?;
+        Ok(res)
+    }
+
+    // ---------- v3.0: KAIZEN PDCA EXPERIMENTS & AUTORESEARCH ----------
+
+    pub fn insert_kaizen_experiment(&self, exp: &KaizenExperiment) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kaizen_experiments (
+                id, title, kind, hypothesis, action_payload_json, linked_rule_id, status,
+                baseline_avg_tokens, baseline_quality, baseline_friction,
+                current_avg_tokens, current_quality, current_friction,
+                delta_tokens_pct, delta_quality, verdict_note, started_at, evaluated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                exp.id,
+                exp.title,
+                exp.kind,
+                exp.hypothesis,
+                exp.action_payload_json,
+                exp.linked_rule_id,
+                exp.status,
+                exp.baseline_avg_tokens,
+                exp.baseline_quality,
+                exp.baseline_friction,
+                exp.current_avg_tokens,
+                exp.current_quality,
+                exp.current_friction,
+                exp.delta_tokens_pct,
+                exp.delta_quality,
+                exp.verdict_note,
+                exp.started_at,
+                exp.evaluated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_kaizen_experiment(&self, exp: &KaizenExperiment) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE kaizen_experiments SET
+                status=?2, current_avg_tokens=?3, current_quality=?4, current_friction=?5,
+                delta_tokens_pct=?6, delta_quality=?7, verdict_note=?8, evaluated_at=?9
+             WHERE id=?1",
+            params![
+                exp.id,
+                exp.status,
+                exp.current_avg_tokens,
+                exp.current_quality,
+                exp.current_friction,
+                exp.delta_tokens_pct,
+                exp.delta_quality,
+                exp.verdict_note,
+                exp.evaluated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_kaizen_experiments(&self, limit: usize) -> Result<Vec<KaizenExperiment>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, kind, hypothesis, action_payload_json, linked_rule_id, status,
+                    baseline_avg_tokens, baseline_quality, baseline_friction,
+                    current_avg_tokens, current_quality, current_friction,
+                    delta_tokens_pct, delta_quality, verdict_note, started_at, evaluated_at
+             FROM kaizen_experiments ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(KaizenExperiment {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                kind: r.get(2)?,
+                hypothesis: r.get(3)?,
+                action_payload_json: r.get(4)?,
+                linked_rule_id: r.get(5)?,
+                status: r.get(6)?,
+                baseline_avg_tokens: r.get(7)?,
+                baseline_quality: r.get(8)?,
+                baseline_friction: r.get(9)?,
+                current_avg_tokens: r.get(10)?,
+                current_quality: r.get(11)?,
+                current_friction: r.get(12)?,
+                delta_tokens_pct: r.get(13)?,
+                delta_quality: r.get(14)?,
+                verdict_note: r.get(15)?,
+                started_at: r.get(16)?,
+                evaluated_at: r.get(17)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn get_kaizen_experiment(&self, id: &str) -> Result<Option<KaizenExperiment>> {
+        let all = self.list_kaizen_experiments(200)?;
+        Ok(all.into_iter().find(|e| e.id == id))
+    }
+
+    pub fn insert_autoresearch_run(&self, row: &AutoResearchRunRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO autoresearch_runs (id, trigger_source, models_tested_json, tasks_count, winner_model, results_json, summary_pt, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                row.id,
+                row.trigger_source,
+                row.models_tested_json,
+                row.tasks_count,
+                row.winner_model,
+                row.results_json,
+                row.summary_pt,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_autoresearch_runs(&self, limit: usize) -> Result<Vec<AutoResearchRunRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, trigger_source, models_tested_json, tasks_count, winner_model, results_json, summary_pt, created_at
+             FROM autoresearch_runs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AutoResearchRunRow {
+                id: r.get(0)?,
+                trigger_source: r.get(1)?,
+                models_tested_json: r.get(2)?,
+                tasks_count: r.get(3)?,
+                winner_model: r.get(4)?,
+                results_json: r.get(5)?,
+                summary_pt: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    // ---------- v3.0: FILE LEASES, AGENT INBOX & MISSION DAG ----------
+
+    pub fn prune_expired_leases(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM agent_file_leases WHERE expires_at <= ?1", params![now])?)
+    }
+
+    pub fn list_active_leases(&self, repo_filter: Option<&str>) -> Result<Vec<AgentFileLease>> {
+        let _ = self.prune_expired_leases();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at
+             FROM agent_file_leases ORDER BY created_at DESC",
+        )?;
+        let rf = repo_filter.map(|s| s.replace('\\', "/").to_ascii_lowercase());
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AgentFileLease {
+                    id: r.get(0)?,
+                    repo_path: r.get(1)?,
+                    file_pattern: r.get(2)?,
+                    holder_provider: r.get(3)?,
+                    holder_session: r.get(4)?,
+                    reason: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .filter_map(|x| x.ok())
+            .filter(|l| {
+                rf.as_ref()
+                    .map(|f| l.repo_path.replace('\\', "/").to_ascii_lowercase().contains(f))
+                    .unwrap_or(true)
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn insert_file_lease(&self, lease: &AgentFileLease) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_file_leases (id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                lease.id,
+                lease.repo_path,
+                lease.file_pattern,
+                lease.holder_provider,
+                lease.holder_session,
+                lease.reason,
+                lease.expires_at,
+                lease.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_file_lease(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM agent_file_leases WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, status, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                msg.id,
+                msg.from_provider,
+                msg.to_provider,
+                msg.project,
+                msg.subject,
+                msg.body,
+                msg.thread_id,
+                msg.status,
+                msg.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_messages(
+        &self,
+        to_provider: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AgentMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, status, created_at
+             FROM agent_messages ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let tf = to_provider.map(|s| s.trim().to_ascii_lowercase());
+        let rows = stmt
+            .query_map(params![(limit * 3).max(50) as i64], |r| {
+                Ok(AgentMessage {
+                    id: r.get(0)?,
+                    from_provider: r.get(1)?,
+                    to_provider: r.get(2)?,
+                    project: r.get(3)?,
+                    subject: r.get(4)?,
+                    body: r.get(5)?,
+                    thread_id: r.get(6)?,
+                    status: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?
+            .filter_map(|x| x.ok())
+            .filter(|m| {
+                if unread_only && m.status != "unread" {
+                    return false;
+                }
+                if let Some(ref target) = tf {
+                    let mt = m.to_provider.to_ascii_lowercase();
+                    if target != "all" && mt != "all" && &mt != target {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn mark_agent_message_status(&self, id: &str, status: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE agent_messages SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )? > 0)
+    }
+
+    pub fn insert_mission(&self, m: &Mission) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO missions (id, title, objective, repo_path, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![m.id, m.title, m.objective, m.repo_path, m.status, m.created_at, m.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_mission_status(&self, id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE missions SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, status, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mission(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM missions WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn list_missions(&self, limit: usize) -> Result<Vec<Mission>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, objective, repo_path, status, created_at, updated_at
+             FROM missions ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(Mission {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                objective: r.get(2)?,
+                repo_path: r.get(3)?,
+                status: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn insert_mission_node(&self, n: &MissionNode) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mission_nodes (
+                id, mission_id, title, spec, files_hint, verify_cmd, assigned_engine,
+                depends_on, status, work_order_id, output_summary, position_idx, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                n.id,
+                n.mission_id,
+                n.title,
+                n.spec,
+                serde_json::to_string(&n.files_hint)?,
+                n.verify_cmd,
+                n.assigned_engine,
+                serde_json::to_string(&n.depends_on)?,
+                n.status,
+                n.work_order_id,
+                n.output_summary,
+                n.position_idx,
+                n.created_at,
+                n.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_mission_node(&self, n: &MissionNode) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE mission_nodes SET
+                status=?2, work_order_id=?3, output_summary=?4, assigned_engine=?5, updated_at=?6
+             WHERE id=?1",
+            params![
+                n.id,
+                n.status,
+                n.work_order_id,
+                n.output_summary,
+                n.assigned_engine,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mission_nodes(&self, mission_id: &str) -> Result<Vec<MissionNode>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, mission_id, title, spec, files_hint, verify_cmd, assigned_engine,
+                    depends_on, status, work_order_id, output_summary, position_idx, created_at, updated_at
+             FROM mission_nodes WHERE mission_id = ?1 ORDER BY position_idx ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![mission_id], |r| {
+            let fh: String = r.get(4)?;
+            let dep: String = r.get(7)?;
+            Ok(MissionNode {
+                id: r.get(0)?,
+                mission_id: r.get(1)?,
+                title: r.get(2)?,
+                spec: r.get(3)?,
+                files_hint: serde_json::from_str(&fh).unwrap_or_default(),
+                verify_cmd: r.get(5)?,
+                assigned_engine: r.get(6)?,
+                depends_on: serde_json::from_str(&dep).unwrap_or_default(),
+                status: r.get(8)?,
+                work_order_id: r.get(9)?,
+                output_summary: r.get(10)?,
+                position_idx: r.get(11)?,
+                created_at: r.get(12)?,
+                updated_at: r.get(13)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn filter_savings_stats(&self, days: u32) -> Result<(i64, i64)> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let (cnt, saved): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(tokens_saved), 0) FROM events WHERE kind = 'cli_filter' AND created_at >= ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt, saved))
     }
 }
 

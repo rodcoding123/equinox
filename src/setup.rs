@@ -1364,29 +1364,30 @@ const RULES_END: &str = "<!-- EQUINOX:RULES:END -->";
 fn equinox_protocol_block(offload_mode: &str) -> &'static str {
     if offload_mode == "maximum" {
         r#"<!-- EQUINOX:BEGIN -->
-## Equinox Shared Hub — Arquitetura Híbrida Inteligente (v2.0)
+## Equinox Shared Hub — Arquitetura Híbrida Inteligente + Kaizen (v3.0)
 Você está conectado ao hub local **Equinox** compartilhado entre **Claude, Codex, Gemini e a GPU local gratuita**. Use cada motor onde ele tem **maior ROI e >85% de acerto**:
 
-1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, preferências e handoffs recentes das outras IAs.
-2. **Comprima arquivos e logs gigantes na GPU local (`equinox_compress_context` — GRÁTIS):**
-   - Antes de ingerir logs de erro longos, diffs extensos ou arquivos de 600+ linhas no seu contexto pago, chame `equinox_compress_context(question=..., paths=[...], repo_path=...)`. A GPU local devolve um dossiê cirúrgico de ~400 tokens (poupando 5k–30k tokens de assinatura por chamada!).
+1. **Comece com contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, leases ativos, recados de outras IAs e handoffs recentes.
+2. **Economia de tokens (GRÁTIS):**
+   - **Compressão local (`equinox_compress_context`):** Antes de ler logs gigantes, diffs longos ou arquivos de 600+ linhas, comprima na GPU local (~400 tokens vs 5k–30k).
+   - **Saída CLI enxuta (`equinox_run_filtered`):** Para `git status/diff`, `cargo test`, `vitest`/`pytest`, prefira `equinox_run_filtered` (corta ruído em 60–90% mantendo 100% dos erros).
 3. **Roteamento de Execução (`equinox_offload_task`):**
-   - **GPU Local GRÁTIS (`target_engine="local"`):** Use APENAS para **micro-fatias atômicas de 1–2 arquivos** com alta taxa de acerto: testes unitários isolados (`*.test.*`, `*.spec.*`), traduções/i18n JSON, mocks, helpers/scripts autocontidos ou edições focadas em arquivos pequenos (<=450 linhas). O Equinox bloqueia em 5ms specs gigantes (>3 arquivos ou arquivos >600 linhas) para nunca desperdiçar tempo na fila.
-   - **Coding Pesado / Arquivos Grandes (>450 linhas) / Lógica Complexa:** Edite **diretamente no frontier** OU delegue para outra assinatura paga com `equinox_offload_task(target_engine="codex")` ou `target_engine="gemini"` quando quiser paralelizar ou poupar a cota de 5h atual!
-   - **Zero atrito de worktree:** omita `use_worktree` (auto in-place em feature worktrees; isolado na branch principal). Se um Work Order ficar em andamento, use `equinox_work_order_status(work_order_id=..., wait_secs=35)` em 1 chamada limpa.
-4. **Feche com um handoff curto:** Ao concluir entregas relevantes (ou antes de cruzar ~120k de contexto), salve em `equinox_memory_save(kind="handoff", ...)` ou `equinox_handoff_session` para que Claude, Codex e Gemini continuem exatamente daqui.
+   - **GPU Local GRÁTIS (`target_engine="local"`):** Use APENAS para **1 micro-fatia atômica por vez (1–2 arquivos, <=450 linhas, spec <=2.800 chars)**: testes unitários, i18n JSON, mocks ou helpers. Mantenha `wait=true` (retorna pronto em 1 chamada, SLA máximo de 150s, fila máx. 2). **NUNCA empilhe 3+ jobs locais nem crie timers/loops de polling** — se falhar, fila estiver ocupada ou passar de 1 poll (`equinox_work_order_status`), **conclua direto no frontier sem reenviar**.
+   - **Coding Pesado / Arquivos >450 linhas / Lógica Complexa:** Edite **diretamente no frontier** OU delegue para outra assinatura paga (`target_engine="codex"` ou `"gemini"`).
+   - **Zero atrito de worktree:** omita `use_worktree` e aplique worktrees isolados com `equinox_apply_work_order`.
+4. **Trabalho em paralelo sem conflito:** Reserve arquivos compartilhados via `equinox_lease_files` quando outra IA estiver ativa no mesmo repo, deixe avisos via `equinox_agent_send`, e feche marcos relevantes com `equinox_memory_save(kind="handoff", ...)` ou `equinox_handoff_session`.
 <!-- EQUINOX:END -->"#
     } else {
         r#"<!-- EQUINOX:BEGIN -->
-## Equinox Shared Hub — Arquitetura Híbrida Equilibrada (v2.0)
+## Equinox Shared Hub — Arquitetura Híbrida Equilibrada (v3.0)
 Você está conectado ao hub local **Equinox** compartilhado entre **Claude, Codex, Gemini e a GPU local gratuita**:
 
-1. **Contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões e handoffs recentes.
-2. **Compressão gratuita de logs/arquivos (`equinox_compress_context`):** Use a GPU local grátis para resumir logs extensos ou múltiplos arquivos antes de lê-los inteiros no contexto pago.
+1. **Contexto compartilhado:** Chame `equinox_get_context` no Turno 1 para herdar decisões, leases ativos e handoffs recentes.
+2. **Compressão & filtro gratuito:** Use `equinox_compress_context` para logs/arquivos longos e `equinox_run_filtered` para outputs verbosos de testes/git.
 3. **Offload inteligente (`equinox_offload_task`):**
-   - **GPU local grátis (`target_engine="local"`):** micro-fatias de 1–2 arquivos (testes unitários, i18n, mocks, scripts/helpers isolados, arquivos <=450 linhas).
-   - **Edição complexa / arquivos >450 linhas:** edite direto no frontier ou delegue para outra assinatura paga via `target_engine="codex"` / `"gemini"`.
-   - Omita `use_worktree`, acompanhe com `equinox_work_order_status(work_order_id=..., wait_secs=35)` e aplique worktrees isolados com `equinox_apply_work_order`.
+   - **GPU local grátis (`target_engine="local"`):** 1 micro-fatia atômica por vez (1–2 arquivos <=450 linhas: testes, i18n, mocks, helpers) com `wait=true`. **Nunca empilhe 3+ jobs nem use timers de polling** — se falhar ou ficar na fila, faça direto no frontier.
+   - **Edição complexa / arquivos >450 linhas:** edite direto no frontier ou delegue via `target_engine="codex"` / `"gemini"`.
+   - Omita `use_worktree`, acompanhe com no máximo 1 `equinox_work_order_status(wait_secs=35)` e aplique worktrees isolados com `equinox_apply_work_order`.
 4. **Handoff limpo:** Salve 2–4 linhas em `equinox_memory_save(kind="handoff", ...)` ao encerrar marcos importantes.
 <!-- EQUINOX:END -->"#
     }
@@ -1399,17 +1400,17 @@ description: Delegate the current coding, testing, or refactoring work immediate
 
 # /offload — Delegar Execução para a GPU Local (Equinox Harness²)
 
-O usuário acionou `/offload`. A partir deste ponto, atue **estritamente como Arquiteto, Orquestrador e Revisor** e execute o trabalho braçal na GPU local gratuita via MCP `equinox`:
+O usuário acionou `/offload`. Atue como Arquiteto e Revisor e envie micro-fatias cirúrgicas para a GPU local gratuita via MCP `equinox`:
 
-1. **Planeje fatias objetivas (1–3 arquivos por Work Order):**
-   - Para cada fatia independente, prepare uma `spec` clara com caminhos exatos dos arquivos, faixas de linha aproximadas, critérios de aceitação e comando `verify_cmd` (ex.: `npx vitest run ...`, `cargo test ...`, `node --check ...`).
+1. **Planeje micro-fatias atômicas (1–2 arquivos, <=450 linhas, spec <=2.800 chars):**
+   - Inclua caminhos exatos dos arquivos, faixas de linha aproximadas, critérios de aceitação e comando `verify_cmd`.
 2. **Dispare no PC local com `equinox_offload_task`:**
-   - **Omita `use_worktree`** — o Equinox escolhe automaticamente in-place com diff cirúrgico se você já estiver em um feature worktree (vendo arquivos não commitados) ou worktree isolado em `~/.equinox/worktrees` se estiver na branch principal.
-   - Quando houver 2–3 frentes independentes, dispare em paralelo usando `wait: false` em vez de abrir subagentes frontier pagos.
-   - **Não use `write_file`/`edit_file` diretamente** para implementar código ou testes que o worker local consegue executar, exceto se o worker local falhar 2 vezes na mesma fatia ou para polimento final (< 10 linhas).
+   - **Omita `use_worktree`** e mantenha **`wait: true`** (espera até 85s e já devolve o diff completo em 1 única chamada).
+   - **NUNCA empilhe 3+ Work Orders locais ao mesmo tempo e NUNCA crie timers/sleeps para ficar sondando.** A fila local rejeita excesso em 5ms e tem SLA duro de 150s.
+   - Se uma fatia for grande (>450 linhas) ou o worker local falhar/expirar, **conclua direto no frontier** ou delegue para outra assinatura (`target_engine: "codex"` ou `"gemini"`) sem reenviar a mesma spec para a GPU local.
 3. **Acompanhe, revise e aplique:**
-   - Se o Work Order retornar ainda em andamento, acompanhe via `equinox_work_order_status(work_order_id=...)`.
-   - Revise o `git_diff` e o `verify_output`. Se rodou em worktree isolado, aplique em 1 passo com `equinox_apply_work_order(work_order_id=...)`.
+   - Se o Work Order retornar ainda em andamento, faça **no máximo 1 chamada** `equinox_work_order_status(work_order_id=..., wait_secs=45)`.
+   - Revise o `git_diff` e o `verify_output`. Se rodou em worktree isolado, aplique com `equinox_apply_work_order(work_order_id=...)`.
 4. **Feche com handoff:**
    - Salve um resumo curto (2–4 linhas) em `equinox_memory_save(kind="handoff", ...)` reportando Work Orders concluídos, testes e economia de tokens.
 "#;

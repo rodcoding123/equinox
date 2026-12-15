@@ -23,6 +23,7 @@ import {
   WorkOrder,
   WorkOrderStep,
 } from '../api';
+import { OrchestratorPanel } from '../components/OrchestratorPanel';
 
 interface Props {
   refreshTick: number;
@@ -38,7 +39,7 @@ const MODE_OPTIONS = [
 ] as const;
 
 export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
-  const [section, setSection] = useState<'routines' | 'code'>('routines');
+  const [section, setSection] = useState<'routines' | 'code' | 'orchestrator'>('routines');
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [runs, setRuns] = useState<TaskRun[]>([]);
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
@@ -269,6 +270,12 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
             onClick={() => setSection('code')}
           >
             Tarefas de código ({workOrders.length})
+          </button>
+          <button
+            className={`eq-seg-btn ${section === 'orchestrator' ? 'active' : ''}`}
+            onClick={() => setSection('orchestrator')}
+          >
+            Orquestrador (DAG & Leases)
           </button>
         </div>
       </div>
@@ -955,6 +962,14 @@ export function TasksHubView({ refreshTick, onRefresh, onToast }: Props) {
             })
           )}
         </div>
+      )}
+
+      {section === 'orchestrator' && (
+        <OrchestratorPanel
+          refreshTick={refreshTick}
+          onRefresh={onRefresh}
+          onToast={onToast}
+        />
       )}
     </div>
   );
