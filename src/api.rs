@@ -163,6 +163,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/adaptive/budget", post(update_adaptive_budget_api))
         .route("/api/adaptive/profile", post(update_adaptive_profile_api))
         .route("/api/adaptive/weekly", post(update_adaptive_weekly_api))
+        .route("/api/adaptive/quota/ask", post(ask_providers_quota_api))
+        .route("/api/adaptive/quota/report", post(report_provider_quota_api))
         .route("/api/active-economy", get(get_active_economy_api))
         .route("/api/active-economy/config", post(update_active_economy_config_api))
         .route("/api/active-economy/trigger", post(trigger_active_economy_api))
@@ -2498,6 +2500,25 @@ async fn update_adaptive_weekly_api(
     economics::invalidate_economics_cache();
     let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
     (StatusCode::OK, Json(wq)).into_response()
+}
+
+async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResponse {
+    let mut cfg = state.cfg.write().await;
+    let res = crate::portfolio::ask_providers_for_quota(&state.db, &mut cfg, &state.tx);
+    (StatusCode::OK, Json(res)).into_response()
+}
+
+async fn report_provider_quota_api(
+    State(state): State<AppState>,
+    Json(req): Json<crate::portfolio::ReportQuotaReq>,
+) -> impl IntoResponse {
+    let snap = {
+        let mut cfg = state.cfg.write().await;
+        crate::portfolio::report_provider_quota(&state.db, &mut cfg, req)
+    };
+    economics::invalidate_economics_cache();
+    let _ = state.tx.send(json!({"type": "adaptive_updated", "action": "quota_reported"}).to_string());
+    (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))).into_response()
 }
 
 async fn get_active_economy_api(State(state): State<AppState>) -> impl IntoResponse {

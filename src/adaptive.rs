@@ -176,6 +176,24 @@ pub struct ProviderWeeklyQuota {
     pub recommended_action_pt: String,
     pub recommended_peer_fallback: Option<String>,
     pub strength_hint_pt: String,
+    // v5.10.0 Live Telemetry / MCP Report / Honest API-$ Fields
+    #[serde(default)]
+    pub tier_id: String,
+    #[serde(default)]
+    pub tier_name: String,
+    /// "live_telemetry" | "mcp_report" | "user_calibrated" | "estimated_api"
+    #[serde(default)]
+    pub data_source: String,
+    #[serde(default)]
+    pub data_source_label_pt: String,
+    #[serde(default)]
+    pub weekly_api_usd_used: f64,
+    #[serde(default)]
+    pub weekly_api_cap_usd: f64,
+    #[serde(default)]
+    pub reset_exact_label_pt: String,
+    #[serde(default)]
+    pub reported_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +212,9 @@ pub struct WeeklyCoordinatorSummary {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateWeeklyQuotaReq {
     pub plan_bundle: Option<String>,
+    pub claude_tier: Option<String>,
+    pub codex_tier: Option<String>,
+    pub gemini_tier: Option<String>,
     pub claude_reset_weekday: Option<u8>,
     pub codex_reset_weekday: Option<u8>,
     pub gemini_reset_weekday: Option<u8>,
@@ -214,6 +235,7 @@ pub struct AdaptiveDashboard {
     pub budget: ResourceBudgetConfig,
     pub weekly_quota: WeeklyQuotaConfig,
     pub weekly_coordinator: WeeklyCoordinatorSummary,
+    pub portfolio_optimizer: crate::portfolio::PlanPortfolioOptimizer,
     pub envelope: BudgetEnvelopeStatus,
     pub levels: Vec<LevelSpec>,
     pub profiles: Vec<AdaptiveProfileView>,
@@ -1251,6 +1273,13 @@ fn compute_weekly_coordinator_inner(
 
     let wq = &cfg.weekly_quota;
     let econ = &cfg.economics;
+    // Live native telemetry for Codex (<2ms tail read from ~/.codex/sessions/*.jsonl!)
+    let codex_live = if allow_disk_scan {
+        crate::portfolio::read_codex_live_rate_limits()
+    } else {
+        None
+    };
+
     let defs = [
         (
             "claude",
@@ -1258,6 +1287,7 @@ fn compute_weekly_coordinator_inner(
             wq.claude_reset_weekday % 7,
             wq.claude_weekly_cap.max(100_000),
             econ.claude_monthly_usd,
+            wq.claude_tier.as_str(),
         ),
         (
             "codex",
@@ -1265,6 +1295,7 @@ fn compute_weekly_coordinator_inner(
             wq.codex_reset_weekday % 7,
             wq.codex_weekly_cap.max(100_000),
             econ.codex_monthly_usd,
+            wq.codex_tier.as_str(),
         ),
         (
             "gemini",
@@ -1272,15 +1303,69 @@ fn compute_weekly_coordinator_inner(
             wq.gemini_reset_weekday % 7,
             wq.gemini_weekly_cap.max(100_000),
             econ.gemini_monthly_usd,
+            wq.gemini_tier.as_str(),
         ),
     ];
 
     let mut rows: Vec<ProviderWeeklyQuota> = defs
         .iter()
-        .map(|(prov, label, reset_wd, cap, monthly_usd)| {
-            let (last_utc, next_utc, hours_left, elapsed_pct) =
-                weekly_reset_window(now_local, *reset_wd);
+        .map(|(prov, label, reset_wd, cap, monthly_usd, tier_id_raw)| {
+            let tier_spec = crate::portfolio::tier_by_id_or_price(prov, tier_id_raw, *monthly_usd);
+            let reported = wq.reported.get(*prov);
+
+            // Resolve exact reset window: Priority 1 = Codex live telemetry, 2 = MCP/user reported reset_at, 3 = configured weekday
+            let mut effective_wd = *reset_wd;
+            let (last_utc, next_utc, hours_left, elapsed_pct, reset_exact_label_pt) =
+                if *prov == "codex" {
+                    if let Some(ref live) = codex_live {
+                        if let Some(next_dt) = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0) {
+                            let win_secs = (live.window_minutes.max(60) * 60) as i64;
+                            let last_dt = next_dt - ChronoDuration::seconds(win_secs);
+                            let h_left = (next_dt - now_utc).num_hours().max(0);
+                            let el_secs = (now_utc - last_dt).num_seconds().clamp(0, win_secs);
+                            let el_pct = (((el_secs as f64 / win_secs as f64) * 100.0).round() as u8).min(100);
+                            let next_loc = next_dt.with_timezone(&Local);
+                            effective_wd = next_loc.weekday().num_days_from_monday() as u8;
+                            let exact_lbl = format!(
+                                "{} {}",
+                                weekday_label_pt(effective_wd),
+                                next_loc.format("%H:%M")
+                            );
+                            (last_dt, next_dt, h_left, el_pct, exact_lbl)
+                        } else {
+                            let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
+                            (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
+                        }
+                    } else {
+                        let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
+                        (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
+                    }
+                } else if let Some(rep_next) = reported
+                    .and_then(|r| r.reset_at_iso.as_deref())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .filter(|dt| *dt > now_utc && (*dt - now_utc).num_days() <= 8)
+                {
+                    let last_dt = rep_next - ChronoDuration::days(7);
+                    let h_left = (rep_next - now_utc).num_hours().max(0);
+                    let el_secs = (now_utc - last_dt).num_seconds().clamp(0, 7 * 86_400);
+                    let el_pct = (((el_secs as f64 / (7.0 * 86_400.0)) * 100.0).round() as u8).min(100);
+                    let next_loc = rep_next.with_timezone(&Local);
+                    effective_wd = next_loc.weekday().num_days_from_monday() as u8;
+                    let exact_lbl = format!(
+                        "{} {}",
+                        weekday_label_pt(effective_wd),
+                        next_loc.format("%H:%M")
+                    );
+                    (last_dt, rep_next, h_left, el_pct, exact_lbl)
+                } else {
+                    let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
+                    (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
+                };
+
+            // Measure real tokens AND real API-equivalent USD burned since last reset
             let mut tokens_used = 0u64;
+            let mut api_usd_used = 0.0f64;
             for f in &facets {
                 if normalize_provider(&f.provider) != *prov {
                     continue;
@@ -1288,19 +1373,63 @@ fn compute_weekly_coordinator_inner(
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&f.last_active_at) {
                     if dt.with_timezone(&Utc) >= last_utc {
                         tokens_used = tokens_used.saturating_add(f.billable_tokens);
+                        let (i, cr, o, _) = crate::economics::facet_cost_breakdown(f);
+                        api_usd_used += i + cr + o;
                     }
                 }
             }
-            let used_pct = (((tokens_used as f64 / *cap as f64) * 100.0).round() as u8).min(100);
+            api_usd_used = (api_usd_used * 100.0).round() / 100.0;
+
+            let mut weekly_api_cap_usd = tier_spec.weekly_api_capacity_usd.max(5.0);
+            let (used_pct, data_source, data_source_label_pt, reported_at) =
+                if *prov == "codex" && codex_live.is_some() {
+                    let live = codex_live.as_ref().unwrap();
+                    if live.used_percent >= 3.0 && api_usd_used >= 2.0 {
+                        weekly_api_cap_usd = ((api_usd_used / (live.used_percent as f64 / 100.0)) * 100.0).round() / 100.0;
+                    }
+                    (
+                        live.used_percent.round().clamp(0.0, 100.0) as u8,
+                        "live_telemetry",
+                        "Telemetria real",
+                        Some(live.observed_at_iso.clone()),
+                    )
+                } else if let Some(rep) = reported.filter(|r| {
+                    chrono::DateTime::parse_from_rfc3339(&r.reported_at)
+                        .map(|dt| dt.with_timezone(&Utc) >= last_utc)
+                        .unwrap_or(false)
+                }) {
+                    if let Some(cal) = rep.calibrated_weekly_api_usd {
+                        if cal >= 5.0 {
+                            weekly_api_cap_usd = cal;
+                        }
+                    }
+                    // Smooth forward interpolation from reported % using real API-$ delta since report!
+                    let delta_usd = (api_usd_used - rep.api_usd_at_report).max(0.0);
+                    let delta_pct = (delta_usd / weekly_api_cap_usd) * 100.0;
+                    let interp = (rep.used_pct as f64 + delta_pct).round().clamp(0.0, 100.0) as u8;
+                    let (src, lbl) = if rep.source == "user_calibrated" {
+                        ("user_calibrated", "Calibrado")
+                    } else if rep.source == "codex_telemetry" {
+                        ("live_telemetry", "Telemetria real")
+                    } else {
+                        ("mcp_report", "Via MCP")
+                    };
+                    (interp, src, lbl, Some(rep.reported_at.clone()))
+                } else {
+                    // Honest API-$ estimate (never screams fake 100% on cheap cache tokens!)
+                    let est = ((api_usd_used / weekly_api_cap_usd) * 100.0).round().clamp(0.0, 94.0) as u8;
+                    (est, "estimated_api", "Estimado (API $)", None)
+                };
+
             let pacing_delta = used_pct as i16 - elapsed_pct as i16;
 
-            let (status, status_label_pt) = if used_pct >= 88 {
+            let (status, status_label_pt) = if used_pct >= 88 && data_source != "estimated_api" {
                 ("critical", "Cota crítica")
-            } else if used_pct >= 72 || (pacing_delta >= 22 && hours_left >= 36) {
+            } else if used_pct >= 74 || (pacing_delta >= 24 && hours_left >= 36) {
                 ("hot", "Poupe cota")
             } else if hours_left <= 38 && used_pct <= 72 {
                 ("use_or_lose", "Use ou perca")
-            } else if pacing_delta <= -22 {
+            } else if pacing_delta <= -18 || used_pct <= 25 {
                 ("surplus", "Com folga")
             } else {
                 ("on_pace", "No ritmo")
@@ -1310,8 +1439,8 @@ fn compute_weekly_coordinator_inner(
                 provider: (*prov).to_string(),
                 label: (*label).to_string(),
                 monthly_plan_usd: *monthly_usd,
-                reset_weekday: *reset_wd,
-                reset_day_label_pt: weekday_label_pt(*reset_wd).to_string(),
+                reset_weekday: effective_wd,
+                reset_day_label_pt: weekday_label_pt(effective_wd).to_string(),
                 last_reset_at: last_utc.to_rfc3339(),
                 next_reset_at: next_utc.to_rfc3339(),
                 hours_until_reset: hours_left,
@@ -1326,6 +1455,14 @@ fn compute_weekly_coordinator_inner(
                 recommended_action_pt: String::new(),
                 recommended_peer_fallback: None,
                 strength_hint_pt: provider_strength_pt(prov).to_string(),
+                tier_id: tier_spec.id,
+                tier_name: tier_spec.name,
+                data_source: data_source.to_string(),
+                data_source_label_pt: data_source_label_pt.to_string(),
+                weekly_api_usd_used: api_usd_used,
+                weekly_api_cap_usd: (weekly_api_cap_usd * 100.0).round() / 100.0,
+                reset_exact_label_pt,
+                reported_at,
             }
         })
         .collect();
@@ -1502,6 +1639,18 @@ pub fn update_weekly_quota_config(
         cfg.weekly_quota.apply_bundle(bundle, &mut cfg.economics);
     }
     let mut custom_caps = false;
+    if let Some(ref t) = req.claude_tier {
+        cfg.weekly_quota.apply_provider_tier("claude", t, &mut cfg.economics);
+        custom_caps = true;
+    }
+    if let Some(ref t) = req.codex_tier {
+        cfg.weekly_quota.apply_provider_tier("codex", t, &mut cfg.economics);
+        custom_caps = true;
+    }
+    if let Some(ref t) = req.gemini_tier {
+        cfg.weekly_quota.apply_provider_tier("gemini", t, &mut cfg.economics);
+        custom_caps = true;
+    }
     if let Some(d) = req.claude_reset_weekday {
         cfg.weekly_quota.claude_reset_weekday = d % 7;
     }
@@ -2024,6 +2173,7 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
     };
 
     let weekly_coordinator = compute_weekly_coordinator(db, cfg);
+    let portfolio_optimizer = crate::portfolio::compute_plan_portfolio_optimizer(db, cfg, !cfg!(test));
     let mut insights_pt = build_adaptive_insights(&envelope, &profiles, &curve, rework_events_caught);
     insights_pt.insert(0, weekly_coordinator.coordinator_headline_pt.clone());
 
@@ -2035,6 +2185,7 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
         budget: cfg.resource_budget.clone(),
         weekly_quota: cfg.weekly_quota.clone(),
         weekly_coordinator,
+        portfolio_optimizer,
         envelope,
         levels: all_level_specs(),
         profiles,

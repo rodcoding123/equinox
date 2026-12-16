@@ -72,11 +72,36 @@ impl Default for ActiveEconomyConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReportedQuotaSnapshot {
+    pub used_pct: f32,
+    #[serde(default)]
+    pub reset_at_iso: Option<String>,
+    pub reported_at: String,
+    /// "codex_telemetry" | "mcp_report" | "user_calibrated"
+    pub source: String,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub api_usd_at_report: f64,
+    #[serde(default)]
+    pub calibrated_weekly_api_usd: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeeklyQuotaConfig {
-    /// "trio_200" | "trio_20" | "custom"
+    /// "trio_200" | "trio_20" | "hybrid_140" | "custom"
     #[serde(default = "default_weekly_bundle")]
     pub plan_bundle: String,
+    /// Per-provider tier id: claude_free|claude_pro|claude_max_5x|claude_max_20x, codex_free|codex_plus|codex_pro, gemini_free|gemini_pro|gemini_ultra
+    #[serde(default = "default_claude_tier")]
+    pub claude_tier: String,
+    #[serde(default = "default_codex_tier")]
+    pub codex_tier: String,
+    #[serde(default = "default_gemini_tier")]
+    pub gemini_tier: String,
     /// Weekly reset weekday: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
     #[serde(default = "default_claude_reset_day")]
     pub claude_reset_weekday: u8,
@@ -84,17 +109,29 @@ pub struct WeeklyQuotaConfig {
     pub codex_reset_weekday: u8,
     #[serde(default = "default_gemini_reset_day")]
     pub gemini_reset_weekday: u8,
-    /// Estimated weekly billable token budget per provider (auto-scaled by plan_bundle or editable)
+    /// Legacy token caps (kept for backward compatibility)
     #[serde(default = "default_claude_weekly_cap")]
     pub claude_weekly_cap: u64,
     #[serde(default = "default_codex_weekly_cap")]
     pub codex_weekly_cap: u64,
     #[serde(default = "default_gemini_weekly_cap")]
     pub gemini_weekly_cap: u64,
+    /// Live MCP-reported or user-calibrated quota snapshots per provider ("claude"|"codex"|"gemini")
+    #[serde(default)]
+    pub reported: std::collections::HashMap<String, ReportedQuotaSnapshot>,
 }
 
 fn default_weekly_bundle() -> String {
     "trio_200".to_string()
+}
+fn default_claude_tier() -> String {
+    "claude_max_20x".to_string()
+}
+fn default_codex_tier() -> String {
+    "codex_pro".to_string()
+}
+fn default_gemini_tier() -> String {
+    "gemini_ultra".to_string()
 }
 fn default_claude_reset_day() -> u8 {
     0 // Monday
@@ -106,25 +143,29 @@ fn default_gemini_reset_day() -> u8 {
     4 // Friday
 }
 fn default_claude_weekly_cap() -> u64 {
-    12_000_000
+    60_000_000
 }
 fn default_codex_weekly_cap() -> u64 {
-    20_000_000
+    120_000_000
 }
 fn default_gemini_weekly_cap() -> u64 {
-    16_000_000
+    250_000_000
 }
 
 impl Default for WeeklyQuotaConfig {
     fn default() -> Self {
         Self {
             plan_bundle: default_weekly_bundle(),
+            claude_tier: default_claude_tier(),
+            codex_tier: default_codex_tier(),
+            gemini_tier: default_gemini_tier(),
             claude_reset_weekday: default_claude_reset_day(),
             codex_reset_weekday: default_codex_reset_day(),
             gemini_reset_weekday: default_gemini_reset_day(),
             claude_weekly_cap: default_claude_weekly_cap(),
             codex_weekly_cap: default_codex_weekly_cap(),
             gemini_weekly_cap: default_gemini_weekly_cap(),
+            reported: std::collections::HashMap::new(),
         }
     }
 }
@@ -134,24 +175,58 @@ impl WeeklyQuotaConfig {
         match bundle.trim().to_ascii_lowercase().as_str() {
             "trio_20" | "smart_20" | "entry" => {
                 self.plan_bundle = "trio_20".to_string();
-                self.claude_weekly_cap = 1_600_000;
-                self.codex_weekly_cap = 2_400_000;
-                self.gemini_weekly_cap = 2_200_000;
-                econ.claude_monthly_usd = 20.0;
-                econ.codex_monthly_usd = 20.0;
-                econ.gemini_monthly_usd = 20.0;
+                self.apply_provider_tier("claude", "claude_pro", econ);
+                self.apply_provider_tier("codex", "codex_plus", econ);
+                self.apply_provider_tier("gemini", "gemini_pro", econ);
+            }
+            "hybrid_140" | "smart_140" => {
+                self.plan_bundle = "hybrid_140".to_string();
+                self.apply_provider_tier("claude", "claude_max_5x", econ);
+                self.apply_provider_tier("codex", "codex_plus", econ);
+                self.apply_provider_tier("gemini", "gemini_pro", econ);
             }
             "trio_200" | "ultra" | "max" => {
                 self.plan_bundle = "trio_200".to_string();
-                self.claude_weekly_cap = 12_000_000;
-                self.codex_weekly_cap = 20_000_000;
-                self.gemini_weekly_cap = 16_000_000;
-                econ.claude_monthly_usd = 200.0;
-                econ.codex_monthly_usd = 200.0;
-                econ.gemini_monthly_usd = 200.0;
+                self.apply_provider_tier("claude", "claude_max_20x", econ);
+                self.apply_provider_tier("codex", "codex_pro", econ);
+                self.apply_provider_tier("gemini", "gemini_ultra", econ);
             }
             _ => {
                 self.plan_bundle = "custom".to_string();
+            }
+        }
+    }
+
+    pub fn apply_provider_tier(&mut self, provider: &str, tier_id: &str, econ: &mut EconomicsConfig) {
+        match provider {
+            "claude" => {
+                self.claude_tier = tier_id.to_string();
+                econ.claude_monthly_usd = match tier_id {
+                    "claude_free" => 0.0,
+                    "claude_pro" => 20.0,
+                    "claude_max_5x" => 100.0,
+                    "claude_max_20x" => 200.0,
+                    _ => econ.claude_monthly_usd,
+                };
+            }
+            "codex" => {
+                self.codex_tier = tier_id.to_string();
+                econ.codex_monthly_usd = match tier_id {
+                    "codex_free" => 0.0,
+                    "codex_plus" => 20.0,
+                    "codex_pro" => 200.0,
+                    _ => econ.codex_monthly_usd,
+                };
+            }
+            _ => {
+                self.gemini_tier = tier_id.to_string();
+                econ.gemini_monthly_usd = match tier_id {
+                    "gemini_free" => 0.0,
+                    "gemini_pro" => 20.0,
+                    "gemini_ultra" => 200.0,
+                    "gemini_ultra_250" => 250.0,
+                    _ => econ.gemini_monthly_usd,
+                };
             }
         }
     }

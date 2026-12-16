@@ -23,6 +23,7 @@ mod model_intel;
 mod notify;
 mod ombro;
 mod orchestrator;
+mod portfolio;
 mod profile_advisor;
 mod providers;
 mod remote;

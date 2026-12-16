@@ -3,8 +3,11 @@ import {
   Activity,
   AlertTriangle,
   CalendarClock,
+  Check,
+  Coins,
   Cpu,
   Gauge,
+  Radio,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -19,6 +22,7 @@ import {
   fmtTime,
   fmtTokens,
   FrontierCurvePoint,
+  PlanComboEvaluation,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { providerColor } from './InsightCharts';
@@ -68,6 +72,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const [curveFilter, setCurveFilter] = useState<string>('all');
   const [showHistoricalModels, setShowHistoricalModels] = useState(false);
 
+  // Live Quota Calibration inline state + Smart Plan Optimizer budget slider
+  const [calibratingProv, setCalibratingProv] = useState<string | null>(null);
+  const [calibratePct, setCalibratePct] = useState<number>(25);
+  const [budgetSliderUsd, setBudgetSliderUsd] = useState<number>(240);
+
   // Editable budget slider state
   const [ramGb, setRamGb] = useState(6);
   const [vramPct, setVramPct] = useState(80);
@@ -87,6 +96,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       setCpuPct(d.budget.max_cpu_pct);
       setGpuPct(d.budget.max_gpu_util_pct);
       setMaxLvl(d.budget.max_level_cap);
+      if (d.portfolio_optimizer?.best_value) {
+        setBudgetSliderUsd((prev) =>
+          prev === 240 ? Math.max(40, Math.round(d.portfolio_optimizer!.best_value.monthly_cost_usd)) : prev
+        );
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao carregar Economia Adaptativa.');
     } finally {
@@ -301,36 +315,32 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         </div>
       </div>
 
-      {/* SECTION 1: Staggered Weekly Quota Coordinator (3 x $20 Smart Trio OR 3 x $200 Ultra Trio) */}
+      {/* SECTION 1: Live Weekly Quota Sync (Real Telemetry + MCP Reports + Individual Tier Selectors) */}
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <CalendarClock size={13} /> Coordenação Semanal de Cotas (Resets Escalonados)
+            <CalendarClock size={13} /> Cotas Semanais (Telemetria Real + MCP)
           </span>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
-              className={`eq-btn sm ${dash.weekly_quota.plan_bundle === 'trio_20' ? 'primary' : 'soft'}`}
-              disabled={busy === 'weekly'}
-              onClick={() =>
-                applyWeekly(
-                  { plan_bundle: 'trio_20' },
-                  'Preset Trio Smart (3 × US$ 20 = US$ 60/mês) aplicado!'
-                )
-              }
+              className="eq-btn primary sm"
+              disabled={busy === 'ask_quota'}
+              onClick={async () => {
+                setBusy('ask_quota');
+                try {
+                  const res = await api.adaptiveAskProvidersQuota();
+                  invalidateCachedPrefix('adaptive');
+                  invalidateCachedPrefix('topology');
+                  onToast(res.message || 'Telemetria sincronizada e pedido MCP enviado!');
+                  await load(true);
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : 'Erro ao sincronizar cotas.');
+                } finally {
+                  setBusy(null);
+                }
+              }}
             >
-              Trio Smart (3×$20)
-            </button>
-            <button
-              className={`eq-btn sm ${dash.weekly_quota.plan_bundle === 'trio_200' ? 'primary' : 'soft'}`}
-              disabled={busy === 'weekly'}
-              onClick={() =>
-                applyWeekly(
-                  { plan_bundle: 'trio_200' },
-                  'Preset Trio Ultra (3 × US$ 200 = US$ 600/mês) aplicado!'
-                )
-              }
-            >
-              Trio Ultra (3×$200)
+              <Radio size={11} /> {busy === 'ask_quota' ? 'Sincronizando…' : 'Sincronizar / Perguntar via MCP'}
             </button>
           </div>
         </div>
@@ -353,20 +363,32 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               {wq.coordinator_headline_pt}
             </div>
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-              Total planos: {money(wq.total_monthly_usd, 0)}/mês
+              Atual: {money(wq.total_monthly_usd, 0)}/mês · {wq.distinct_reset_days} resets/sem
             </span>
           </div>
 
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(255px, 1fr))',
               gap: 12,
             }}
           >
             {wq.providers.map((wp) => {
               const color = providerColor(wp.provider);
               const isPriority = wp.provider === wq.priority_provider;
+              const src = wp.data_source || 'estimated_api';
+              const srcTone =
+                src === 'live_telemetry'
+                  ? 'green'
+                  : src === 'mcp_report' || src === 'user_calibrated'
+                    ? 'blue'
+                    : 'gray';
+              const providerTiers = (dash.portfolio_optimizer?.tiers_catalog ?? []).filter(
+                (t) => t.provider === wp.provider
+              );
+              const isCalibrating = calibratingProv === wp.provider;
+
               return (
                 <div
                   key={wp.provider}
@@ -380,24 +402,63 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     gap: 9,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
                       <span style={{ width: 8, height: 8, borderRadius: '50%', background: color }} />
                       {wp.label}
                     </span>
-                    <span className={`eq-pill ${weeklyPillTone(wp.status)}`} style={{ fontSize: 10.5 }}>
-                      {wp.status_label_pt}
-                    </span>
+                    <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                      <span className={`eq-pill ${srcTone}`} style={{ fontSize: 9.5, padding: '1px 6px' }}>
+                        {wp.data_source_label_pt || 'Estimado'}
+                      </span>
+                      <span className={`eq-pill ${weeklyPillTone(wp.status)}`} style={{ fontSize: 10 }}>
+                        {wp.status_label_pt}
+                      </span>
+                    </div>
                   </div>
 
-                  {/* Weekly Usage Bar with Elapsed-Week Pace Marker */}
+                  {/* Independent Tier Selector per Provider */}
+                  {providerTiers.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11.5 }}>
+                      <span style={{ color: 'var(--eq-ink-3)' }}>Plano:</span>
+                      <select
+                        className="eq-input"
+                        style={{ padding: '2px 6px', fontSize: 11.5, height: 26, flex: 1, maxWidth: 165 }}
+                        value={wp.tier_id || providerTiers[0]?.id}
+                        disabled={busy === 'weekly'}
+                        onChange={(e) => {
+                          const tid = e.target.value;
+                          const body =
+                            wp.provider === 'claude'
+                              ? { claude_tier: tid }
+                              : wp.provider === 'codex'
+                                ? { codex_tier: tid }
+                                : { gemini_tier: tid };
+                          applyWeekly(body, `Plano de ${wp.label} atualizado.`);
+                        }}
+                      >
+                        {providerTiers.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Honest Weekly Usage Bar (Real Telemetry / MCP / API-$ Estimate) */}
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4, fontVariantNumeric: 'tabular-nums' }}>
                       <span>
-                        <strong>{wp.weekly_used_pct}%</strong> usado ({fmtTokens(wp.weekly_tokens_used)} / {fmtTokens(wp.weekly_cap_tokens)})
+                        <strong>{wp.weekly_used_pct}%</strong> usado
+                        {wp.weekly_api_usd_used != null && wp.weekly_api_usd_used > 0 && (
+                          <span style={{ color: 'var(--eq-ink-3)' }}>
+                            {' '}({money(wp.weekly_api_usd_used, 0)} equiv.)
+                          </span>
+                        )}
                       </span>
-                      <span style={{ color: 'var(--eq-ink-3)' }}>
-                        Plano {money(wp.monthly_plan_usd, 0)}
+                      <span style={{ color: 'var(--eq-ink-3)', fontSize: 10.5 }}>
+                        {fmtTokens(wp.weekly_tokens_used)} tok
                       </span>
                     </div>
                     <div style={{ position: 'relative', height: 7, borderRadius: 99, background: 'var(--eq-line)', overflow: 'visible' }}>
@@ -414,7 +475,6 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                                 : color,
                         }}
                       />
-                      {/* Vertical pace tick for elapsed week % */}
                       <div
                         title={`Tempo decorrido da semana: ${wp.week_elapsed_pct}%`}
                         style={{
@@ -430,51 +490,319 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                       />
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                      <span>Reseta em <strong>{wp.reset_countdown_pt}</strong> ({wp.reset_day_label_pt})</span>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <span>Reset:</span>
-                        <select
-                          className="eq-input"
-                          style={{ padding: '2px 5px', fontSize: 11, height: 24, width: 62 }}
-                          value={wp.reset_weekday}
-                          disabled={busy === 'weekly'}
-                          onChange={(e) => {
-                            const day = Number(e.target.value);
-                            const body =
-                              wp.provider === 'claude'
-                                ? { claude_reset_weekday: day }
-                                : wp.provider === 'codex'
-                                  ? { codex_reset_weekday: day }
-                                  : { gemini_reset_weekday: day };
-                            applyWeekly(body, `Dia de reset de ${wp.label} atualizado para ${WEEKDAYS[day]?.label}.`);
+                      <span>
+                        Reseta em <strong>{wp.reset_countdown_pt}</strong> ({wp.reset_exact_label_pt || wp.reset_day_label_pt})
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        {src !== 'live_telemetry' && (
+                          <select
+                            className="eq-input"
+                            style={{ padding: '2px 4px', fontSize: 10.5, height: 22, width: 54 }}
+                            value={wp.reset_weekday}
+                            disabled={busy === 'weekly'}
+                            title="Dia de reset semanal"
+                            onChange={(e) => {
+                              const day = Number(e.target.value);
+                              const body =
+                                wp.provider === 'claude'
+                                  ? { claude_reset_weekday: day }
+                                  : wp.provider === 'codex'
+                                    ? { codex_reset_weekday: day }
+                                    : { gemini_reset_weekday: day };
+                              applyWeekly(body, `Reset de ${wp.label}: ${WEEKDAYS[day]?.label}.`);
+                            }}
+                          >
+                            {WEEKDAYS.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          className="eq-btn ghost sm"
+                          style={{ padding: '1px 6px', fontSize: 10.5, height: 22 }}
+                          onClick={() => {
+                            if (isCalibrating) {
+                              setCalibratingProv(null);
+                            } else {
+                              setCalibratingProv(wp.provider);
+                              setCalibratePct(wp.weekly_used_pct);
+                            }
                           }}
                         >
-                          {WEEKDAYS.map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {d.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                          {isCalibrating ? 'Fechar' : 'Calibrar %'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
+                  {isCalibrating && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '6px 8px',
+                        borderRadius: 8,
+                        background: 'var(--eq-canvas)',
+                        border: '1px solid var(--eq-line)',
+                      }}
+                    >
+                      <span style={{ fontSize: 11, color: 'var(--eq-ink-2)' }}>Real (%):</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        className="eq-input mono"
+                        style={{ width: 58, height: 24, padding: '2px 6px', fontSize: 11.5 }}
+                        value={calibratePct}
+                        onChange={(e) => setCalibratePct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                      />
+                      <button
+                        type="button"
+                        className="eq-btn primary sm"
+                        style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                        disabled={busy === 'report_q'}
+                        onClick={async () => {
+                          setBusy('report_q');
+                          try {
+                            await api.adaptiveReportQuota({
+                              provider: wp.provider,
+                              weekly_used_pct: calibratePct,
+                              reset_weekday: wp.reset_weekday,
+                              source: 'user_calibrated',
+                            });
+                            setCalibratingProv(null);
+                            invalidateCachedPrefix('adaptive');
+                            invalidateCachedPrefix('topology');
+                            onToast(`Cota real de ${wp.label} calibrada em ${calibratePct}%!`);
+                            await load(true);
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                      >
+                        <Check size={11} /> Salvar
+                      </button>
+                    </div>
+                  )}
+
                   <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
                     {wp.recommended_action_pt}
-                  </div>
-                  <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                    Ponto forte: {wp.strength_hint_pt}
                   </div>
                 </div>
               );
             })}
           </div>
 
-          <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', lineHeight: 1.45 }}>
-            {wq.trio_economics_note_pt}
+          <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', lineHeight: 1.45 }}>
+            <strong>Como funciona:</strong> o Codex sincroniza automaticamente da telemetria oficial (`rate_limits`); Claude e Antigravity podem responder via tool MCP <code className="mono">equinox_report_quota</code> ou calibração rápida em 1 clique — sem nunca inventar 100% em cima de tokens de cache.
           </div>
         </div>
       </section>
+
+      {/* SECTION 1B: Smart Combinatorial Plan Portfolio Optimizer (48 real combos — Max Value for Lowest Spend!) */}
+      {dash.portfolio_optimizer && (() => {
+        const opt = dash.portfolio_optimizer;
+        const frontier = opt.pareto_frontier || [];
+        const sliderPick: PlanComboEvaluation | null =
+          frontier.filter((c) => c.monthly_cost_usd <= budgetSliderUsd).slice(-1)[0] ??
+          frontier[0] ??
+          null;
+
+        const applyCombo = (combo: PlanComboEvaluation) =>
+          applyWeekly(
+            {
+              plan_bundle: 'custom',
+              claude_tier: combo.claude_tier,
+              codex_tier: combo.codex_tier,
+              gemini_tier: combo.gemini_tier,
+            },
+            `Combo aplicado: ${combo.label_pt} (${money(combo.monthly_cost_usd, 0)}/mês)!`
+          );
+
+        const topCards = [opt.best_value, opt.leanest_viable, opt.max_per_dollar].filter(
+          (c, idx, arr) => arr.findIndex((x) => x.id === c.id) === idx
+        );
+
+        return (
+          <section className="st-section">
+            <div className="st-section-head">
+              <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Coins size={13} /> Otimizador Inteligente de Planos (48 Combinações · Máximo pelo Menor Custo)
+              </span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                Baseado nos seus {money(opt.measured_30d_api_usd, 0)}/30d reais + {opt.local_gpu_offload_potential_pct}% GPU local
+              </span>
+            </div>
+
+            <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div
+                style={{
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(21,128,61,0.06)',
+                  border: '1px solid rgba(21,128,61,0.22)',
+                  fontSize: 12.5,
+                  color: 'var(--eq-ink)',
+                  lineHeight: 1.45,
+                }}
+              >
+                {opt.summary_pt}
+              </div>
+
+              {/* Demand Distribution Bar (Real 30d share per provider) */}
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                <span style={{ color: 'var(--eq-ink-3)', fontWeight: 600 }}>Sua demanda real (30d):</span>
+                {opt.provider_demands.map((pd) => (
+                  <span key={pd.provider} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(pd.provider) }} />
+                    <strong>{pd.label}</strong> {pd.share_pct}% ({money(pd.api_usd_30d, 0)})
+                  </span>
+                ))}
+              </div>
+
+              {/* Top Optimal Strategy Cards */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(245px, 1fr))', gap: 10 }}>
+                {topCards.map((combo) => {
+                  const isCurrent = combo.id === opt.current_eval.id;
+                  const saves = combo.savings_vs_current_monthly_usd;
+                  return (
+                    <div
+                      key={combo.id}
+                      style={{
+                        border: `1px solid ${combo.badge_pt?.includes('Recomendado') ? 'rgba(21,128,61,0.45)' : 'var(--eq-line)'}`,
+                        borderRadius: 12,
+                        padding: 13,
+                        background: '#ffffff',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                        <span className={`eq-pill ${combo.badge_pt?.includes('Recomendado') ? 'green' : 'blue'}`} style={{ fontSize: 10 }}>
+                          {combo.badge_pt || 'Estratégia'}
+                        </span>
+                        <span style={{ fontSize: 15, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                          {money(combo.monthly_cost_usd, 0)}
+                          <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/mês</span>
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                        <div>● <strong>Claude:</strong> {combo.claude_name}</div>
+                        <div>● <strong>Codex:</strong> {combo.codex_name}</div>
+                        <div>● <strong>Google AI:</strong> {combo.gemini_name}</div>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--eq-canvas)',
+                          fontSize: 11,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        <span>Cobertura: <strong>{combo.coverage_pct}%</strong></span>
+                        <span style={{ color: saves > 0 ? '#15803d' : 'var(--eq-ink-3)', fontWeight: 600 }}>
+                          {saves > 0
+                            ? `Poupa ${money(saves, 0)}/mês`
+                            : isCurrent
+                              ? 'Atual'
+                              : `${combo.effective_roi_multiplier.toFixed(1)}× ROI`}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', lineHeight: 1.35 }}>
+                        {combo.rationale_pt}
+                      </div>
+
+                      <button
+                        className={`eq-btn sm ${isCurrent ? 'soft' : 'primary'}`}
+                        style={{ marginTop: 'auto' }}
+                        disabled={busy === 'weekly' || isCurrent}
+                        onClick={() => applyCombo(combo)}
+                      >
+                        {isCurrent ? 'Combo ativo' : `Aplicar (${money(combo.monthly_cost_usd, 0)}/mês)`}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Interactive Budget Ceiling Slider ("Qual o melhor combo para o MEU bolso?") */}
+              {sliderPick && (
+                <div
+                  style={{
+                    borderTop: '1px solid var(--eq-line)',
+                    paddingTop: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                      Simulador por teto de orçamento: <span className="mono">{money(budgetSliderUsd, 0)}/mês</span>
+                    </div>
+                    <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                      Arraste de US$ 20 a US$ 600 para achar o combo ótimo de Pareto
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={20}
+                    max={600}
+                    step={20}
+                    value={budgetSliderUsd}
+                    onChange={(e) => setBudgetSliderUsd(Number(e.target.value))}
+                    style={{ width: '100%' }}
+                  />
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                      padding: '9px 12px',
+                      borderRadius: 10,
+                      background: 'var(--eq-canvas)',
+                      border: '1px solid var(--eq-line)',
+                    }}
+                  >
+                    <div style={{ fontSize: 12 }}>
+                      <div style={{ fontWeight: 600 }}>
+                        Melhor combo até {money(budgetSliderUsd, 0)}: {sliderPick.label_pt}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                        Custo real: <strong>{money(sliderPick.monthly_cost_usd, 0)}/mês</strong> · Cobertura estimada:{' '}
+                        <strong>{sliderPick.coverage_pct}%</strong> · {sliderPick.effective_roi_multiplier.toFixed(1)}× ROI
+                        {sliderPick.savings_vs_current_monthly_usd > 0
+                          ? ` · Economia de ${money(sliderPick.savings_vs_current_annual_usd, 0)}/ano`
+                          : ''}
+                      </div>
+                    </div>
+                    <button
+                      className="eq-btn soft sm"
+                      disabled={busy === 'weekly'}
+                      onClick={() => applyCombo(sliderPick)}
+                    >
+                      Aplicar combo
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* SECTION 2: Resource Budget Envelope (Hard limits Equinox respects for the user's machine) */}
       <section className="st-section">

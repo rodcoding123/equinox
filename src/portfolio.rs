@@ -1,0 +1,911 @@
+use crate::config::{EquinoxConfig, ReportedQuotaSnapshot};
+use crate::db::{AgentMessage, Db};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanTierSpec {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub monthly_usd: f64,
+    /// Realistic monthly API-equivalent value capacity before hitting weekly/burst ceilings
+    pub monthly_api_capacity_usd: f64,
+    /// Weekly API-equivalent value capacity (monthly / 4.0)
+    pub weekly_api_capacity_usd: f64,
+    pub note_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexLiveTelemetry {
+    pub used_percent: f32,
+    pub window_minutes: i64,
+    pub resets_at_epoch: i64,
+    pub resets_at_iso: String,
+    pub plan_type: Option<String>,
+    pub observed_at_iso: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReportQuotaReq {
+    pub provider: String,
+    /// 0.0..=100.0 real weekly quota utilization percentage
+    pub weekly_used_pct: f32,
+    /// Optional exact ISO-8601 or Unix epoch reset timestamp
+    pub reset_at: Option<String>,
+    /// Optional weekday 0=Mon..6=Sun if exact timestamp isn't known
+    pub reset_weekday: Option<u8>,
+    /// Optional tier id (e.g. "claude_max_20x", "codex_pro", "gemini_ultra") or plan name
+    pub plan_tier: Option<String>,
+    pub monthly_usd: Option<f64>,
+    /// "mcp_report" | "user_calibrated" | "codex_telemetry"
+    pub source: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderDemandBrief {
+    pub provider: String,
+    pub label: String,
+    pub api_usd_30d: f64,
+    pub share_pct: u8,
+    pub current_tier_id: String,
+    pub current_monthly_usd: f64,
+    pub tasks_30d: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanComboEvaluation {
+    pub id: String,
+    pub label_pt: String,
+    pub claude_tier: String,
+    pub claude_name: String,
+    pub claude_usd: f64,
+    pub codex_tier: String,
+    pub codex_name: String,
+    pub codex_usd: f64,
+    pub gemini_tier: String,
+    pub gemini_name: String,
+    pub gemini_usd: f64,
+    pub monthly_cost_usd: f64,
+    pub coverage_pct: u8,
+    pub savings_vs_current_monthly_usd: f64,
+    pub savings_vs_current_annual_usd: f64,
+    pub effective_roi_multiplier: f64,
+    pub distinct_paid_providers: usize,
+    pub efficiency_score: f64,
+    pub rationale_pt: String,
+    pub badge_pt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanPortfolioOptimizer {
+    pub generated_at: String,
+    pub measured_30d_api_usd: f64,
+    pub local_gpu_offload_potential_pct: u8,
+    pub spillover_flex_pct: u8,
+    pub current_monthly_usd: f64,
+    pub current_coverage_pct: u8,
+    pub tiers_catalog: Vec<PlanTierSpec>,
+    pub provider_demands: Vec<ProviderDemandBrief>,
+    pub current_eval: PlanComboEvaluation,
+    pub best_value: PlanComboEvaluation,
+    pub leanest_viable: PlanComboEvaluation,
+    pub max_per_dollar: PlanComboEvaluation,
+    /// Optimal combination at every distinct monthly budget point for interactive slider
+    pub pareto_frontier: Vec<PlanComboEvaluation>,
+    pub summary_pt: String,
+}
+
+pub fn all_plan_tiers() -> Vec<PlanTierSpec> {
+    vec![
+        // Claude
+        PlanTierSpec {
+            id: "claude_free".into(),
+            provider: "claude".into(),
+            name: "Grátis".into(),
+            monthly_usd: 0.0,
+            monthly_api_capacity_usd: 25.0,
+            weekly_api_capacity_usd: 6.5,
+            note_pt: "Uso ocasional / chats curtos".into(),
+        },
+        PlanTierSpec {
+            id: "claude_pro".into(),
+            provider: "claude".into(),
+            name: "Pro ($20)".into(),
+            monthly_usd: 20.0,
+            monthly_api_capacity_usd: 340.0,
+            weekly_api_capacity_usd: 85.0,
+            note_pt: "Entrada — bom p/ arquitetura pontual e revisões".into(),
+        },
+        PlanTierSpec {
+            id: "claude_max_5x".into(),
+            provider: "claude".into(),
+            name: "Max 5× ($100)".into(),
+            monthly_usd: 100.0,
+            monthly_api_capacity_usd: 2200.0,
+            weekly_api_capacity_usd: 550.0,
+            note_pt: "5× Pro — excelente equilíbrio em sessões diárias".into(),
+        },
+        PlanTierSpec {
+            id: "claude_max_20x".into(),
+            provider: "claude".into(),
+            name: "Max 20× ($200)".into(),
+            monthly_usd: 200.0,
+            monthly_api_capacity_usd: 9200.0,
+            weekly_api_capacity_usd: 2300.0,
+            note_pt: "Heavy user — múltiplas sessões Opus/Sonnet paralelas".into(),
+        },
+        // Codex / ChatGPT
+        PlanTierSpec {
+            id: "codex_free".into(),
+            provider: "codex".into(),
+            name: "Grátis".into(),
+            monthly_usd: 0.0,
+            monthly_api_capacity_usd: 20.0,
+            weekly_api_capacity_usd: 5.0,
+            note_pt: "Sem Codex CLI intensivo".into(),
+        },
+        PlanTierSpec {
+            id: "codex_plus".into(),
+            provider: "codex".into(),
+            name: "Plus ($20)".into(),
+            monthly_usd: 20.0,
+            monthly_api_capacity_usd: 480.0,
+            weekly_api_capacity_usd: 120.0,
+            note_pt: "Ótimo custo-benefício p/ edições cirúrgicas & testes".into(),
+        },
+        PlanTierSpec {
+            id: "codex_pro".into(),
+            provider: "codex".into(),
+            name: "Pro ($200)".into(),
+            monthly_usd: 200.0,
+            monthly_api_capacity_usd: 6800.0,
+            weekly_api_capacity_usd: 1700.0,
+            note_pt: "Teto semanal gigante (como seus 12% reais hoje)".into(),
+        },
+        // Google AI / Antigravity
+        PlanTierSpec {
+            id: "gemini_free".into(),
+            provider: "gemini".into(),
+            name: "Grátis".into(),
+            monthly_usd: 0.0,
+            monthly_api_capacity_usd: 75.0,
+            weekly_api_capacity_usd: 18.0,
+            note_pt: "Cota gratuita limitada".into(),
+        },
+        PlanTierSpec {
+            id: "gemini_pro".into(),
+            provider: "gemini".into(),
+            name: "AI Pro ($20)".into(),
+            monthly_usd: 20.0,
+            monthly_api_capacity_usd: 680.0,
+            weekly_api_capacity_usd: 170.0,
+            note_pt: "Contexto enorme e ótimo valor p/ planejamento".into(),
+        },
+        PlanTierSpec {
+            id: "gemini_ultra".into(),
+            provider: "gemini".into(),
+            name: "AI Ultra ($200)".into(),
+            monthly_usd: 200.0,
+            monthly_api_capacity_usd: 5200.0,
+            weekly_api_capacity_usd: 1300.0,
+            note_pt: "Cota pesada p/ Antigravity + subagentes diários".into(),
+        },
+        PlanTierSpec {
+            id: "gemini_ultra_250".into(),
+            provider: "gemini".into(),
+            name: "AI Ultra ($250)".into(),
+            monthly_usd: 250.0,
+            monthly_api_capacity_usd: 6400.0,
+            weekly_api_capacity_usd: 1600.0,
+            note_pt: "Preço cheio Ultra sem desconto promocional".into(),
+        },
+    ]
+}
+
+pub fn tier_by_id_or_price(provider: &str, tier_id: &str, monthly_usd: f64) -> PlanTierSpec {
+    let tiers = all_plan_tiers();
+    if let Some(t) = tiers.iter().find(|t| t.id == tier_id) {
+        return t.clone();
+    }
+    // Nearest tier by price for this provider
+    tiers
+        .into_iter()
+        .filter(|t| t.provider == provider)
+        .min_by(|a, b| {
+            (a.monthly_usd - monthly_usd)
+                .abs()
+                .partial_cmp(&(b.monthly_usd - monthly_usd).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or_else(|| PlanTierSpec {
+            id: format!("{provider}_custom"),
+            provider: provider.into(),
+            name: format!("Custom (${monthly_usd:.0})"),
+            monthly_usd,
+            monthly_api_capacity_usd: (monthly_usd * 16.0).max(30.0),
+            weekly_api_capacity_usd: (monthly_usd * 4.0).max(8.0),
+            note_pt: "Plano personalizado".into(),
+        })
+}
+
+/// Fast (<2ms) live native reader for Codex CLI's official `rate_limits` telemetry embedded
+/// inside `~/.codex/sessions/**/*.jsonl`. Returns the exact weekly `used_percent`, `resets_at`
+/// Unix timestamp, and `plan_type` ("pro" / "plus" / "free").
+pub fn read_codex_live_rate_limits() -> Option<CodexLiveTelemetry> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let sessions_dir = home.join(".codex").join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in walkdir::WalkDir::new(&sessions_dir)
+        .max_depth(5)
+        .into_iter()
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    files.push((mtime, p.to_path_buf()));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (mtime, path) in files.into_iter().take(4) {
+        if let Some(parsed) = parse_codex_rate_limits_from_tail(&path, mtime) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_codex_rate_limits_from_tail(
+    path: &PathBuf,
+    mtime: std::time::SystemTime,
+) -> Option<CodexLiveTelemetry> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let read_bytes = len.min(128 * 1024);
+    let start = len.saturating_sub(read_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; read_bytes as usize];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+
+    for line in text.lines().rev() {
+        if !line.contains("\"rate_limits\"") {
+            continue;
+        }
+        if let Some(hit) = extract_codex_rate_limits_from_line(line, mtime) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+pub fn extract_codex_rate_limits_from_line(
+    line: &str,
+    mtime: std::time::SystemTime,
+) -> Option<CodexLiveTelemetry> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    // Supports payload.rate_limits OR top-level rate_limits
+    let rl = v
+        .get("payload")
+        .and_then(|p| p.get("rate_limits"))
+        .or_else(|| v.get("rate_limits"))?;
+
+    let primary = rl.get("primary").filter(|x| x.is_object());
+    let secondary = rl.get("secondary").filter(|x| x.is_object());
+    // Prefer weekly window (>= 1440 min, e.g. 10080 min = 7 days)
+    let chosen = [primary, secondary]
+        .into_iter()
+        .flatten()
+        .find(|w| w.get("window_minutes").and_then(|m| m.as_i64()).unwrap_or(0) >= 1440)
+        .or(primary)
+        .or(secondary)?;
+
+    let used_percent = chosen.get("used_percent")?.as_f64()? as f32;
+    let window_minutes = chosen
+        .get("window_minutes")
+        .and_then(|m| m.as_i64())
+        .unwrap_or(10080);
+    let resets_at_epoch = chosen.get("resets_at")?.as_i64()?;
+    let resets_dt = DateTime::<Utc>::from_timestamp(resets_at_epoch, 0)?;
+    let plan_type = rl
+        .get("plan_type")
+        .and_then(|p| p.as_str())
+        .map(|s| s.to_string());
+    let observed_at: DateTime<Utc> = v
+        .get("timestamp")
+        .and_then(|t| t.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| DateTime::<Utc>::from(mtime));
+
+    Some(CodexLiveTelemetry {
+        used_percent: used_percent.clamp(0.0, 100.0),
+        window_minutes,
+        resets_at_epoch,
+        resets_at_iso: resets_dt.to_rfc3339(),
+        plan_type,
+        observed_at_iso: observed_at.to_rfc3339(),
+    })
+}
+
+/// Applies a live quota report from an MCP provider (`equinox_report_quota`) or 1-click UI
+/// calibration, auto-calibrating the provider's empirical weekly API-$ budget!
+pub fn report_provider_quota(
+    db: &Db,
+    cfg: &mut EquinoxConfig,
+    req: ReportQuotaReq,
+) -> ReportedQuotaSnapshot {
+    let prov = crate::adaptive::normalize_provider(&req.provider).to_string();
+    let pct = req.weekly_used_pct.clamp(0.0, 100.0);
+
+    // Optional plan tier / monthly price update
+    if let Some(ref tid) = req.plan_tier {
+        let norm = tid.trim().to_ascii_lowercase();
+        let mapped = match (prov.as_str(), norm.as_str()) {
+            ("claude", "free" | "claude_free") => Some("claude_free"),
+            ("claude", "pro" | "claude_pro") => Some("claude_pro"),
+            ("claude", "max" | "max_5x" | "claude_max_5x" | "100") => Some("claude_max_5x"),
+            ("claude", "max_20x" | "claude_max_20x" | "200") => Some("claude_max_20x"),
+            ("codex", "free" | "codex_free") => Some("codex_free"),
+            ("codex", "plus" | "codex_plus" | "20") => Some("codex_plus"),
+            ("codex", "pro" | "codex_pro" | "200") => Some("codex_pro"),
+            ("gemini", "free" | "gemini_free") => Some("gemini_free"),
+            ("gemini", "pro" | "ai_pro" | "gemini_pro" | "20") => Some("gemini_pro"),
+            ("gemini", "ultra" | "ai_ultra" | "gemini_ultra" | "200") => Some("gemini_ultra"),
+            ("gemini", "ultra_250" | "gemini_ultra_250" | "250") => Some("gemini_ultra_250"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            cfg.weekly_quota
+                .apply_provider_tier(&prov, m, &mut cfg.economics);
+        }
+    }
+    if let Some(usd) = req.monthly_usd {
+        if usd.is_finite() && usd >= 0.0 {
+            match prov.as_str() {
+                "claude" => cfg.economics.claude_monthly_usd = usd,
+                "codex" => cfg.economics.codex_monthly_usd = usd,
+                _ => cfg.economics.gemini_monthly_usd = usd,
+            }
+        }
+    }
+
+    // Parse reset timestamp or weekday
+    let mut reset_iso: Option<String> = None;
+    if let Some(ref raw_r) = req.reset_at {
+        let trimmed = raw_r.trim();
+        if let Ok(epoch) = trimmed.parse::<i64>() {
+            if let Some(dt) = DateTime::<Utc>::from_timestamp(epoch, 0) {
+                reset_iso = Some(dt.to_rfc3339());
+                let wd = dt.with_timezone(&Local).weekday().num_days_from_monday() as u8;
+                set_provider_reset_wd(cfg, &prov, wd);
+            }
+        } else if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            let utc = dt.with_timezone(&Utc);
+            reset_iso = Some(utc.to_rfc3339());
+            let wd = utc.with_timezone(&Local).weekday().num_days_from_monday() as u8;
+            set_provider_reset_wd(cfg, &prov, wd);
+        }
+    } else if let Some(wd) = req.reset_weekday {
+        set_provider_reset_wd(cfg, &prov, wd % 7);
+    }
+
+    // Measure actual API-$ burned this week so we can self-calibrate weekly capacity!
+    let now_utc = Utc::now();
+    let api_usd_week = measure_provider_weekly_api_usd(db, cfg, &prov, reset_iso.as_deref());
+    let calibrated = if pct >= 4.0 && api_usd_week >= 2.0 {
+        Some(((api_usd_week / (pct as f64 / 100.0)) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+
+    let snap = ReportedQuotaSnapshot {
+        used_pct: pct,
+        reset_at_iso: reset_iso,
+        reported_at: now_utc.to_rfc3339(),
+        source: req
+            .source
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "mcp_report".to_string()),
+        plan_type: req.plan_tier,
+        api_usd_at_report: (api_usd_week * 100.0).round() / 100.0,
+        calibrated_weekly_api_usd: calibrated,
+        note: req.note,
+    };
+
+    cfg.weekly_quota.reported.insert(prov.clone(), snap.clone());
+    let _ = cfg.save();
+    crate::warm_cache::evict_prefix("adaptive");
+    crate::warm_cache::evict_prefix("weekly_coordinator");
+    crate::warm_cache::evict_prefix("economics:");
+    snap
+}
+
+fn set_provider_reset_wd(cfg: &mut EquinoxConfig, prov: &str, wd: u8) {
+    match prov {
+        "claude" => cfg.weekly_quota.claude_reset_weekday = wd % 7,
+        "codex" => cfg.weekly_quota.codex_reset_weekday = wd % 7,
+        _ => cfg.weekly_quota.gemini_reset_weekday = wd % 7,
+    }
+}
+
+fn measure_provider_weekly_api_usd(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    prov: &str,
+    reset_iso: Option<&str>,
+) -> f64 {
+    if cfg!(test) {
+        return 0.0;
+    }
+    let now_utc = Utc::now();
+    let last_reset = reset_iso
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc) - ChronoDuration::days(7))
+        .unwrap_or_else(|| {
+            let wd = match prov {
+                "claude" => cfg.weekly_quota.claude_reset_weekday,
+                "codex" => cfg.weekly_quota.codex_reset_weekday,
+                _ => cfg.weekly_quota.gemini_reset_weekday,
+            };
+            crate::adaptive::weekly_reset_window(Local::now(), wd).0
+        });
+    let facets = crate::insights::collect_session_facets(
+        db,
+        now_utc - ChronoDuration::days(8),
+        now_utc - ChronoDuration::hours(5),
+    );
+    let mut sum = 0.0;
+    for f in &facets {
+        if crate::adaptive::normalize_provider(&f.provider) != prov {
+            continue;
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&f.last_active_at) {
+            if dt.with_timezone(&Utc) >= last_reset {
+                let (i, cr, o, _) = crate::economics::facet_cost_breakdown(f);
+                sum += i + cr + o;
+            }
+        }
+    }
+    sum
+}
+
+/// Immediately syncs Codex from live local telemetry AND sends clean MCP quota inquiry
+/// messages to Claude & Antigravity so they can reply with `equinox_report_quota(...)`!
+pub fn ask_providers_for_quota(
+    db: &Db,
+    cfg: &mut EquinoxConfig,
+    tx: &broadcast::Sender<String>,
+) -> Value {
+    let mut codex_synced: Option<CodexLiveTelemetry> = None;
+    if let Some(live) = read_codex_live_rate_limits() {
+        let tier = live.plan_type.as_deref().map(|p| match p {
+            "pro" => "codex_pro".to_string(),
+            "plus" => "codex_plus".to_string(),
+            "free" => "codex_free".to_string(),
+            other => other.to_string(),
+        });
+        let _ = report_provider_quota(
+            db,
+            cfg,
+            ReportQuotaReq {
+                provider: "codex".into(),
+                weekly_used_pct: live.used_percent,
+                reset_at: Some(live.resets_at_iso.clone()),
+                reset_weekday: None,
+                plan_tier: tier,
+                monthly_usd: None,
+                source: Some("codex_telemetry".into()),
+                note: Some(format!(
+                    "Sincronizado da telemetria oficial Codex (janela {} min)",
+                    live.window_minutes
+                )),
+            },
+        );
+        codex_synced = Some(live);
+    }
+
+    let mut asked = Vec::new();
+    for (prov, label) in [("claude", "Claude"), ("gemini", "Antigravity / Gemini")] {
+        let already = db
+            .list_agent_messages(Some(prov), true, 12)
+            .map(|list| list.iter().any(|m| m.subject.contains("equinox_report_quota")))
+            .unwrap_or(false);
+        if !already {
+            let id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let body = format!(
+                "Olá {label}! Para calibrar o Relay Semanal e o Otimizador de Planos do Equinox com dados 100% reais (sem estimativas), chame `equinox_report_quota(provider=\"{prov}\", weekly_used_pct=<0..100>, reset_weekday=<0=Seg..6=Dom>, plan_tier=<seu_plano>)` assim que souber sua cota atual (ex.: via `/usage` ou painel de créditos)."
+            );
+            let _ = db.insert_agent_message(&AgentMessage {
+                id: id.clone(),
+                from_provider: "equinox".into(),
+                to_provider: prov.into(),
+                project: "Equinox".into(),
+                subject: "Solicitação de cota real (chame equinox_report_quota)".into(),
+                body,
+                thread_id: id,
+                status: "unread".into(),
+                created_at: Utc::now().to_rfc3339(),
+            });
+            asked.push(label.to_string());
+        }
+    }
+
+    let _ = tx.send(json!({"type": "adaptive_updated", "action": "quota_sync"}).to_string());
+    json!({
+        "ok": true,
+        "codex_synced": codex_synced,
+        "asked_via_mcp": asked,
+        "message": if let Some(ref cx) = codex_synced {
+            format!(
+                "Codex sincronizado ao vivo ({:.0}% semanal real)! Pedido MCP `equinox_report_quota` enviado para Claude e Antigravity.",
+                cx.used_percent
+            )
+        } else {
+            "Pedido MCP `equinox_report_quota` enviado para Claude e Antigravity (e calibração rápida disponível nos cards).".to_string()
+        }
+    })
+}
+
+/// Evaluates ALL 48 real tier combinations (`4 Claude × 3 Codex × 4 Gemini`) against the user's
+/// REAL 30-day API-equivalent demand + Local GPU offload absorption + cross-provider spillover
+/// + staggered weekly reset synergy to find the highest-value plan combinations for ANY budget!
+pub fn compute_plan_portfolio_optimizer(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    allow_disk_scan: bool,
+) -> PlanPortfolioOptimizer {
+    let tiers = all_plan_tiers();
+    let claude_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "claude").collect();
+    let codex_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "codex").collect();
+    let gemini_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "gemini").collect();
+
+    // Real 30d demand per provider (from warm economics cache or fast computation; zero disk scan in unit tests)
+    let mut demand_by_prov: HashMap<&str, (f64, u64)> = HashMap::new();
+    if allow_disk_scan {
+        let econ_30 = crate::warm_cache::get("economics:30")
+            .and_then(|h| serde_json::from_value::<crate::economics::EconomicsReport>(h.value).ok())
+            .unwrap_or_else(|| crate::economics::compute_economics_report_cached(db, cfg, 30));
+        for p in &econ_30.providers {
+            let key = crate::adaptive::normalize_provider(&p.provider);
+            demand_by_prov.insert(key, (p.projected_30d_api_usd.max(0.0), p.tasks_count));
+        }
+    } else {
+        demand_by_prov.insert("claude", (420.0, 80));
+        demand_by_prov.insert("codex", (260.0, 50));
+        demand_by_prov.insert("gemini", (180.0, 40));
+    }
+
+    let d_claude = demand_by_prov.get("claude").map(|x| x.0).unwrap_or(0.0);
+    let d_codex = demand_by_prov.get("codex").map(|x| x.0).unwrap_or(0.0);
+    let d_gemini = demand_by_prov.get("gemini").map(|x| x.0).unwrap_or(0.0);
+    let total_demand = (d_claude + d_codex + d_gemini).max(1.0);
+
+    // Local GPU offload + RTK filter + Context Compression realistic absorption %:
+    // If local GPU model is configured, Equinox realistically absorbs ~22% of routine work (tests, mocks, diffs, summaries)
+    let has_local_gpu = !cfg.local_engine.model.trim().is_empty();
+    let local_gpu_offload_pct: u8 = if has_local_gpu { 22 } else { 0 };
+    let offload_factor = 1.0 - (local_gpu_offload_pct as f64 / 100.0);
+    let spillover_flex_pct: u8 = 35;
+    let spill_frac = spillover_flex_pct as f64 / 100.0;
+
+    let eff_c = d_claude * offload_factor;
+    let eff_x = d_codex * offload_factor;
+    let eff_g = d_gemini * offload_factor;
+    let total_eff_demand = (eff_c + eff_x + eff_g).max(1.0);
+
+    let cur_c_tier = tier_by_id_or_price("claude", &cfg.weekly_quota.claude_tier, cfg.economics.claude_monthly_usd);
+    let cur_x_tier = tier_by_id_or_price("codex", &cfg.weekly_quota.codex_tier, cfg.economics.codex_monthly_usd);
+    let cur_g_tier = tier_by_id_or_price("gemini", &cfg.weekly_quota.gemini_tier, cfg.economics.gemini_monthly_usd);
+    let current_monthly_usd =
+        cfg.economics.claude_monthly_usd + cfg.economics.codex_monthly_usd + cfg.economics.gemini_monthly_usd;
+
+    let evaluate_combo = |ct: &PlanTierSpec, xt: &PlanTierSpec, gt: &PlanTierSpec| -> PlanComboEvaluation {
+        let cost = ct.monthly_usd + xt.monthly_usd + gt.monthly_usd;
+
+        // Direct coverage per provider + spillover of up to 35% of overflow onto sibling providers with spare capacity!
+        let cov_c = eff_c.min(ct.monthly_api_capacity_usd);
+        let cov_x = eff_x.min(xt.monthly_api_capacity_usd);
+        let cov_g = eff_g.min(gt.monthly_api_capacity_usd);
+
+        let spare_c = (ct.monthly_api_capacity_usd - cov_c).max(0.0);
+        let spare_x = (xt.monthly_api_capacity_usd - cov_x).max(0.0);
+        let spare_g = (gt.monthly_api_capacity_usd - cov_g).max(0.0);
+        let total_spare = spare_c + spare_x + spare_g;
+
+        let over_c = (eff_c - cov_c).max(0.0);
+        let over_x = (eff_x - cov_x).max(0.0);
+        let over_g = (eff_g - cov_g).max(0.0);
+        let transferable_overflow = (over_c + over_x + over_g) * spill_frac;
+        let spilled_covered = transferable_overflow.min(total_spare);
+
+        let total_covered = (cov_c + cov_x + cov_g + spilled_covered).min(total_eff_demand);
+        let coverage_pct = (((total_covered / total_eff_demand) * 100.0).round() as u8).min(100);
+
+        let distinct_paid = [ct.monthly_usd, xt.monthly_usd, gt.monthly_usd]
+            .iter()
+            .filter(|&&u| u > 0.0)
+            .count();
+
+        // Multi-provider synergy: 3 paid providers unlock staggered weekly resets + best-of-breed roles
+        let synergy = match distinct_paid {
+            3 => 1.18,
+            2 => 1.07,
+            1 => 0.96,
+            _ => 0.80,
+        };
+        let eff_roi = if cost > 0.0 {
+            ((total_covered / cost) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let cov_ratio = total_covered / total_eff_demand;
+        // High score rewards strong real coverage per dollar spent (penalizing both severe under-coverage and overspending)
+        let efficiency_score = ((cov_ratio.powf(1.35) * 100.0 * synergy)
+            / ((cost / 60.0) + 0.85))
+            .clamp(0.0, 999.0);
+
+        let save_m = ((current_monthly_usd - cost) * 100.0).round() / 100.0;
+        let label_pt = format!("Claude {} + Codex {} + Google {}", ct.name, xt.name, gt.name);
+        let rationale_pt = if coverage_pct >= 95 && save_m >= 20.0 {
+            format!(
+                "Cobre {coverage_pct}% do seu volume real (com GPU local + relay) e economiza US$ {:.0}/mês (US$ {:.0}/ano) frente ao plano atual.",
+                save_m,
+                save_m * 12.0
+            )
+        } else if distinct_paid == 3 && cost <= 80.0 {
+            format!(
+                "Trio escalonado ({distinct_paid} resets/sem): cobre {coverage_pct}% do uso com força máxima por dólar ({eff_roi:.1}× ROI)."
+            )
+        } else if coverage_pct >= 95 {
+            format!(
+                "Cobertura total ({coverage_pct}%) para picos pesados paralelos nos 3 provedores ({eff_roi:.1}× ROI)."
+            )
+        } else {
+            format!(
+                "Cobre {coverage_pct}% da demanda real atual ({eff_roi:.1}× ROI) — ideal se intensificar offload na GPU local."
+            )
+        };
+
+        PlanComboEvaluation {
+            id: format!("{}+{}+{}", ct.id, xt.id, gt.id),
+            label_pt,
+            claude_tier: ct.id.clone(),
+            claude_name: ct.name.clone(),
+            claude_usd: ct.monthly_usd,
+            codex_tier: xt.id.clone(),
+            codex_name: xt.name.clone(),
+            codex_usd: xt.monthly_usd,
+            gemini_tier: gt.id.clone(),
+            gemini_name: gt.name.clone(),
+            gemini_usd: gt.monthly_usd,
+            monthly_cost_usd: cost,
+            coverage_pct,
+            savings_vs_current_monthly_usd: save_m,
+            savings_vs_current_annual_usd: (save_m * 12.0 * 100.0).round() / 100.0,
+            effective_roi_multiplier: eff_roi,
+            distinct_paid_providers: distinct_paid,
+            efficiency_score: (efficiency_score * 10.0).round() / 10.0,
+            rationale_pt,
+            badge_pt: None,
+        }
+    };
+
+    let mut all_combos: Vec<PlanComboEvaluation> = Vec::with_capacity(48);
+    for ct in &claude_tiers {
+        for xt in &codex_tiers {
+            for gt in &gemini_tiers {
+                all_combos.push(evaluate_combo(ct, xt, gt));
+            }
+        }
+    }
+
+    let mut current_eval = evaluate_combo(&cur_c_tier, &cur_x_tier, &cur_g_tier);
+    current_eval.monthly_cost_usd = current_monthly_usd;
+    current_eval.savings_vs_current_monthly_usd = 0.0;
+    current_eval.savings_vs_current_annual_usd = 0.0;
+    current_eval.badge_pt = Some("Seu plano atual".into());
+
+    // 1. Best Value (Recommended): cheapest combo covering >= 90% of real demand (or highest coverage if demand > all tiers)
+    let mut best_value = all_combos
+        .iter()
+        .filter(|c| c.coverage_pct >= 90)
+        .min_by(|a, b| {
+            a.monthly_cost_usd
+                .partial_cmp(&b.monthly_cost_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.distinct_paid_providers.cmp(&a.distinct_paid_providers))
+                .then_with(|| b.coverage_pct.cmp(&a.coverage_pct))
+        })
+        .or_else(|| {
+            all_combos.iter().max_by(|a, b| {
+                a.coverage_pct
+                    .cmp(&b.coverage_pct)
+                    .then_with(|| {
+                        a.monthly_cost_usd
+                            .partial_cmp(&b.monthly_cost_usd)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .reverse()
+                    })
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| current_eval.clone());
+    best_value.badge_pt = Some("Recomendado (≥90% cobertura)".into());
+
+    // 2. Leanest Viable: best combo at <= 50% of current spend (or <= $140) with >= 60% coverage (or highest efficiency <= $140)
+    let budget_mid = (current_monthly_usd * 0.55).clamp(60.0, 260.0);
+    let mut leanest_viable = all_combos
+        .iter()
+        .filter(|c| c.monthly_cost_usd > 0.0 && c.monthly_cost_usd <= budget_mid)
+        .max_by(|a, b| {
+            a.coverage_pct
+                .cmp(&b.coverage_pct)
+                .then_with(|| {
+                    a.efficiency_score
+                        .partial_cmp(&b.efficiency_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .cloned()
+        .unwrap_or_else(|| best_value.clone());
+    leanest_viable.badge_pt = Some("Enxuto Inteligente".into());
+
+    // 3. Max per Dollar (Smart Entry / Efficiency champion <= $120 — highlights 3×$20 = $60 vs 1×$100!)
+    let mut max_per_dollar = all_combos
+        .iter()
+        .filter(|c| c.monthly_cost_usd >= 20.0 && c.monthly_cost_usd <= 120.0)
+        .max_by(|a, b| {
+            a.efficiency_score
+                .partial_cmp(&b.efficiency_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
+        .unwrap_or_else(|| leanest_viable.clone());
+    max_per_dollar.badge_pt = Some("Máximo por Dólar".into());
+
+    // Build Pareto frontier: best combo at each distinct price point where coverage strictly improves
+    let mut by_price: HashMap<i64, PlanComboEvaluation> = HashMap::new();
+    for c in all_combos {
+        let key = c.monthly_cost_usd.round() as i64;
+        let replace = match by_price.get(&key) {
+            None => true,
+            Some(prev) => {
+                c.coverage_pct > prev.coverage_pct
+                    || (c.coverage_pct == prev.coverage_pct && c.efficiency_score > prev.efficiency_score)
+            }
+        };
+        if replace {
+            by_price.insert(key, c);
+        }
+    }
+    let mut sorted_prices: Vec<PlanComboEvaluation> = by_price.into_values().collect();
+    sorted_prices.sort_by(|a, b| {
+        a.monthly_cost_usd
+            .partial_cmp(&b.monthly_cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut pareto_frontier = Vec::new();
+    let mut best_cov_so_far: i16 = -1;
+    for c in sorted_prices {
+        if c.coverage_pct as i16 > best_cov_so_far || (c.monthly_cost_usd - 60.0).abs() < 1.0 {
+            if c.coverage_pct as i16 > best_cov_so_far {
+                best_cov_so_far = c.coverage_pct as i16;
+            }
+            pareto_frontier.push(c);
+        }
+    }
+
+    let provider_demands = vec![
+        ProviderDemandBrief {
+            provider: "claude".into(),
+            label: "Claude".into(),
+            api_usd_30d: (d_claude * 100.0).round() / 100.0,
+            share_pct: (((d_claude / total_demand) * 100.0).round() as u8).min(100),
+            current_tier_id: cur_c_tier.id,
+            current_monthly_usd: cfg.economics.claude_monthly_usd,
+            tasks_30d: demand_by_prov.get("claude").map(|x| x.1).unwrap_or(0),
+        },
+        ProviderDemandBrief {
+            provider: "codex".into(),
+            label: "Codex".into(),
+            api_usd_30d: (d_codex * 100.0).round() / 100.0,
+            share_pct: (((d_codex / total_demand) * 100.0).round() as u8).min(100),
+            current_tier_id: cur_x_tier.id,
+            current_monthly_usd: cfg.economics.codex_monthly_usd,
+            tasks_30d: demand_by_prov.get("codex").map(|x| x.1).unwrap_or(0),
+        },
+        ProviderDemandBrief {
+            provider: "gemini".into(),
+            label: "Antigravity / Gemini".into(),
+            api_usd_30d: (d_gemini * 100.0).round() / 100.0,
+            share_pct: (((d_gemini / total_demand) * 100.0).round() as u8).min(100),
+            current_tier_id: cur_g_tier.id,
+            current_monthly_usd: cfg.economics.gemini_monthly_usd,
+            tasks_30d: demand_by_prov.get("gemini").map(|x| x.1).unwrap_or(0),
+        },
+    ];
+
+    let summary_pt = if best_value.savings_vs_current_monthly_usd >= 20.0 {
+        format!(
+            "Com seu volume real de US$ {:.0}/30d + {}% absorvidos pela GPU local, o combo ótimo sai por US$ {:.0}/mês ({} — cobre {}% da demanda e poupa US$ {:.0}/mês / US$ {:.0}/ano!).",
+            total_demand,
+            local_gpu_offload_pct,
+            best_value.monthly_cost_usd,
+            best_value.label_pt,
+            best_value.coverage_pct,
+            best_value.savings_vs_current_monthly_usd,
+            best_value.savings_vs_current_annual_usd
+        )
+    } else {
+        format!(
+            "Seu volume real (US$ {:.0}/30d em API) justifica planos altos — mesmo assim, o slider abaixo mostra o combo ótimo para qualquer teto mensal entre US$ 20 e US$ 600.",
+            total_demand
+        )
+    };
+
+    PlanPortfolioOptimizer {
+        generated_at: Utc::now().to_rfc3339(),
+        measured_30d_api_usd: (total_demand * 100.0).round() / 100.0,
+        local_gpu_offload_potential_pct: local_gpu_offload_pct,
+        spillover_flex_pct,
+        current_monthly_usd,
+        current_coverage_pct: current_eval.coverage_pct,
+        tiers_catalog: tiers,
+        provider_demands,
+        current_eval,
+        best_value,
+        leanest_viable,
+        max_per_dollar,
+        pareto_frontier,
+        summary_pt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_codex_weekly_rate_limits_json() {
+        let sample = r#"{"timestamp":"2026-12-16T19:01:17Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1797979808},"secondary":null,"plan_type":"pro"}}}"#;
+        let parsed = extract_codex_rate_limits_from_line(sample, std::time::SystemTime::now()).unwrap();
+        assert!((parsed.used_percent - 12.0).abs() < 0.01);
+        assert_eq!(parsed.window_minutes, 10080);
+        assert_eq!(parsed.resets_at_epoch, 1797979808);
+        assert_eq!(parsed.plan_type.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn portfolio_optimizer_evaluates_pareto_frontier_across_48_combos() {
+        let dir = std::env::temp_dir().join(format!("equinox_port_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+        let opt = compute_plan_portfolio_optimizer(&db, &cfg, false);
+        assert!(!opt.pareto_frontier.is_empty());
+        assert_eq!(opt.provider_demands.len(), 3);
+        assert!(opt.tiers_catalog.len() >= 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

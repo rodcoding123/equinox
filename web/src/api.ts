@@ -1473,6 +1473,75 @@ export interface ProviderWeeklyQuota {
   recommended_action_pt: string;
   recommended_peer_fallback: string | null;
   strength_hint_pt: string;
+  // v5.10.0 live telemetry / MCP calibration
+  tier_id?: string;
+  tier_name?: string;
+  data_source?: 'live_telemetry' | 'mcp_report' | 'user_calibrated' | 'estimated_api' | string;
+  data_source_label_pt?: string;
+  weekly_api_usd_used?: number;
+  weekly_api_cap_usd?: number;
+  reset_exact_label_pt?: string;
+  reported_at?: string | null;
+}
+
+export interface PlanTierSpec {
+  id: string;
+  provider: string;
+  name: string;
+  monthly_usd: number;
+  monthly_api_capacity_usd: number;
+  weekly_api_capacity_usd: number;
+  note_pt: string;
+}
+
+export interface ProviderDemandBrief {
+  provider: string;
+  label: string;
+  api_usd_30d: number;
+  share_pct: number;
+  current_tier_id: string;
+  current_monthly_usd: number;
+  tasks_30d: number;
+}
+
+export interface PlanComboEvaluation {
+  id: string;
+  label_pt: string;
+  claude_tier: string;
+  claude_name: string;
+  claude_usd: number;
+  codex_tier: string;
+  codex_name: string;
+  codex_usd: number;
+  gemini_tier: string;
+  gemini_name: string;
+  gemini_usd: number;
+  monthly_cost_usd: number;
+  coverage_pct: number;
+  savings_vs_current_monthly_usd: number;
+  savings_vs_current_annual_usd: number;
+  effective_roi_multiplier: number;
+  distinct_paid_providers: number;
+  efficiency_score: number;
+  rationale_pt: string;
+  badge_pt: string | null;
+}
+
+export interface PlanPortfolioOptimizer {
+  generated_at: string;
+  measured_30d_api_usd: number;
+  local_gpu_offload_potential_pct: number;
+  spillover_flex_pct: number;
+  current_monthly_usd: number;
+  current_coverage_pct: number;
+  tiers_catalog: PlanTierSpec[];
+  provider_demands: ProviderDemandBrief[];
+  current_eval: PlanComboEvaluation;
+  best_value: PlanComboEvaluation;
+  leanest_viable: PlanComboEvaluation;
+  max_per_dollar: PlanComboEvaluation;
+  pareto_frontier: PlanComboEvaluation[];
+  summary_pt: string;
 }
 
 export interface WeeklyCoordinatorSummary {
@@ -1616,6 +1685,7 @@ export interface AdaptiveDashboard {
   budget: ResourceBudgetConfig;
   weekly_quota: WeeklyQuotaConfig;
   weekly_coordinator: WeeklyCoordinatorSummary;
+  portfolio_optimizer?: PlanPortfolioOptimizer;
   envelope: BudgetEnvelopeStatus;
   levels: AdaptiveLevelSpec[];
   profiles: AdaptiveProfileView[];
@@ -2449,7 +2519,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
   adaptiveUpdateWeekly: (body: {
-    plan_bundle?: 'trio_20' | 'trio_200' | 'custom';
+    plan_bundle?: 'trio_20' | 'hybrid_140' | 'trio_200' | 'custom';
+    claude_tier?: string;
+    codex_tier?: string;
+    gemini_tier?: string;
     claude_reset_weekday?: number;
     codex_reset_weekday?: number;
     gemini_reset_weekday?: number;
@@ -2461,6 +2534,23 @@ export const api = {
     gemini_monthly_usd?: number;
   }) =>
     req<WeeklyQuotaConfig>('/api/adaptive/weekly', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  adaptiveAskProvidersQuota: () =>
+    req<{ ok: boolean; message: string; codex_synced?: unknown; asked_via_mcp?: string[] }>(
+      '/api/adaptive/quota/ask',
+      { method: 'POST', body: '{}' }
+    ),
+  adaptiveReportQuota: (body: {
+    provider: string;
+    weekly_used_pct: number;
+    reset_weekday?: number;
+    plan_tier?: string;
+    source?: string;
+    note?: string;
+  }) =>
+    req<{ ok: boolean; snapshot: Record<string, unknown> }>('/api/adaptive/quota/report', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

@@ -1064,6 +1064,40 @@ async fn dispatch_tool_call(
             }
             Ok(tool_text_ok(&md))
         }
+        "equinox_report_quota" => {
+            let provider = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `provider` (claude|codex|gemini)".to_string()))?;
+            let weekly_used_pct = args
+                .get("weekly_used_pct")
+                .and_then(|v| v.as_f64())
+                .ok_or((-32602, "Missing `weekly_used_pct` (0..100)".to_string()))?
+                as f32;
+            let req = crate::portfolio::ReportQuotaReq {
+                provider: provider.to_string(),
+                weekly_used_pct,
+                reset_at: args.get("reset_at").and_then(|v| v.as_str()).map(String::from),
+                reset_weekday: args.get("reset_weekday").and_then(|v| v.as_u64()).map(|v| v as u8),
+                plan_tier: args.get("plan_tier").and_then(|v| v.as_str()).map(String::from),
+                monthly_usd: args.get("monthly_usd").and_then(|v| v.as_f64()),
+                source: Some("mcp_report".to_string()),
+                note: args.get("note").and_then(|v| v.as_str()).map(String::from),
+            };
+            let snap = {
+                let mut w = cfg_lock.write().await;
+                crate::portfolio::report_provider_quota(db, &mut w, req)
+            };
+            let _ = tx.send(json!({"type": "adaptive_updated", "action": "mcp_quota_report"}).to_string());
+            Ok(tool_text_ok(&format!(
+                "Cota real de `{provider}` registrada via MCP: **{:.0}%** usada (reset: {}, capacidade semanal calibrada: {}). O Relay Semanal e o Otimizador de Planos já foram atualizados.",
+                snap.used_pct,
+                snap.reset_at_iso.as_deref().unwrap_or("dia configurado"),
+                snap.calibrated_weekly_api_usd
+                    .map(|v| format!("~US$ {v:.0}/sem"))
+                    .unwrap_or_else(|| "calibrando".to_string())
+            )))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -1454,6 +1488,23 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "caller_provider": { "type": "string", "enum": ["claude", "codex", "gemini"], "description": "Your provider name so Equinox returns your individualized L0-L4 directive and weekly relay advice." }
+                }
+            }
+        },
+        {
+            "name": "equinox_report_quota",
+            "description": "Report a provider's live weekly quota usage percentage and reset timestamp/weekday back to Equinox (e.g. from /usage, quota UI, or a rate-limit banner) so the Weekly Relay and Smart Plan Optimizer stay 100% calibrated on real data.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["provider", "weekly_used_pct"],
+                "properties": {
+                    "provider": { "type": "string", "enum": ["claude", "codex", "gemini"] },
+                    "weekly_used_pct": { "type": "number", "description": "Current weekly quota used percentage (0 to 100)" },
+                    "reset_at": { "type": "string", "description": "Optional exact reset ISO-8601 timestamp or Unix epoch seconds" },
+                    "reset_weekday": { "type": "integer", "description": "Optional weekly reset weekday (0=Mon .. 6=Sun)" },
+                    "plan_tier": { "type": "string", "description": "Optional tier (e.g. pro, max_5x, max_20x, plus, ultra)" },
+                    "monthly_usd": { "type": "number", "description": "Optional monthly plan price in USD" },
+                    "note": { "type": "string" }
                 }
             }
         }

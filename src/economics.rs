@@ -206,7 +206,7 @@ pub fn model_pricing_per_m(provider: &str, model: Option<&str>) -> (f64, f64, f6
     }
 }
 
-fn facet_cost_breakdown(f: &SessionFacet) -> (f64, f64, f64, f64) {
+pub(crate) fn facet_cost_breakdown(f: &SessionFacet) -> (f64, f64, f64, f64) {
     let (in_rate, cr_rate, out_rate) = model_pricing_per_m(&f.provider, f.model.as_deref());
     let output_tok = f.output_tokens.min(f.billable_tokens);
     let input_tok = f.billable_tokens.saturating_sub(output_tok);
