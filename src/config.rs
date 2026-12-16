@@ -109,6 +109,12 @@ pub struct RoutingConfig {
     /// When true, allows idle local GPU AutoResearch benchmark runs (max 1x / 72h when PC idle >= 20m)
     #[serde(default = "default_autoresearch_idle_enabled")]
     pub autoresearch_idle_enabled: bool,
+    /// Output conciseness mode inspired by Caveman ("off" | "direct" | "ultra") — cuts 40-70% output tokens
+    #[serde(default = "default_terse_mode")]
+    pub terse_mode: String,
+    /// When true, passive local-GPU Auto-Mem + Karpathy LLM Wiki compiles session lessons when PC is idle
+    #[serde(default = "default_auto_wiki_enabled")]
+    pub auto_wiki_enabled: bool,
     /// Estimated 5-hour billable token budget per provider for Quota Burn Velocity ETA radar
     #[serde(default = "default_five_hour_cap_claude")]
     pub five_hour_cap_claude: u64,
@@ -151,6 +157,14 @@ fn default_cli_filter_enabled() -> bool {
 }
 
 fn default_autoresearch_idle_enabled() -> bool {
+    true
+}
+
+fn default_terse_mode() -> String {
+    "direct".to_string()
+}
+
+fn default_auto_wiki_enabled() -> bool {
     true
 }
 
@@ -210,6 +224,8 @@ impl Default for EquinoxConfig {
                 idle_insights_cooldown_hours: default_idle_insights_cooldown_hours(),
                 cli_filter_enabled: default_cli_filter_enabled(),
                 autoresearch_idle_enabled: default_autoresearch_idle_enabled(),
+                terse_mode: default_terse_mode(),
+                auto_wiki_enabled: default_auto_wiki_enabled(),
                 five_hour_cap_claude: default_five_hour_cap_claude(),
                 five_hour_cap_codex: default_five_hour_cap_codex(),
                 five_hour_cap_gemini: default_five_hour_cap_gemini(),

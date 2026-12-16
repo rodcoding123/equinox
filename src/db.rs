@@ -402,6 +402,41 @@ pub struct MissionTemplate {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummaryRow {
+    pub cache_key: String,
+    pub source_sig: String,
+    pub human_title: String,
+    pub human_status: String,
+    pub model_used: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBlobHit {
+    pub chunk_idx: i64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCard {
+    pub id: String,
+    pub project: String,
+    pub repo_path: String,
+    pub source_kind: String, // "git_diff" | "work_order"
+    pub source_ref: String,
+    pub reviewer_engine: String,
+    pub verdict: String, // "safe" | "check" | "blocker"
+    pub headline_pt: String,
+    pub changes_pt: Vec<String>,
+    pub risks_pt: Vec<String>,
+    pub files_changed: i64,
+    pub lines_added: i64,
+    pub lines_removed: i64,
+    pub approved: bool,
+    pub created_at: String,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -735,6 +770,56 @@ impl Db {
                 category TEXT NOT NULL DEFAULT 'squad',
                 built_in INTEGER NOT NULL DEFAULT 0,
                 steps_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_summaries (
+                cache_key TEXT PRIMARY KEY,
+                source_sig TEXT NOT NULL,
+                human_title TEXT NOT NULL,
+                human_status TEXT NOT NULL,
+                model_used TEXT NOT NULL DEFAULT 'deterministic',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS context_blobs (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                raw_chars INTEGER NOT NULL DEFAULT 0,
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS context_blobs_fts USING fts5(
+                blob_id UNINDEXED,
+                chunk_idx UNINDEXED,
+                body,
+                tokenize = 'unicode61'
+            );
+
+            CREATE TABLE IF NOT EXISTS ingested_sessions (
+                session_key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                project TEXT NOT NULL,
+                last_active_at TEXT NOT NULL,
+                ingested_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS review_cards (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                reviewer_engine TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                headline_pt TEXT NOT NULL,
+                changes_json TEXT NOT NULL DEFAULT '[]',
+                risks_json TEXT NOT NULL DEFAULT '[]',
+                files_changed INTEGER NOT NULL DEFAULT 0,
+                lines_added INTEGER NOT NULL DEFAULT 0,
+                lines_removed INTEGER NOT NULL DEFAULT 0,
+                approved INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -2753,6 +2838,274 @@ impl Db {
             "DELETE FROM mission_templates WHERE id = ?1 AND built_in = 0",
             params![id],
         )?;
+        Ok(changed > 0)
+    }
+
+    // ---------- SESSION SUMMARIES CACHE (AGORA HUMAN TITLES) ----------
+
+    pub fn get_session_summary(&self, cache_key: &str) -> Result<Option<SessionSummaryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT cache_key, source_sig, human_title, human_status, model_used, updated_at
+             FROM session_summaries WHERE cache_key = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![cache_key], |r| {
+            Ok(SessionSummaryRow {
+                cache_key: r.get(0)?,
+                source_sig: r.get(1)?,
+                human_title: r.get(2)?,
+                human_status: r.get(3)?,
+                model_used: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_session_summary(&self, row: &SessionSummaryRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_summaries (cache_key, source_sig, human_title, human_status, model_used, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               source_sig = excluded.source_sig,
+               human_title = excluded.human_title,
+               human_status = excluded.human_status,
+               model_used = excluded.model_used,
+               updated_at = excluded.updated_at",
+            params![
+                row.cache_key,
+                row.source_sig,
+                row.human_title,
+                row.human_status,
+                row.model_used,
+                row.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    // ---------- CONTEXT-MODE SQLITE FTS5 SANDBOX ----------
+
+    pub fn stash_context_blob(&self, label: &str, raw_text: &str) -> Result<(String, usize, i64)> {
+        let blob_id = format!("ctx_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        let raw_chars = raw_text.len() as i64;
+
+        // Chunk into ~1200-char line-aligned windows for surgical FTS5 recall
+        let mut chunks: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for (line_no, line) in raw_text.lines().enumerate() {
+            let entry = format!("{}: {}\n", line_no + 1, line);
+            if cur.len() + entry.len() > 1200 && !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            if entry.len() > 1200 {
+                let truncated: String = entry.chars().take(1200).collect();
+                chunks.push(truncated);
+            } else {
+                cur.push_str(&entry);
+            }
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        if chunks.is_empty() {
+            chunks.push(raw_text.chars().take(1200).collect());
+        }
+
+        let chunk_count = chunks.len();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO context_blobs (id, label, raw_chars, chunk_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![blob_id, label, raw_chars, chunk_count as i64, now],
+        )?;
+        for (idx, body) in chunks.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO context_blobs_fts (blob_id, chunk_idx, body) VALUES (?1, ?2, ?3)",
+                params![blob_id, idx as i64, body],
+            )?;
+        }
+        Ok((blob_id, chunk_count, raw_chars))
+    }
+
+    pub fn search_context_blob(
+        &self,
+        blob_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ContextBlobHit>> {
+        let conn = self.conn.lock().unwrap();
+        let clean_q: String = query
+            .split_whitespace()
+            .map(|w| {
+                let t: String = w.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
+                t
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" OR ");
+
+        let lim = limit.clamp(1, 12) as i64;
+        if !clean_q.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT chunk_idx, body FROM context_blobs_fts
+                 WHERE blob_id = ?1 AND context_blobs_fts MATCH ?2
+                 ORDER BY rank LIMIT ?3",
+            )?;
+            if let Ok(rows) = stmt.query_map(params![blob_id, clean_q, lim], |r| {
+                Ok(ContextBlobHit {
+                    chunk_idx: r.get(0)?,
+                    snippet: r.get(1)?,
+                })
+            }) {
+                let hits: Vec<ContextBlobHit> = rows.filter_map(|x| x.ok()).collect();
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+        }
+        // Fallback LIKE search if FTS query syntax had punctuation
+        let like = format!("%{}%", query.trim());
+        let mut stmt = conn.prepare(
+            "SELECT chunk_idx, body FROM context_blobs_fts
+             WHERE blob_id = ?1 AND body LIKE ?2
+             ORDER BY chunk_idx ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![blob_id, like, lim], |r| {
+            Ok(ContextBlobHit {
+                chunk_idx: r.get(0)?,
+                snippet: r.get(1)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn context_blob_stats(&self) -> Result<(i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let (cnt, raw): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(raw_chars), 0) FROM context_blobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt, raw / 4))
+    }
+
+    // ---------- INGESTED SESSIONS (PASSIVE AUTO-MEM / LLM WIKI) ----------
+
+    pub fn is_session_ingested(&self, session_key: &str, last_active_at: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_active_at FROM ingested_sessions WHERE session_key = ?1",
+            params![session_key],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|prev| prev == last_active_at)
+        .unwrap_or(false)
+    }
+
+    pub fn mark_session_ingested(
+        &self,
+        session_key: &str,
+        provider: &str,
+        project: &str,
+        last_active_at: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO ingested_sessions (session_key, provider, project, last_active_at, ingested_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_key) DO UPDATE SET
+               last_active_at = excluded.last_active_at,
+               ingested_at = excluded.ingested_at",
+            params![session_key, provider, project, last_active_at, now],
+        )?;
+        Ok(())
+    }
+
+    // ---------- EXECUTIVE REVIEW CARDS (DRIVER -> REVIEWER) ----------
+
+    pub fn insert_review_card(&self, card: &ReviewCard) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO review_cards
+             (id, project, repo_path, source_kind, source_ref, reviewer_engine, verdict, headline_pt, changes_json, risks_json, files_changed, lines_added, lines_removed, approved, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                card.id,
+                card.project,
+                card.repo_path,
+                card.source_kind,
+                card.source_ref,
+                card.reviewer_engine,
+                card.verdict,
+                card.headline_pt,
+                serde_json::to_string(&card.changes_pt)?,
+                serde_json::to_string(&card.risks_pt)?,
+                card.files_changed,
+                card.lines_added,
+                card.lines_removed,
+                if card.approved { 1 } else { 0 },
+                card.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_review_cards(&self, project: Option<&str>, limit: usize) -> Result<Vec<ReviewCard>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let sql = if project.is_some() {
+            "SELECT id, project, repo_path, source_kind, source_ref, reviewer_engine, verdict, headline_pt, changes_json, risks_json, files_changed, lines_added, lines_removed, approved, created_at
+             FROM review_cards WHERE LOWER(project) = LOWER(?1) ORDER BY created_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, project, repo_path, source_kind, source_ref, reviewer_engine, verdict, headline_pt, changes_json, risks_json, files_changed, lines_added, lines_removed, approved, created_at
+             FROM review_cards ORDER BY created_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReviewCard> {
+            let c_json: String = r.get(8)?;
+            let r_json: String = r.get(9)?;
+            Ok(ReviewCard {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                repo_path: r.get(2)?,
+                source_kind: r.get(3)?,
+                source_ref: r.get(4)?,
+                reviewer_engine: r.get(5)?,
+                verdict: r.get(6)?,
+                headline_pt: r.get(7)?,
+                changes_pt: serde_json::from_str(&c_json).unwrap_or_default(),
+                risks_pt: serde_json::from_str(&r_json).unwrap_or_default(),
+                files_changed: r.get(10)?,
+                lines_added: r.get(11)?,
+                lines_removed: r.get(12)?,
+                approved: r.get::<_, i64>(13)? != 0,
+                created_at: r.get(14)?,
+            })
+        };
+        if let Some(p) = project {
+            let rows = stmt.query_map(params![p, limit as i64], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let rows = stmt.query_map(params![limit as i64], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn approve_review_card(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("UPDATE review_cards SET approved = 1 WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
 }

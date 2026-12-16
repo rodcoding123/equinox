@@ -773,6 +773,7 @@ export interface SetupStatus {
   gemini_connected: boolean;
   protocols_synced: boolean;
   offload_mode: 'balanced' | 'maximum' | string;
+  terse_mode?: 'off' | 'direct' | 'ultra' | string;
   offload_skill_installed: boolean;
   enforce_hooks: boolean;
   hooks_installed: boolean;
@@ -997,6 +998,99 @@ export interface RemoteStatus {
   qr_svg: string;
   ombro_notifications: boolean;
   hint_pt: string;
+}
+
+export interface ReviewCard {
+  id: string;
+  project: string;
+  repo_path: string;
+  source_kind: string;
+  source_ref: string;
+  reviewer_engine: string;
+  verdict: 'safe' | 'check' | 'blocker' | string;
+  headline_pt: string;
+  changes_pt: string[];
+  risks_pt: string[];
+  files_changed: number;
+  lines_added: number;
+  lines_removed: number;
+  approved: boolean;
+  created_at: string;
+}
+
+export interface AgoraBlocker {
+  id: string;
+  kind: 'collision' | 'needs_you' | 'review' | string;
+  project: string;
+  title_pt: string;
+  detail_pt: string;
+  action_label: string;
+  repo_path: string | null;
+  ref_id: string | null;
+}
+
+export interface ProjectPulse {
+  project: string;
+  repo_path: string | null;
+  providers: string[];
+  session_count: number;
+  state: 'attention' | 'working' | 'handoff' | 'calm' | string;
+  state_label_pt: string;
+  headline_pt: string;
+  status_pt: string;
+  summarized_by_gpu: boolean;
+  dirty_files_count: number;
+  has_collision: boolean;
+  has_obese_session: boolean;
+  wiki_exists: boolean;
+  last_active_label: string;
+  pending_handoff: SessionHandoff | null;
+  latest_review: ReviewCard | null;
+  sessions: AttentionAgentItem[];
+  recent_deliveries: WorkOrder[];
+}
+
+export interface AgoraSnapshot {
+  generated_at: string;
+  pulse_headline_pt: string;
+  recommended_ai_pt: string;
+  tokens_saved_total: number;
+  active_projects_count: number;
+  blockers: AgoraBlocker[];
+  projects: ProjectPulse[];
+  quotas: QuotaRadarItem[];
+  coolest_provider: string;
+  gateway_servers_count: number;
+  gateway_recoverable_tokens: number;
+  context_mode_blobs: number;
+  context_mode_tokens_saved: number;
+  needs_gpu_summary: boolean;
+}
+
+export interface WikiPage {
+  name: string;
+  path: string;
+  content: string;
+  updated_at: string;
+}
+
+export interface CodeSymbol {
+  file: string;
+  line: number;
+  kind: string;
+  name: string;
+  signature: string;
+  snippet: string | null;
+}
+
+export interface CodeMapSummary {
+  repo_path: string;
+  map_path: string;
+  files_scanned: number;
+  symbols_indexed: number;
+  routes_found: number;
+  markdown_preview: string;
+  duration_ms: number;
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
@@ -1488,6 +1582,51 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ pin }),
     }),
+  // v5.0 Maestro: Project-First Agora, Modo Direto (Caveman), CodeMap, Wiki/Auto-Mem & Review Cards
+  agoraGet: () => req<AgoraSnapshot>('/api/agora'),
+  agoraSummarize: () => req<AgoraSnapshot>('/api/agora/summarize', { method: 'POST', body: '{}' }),
+  setupTerseMode: (mode: 'off' | 'direct' | 'ultra') =>
+    req<{ ok: boolean; terse_mode: string; message: string }>('/api/setup/terse-mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+  codemapBuild: (repo_path: string) =>
+    req<CodeMapSummary>('/api/codemap/build', {
+      method: 'POST',
+      body: JSON.stringify({ repo_path }),
+    }),
+  codemapSearch: (repo_path: string, q: string) =>
+    req<{ symbols: CodeSymbol[] }>(
+      `/api/codemap/search?repo_path=${encodeURIComponent(repo_path)}&q=${encodeURIComponent(q)}`
+    ),
+  wikiList: (repo_path: string) =>
+    req<{ pages: WikiPage[] }>(`/api/wiki?repo_path=${encodeURIComponent(repo_path)}`),
+  wikiCompile: (repo_path: string, use_gpu = true) =>
+    req<{ project: string; wiki_dir: string; pages_written: string[]; used_local_gpu: boolean; message: string }>(
+      '/api/wiki/compile',
+      { method: 'POST', body: JSON.stringify({ repo_path, use_gpu }) }
+    ),
+  wikiAutoMem: () =>
+    req<{ sessions_scanned: number; sessions_ingested: number; memories_created: number; used_local_gpu: boolean }>(
+      '/api/wiki/auto-mem',
+      { method: 'POST', body: '{}' }
+    ),
+  reviewsList: (project?: string) => {
+    const qs = project ? `?project=${encodeURIComponent(project)}` : '';
+    return req<{ items: ReviewCard[] }>(`/api/reviews${qs}`);
+  },
+  reviewGenerate: (body: {
+    repo_path: string;
+    project?: string;
+    work_order_id?: string;
+    reviewer_engine?: 'local' | 'codex' | 'claude' | 'gemini';
+  }) =>
+    req<ReviewCard>('/api/reviews/generate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reviewApprove: (id: string) =>
+    req<{ ok: boolean }>(`/api/reviews/${id}/approve`, { method: 'POST', body: '{}' }),
 };
 
 export function fmtTokens(n: number): string {

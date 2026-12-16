@@ -1,29 +1,34 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   Check,
-  ChevronRight,
-  Cpu,
+  Code2,
+  Copy,
+  FolderGit2,
   MessageSquare,
+  RefreshCw,
+  Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import {
+  AgoraSnapshot,
   api,
-  AttentionRadar,
   ChatMessage,
+  CodeMapSummary,
+  CodeSymbol,
   fmtModelName,
   fmtTime,
   fmtTokens,
-  GatewayOverview,
   OverviewPayload,
-  QuotaRadarReport,
-  SessionHandoff,
+  ProjectPulse,
+  ReviewCard,
   SetupStatus,
-  WorkOrder,
-  WorkOrderStep,
+  WikiPage,
 } from '../api';
 
 interface Props {
@@ -37,6 +42,13 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+const PROVIDER_DOT: Record<string, string> = {
+  Claude: '#c25e2c',
+  Codex: '#111111',
+  Antigravity: '#0066ff',
+  'GPU Local': '#15803d',
+};
+
 export function NowView({
   overview,
   setup,
@@ -47,12 +59,22 @@ export function NowView({
   onRefresh,
   onToast,
 }: Props) {
-  const [quota, setQuota] = useState<QuotaRadarReport | null>(null);
-  const [radar, setRadar] = useState<AttentionRadar | null>(null);
-  const [gateway, setGateway] = useState<GatewayOverview | null>(null);
-  const [handoffs, setHandoffs] = useState<SessionHandoff[]>([]);
+  const [agora, setAgora] = useState<AgoraSnapshot | null>(null);
+  const [summarizing, setSummarizing] = useState(false);
+  const autoSummarizedRef = useRef(false);
 
-  // Progressive disclosure modals & drawers (ZERO forms exposed on main canvas!)
+  // Project Executive Slide-Over Drawer (ALL technical details stay tucked inside!)
+  const [selectedProjName, setSelectedProjName] = useState<string | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'summary' | 'review' | 'wiki' | 'codemap'>('summary');
+  const [wikiPages, setWikiPages] = useState<WikiPage[]>([]);
+  const [activeWikiPage, setActiveWikiPage] = useState<string>('index.md');
+  const [codeMap, setCodeMap] = useState<CodeMapSummary | null>(null);
+  const [symQuery, setSymQuery] = useState('');
+  const [symHits, setSymHits] = useState<CodeSymbol[]>([]);
+  const [busyDrawer, setBusyDrawer] = useState<string | null>(null);
+  const [liveReview, setLiveReview] = useState<ReviewCard | null>(null);
+
+  // Floating Modals (zero forms exposed on the main page!)
   const [askOpen, setAskOpen] = useState(false);
   const [askMode, setAskMode] = useState<'auto' | 'local' | 'claude' | 'codex' | 'gemini'>('auto');
   const [askPrompt, setAskPrompt] = useState('');
@@ -68,18 +90,145 @@ export function NowView({
   const [hfNext, setHfNext] = useState('');
   const [savingHf, setSavingHf] = useState(false);
 
-  const [selectedWo, setSelectedWo] = useState<{
-    wo: WorkOrder;
-    steps: WorkOrderStep[];
-  } | null>(null);
-  const [auditing, setAuditing] = useState(false);
-
   useEffect(() => {
-    api.quotaRadar().then(setQuota).catch(() => {});
-    api.attentionRadar().then(setRadar).catch(() => {});
-    api.mcpGateway().then(setGateway).catch(() => {});
-    api.handoffsList().then((r) => setHandoffs(r.items.filter((h) => h.status !== 'completed'))).catch(() => {});
+    api
+      .agoraGet()
+      .then((snap) => {
+        setAgora(snap);
+        if (snap.needs_gpu_summary && !autoSummarizedRef.current) {
+          autoSummarizedRef.current = true;
+          setSummarizing(true);
+          api
+            .agoraSummarize()
+            .then(setAgora)
+            .catch(() => {})
+            .finally(() => setSummarizing(false));
+        }
+      })
+      .catch(() => {});
   }, [refreshTick]);
+
+  const selectedProject: ProjectPulse | null =
+    agora?.projects.find((p) => p.project === selectedProjName) ?? null;
+
+  function openProjectDrawer(proj: ProjectPulse, initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary') {
+    setSelectedProjName(proj.project);
+    setDrawerTab(initialTab);
+    setLiveReview(proj.latest_review);
+    setCodeMap(null);
+    setSymHits([]);
+    setSymQuery('');
+    if (proj.repo_path) {
+      api
+        .wikiList(proj.repo_path)
+        .then((r) => {
+          setWikiPages(r.pages);
+          setActiveWikiPage(r.pages[0]?.name ?? 'index.md');
+        })
+        .catch(() => setWikiPages([]));
+    } else {
+      setWikiPages([]);
+    }
+  }
+
+  async function handleManualSummarize() {
+    setSummarizing(true);
+    try {
+      const next = await api.agoraSummarize();
+      setAgora(next);
+      onToast('Resumos atualizados na GPU local.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Não foi possível resumir agora.');
+    } finally {
+      setSummarizing(false);
+    }
+  }
+
+  async function handleClaimHandoff(id: string) {
+    try {
+      const res = await api.handoffClaim(id, 'dashboard');
+      await navigator.clipboard?.writeText(res.markdown).catch(() => {});
+      onToast('Prompt de retomada copiado para a área de transferência.');
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao copiar retomada.');
+    }
+  }
+
+  async function handleGenerateReview(engine: 'local' | 'codex' | 'claude') {
+    if (!selectedProject?.repo_path) return;
+    setBusyDrawer(`rev_${engine}`);
+    try {
+      const card = await api.reviewGenerate({
+        repo_path: selectedProject.repo_path,
+        project: selectedProject.project,
+        reviewer_engine: engine,
+      });
+      setLiveReview(card);
+      onToast(`Revisão concluída via ${engine === 'local' ? 'GPU local' : engine}.`);
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao revisar diff.');
+    } finally {
+      setBusyDrawer(null);
+    }
+  }
+
+  async function handleApproveReview(id: string) {
+    try {
+      await api.reviewApprove(id);
+      setLiveReview((cur) => (cur ? { ...cur, approved: true } : cur));
+      onToast('Revisão marcada como aprovada.');
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao aprovar.');
+    }
+  }
+
+  async function handleCompileWiki() {
+    if (!selectedProject?.repo_path) return;
+    setBusyDrawer('wiki');
+    try {
+      const r = await api.wikiCompile(selectedProject.repo_path, true);
+      onToast(r.message);
+      const list = await api.wikiList(selectedProject.repo_path);
+      setWikiPages(list.pages);
+      setActiveWikiPage(list.pages[0]?.name ?? 'index.md');
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao compilar Wiki.');
+    } finally {
+      setBusyDrawer(null);
+    }
+  }
+
+  async function handleBuildCodeMap() {
+    if (!selectedProject?.repo_path) return;
+    setBusyDrawer('map');
+    try {
+      const sum = await api.codemapBuild(selectedProject.repo_path);
+      setCodeMap(sum);
+      onToast(`Mapa indexado: ${sum.symbols_indexed} símbolos em ${sum.duration_ms}ms.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao mapear código.');
+    } finally {
+      setBusyDrawer(null);
+    }
+  }
+
+  async function handleSearchSymbol(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedProject?.repo_path || !symQuery.trim()) return;
+    setBusyDrawer('sym');
+    try {
+      const r = await api.codemapSearch(selectedProject.repo_path, symQuery.trim());
+      setSymHits(r.symbols);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao buscar símbolo.');
+    } finally {
+      setBusyDrawer(null);
+    }
+  }
 
   async function openAskModal() {
     setAskOpen(true);
@@ -126,406 +275,620 @@ export function NowView({
       onToast('Passagem de bastão salva para as outras IAs.');
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar handoff.');
+      onToast(err instanceof Error ? err.message : 'Erro ao salvar bastão.');
     } finally {
       setSavingHf(false);
     }
   }
 
-  async function handleClaimHandoff(id: string) {
-    try {
-      const res = await api.handoffClaim(id, 'dashboard');
-      await navigator.clipboard?.writeText(res.markdown).catch(() => {});
-      onToast('Prompt de retomada copiado para a área de transferência.');
-      onRefresh();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao retomar handoff.');
-    }
-  }
-
-  async function openWorkOrder(id: string) {
-    try {
-      const d = await api.workOrderGet(id);
-      setSelectedWo({ wo: d.work_order, steps: d.steps });
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao abrir tarefa.');
-    }
-  }
-
-  async function handleAuditWo() {
-    if (!selectedWo) return;
-    setAuditing(true);
-    try {
-      await api.workOrderAudit(selectedWo.wo.id);
-      const refreshed = await api.workOrderGet(selectedWo.wo.id);
-      setSelectedWo({ wo: refreshed.work_order, steps: refreshed.steps });
-      onToast('Auditoria do diff concluída.');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao auditar diff.');
-    } finally {
-      setAuditing(false);
-    }
-  }
-
   const localReady = setup.local_ready || overview.engine.status === 'ready';
-  const attentionCount = radar?.needs_attention_count ?? 0;
-  const workingCount = radar?.working_count ?? 0;
-  const collisions = radar?.collisions ?? [];
-  const headline =
-    collisions.length > 0
-      ? `Conflito potencial em ${collisions[0].project}`
-      : attentionCount > 0
-        ? `${attentionCount} agente${attentionCount > 1 ? 's' : ''} aguardando você`
-        : workingCount > 0
-          ? `${workingCount} agente${workingCount > 1 ? 's' : ''} em andamento`
-          : 'Tudo sob controle';
-
-  const subtitle =
-    quota?.advice_pt ||
-    'Suas IAs compartilhando memória, economizando cota e usando a GPU local quando vale a pena.';
-
-  const findQuota = (p: string) => quota?.items.find((i) => i.provider === p);
-  const claudeQ = findQuota('claude');
-  const codexQ = findQuota('codex');
-  const geminiQ = findQuota('gemini');
-
-  const engines = [
-    {
-      id: 'claude',
-      name: 'Claude',
-      connected: setup.claude_connected,
-      pct: claudeQ?.usage_pct ?? 0,
-      color: 'var(--eq-claude)',
-      right: claudeQ
-        ? claudeQ.eta_minutes_to_limit !== null
-          ? `~${Math.round(claudeQ.eta_minutes_to_limit / 60)}h livre`
-          : 'Leve'
-        : setup.claude_connected
-          ? 'Conectado'
-          : 'Conectar',
-      footLeft: claudeQ ? `${fmtTokens(claudeQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
-      footRight: `${Math.round(claudeQ?.usage_pct ?? 0)}%`,
-    },
-    {
-      id: 'codex',
-      name: 'Codex',
-      connected: setup.codex_connected,
-      pct: codexQ?.usage_pct ?? 0,
-      color: 'var(--eq-codex)',
-      right: codexQ
-        ? codexQ.eta_minutes_to_limit !== null
-          ? `~${Math.round(codexQ.eta_minutes_to_limit / 60)}h livre`
-          : 'Leve'
-        : setup.codex_connected
-          ? 'Conectado'
-          : 'Conectar',
-      footLeft: codexQ ? `${fmtTokens(codexQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
-      footRight: `${Math.round(codexQ?.usage_pct ?? 0)}%`,
-    },
-    {
-      id: 'gemini',
-      name: 'Antigravity',
-      connected: setup.gemini_connected,
-      pct: geminiQ?.usage_pct ?? 0,
-      color: 'var(--eq-gemini)',
-      right: geminiQ
-        ? geminiQ.eta_minutes_to_limit !== null
-          ? `~${Math.round(geminiQ.eta_minutes_to_limit / 60)}h livre`
-          : 'Leve'
-        : setup.gemini_connected
-          ? 'Conectado'
-          : 'Conectar',
-      footLeft: geminiQ ? `${fmtTokens(geminiQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
-      footRight: `${Math.round(geminiQ?.usage_pct ?? 0)}%`,
-    },
-    {
-      id: 'local',
-      name: 'GPU Local',
-      connected: localReady,
-      pct: overview.queue
-        ? Math.min(100, Math.round(((overview.queue.ram_total_mb - overview.queue.ram_free_mb) / Math.max(1, overview.queue.ram_total_mb)) * 100))
-        : 0,
-      color: 'var(--eq-local)',
-      right: localReady ? 'Custo $0' : 'Em espera',
-      footLeft: fmtModelName(overview.engine.active_model || setup.active_local_model),
-      footRight: overview.queue ? `${overview.queue.running_count} rodando` : 'Livre',
-    },
-  ];
-
-  const showGatewaySpotlight =
-    gateway && gateway.potential_additional_savings >= 4000;
+  const findQ = (p: string) => agora?.quotas.find((q) => q.provider === p);
+  const claudeQ = findQ('claude');
+  const codexQ = findQ('codex');
+  const geminiQ = findQ('gemini');
 
   return (
     <div>
-      {/* 1. Editorial Hero */}
+      {/* 1. PULSO DO MOMENTO — Answers "What's happening & which AI should I open?" in 2 seconds */}
       <div className="st-page-head">
         <div>
-          <h1 className="st-h1">{headline}</h1>
-          <p className="st-sub">{subtitle}</p>
+          <h1 className="st-h1">{agora?.pulse_headline_pt || 'Carregando panorama…'}</h1>
+          <p className="st-sub">
+            {agora?.recommended_ai_pt || 'Verificando assinaturas e GPU local…'}
+          </p>
         </div>
-        <div className="st-hero-stat">
-          <div className="st-hero-num">{fmtTokens(overview.stats.frontier_tokens_saved)}</div>
-          <div className="st-hero-lbl">tokens economizados</div>
-        </div>
-      </div>
-
-      {/* 2. Unified 4-Engine Live Pulse Strip */}
-      <div className="st-strip">
-        {engines.map((eng) => (
-          <div
-            key={eng.id}
-            className="st-strip-cell"
-            onClick={() => onOpenSettings(eng.id === 'local' ? 'local' : 'connections')}
-          >
-            <div className="st-cell-top">
-              <span className="st-cell-name">
-                <span className={`eq-dot ${eng.connected ? 'green' : 'gray'}`} />
-                {eng.name}
-              </span>
-              <span className="st-cell-meta">{eng.right}</span>
-            </div>
-            <div className="st-track">
-              <div
-                className="st-track-fill"
-                style={{
-                  width: `${Math.max(eng.connected ? 3 : 0, Math.min(100, eng.pct))}%`,
-                  background: eng.pct >= 80 ? 'var(--eq-red)' : eng.color,
-                }}
-              />
-            </div>
-            <div className="st-cell-foot">
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 135 }}>
-                {eng.footLeft}
-              </span>
-              <span>{eng.footRight}</span>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* 3. Single High-Impact Spotlight Opportunity */}
-      {showGatewaySpotlight && (
-        <div className="st-spotlight">
-          <div>
-            <div className="st-spotlight-title">
-              Suas IAs carregam {gateway.total_servers} ferramentas no início de cada conversa
-            </div>
-            <div className="st-spotlight-sub">
-              Ative o modo leve para recuperar ~{fmtTokens(gateway.potential_additional_savings)} tokens por turno (com backup automático).
-            </div>
-          </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <button
-            className="eq-btn light sm"
-            onClick={() => {
-              onNavigate('health');
-              onOpenHealthDrawer('gateway');
-            }}
+            className="st-icon-btn"
+            onClick={handleManualSummarize}
+            disabled={summarizing}
+            title="Resumir projetos agora na GPU local ($0)"
+            aria-label="Resumir projetos na GPU"
           >
-            Revisar e ativar <ArrowRight size={13} />
+            <RefreshCw size={13} className={summarizing ? 'spin' : ''} />
+          </button>
+          <button className="eq-btn soft sm" onClick={() => setHandoffOpen(true)}>
+            + Bastão
+          </button>
+          <button className="eq-btn primary sm" onClick={openAskModal}>
+            <MessageSquare size={12} /> Perguntar às IAs
           </button>
         </div>
-      )}
+      </div>
 
-      {/* 4. Attention & Live Sessions (Zero exposed forms — clean popovers on demand!) */}
-      <section className="st-section">
-        <div className="st-section-head">
-          <span className="st-section-label">Agora nas suas sessões</span>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button className="eq-btn soft sm" onClick={() => setHandoffOpen(true)}>
-              + Passar bastão
-            </button>
-            <button className="eq-btn primary sm" onClick={openAskModal}>
-              <MessageSquare size={12} /> Perguntar às IAs
-            </button>
+      {/* 2. PRECISA DE VOCÊ AGORA — ONLY appears when genuine blockers/collisions/reviews exist */}
+      {agora && agora.blockers.length > 0 && (
+        <section className="st-section">
+          <div className="st-section-head">
+            <span className="st-section-label">Precisa de você agora</span>
           </div>
-        </div>
-
-        <div className="st-panel">
-          {collisions.map((col) => (
-            <div key={col.repo_path} className="st-row" style={{ background: 'var(--eq-amber-bg)' }}>
-              <div className="st-row-left">
-                <div className="st-row-icon" style={{ background: '#ffffff', color: 'var(--eq-amber)' }}>
-                  <ShieldAlert size={16} />
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <div className="st-row-title">
-                    {col.providers.length > 1
-                      ? `${col.providers.join(' e ')} mexendo juntas em ${col.project}`
-                      : `${col.session_count} sessões de ${col.providers[0] ?? 'IA'} mexendo juntas em ${col.project}`}
-                  </div>
-                  <div className="st-row-sub">
-                    Reserve arquivos em Fluxo para evitar sobrescrita ({col.dirty_files_preview.slice(0, 3).join(', ') || 'alterações abertas'}).
-                  </div>
-                </div>
-              </div>
-              <button className="eq-btn soft sm" onClick={() => onNavigate('flow')}>
-                Proteger
-              </button>
-            </div>
-          ))}
-
-          {handoffs.slice(0, 3).map((hf) => (
-            <div key={hf.id} className="st-row">
-              <div className="st-row-left">
-                <div className="st-row-icon">
-                  <Sparkles size={15} />
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <div className="st-row-title">
-                    Bastão pronto · {hf.project} ({hf.source_provider} → {hf.target_provider})
-                  </div>
-                  <div className="st-row-sub st-clamp-2">{hf.pending_next_steps}</div>
-                </div>
-              </div>
-              <div className="st-row-right">
-                <button className="eq-btn soft sm" onClick={() => handleClaimHandoff(hf.id)}>
-                  Copiar retomada
-                </button>
-              </div>
-            </div>
-          ))}
-
-          {radar && radar.agents.length > 0 ? (
-            radar.agents.slice(0, 5).map((ag) => (
-              <div key={ag.id} className="st-row">
-                <div className="st-row-left">
-                  <span
-                    className={`eq-dot ${
-                      ag.state === 'needs_attention'
-                        ? 'red'
-                        : ag.state === 'working'
-                          ? 'blue'
-                          : 'green'
-                    }`}
-                  />
-                  <div style={{ minWidth: 0 }}>
-                    <div className="st-row-title">
-                      {ag.project}{' '}
-                      <span style={{ color: 'var(--eq-ink-3)', fontWeight: 400 }}>
-                        · {ag.provider}
-                      </span>
-                    </div>
-                    <div className="st-row-sub" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {ag.state_reason || ag.title}
-                    </div>
-                  </div>
-                </div>
-                <div className="st-row-right">
-                  {ag.obese && <span className="eq-pill amber">Conversa pesada</span>}
-                  <span
-                    className={`eq-pill ${
-                      ag.state === 'needs_attention'
-                        ? 'red'
-                        : ag.state === 'working'
-                          ? 'blue'
-                          : 'gray'
-                    }`}
-                  >
-                    {ag.state === 'needs_attention'
-                      ? 'Precisa de você'
-                      : ag.state === 'working'
-                        ? 'Rodando'
-                        : 'Pronto'}
-                  </span>
-                </div>
-              </div>
-            ))
-          ) : (
-            collisions.length === 0 &&
-            handoffs.length === 0 && (
-              <div className="st-row">
-                <div className="st-row-left">
-                  <span className="eq-dot green" />
-                  <div>
-                    <div className="st-row-title">Nenhuma sessão aguardando você</div>
-                    <div className="st-row-sub">
-                      Abra Claude, Codex ou Antigravity normalmente — o Equinox coordena tudo em silêncio.
-                    </div>
-                  </div>
-                </div>
-                <button className="eq-btn soft sm" onClick={() => onNavigate('flow')}>
-                  Criar missão
-                </button>
-              </div>
-            )
-          )}
-        </div>
-      </section>
-
-      {/* 5. Recent Delegated Deliveries (Click row -> Slide-Over Diff Drawer!) */}
-      <section className="st-section">
-        <div className="st-section-head">
-          <span className="st-section-label">Entregas recentes</span>
-          <button className="eq-btn ghost sm" onClick={() => onNavigate('flow')}>
-            Ver todas <ChevronRight size={13} />
-          </button>
-        </div>
-
-        <div className="st-panel">
-          {overview.recent_work_orders.length === 0 ? (
-            <div className="eq-empty" style={{ padding: '24px 16px' }}>
-              Ainda sem tarefas delegadas. Quando suas IAs enviarem micro-fatias para a GPU local, o histórico aparece aqui.
-            </div>
-          ) : (
-            overview.recent_work_orders.slice(0, 6).map((wo) => (
+          <div className="st-panel">
+            {agora.blockers.map((b) => (
               <div
-                key={wo.id}
-                className="st-row clickable"
-                onClick={() => openWorkOrder(wo.id)}
+                key={b.id}
+                className="st-row"
+                style={{
+                  background: b.kind === 'collision' ? 'var(--eq-amber-bg)' : 'var(--eq-red-bg)',
+                }}
               >
                 <div className="st-row-left">
-                  <div className="st-row-icon">
-                    <Cpu size={14} />
+                  <div
+                    className="st-row-icon"
+                    style={{
+                      background: '#ffffff',
+                      color: b.kind === 'collision' ? 'var(--eq-amber)' : 'var(--eq-red)',
+                    }}
+                  >
+                    <ShieldAlert size={15} />
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div
-                      className="st-row-title"
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    >
-                      {wo.title}
-                    </div>
-                    <div className="st-row-sub">
-                      {wo.assigned_engine === 'local' ? 'GPU Local' : wo.assigned_engine} ·{' '}
-                      {fmtTime(wo.created_at)}
-                      {wo.frontier_tokens_saved > 0
-                        ? ` · poupou ~${fmtTokens(wo.frontier_tokens_saved)} tok`
-                        : ''}
-                    </div>
+                    <div className="st-row-title">{b.title_pt}</div>
+                    <div className="st-row-sub">{b.detail_pt}</div>
                   </div>
                 </div>
-                <div className="st-row-right">
-                  <span
-                    className={`eq-pill ${
-                      wo.status === 'succeeded' || wo.status === 'applied'
-                        ? 'green'
-                        : wo.status === 'running' || wo.status === 'queued'
-                          ? 'blue'
-                          : 'gray'
-                    }`}
+                <button
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    if (b.kind === 'collision') {
+                      onNavigate('flow');
+                    } else {
+                      const match = agora.projects.find((p) => p.project === b.project);
+                      if (match) {
+                        openProjectDrawer(match, b.kind === 'review' ? 'review' : 'summary');
+                      }
+                    }
+                  }}
+                >
+                  {b.action_label}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 3. SEUS PROJETOS AO VIVO — Clean 2-column Project Cards with GPU 1-line Portuguese summaries */}
+      <section className="st-section">
+        <div className="st-section-head">
+          <span className="st-section-label">
+            Seus projetos ao vivo {summarizing ? '· resumindo na GPU…' : ''}
+          </span>
+          <button className="eq-btn ghost sm" onClick={() => onNavigate('flow')}>
+            Abrir mapa <ArrowRight size={12} />
+          </button>
+        </div>
+
+        {!agora || agora.projects.length === 0 ? (
+          <div className="st-panel-pad" style={{ textAlign: 'center', padding: '36px 20px' }}>
+            <div style={{ fontSize: 15, fontWeight: 600 }}>Nenhum projeto ativo nas últimas horas</div>
+            <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+              Assim que você abrir Claude, Codex ou Antigravity em um repositório, o resumo limpo aparece aqui.
+            </div>
+            <button
+              className="eq-btn primary sm"
+              style={{ marginTop: 14 }}
+              onClick={() => onNavigate('flow')}
+            >
+              Iniciar uma Partitura no Fluxo
+            </button>
+          </div>
+        ) : (
+          <div className="eq-grid-2">
+            {agora.projects.map((p) => (
+              <div
+                key={p.project}
+                className="st-panel-pad"
+                style={{
+                  cursor: 'pointer',
+                  padding: '16px 18px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  borderColor:
+                    p.state === 'attention'
+                      ? 'rgba(180, 83, 9, 0.35)'
+                      : p.state === 'working'
+                        ? 'rgba(0, 102, 255, 0.28)'
+                        : 'var(--eq-line)',
+                  transition: 'border-color 0.14s ease, transform 0.14s ease',
+                }}
+                onClick={() => openProjectDrawer(p, 'summary')}
+              >
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <FolderGit2 size={14} color="var(--eq-ink-2)" />
+                      <strong style={{ fontSize: 15, letterSpacing: '-0.015em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {p.project}
+                      </strong>
+                    </div>
+                    <span
+                      className={`eq-pill ${
+                        p.state === 'attention'
+                          ? 'amber'
+                          : p.state === 'working'
+                            ? 'blue'
+                            : p.state === 'handoff'
+                              ? 'green'
+                              : 'gray'
+                      }`}
+                    >
+                      {p.state_label_pt}
+                    </span>
+                  </div>
+
+                  <div
+                    className="st-clamp-2"
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: 500,
+                      color: 'var(--eq-ink-1)',
+                      marginTop: 8,
+                      lineHeight: 1.4,
+                    }}
                   >
-                    {wo.status === 'succeeded' || wo.status === 'applied'
-                      ? 'Concluída'
-                      : wo.status === 'running'
-                        ? 'Rodando'
-                        : wo.status === 'queued'
-                          ? 'Na fila'
-                          : 'Interrompida'}
-                  </span>
-                  <ChevronRight size={14} color="var(--eq-ink-4)" />
+                    {p.headline_pt}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--eq-ink-3)',
+                      marginTop: 4,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {p.status_pt}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--eq-line)',
+                    fontSize: 11.5,
+                    color: 'var(--eq-ink-3)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {p.providers.map((prov) => (
+                      <span key={prov} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--eq-ink-2)', fontWeight: 500 }}>
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: PROVIDER_DOT[prov] ?? '#71717a',
+                          }}
+                        />
+                        {prov}
+                      </span>
+                    ))}
+                    {p.dirty_files_count > 0 && <span>· {p.dirty_files_count} arq.</span>}
+                    {p.wiki_exists && <span style={{ color: 'var(--eq-green)' }}>· Wiki</span>}
+                  </div>
+                  <span className="mono">{p.last_active_label}</span>
                 </div>
               </div>
-            ))
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 4. DISCREET BOTTOM QUOTA & ECONOMY STRIP (Calm, compact, no giant dark wall!) */}
+      <section className="st-section">
+        <div className="st-section-head">
+          <span className="st-section-label">
+            Cota 5h & economia · {fmtTokens(agora?.tokens_saved_total ?? overview.stats.frontier_tokens_saved)} tokens poupados
+          </span>
+          {agora && agora.gateway_recoverable_tokens >= 4000 && (
+            <button
+              className="eq-btn soft sm"
+              onClick={() => {
+                onNavigate('health');
+                onOpenHealthDrawer('gateway');
+              }}
+            >
+              <Sparkles size={12} /> {agora.gateway_servers_count} ferramentas no Turno 0 → Modo leve (-{fmtTokens(agora.gateway_recoverable_tokens)})
+            </button>
           )}
         </div>
+
+        <div className="st-strip" style={{ marginBottom: 0 }}>
+          {[
+            {
+              id: 'claude',
+              name: 'Claude',
+              connected: setup.claude_connected,
+              pct: claudeQ?.usage_pct ?? 0,
+              color: 'var(--eq-claude)',
+              meta: claudeQ?.eta_minutes_to_limit != null ? `~${Math.round(claudeQ.eta_minutes_to_limit / 60)}h` : 'Livre',
+              foot: claudeQ ? `${fmtTokens(claudeQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+            },
+            {
+              id: 'codex',
+              name: 'Codex',
+              connected: setup.codex_connected,
+              pct: codexQ?.usage_pct ?? 0,
+              color: 'var(--eq-codex)',
+              meta: codexQ?.eta_minutes_to_limit != null ? `~${Math.round(codexQ.eta_minutes_to_limit / 60)}h` : 'Livre',
+              foot: codexQ ? `${fmtTokens(codexQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+            },
+            {
+              id: 'gemini',
+              name: 'Antigravity',
+              connected: setup.gemini_connected,
+              pct: geminiQ?.usage_pct ?? 0,
+              color: 'var(--eq-gemini)',
+              meta: geminiQ?.eta_minutes_to_limit != null ? `~${Math.round(geminiQ.eta_minutes_to_limit / 60)}h` : 'Livre',
+              foot: geminiQ ? `${fmtTokens(geminiQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+            },
+            {
+              id: 'local',
+              name: 'GPU Local',
+              connected: localReady,
+              pct: localReady ? 12 : 0,
+              color: 'var(--eq-local)',
+              meta: 'Custo $0',
+              foot: fmtModelName(overview.engine.active_model || setup.active_local_model),
+            },
+          ].map((eng) => (
+            <div
+              key={eng.id}
+              className="st-strip-cell"
+              style={{ padding: '12px 15px' }}
+              onClick={() => onOpenSettings(eng.id === 'local' ? 'local' : 'connections')}
+            >
+              <div className="st-cell-top" style={{ marginBottom: 7 }}>
+                <span className="st-cell-name" style={{ fontSize: 12.5 }}>
+                  <span className={`eq-dot ${eng.connected ? 'green' : 'gray'}`} />
+                  {eng.name}
+                </span>
+                <span className="st-cell-meta">{eng.id === 'local' ? eng.meta : `${Math.round(eng.pct)}%`}</span>
+              </div>
+              <div className="st-track" style={{ marginBottom: 5 }}>
+                <div
+                  className="st-track-fill"
+                  style={{
+                    width: `${Math.max(eng.connected ? 3 : 0, Math.min(100, eng.pct))}%`,
+                    background: eng.pct >= 80 ? 'var(--eq-red)' : eng.color,
+                  }}
+                />
+              </div>
+              <div className="st-cell-foot">
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 130 }}>
+                  {eng.foot}
+                </span>
+                <span>{eng.meta}</span>
+              </div>
+            </div>
+          ))}
+        </div>
       </section>
+
+      {/* =========================================================
+          SLIDE-OVER EXECUTIVE PROJECT DRAWER (All technical depth lives cleanly here!)
+          ========================================================= */}
+      {selectedProject && (
+        <div className="st-backdrop" onClick={() => setSelectedProjName(null)}>
+          <div className="st-drawer" role="dialog" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <div style={{ minWidth: 0 }}>
+                <h3 className="st-drawer-title">{selectedProject.project}</h3>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                  {selectedProject.providers.join(' · ')} · {selectedProject.state_label_pt}
+                </div>
+              </div>
+              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setSelectedProjName(null)}>
+                <X size={14} />
+              </button>
+            </div>
+
+            <div style={{ padding: '10px 20px', background: 'var(--eq-card)', borderBottom: '1px solid var(--eq-line)' }}>
+              <div className="eq-seg">
+                <button className={`eq-seg-btn ${drawerTab === 'summary' ? 'active' : ''}`} onClick={() => setDrawerTab('summary')}>
+                  Resumo & Bastão
+                </button>
+                <button className={`eq-seg-btn ${drawerTab === 'review' ? 'active' : ''}`} onClick={() => setDrawerTab('review')}>
+                  Revisão 10s
+                </button>
+                <button className={`eq-seg-btn ${drawerTab === 'wiki' ? 'active' : ''}`} onClick={() => setDrawerTab('wiki')}>
+                  Wiki ({wikiPages.length})
+                </button>
+                <button className={`eq-seg-btn ${drawerTab === 'codemap' ? 'active' : ''}`} onClick={() => setDrawerTab('codemap')}>
+                  Símbolos
+                </button>
+              </div>
+            </div>
+
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* TAB A: RESUMO & BASTÃO */}
+              {drawerTab === 'summary' && (
+                <>
+                  <div className="st-panel-pad">
+                    <div style={{ fontSize: 15, fontWeight: 600 }}>{selectedProject.headline_pt}</div>
+                    <div style={{ fontSize: 13, color: 'var(--eq-ink-2)', marginTop: 4 }}>
+                      {selectedProject.status_pt}
+                    </div>
+                    {selectedProject.repo_path && (
+                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 8 }}>
+                        {selectedProject.repo_path}
+                      </div>
+                    )}
+                  </div>
+
+                  {selectedProject.pending_handoff && (
+                    <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span className="st-section-label">
+                          Bastão ({selectedProject.pending_handoff.source_provider} → {selectedProject.pending_handoff.target_provider})
+                        </span>
+                        <button
+                          className="eq-btn primary sm"
+                          onClick={() => handleClaimHandoff(selectedProject.pending_handoff!.id)}
+                        >
+                          <Copy size={12} /> Copiar retomada
+                        </button>
+                      </div>
+                      <pre className="eq-code-box" style={{ maxHeight: 220 }}>
+                        {selectedProject.pending_handoff.pending_next_steps}
+                      </pre>
+                    </div>
+                  )}
+
+                  {selectedProject.sessions.length > 0 && (
+                    <div className="st-panel">
+                      {selectedProject.sessions.map((s) => (
+                        <div key={s.id} className="st-row">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="st-row-title">
+                              {s.provider} · {s.state_reason}
+                            </div>
+                            <div className="st-row-sub st-clamp-2">{s.title}</div>
+                          </div>
+                          {s.obese && <span className="eq-pill amber">Pesada</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedProject.recent_deliveries.length > 0 && (
+                    <div className="st-panel">
+                      {selectedProject.recent_deliveries.map((wo) => (
+                        <div key={wo.id} className="st-row">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="st-row-title">{wo.title}</div>
+                            <div className="st-row-sub">
+                              {wo.assigned_engine} · {fmtTime(wo.created_at)}
+                              {wo.frontier_tokens_saved > 0 ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} tok` : ''}
+                            </div>
+                          </div>
+                          <span className="eq-pill green">{wo.status}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* TAB B: REVISÃO EXECUTIVA EM 10s (DRIVER -> REVIEWER) */}
+              {drawerTab === 'review' && (
+                <>
+                  {selectedProject.repo_path ? (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        className="eq-btn primary sm"
+                        disabled={busyDrawer === 'rev_local'}
+                        onClick={() => handleGenerateReview('local')}
+                      >
+                        <ShieldCheck size={13} /> {busyDrawer === 'rev_local' ? 'Revisando…' : 'Revisar diff na GPU ($0)'}
+                      </button>
+                      <button
+                        className="eq-btn soft sm"
+                        disabled={busyDrawer === 'rev_codex'}
+                        onClick={() => handleGenerateReview('codex')}
+                      >
+                        {busyDrawer === 'rev_codex' ? 'Rodando Codex…' : 'Revisão cruzada (Codex)'}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="eq-empty">Caminho do repositório indisponível para este card.</div>
+                  )}
+
+                  {liveReview ? (
+                    <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span
+                          className={`eq-pill ${
+                            liveReview.verdict === 'safe'
+                              ? 'green'
+                              : liveReview.verdict === 'blocker'
+                                ? 'red'
+                                : 'amber'
+                          }`}
+                        >
+                          {liveReview.verdict === 'safe'
+                            ? 'Seguro para avançar'
+                            : liveReview.verdict === 'blocker'
+                              ? 'Bloqueador detectado'
+                              : 'Conferir riscos'}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {liveReview.files_changed} arq. · +{liveReview.lines_added}/-{liveReview.lines_removed}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: 15, fontWeight: 600 }}>{liveReview.headline_pt}</div>
+
+                      {liveReview.changes_pt.length > 0 && (
+                        <div>
+                          <div className="st-section-label" style={{ marginBottom: 6 }}>O que mudou</div>
+                          {liveReview.changes_pt.map((c, i) => (
+                            <div key={i} style={{ fontSize: 13, marginBottom: 4 }}>• {c}</div>
+                          ))}
+                        </div>
+                      )}
+
+                      {liveReview.risks_pt.length > 0 && (
+                        <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--eq-amber-bg)' }}>
+                          <div className="st-section-label" style={{ color: 'var(--eq-amber)', marginBottom: 4 }}>
+                            Pontos de atenção
+                          </div>
+                          {liveReview.risks_pt.map((r, i) => (
+                            <div key={i} style={{ fontSize: 12.5, color: 'var(--eq-ink-1)', marginBottom: 3 }}>! {r}</div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        {liveReview.approved ? (
+                          <span className="eq-pill green"><Check size={12} /> Aprovado</span>
+                        ) : (
+                          <button className="eq-btn primary sm" onClick={() => handleApproveReview(liveReview.id)}>
+                            <Check size={12} /> Aprovar entrega
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="eq-empty">
+                      Clique em "Revisar diff na GPU ($0)" para receber um resumo executivo de 3 bullets antes de ler qualquer diff cru.
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* TAB C: KARPATHY LLM WIKI (.equinox/wiki/) */}
+              {drawerTab === 'wiki' && (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
+                      Wiki viva em <span className="mono">.equinox/wiki/</span> mantida pela GPU local para todas as IAs.
+                    </span>
+                    {selectedProject.repo_path && (
+                      <button
+                        className="eq-btn primary sm"
+                        disabled={busyDrawer === 'wiki'}
+                        onClick={handleCompileWiki}
+                      >
+                        <BookOpen size={12} /> {busyDrawer === 'wiki' ? 'Compilando…' : 'Compilar Wiki'}
+                      </button>
+                    )}
+                  </div>
+
+                  {wikiPages.length > 0 ? (
+                    <>
+                      <div className="eq-seg" style={{ flexWrap: 'wrap' }}>
+                        {wikiPages.map((pg) => (
+                          <button
+                            key={pg.name}
+                            className={`eq-seg-btn ${activeWikiPage === pg.name ? 'active' : ''}`}
+                            onClick={() => setActiveWikiPage(pg.name)}
+                          >
+                            {pg.name}
+                          </button>
+                        ))}
+                      </div>
+                      <pre className="eq-code-box" style={{ maxHeight: 420 }}>
+                        {wikiPages.find((p) => p.name === activeWikiPage)?.content || ''}
+                      </pre>
+                    </>
+                  ) : (
+                    <div className="eq-empty">
+                      Este projeto ainda não tem LLM Wiki compilada. Clique em "Compilar Wiki" para gerar `index.md`, `architecture.md`, `decisions.md`, `gotchas.md` e `log.md`.
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* TAB D: SERENA-STYLE SEMANTIC CODE MAP */}
+              {drawerTab === 'codemap' && (
+                <>
+                  {selectedProject.repo_path ? (
+                    <>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <form onSubmit={handleSearchSymbol} style={{ display: 'flex', gap: 8, flex: 1 }}>
+                          <input
+                            className="eq-input mono"
+                            placeholder="Buscar função, struct ou rota (ex: compute_)"
+                            value={symQuery}
+                            onChange={(e) => setSymQuery(e.target.value)}
+                          />
+                          <button className="eq-btn primary sm" type="submit" disabled={busyDrawer === 'sym'}>
+                            <Search size={12} /> Buscar
+                          </button>
+                        </form>
+                        <button className="eq-btn soft sm" onClick={handleBuildCodeMap} disabled={busyDrawer === 'map'}>
+                          <Code2 size={12} /> {busyDrawer === 'map' ? '…' : 'Gerar map.md'}
+                        </button>
+                      </div>
+
+                      {symHits.length > 0 && (
+                        <div className="st-panel">
+                          {symHits.map((h, i) => (
+                            <div key={i} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <strong className="mono" style={{ fontSize: 12.5 }}>{h.file}:{h.line}</strong>
+                                <span className="eq-pill gray">{h.kind}</span>
+                              </div>
+                              {h.snippet && <pre className="eq-code-box">{h.snippet}</pre>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {codeMap && (
+                        <div className="st-panel-pad">
+                          <div style={{ fontSize: 12.5, color: 'var(--eq-green)', marginBottom: 8 }}>
+                            Salvo em <span className="mono">{codeMap.map_path}</span> ({codeMap.files_scanned} arq. · {codeMap.symbols_indexed} símbolos · {codeMap.duration_ms}ms)
+                          </div>
+                          <pre className="eq-code-box" style={{ maxHeight: 320 }}>{codeMap.markdown_preview}</pre>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="eq-empty">Caminho do repositório não disponível.</div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL: Ask All AIs */}
       {askOpen && (
         <div className="st-backdrop center" onClick={() => setAskOpen(false)}>
-          <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="st-modal" role="dialog" aria-label="Perguntar às suas IAs" onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">Perguntar às suas IAs</h3>
-              <button className="st-icon-btn" onClick={() => setAskOpen(false)}>
+              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setAskOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -548,18 +911,8 @@ export function NowView({
                   </button>
                 ))}
               </div>
-
               {chatMsgs.length > 0 && (
-                <div
-                  style={{
-                    maxHeight: 260,
-                    overflowY: 'auto',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                    padding: '4px 0',
-                  }}
-                >
+                <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {chatMsgs.slice(-6).map((msg) => (
                     <div
                       key={msg.id}
@@ -579,7 +932,6 @@ export function NowView({
                   ))}
                 </div>
               )}
-
               <form onSubmit={handleAsk} style={{ display: 'flex', gap: 8 }}>
                 <input
                   className="eq-input"
@@ -600,29 +952,17 @@ export function NowView({
       {/* MODAL: Capture Session Handoff */}
       {handoffOpen && (
         <div className="st-backdrop center" onClick={() => setHandoffOpen(false)}>
-          <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="st-modal" role="dialog" aria-label="Passar o bastão" onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">Passar o bastão para outra IA</h3>
-              <button className="st-icon-btn" onClick={() => setHandoffOpen(false)}>
+              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setHandoffOpen(false)}>
                 <X size={14} />
               </button>
             </div>
             <form onSubmit={handleSaveHandoff} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <input
-                  className="eq-input"
-                  placeholder="Projeto (ex: Equinox)"
-                  value={hfProj}
-                  onChange={(e) => setHfProj(e.target.value)}
-                  required
-                />
-                <input
-                  className="eq-input mono"
-                  placeholder="Pasta do repo"
-                  value={hfRepo}
-                  onChange={(e) => setHfRepo(e.target.value)}
-                  required
-                />
+                <input className="eq-input" placeholder="Projeto (ex: Equinox)" value={hfProj} onChange={(e) => setHfProj(e.target.value)} required />
+                <input className="eq-input mono" placeholder="Pasta do repo" value={hfRepo} onChange={(e) => setHfRepo(e.target.value)} required />
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <select className="eq-input" value={hfFrom} onChange={(e) => setHfFrom(e.target.value)}>
@@ -637,105 +977,15 @@ export function NowView({
                   <option value="any">Qualquer IA</option>
                 </select>
               </div>
-              <textarea
-                className="eq-textarea"
-                placeholder="O que já foi concluído?"
-                value={hfDone}
-                onChange={(e) => setHfDone(e.target.value)}
-              />
-              <input
-                className="eq-input"
-                placeholder="Próximo passo exato para a outra IA"
-                value={hfNext}
-                onChange={(e) => setHfNext(e.target.value)}
-              />
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setHandoffOpen(false)}>
-                  Cancelar
-                </button>
+              <input className="eq-input" placeholder="Título curto do progresso" value={hfDone} onChange={(e) => setHfDone(e.target.value)} />
+              <textarea className="eq-textarea" placeholder="Próximo passo exato para a outra IA" value={hfNext} onChange={(e) => setHfNext(e.target.value)} />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="eq-btn soft" onClick={() => setHandoffOpen(false)}>Cancelar</button>
                 <button type="submit" className="eq-btn primary" disabled={savingHf}>
                   <Check size={13} /> {savingHf ? 'Salvando…' : 'Salvar bastão'}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* SLIDE-OVER DRAWER: Work Order Diff & Audit */}
-      {selectedWo && (
-        <div className="st-backdrop" onClick={() => setSelectedWo(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="st-drawer-head">
-              <div style={{ minWidth: 0 }}>
-                <h3 className="st-drawer-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {selectedWo.wo.title}
-                </h3>
-                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  {selectedWo.wo.assigned_engine} · {selectedWo.wo.status} · {selectedWo.wo.steps_taken} passos
-                </div>
-              </div>
-              <button className="st-icon-btn" onClick={() => setSelectedWo(null)}>
-                <X size={14} />
-              </button>
-            </div>
-            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {selectedWo.wo.error && (
-                <div
-                  style={{
-                    padding: '11px 13px',
-                    borderRadius: 10,
-                    background: 'var(--eq-red-bg)',
-                    color: 'var(--eq-red)',
-                    fontSize: 13,
-                  }}
-                >
-                  {selectedWo.wo.error}
-                </div>
-              )}
-
-              {selectedWo.wo.summary && (
-                <div className="st-panel-pad">
-                  <div className="st-section-label" style={{ marginBottom: 6 }}>Resumo</div>
-                  <div style={{ fontSize: 13.5, whiteSpace: 'pre-wrap' }}>{selectedWo.wo.summary}</div>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {selectedWo.wo.git_diff && (
-                  <button className="eq-btn soft sm" onClick={handleAuditWo} disabled={auditing}>
-                    {auditing ? 'Auditando…' : 'Auditar diff na GPU'}
-                  </button>
-                )}
-                {selectedWo.wo.worktree_path && selectedWo.wo.status === 'succeeded' && (
-                  <button
-                    className="eq-btn primary sm"
-                    onClick={async () => {
-                      await api.workOrderApply(selectedWo.wo.id);
-                      onToast('Alterações aplicadas ao repositório.');
-                      setSelectedWo(null);
-                      onRefresh();
-                    }}
-                  >
-                    Aplicar no repositório
-                  </button>
-                )}
-              </div>
-
-              {selectedWo.wo.audit_report && (
-                <div className="st-panel-pad">
-                  <div className="st-section-label" style={{ marginBottom: 6 }}>Auditoria</div>
-                  <pre className="eq-code-box">{selectedWo.wo.audit_report}</pre>
-                </div>
-              )}
-
-              {selectedWo.wo.git_diff && (
-                <div>
-                  <div className="st-section-label" style={{ marginBottom: 6 }}>Alterações (Diff)</div>
-                  <pre className="eq-code-box">{selectedWo.wo.git_diff}</pre>
-                </div>
-              )}
-            </div>
           </div>
         </div>
       )}

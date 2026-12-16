@@ -1,0 +1,692 @@
+use crate::config::EquinoxConfig;
+use crate::db::{Db, ReviewCard, SessionHandoff, SessionSummaryRow, WorkOrder};
+use crate::insights::{self, AttentionAgentItem, QuotaRadarItem};
+use crate::llm::LocalEngineManager;
+use crate::mcp_gateway;
+use crate::wiki;
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgoraBlocker {
+    pub id: String,
+    /// "collision" | "needs_you" | "review"
+    pub kind: String,
+    pub project: String,
+    pub title_pt: String,
+    pub detail_pt: String,
+    pub action_label: String,
+    pub repo_path: Option<String>,
+    pub ref_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectPulse {
+    pub project: String,
+    pub repo_path: Option<String>,
+    pub providers: Vec<String>,
+    pub session_count: usize,
+    /// "attention" | "working" | "handoff" | "calm"
+    pub state: String,
+    pub state_label_pt: String,
+    pub headline_pt: String,
+    pub status_pt: String,
+    pub summarized_by_gpu: bool,
+    pub dirty_files_count: usize,
+    pub has_collision: bool,
+    pub has_obese_session: bool,
+    pub wiki_exists: bool,
+    pub last_active_label: String,
+    pub raw_sig: String,
+    pub raw_context_for_gpu: String,
+    pub pending_handoff: Option<SessionHandoff>,
+    pub latest_review: Option<ReviewCard>,
+    pub sessions: Vec<AttentionAgentItem>,
+    pub recent_deliveries: Vec<WorkOrder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgoraSnapshot {
+    pub generated_at: String,
+    pub pulse_headline_pt: String,
+    pub recommended_ai_pt: String,
+    pub tokens_saved_total: i64,
+    pub active_projects_count: usize,
+    pub blockers: Vec<AgoraBlocker>,
+    pub projects: Vec<ProjectPulse>,
+    pub quotas: Vec<QuotaRadarItem>,
+    pub coolest_provider: String,
+    pub gateway_servers_count: usize,
+    pub gateway_recoverable_tokens: i64,
+    pub context_mode_blobs: i64,
+    pub context_mode_tokens_saved: i64,
+    pub needs_gpu_summary: bool,
+}
+
+/// Instant (<50ms) Executive Project-First snapshot for the `Agora` page.
+/// Never surfaces raw truncated system prompts or 1,000-char English handoff dumps:
+/// reuses cached local-GPU human summaries and clean deterministic fallbacks.
+pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
+    let radar = insights::compute_attention_radar(db);
+    let quota = insights::compute_quota_radar(db, cfg);
+    let stats = db.meridian_stats().unwrap_or(crate::db::MeridianStats {
+        total_work_orders: 0,
+        local_succeeded: 0,
+        escalated_count: 0,
+        total_task_runs: 0,
+        t0_t1_runs: 0,
+        t2_t3_runs: 0,
+        local_tokens_used: 0,
+        frontier_tokens_saved: 0,
+        local_offload_ratio: 0.0,
+        memory_count: 0,
+        active_tasks: 0,
+    });
+    let handoffs: Vec<SessionHandoff> = db
+        .list_session_handoffs(None, None, 20)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| h.status != "completed")
+        .collect();
+    let reviews = db.list_review_cards(None, 20).unwrap_or_default();
+    let cutoff_24h = (Utc::now() - Duration::hours(24)).to_rfc3339();
+    let deliveries: Vec<WorkOrder> = db
+        .list_work_orders(30)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| {
+            (w.status == "succeeded" || w.status == "applied" || w.status == "running")
+                && w.created_at >= cutoff_24h
+        })
+        .collect();
+    let gw = mcp_gateway::get_gateway_overview(db).ok();
+    let (ctx_blobs, ctx_saved) = db.context_blob_stats().unwrap_or((0, 0));
+
+    // Group everything by project key (case-insensitive canonical bucket)
+    struct Bucket {
+        display_name: String,
+        repo_path: Option<String>,
+        sessions: Vec<AttentionAgentItem>,
+        handoff: Option<SessionHandoff>,
+        review: Option<ReviewCard>,
+        deliveries: Vec<WorkOrder>,
+        has_collision: bool,
+    }
+
+    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    fn ensure_bucket<'a>(
+        buckets: &'a mut BTreeMap<String, Bucket>,
+        raw_name: &str,
+        repo: Option<String>,
+    ) -> &'a mut Bucket {
+        let clean = normalize_project_name(raw_name, repo.as_deref());
+        let key = clean.to_ascii_lowercase();
+        let entry = buckets.entry(key).or_insert_with(|| Bucket {
+            display_name: clean,
+            repo_path: repo.clone(),
+            sessions: vec![],
+            handoff: None,
+            review: None,
+            deliveries: vec![],
+            has_collision: false,
+        });
+        if entry.repo_path.is_none() && repo.is_some() {
+            entry.repo_path = repo;
+        }
+        entry
+    }
+
+    for ag in radar.agents {
+        let repo = ag.repo_path.clone();
+        let b = ensure_bucket(&mut buckets, &ag.project, repo);
+        b.sessions.push(ag);
+    }
+    for col in &radar.collisions {
+        let b = ensure_bucket(&mut buckets, &col.project, Some(col.repo_path.clone()));
+        b.has_collision = true;
+    }
+    for hf in handoffs {
+        let b = ensure_bucket(&mut buckets, &hf.project, Some(hf.repo_path.clone()));
+        if b.handoff.is_none() {
+            b.handoff = Some(hf);
+        }
+    }
+    for rv in reviews {
+        let b = ensure_bucket(&mut buckets, &rv.project, Some(rv.repo_path.clone()));
+        if b.review.is_none() {
+            b.review = Some(rv);
+        }
+    }
+    for wo in deliveries {
+        let proj = std::path::Path::new(&wo.repo_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Projeto")
+            .to_string();
+        let b = ensure_bucket(&mut buckets, &proj, Some(wo.repo_path.clone()));
+        if b.deliveries.len() < 4 {
+            b.deliveries.push(wo);
+        }
+    }
+
+    // Build ProjectPulse cards with cached GPU summaries (or crisp sanitized fallback)
+    let mut projects: Vec<ProjectPulse> = Vec::new();
+    let mut needs_gpu_summary = false;
+
+    for (key, b) in buckets {
+        // Hide generic "Sessões gerais" if it has no running/attention work and other named projects exist
+        if key == "sessões gerais" && b.sessions.iter().all(|s| s.state == "ready") && b.handoff.is_none() {
+            continue;
+        }
+
+        let mut providers: Vec<String> = Vec::new();
+        for s in &b.sessions {
+            let lbl = provider_label(&s.provider).to_string();
+            if !providers.contains(&lbl) {
+                providers.push(lbl);
+            }
+        }
+        if providers.is_empty() {
+            if let Some(ref hf) = b.handoff {
+                providers.push(provider_label(&hf.source_provider).to_string());
+            } else if let Some(wo) = b.deliveries.first() {
+                providers.push(provider_label(&wo.assigned_engine).to_string());
+            }
+        }
+
+        let needs_att = b.has_collision || b.sessions.iter().any(|s| s.state == "needs_attention");
+        let is_working = b.sessions.iter().any(|s| s.state == "working")
+            || b.deliveries.iter().any(|w| w.status == "running");
+        let has_handoff = b.handoff.is_some();
+
+        let (state, state_label_pt) = if needs_att {
+            ("attention", if b.has_collision { "Conflito potencial" } else { "Precisa de você" })
+        } else if is_working {
+            ("working", "Em andamento")
+        } else if has_handoff {
+            ("handoff", "Bastão pronto")
+        } else {
+            ("calm", "Atualizado")
+        };
+
+        let dirty_files_count = b
+            .sessions
+            .iter()
+            .map(|s| s.dirty_files_count)
+            .max()
+            .unwrap_or(0);
+        let has_obese_session = b.sessions.iter().any(|s| s.obese);
+        let min_idle_secs = b
+            .sessions
+            .iter()
+            .map(|s| s.idle_seconds)
+            .min()
+            .unwrap_or(0);
+        let last_active_label = fmt_idle_label(min_idle_secs, is_working);
+
+        let raw_sig = format!(
+            "{}|{}|{}|{}",
+            b.sessions.len(),
+            b.sessions.first().map(|s| s.last_active_at.as_str()).unwrap_or(""),
+            b.handoff.as_ref().map(|h| h.updated_at.as_str()).unwrap_or(""),
+            b.deliveries.first().map(|w| w.id.as_str()).unwrap_or("")
+        );
+
+        let raw_context_for_gpu = build_raw_project_context(&b.display_name, &b.sessions, b.handoff.as_ref(), &b.deliveries);
+        let cache_key = format!("proj:{key}");
+        let cached = db.get_session_summary(&cache_key).ok().flatten();
+
+        let (headline_pt, status_pt, summarized_by_gpu) = match cached {
+            Some(row) if row.source_sig == raw_sig && !row.human_title.trim().is_empty() => {
+                (row.human_title, row.human_status, row.model_used != "deterministic")
+            }
+            _ => {
+                needs_gpu_summary = true;
+                let (h, st) = deterministic_human_summary(&b.display_name, &b.sessions, b.handoff.as_ref(), &b.deliveries);
+                (h, st, false)
+            }
+        };
+
+        let has_wiki = b
+            .repo_path
+            .as_deref()
+            .map(wiki::wiki_exists)
+            .unwrap_or(false);
+
+        projects.push(ProjectPulse {
+            project: b.display_name,
+            repo_path: b.repo_path,
+            providers,
+            session_count: b.sessions.len(),
+            state: state.to_string(),
+            state_label_pt: state_label_pt.to_string(),
+            headline_pt,
+            status_pt,
+            summarized_by_gpu,
+            dirty_files_count,
+            has_collision: b.has_collision,
+            has_obese_session,
+            wiki_exists: has_wiki,
+            last_active_label,
+            raw_sig,
+            raw_context_for_gpu,
+            pending_handoff: b.handoff,
+            latest_review: b.review,
+            sessions: b.sessions,
+            recent_deliveries: b.deliveries,
+        });
+    }
+
+    // Priority order: attention -> working -> handoff -> calm
+    projects.sort_by_key(|p| match p.state.as_str() {
+        "attention" => 0,
+        "working" => 1,
+        "handoff" => 2,
+        _ => 3,
+    });
+    projects.truncate(8);
+
+    // Build focused Actionable Blockers (ONLY genuine issues requiring human attention)
+    let mut blockers: Vec<AgoraBlocker> = Vec::new();
+    for col in &radar.collisions {
+        let title_pt = if col.providers.len() > 1 {
+            format!("{} mexendo juntas em {}", col.providers.join(" e "), col.project)
+        } else {
+            let who = col.providers.first().map(|s| provider_label(s)).unwrap_or("IA");
+            format!("{} sessões de {} ativas em {}", col.session_count.max(2), who, col.project)
+        };
+        let preview = if col.dirty_files_preview.is_empty() {
+            "alterações abertas no mesmo repositório".to_string()
+        } else {
+            col.dirty_files_preview.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        };
+        blockers.push(AgoraBlocker {
+            id: format!("col:{}", col.project),
+            kind: "collision".to_string(),
+            project: col.project.clone(),
+            title_pt,
+            detail_pt: format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
+            action_label: "Proteger arquivos".to_string(),
+            repo_path: Some(col.repo_path.clone()),
+            ref_id: None,
+        });
+    }
+    for p in &projects {
+        for s in p.sessions.iter().filter(|s| s.state == "needs_attention") {
+            blockers.push(AgoraBlocker {
+                id: format!("att:{}", s.id),
+                kind: "needs_you".to_string(),
+                project: p.project.clone(),
+                title_pt: format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
+                detail_pt: clean_short_line(&s.state_reason, 110),
+                action_label: "Inspecionar".to_string(),
+                repo_path: p.repo_path.clone(),
+                ref_id: Some(s.id.clone()),
+            });
+        }
+        if let Some(ref rv) = p.latest_review {
+            if !rv.approved && rv.verdict != "safe" {
+                blockers.push(AgoraBlocker {
+                    id: format!("rev:{}", rv.id),
+                    kind: "review".to_string(),
+                    project: p.project.clone(),
+                    title_pt: format!("Revisão pendente em {}: {}", p.project, rv.headline_pt),
+                    detail_pt: rv
+                        .risks_pt
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Verifique os pontos apontados antes de commitar.".into()),
+                    action_label: "Revisar em 10s".to_string(),
+                    repo_path: p.repo_path.clone(),
+                    ref_id: Some(rv.id.clone()),
+                });
+            }
+        }
+    }
+
+    let working_projects = projects.iter().filter(|p| p.state == "working").count();
+    let pulse_headline_pt = if !blockers.is_empty() {
+        if blockers.len() == 1 {
+            "1 ponto precisa da sua atenção".to_string()
+        } else {
+            format!("{} pontos precisam da sua atenção", blockers.len())
+        }
+    } else if working_projects > 0 {
+        if working_projects == 1 {
+            "1 projeto em andamento · tudo fluindo".to_string()
+        } else {
+            format!("{working_projects} projetos em andamento · tudo fluindo")
+        }
+    } else if !projects.is_empty() {
+        format!("{} projetos sincronizados · tudo calmo", projects.len())
+    } else {
+        "Tudo calmo · pronto para começar".to_string()
+    };
+
+    let recommended_ai_pt = format!(
+        "Mais folgado agora: {} · GPU local pronta ($0)",
+        quota.coolest_provider
+    );
+
+    AgoraSnapshot {
+        generated_at: Utc::now().to_rfc3339(),
+        pulse_headline_pt,
+        recommended_ai_pt,
+        tokens_saved_total: stats.frontier_tokens_saved,
+        active_projects_count: projects.len(),
+        blockers,
+        projects,
+        quotas: quota.items,
+        coolest_provider: quota.coolest_provider,
+        gateway_servers_count: gw.as_ref().map(|g| g.total_servers).unwrap_or(0),
+        gateway_recoverable_tokens: gw.as_ref().map(|g| g.potential_additional_savings).unwrap_or(0),
+        context_mode_blobs: ctx_blobs,
+        context_mode_tokens_saved: ctx_saved,
+        needs_gpu_summary,
+    }
+}
+
+/// Runs ONE fast batch call on the free local GPU (`qwen3.5:9b`, `think=false`, ~2-4s total)
+/// to synthesize crisp 5-8 word Portuguese titles + 1-line human statuses for every uncached
+/// project card on `Agora`, then returns the refreshed snapshot.
+pub async fn summarize_agora_with_gpu(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> AgoraSnapshot {
+    let db_c = db.clone();
+    let cfg_c = cfg.clone();
+    let snap = tokio::task::spawn_blocking(move || build_agora_snapshot(&db_c, &cfg_c))
+        .await
+        .unwrap_or_else(|_| build_agora_snapshot(db, cfg));
+
+    let targets: Vec<&ProjectPulse> = snap
+        .projects
+        .iter()
+        .filter(|p| !p.summarized_by_gpu && !p.raw_context_for_gpu.trim().is_empty())
+        .take(6)
+        .collect();
+
+    if targets.is_empty() {
+        return snap;
+    }
+
+    let mut batch_prompt = String::from(
+        "Você é o assistente executivo do Equinox. Transforme o contexto técnico bruto de cada projeto abaixo em UM resumo humano calmo em português do Brasil (zero jargão, zero prompt copiado, zero inglês cru).\nResponda APENAS JSON válido no formato:\n{\"projects\":{\"NomeDoProjeto\":{\"title\":\"título humano curto (5-9 palavras)\",\"status\":\"1 frase curta do estado atual (<= 95 chars)\"}}}\n\nProjetos:\n",
+    );
+    for p in &targets {
+        batch_prompt.push_str(&format!(
+            "\n### {}\n{}\n",
+            p.project,
+            p.raw_context_for_gpu.chars().take(420).collect::<String>()
+        ));
+    }
+
+    let msgs = vec![
+        json!({"role": "system", "content": "Responda apenas JSON estrito em português do Brasil natural, conciso e humano."}),
+        json!({"role": "user", "content": batch_prompt}),
+    ];
+
+    if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.15, 520).await {
+        if let Some(parsed) = parse_json(&resp.content) {
+            if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {
+                let now = Utc::now().to_rfc3339();
+                for p in &targets {
+                    let hit = map.get(&p.project).or_else(|| {
+                        map.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&p.project))
+                            .map(|(_, v)| v)
+                    });
+                    if let Some(obj) = hit {
+                        let title = obj
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let status = obj
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !title.is_empty() {
+                            let _ = db.upsert_session_summary(&SessionSummaryRow {
+                                cache_key: format!("proj:{}", p.project.to_ascii_lowercase()),
+                                source_sig: p.raw_sig.clone(),
+                                human_title: clean_short_line(title, 82),
+                                human_status: if status.is_empty() {
+                                    p.status_pt.clone()
+                                } else {
+                                    clean_short_line(status, 110)
+                                },
+                                model_used: resp.model.clone(),
+                                updated_at: now.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let db_c2 = db.clone();
+    let cfg_c2 = cfg.clone();
+    tokio::task::spawn_blocking(move || build_agora_snapshot(&db_c2, &cfg_c2))
+        .await
+        .unwrap_or_else(|_| build_agora_snapshot(db, cfg))
+}
+
+fn normalize_project_name(raw: &str, repo: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
+        if let Some(r) = repo {
+            if let Some(base) = std::path::Path::new(r).file_name().and_then(|s| s.to_str()) {
+                if !base.is_empty() && !base.eq_ignore_ascii_case("web") {
+                    return base.to_string();
+                }
+            }
+        }
+        return "Sessões gerais".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn build_raw_project_context(
+    project: &str,
+    sessions: &[AttentionAgentItem],
+    handoff: Option<&SessionHandoff>,
+    deliveries: &[WorkOrder],
+) -> String {
+    let mut parts = Vec::new();
+    for s in sessions.iter().take(2) {
+        parts.push(format!(
+            "Sessão {} ({}): {}",
+            provider_label(&s.provider),
+            s.state,
+            s.title.chars().take(180).collect::<String>()
+        ));
+    }
+    if let Some(h) = handoff {
+        parts.push(format!(
+            "Bastão ({} -> {}): {} | Próximo: {}",
+            h.source_provider,
+            h.target_provider,
+            h.title.chars().take(120).collect::<String>(),
+            h.pending_next_steps.chars().take(180).collect::<String>()
+        ));
+    }
+    if let Some(w) = deliveries.first() {
+        parts.push(format!("Entrega recente: {} ({})", w.title, w.status));
+    }
+    if parts.is_empty() {
+        format!("Projeto {project}")
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// Deterministic clean humanizer: scrubs ugly raw system prompts ("Você é o Diretor Técnico...",
+/// "Read docs/HANDOFF_...", "Eu queria fazer um software...") BEFORE GPU summary arrives.
+pub fn deterministic_human_summary(
+    project: &str,
+    sessions: &[AttentionAgentItem],
+    handoff: Option<&SessionHandoff>,
+    deliveries: &[WorkOrder],
+) -> (String, String) {
+    if let Some(h) = handoff {
+        let clean_title = h
+            .title
+            .trim()
+            .trim_start_matches("Passagem de Bastão:")
+            .trim_start_matches("Handoff:")
+            .trim();
+        let title = if clean_title.is_empty() || looks_like_raw_prompt(clean_title) {
+            format!("Retomada pronta para {}", provider_label(&h.target_provider))
+        } else {
+            clean_short_line(clean_title, 76)
+        };
+        let status = format!(
+            "Bastão deixado por {} · clique para ver detalhes e copiar retomada.",
+            provider_label(&h.source_provider)
+        );
+        return (title, status);
+    }
+
+    if let Some(wo) = deliveries.first() {
+        if !wo.title.trim().is_empty() {
+            let status = if wo.status == "running" {
+                "Executando etapa na GPU local agora.".to_string()
+            } else {
+                "Entrega concluída recentemente — clique para revisar o diff.".to_string()
+            };
+            return (clean_short_line(&wo.title, 76), status);
+        }
+    }
+
+    if let Some(s) = sessions.first() {
+        let candidate = s.title.trim();
+        let headline = if candidate.is_empty()
+            || candidate.starts_with("Sessão ")
+            || looks_like_raw_prompt(candidate)
+        {
+            if s.dirty_files_count > 0 {
+                format!(
+                    "Desenvolvimento ativo em {} ({} arquivo{} alterado{})",
+                    project,
+                    s.dirty_files_count,
+                    if s.dirty_files_count == 1 { "" } else { "s" },
+                    if s.dirty_files_count == 1 { "" } else { "s" }
+                )
+            } else if s.state == "working" {
+                format!("{} trabalhando ativamente em {}", provider_label(&s.provider), project)
+            } else {
+                format!("Última sessão de {} concluída em {}", provider_label(&s.provider), project)
+            }
+        } else {
+            clean_short_line(candidate, 76)
+        };
+        let status = if s.state == "working" {
+            format!("{} ativo agora · clique para inspecionar.", provider_label(&s.provider))
+        } else {
+            clean_short_line(&s.state_reason, 90)
+        };
+        return (headline, status);
+    }
+
+    (
+        format!("Projeto {project} pronto"),
+        "Nenhuma pendência aberta.".to_string(),
+    )
+}
+
+fn looks_like_raw_prompt(s: &str) -> bool {
+    let l = s.trim().to_ascii_lowercase();
+    l.starts_with("você é o ")
+        || l.starts_with("voce e o ")
+        || l.starts_with("you are ")
+        || l.starts_with("eu queria ")
+        || l.starts_with("quero que voce ")
+        || l.starts_with("quero que você ")
+        || l.starts_with("recentemente fiz ")
+        || l.starts_with("read docs/")
+        || l.starts_with("continue ")
+        || l.contains("```")
+        || l.contains("**")
+        || s.len() > 95
+}
+
+fn clean_short_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s
+        .replace(['\r', '\n', '\t'], " ")
+        .replace("**", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+fn fmt_idle_label(secs: i64, is_working: bool) -> String {
+    if is_working || secs < 90 {
+        return "agora".to_string();
+    }
+    let mins = (secs / 60).max(1);
+    if mins < 60 {
+        format!("há {mins}m")
+    } else {
+        format!("há {}h", mins / 60)
+    }
+}
+
+fn provider_label(p: &str) -> &'static str {
+    match p.to_ascii_lowercase().as_str() {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" | "antigravity" => "Antigravity",
+        "local" => "GPU Local",
+        "any" => "qualquer IA",
+        _ => "IA",
+    }
+}
+
+fn parse_json(raw: &str) -> Option<serde_json::Value> {
+    let t = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        return Some(v);
+    }
+    let s = t.find('{')?;
+    let e = t.rfind('}')?;
+    serde_json::from_str::<serde_json::Value>(&t[s..=e]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_system_prompts_are_scrubbed_into_clean_human_summaries() {
+        let ag = AttentionAgentItem {
+            id: "s1".into(),
+            provider: "gemini".into(),
+            project: "DivisaUE5".into(),
+            repo_path: Some("D:/Dev/games/DivisaUE5".into()),
+            title: "Você é o Diretor Técnico e Arquiteto de um spin-off tático RTS fotorrealista do projeto **DIVISA** construído em **Unreal Engine 5**...".into(),
+            state: "working".into(),
+            state_reason: "Ativo agora".into(),
+            billable_tokens: 50000,
+            obese: false,
+            dirty_files_count: 4,
+            last_active_at: Utc::now().to_rfc3339(),
+            idle_seconds: 10,
+        };
+        let (headline, _) = deterministic_human_summary("DivisaUE5", &[ag], None, &[]);
+        assert!(!headline.contains("Diretor Técnico"));
+        assert!(headline.contains("DivisaUE5"));
+        assert!(headline.contains("4 arquivos"));
+    }
+}

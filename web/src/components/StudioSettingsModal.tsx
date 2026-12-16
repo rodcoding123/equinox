@@ -102,9 +102,11 @@ export function StudioSettingsModal({
 
   const cliCheatsheet = `# Modo CLI-First (zero schema MCP no Turno 0):
 equinox context --scope meu-projeto
+equinox map .                    # gera .equinox/map.md (<150ms)
+equinox symbol compute_ --repo . # pula direto para arquivo:linha
+equinox wiki . --gpu             # compila .equinox/wiki/ na GPU ($0)
+equinox review . --engine local  # cartão executivo de 3 bullets
 equinox ombro
-equinox lease --repo . --files src/app.ts --provider claude
-equinox inbox --to codex --subject "API pronta" --body "Testar /v1"
 equinox filter -- git status`;
 
   return (
@@ -197,6 +199,34 @@ equinox filter -- git status`;
                           }}
                         >
                           {m === 'balanced' ? 'Equilibrado' : 'Máximo'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="st-row">
+                    <div>
+                      <div className="st-row-title">Estilo de resposta (Modo Direto / Caveman)</div>
+                      <div className="st-row-sub">Corta 40–65% de tokens de saída eliminando enrolação sem perder precisão técnica.</div>
+                    </div>
+                    <div className="eq-seg">
+                      {(
+                        [
+                          ['off', 'Normal'],
+                          ['direct', 'Direto'],
+                          ['ultra', 'Ultra'],
+                        ] as const
+                      ).map(([m, lbl]) => (
+                        <button
+                          key={m}
+                          className={`eq-seg-btn ${(setup?.terse_mode ?? 'direct') === m ? 'active' : ''}`}
+                          onClick={async () => {
+                            const r = await api.setupTerseMode(m);
+                            onToast(r.message);
+                            onRefresh();
+                          }}
+                        >
+                          {lbl}
                         </button>
                       ))}
                     </div>
@@ -346,12 +376,22 @@ equinox filter -- git status`;
                   <button
                     className="eq-btn soft sm"
                     onClick={async () => {
+                      const r = await api.wikiAutoMem();
+                      onToast(`Auto-Mem: ${r.sessions_ingested} sessões lidas, ${r.memories_created} aprendizado(s) salvo(s).`);
+                      api.brainList().then((b) => setMemories(b.items)).catch(() => {});
+                    }}
+                  >
+                    <Sparkles size={12} /> Capturar sessões
+                  </button>
+                  <button
+                    className="eq-btn soft sm"
+                    onClick={async () => {
                       const r = await api.brainConsolidate();
                       onToast(`${r.created.length} resumo(s) consolidado(s) na GPU.`);
                       api.brainList().then((b) => setMemories(b.items)).catch(() => {});
                     }}
                   >
-                    <Sparkles size={12} /> Consolidar
+                    Consolidar
                   </button>
                 </div>
 

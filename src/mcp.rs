@@ -678,6 +678,54 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&serde_json::to_string_pretty(&msgs).unwrap()))
         }
+        "equinox_search_output" => {
+            let blob_id = args
+                .get("blob_id")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `blob_id`".to_string()))?;
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let hits = db
+                .search_context_blob(blob_id, query, limit)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&hits).unwrap()))
+        }
+        "equinox_find_symbol" => {
+            let repo_path = args
+                .get("repo_path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `repo_path`".to_string()))?;
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `query`".to_string()))?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let hits = crate::codemap::find_symbols(repo_path, query, limit)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&hits).unwrap()))
+        }
+        "equinox_review_diff" => {
+            let repo_path = args
+                .get("repo_path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `repo_path`".to_string()))?
+                .to_string();
+            let card = crate::review::generate_review_card(
+                db,
+                &cfg,
+                engine,
+                tx,
+                crate::review::GenerateReviewReq {
+                    repo_path,
+                    project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                    work_order_id: args.get("work_order_id").and_then(|v| v.as_str()).map(String::from),
+                    reviewer_engine: args.get("reviewer_engine").and_then(|v| v.as_str()).map(String::from),
+                },
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&card).unwrap()))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -958,6 +1006,46 @@ fn mcp_tool_definitions() -> Value {
                     "provider": { "type": "string" },
                     "unread_only": { "type": "boolean" }
                 }
+            }
+        },
+        {
+            "name": "equinox_search_output",
+            "description": "Context-Mode SQLite FTS5 search: query specific relevant lines inside a large sandboxed tool output (blob_id returned by equinox_mcp_call) to cut context bloat by 95-99%.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blob_id": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["blob_id", "query"]
+            }
+        },
+        {
+            "name": "equinox_find_symbol",
+            "description": "Serena-style fast symbol & route lookup (<150ms, 0 GPU): returns exact file:line, signature, and 4-line context so you read ONLY the exact lines needed instead of entire files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["repo_path", "query"]
+            }
+        },
+        {
+            "name": "equinox_review_diff",
+            "description": "Driver-Reviewer Executive Card: have the free local GPU or a sibling AI (codex/claude/gemini) produce a 3-bullet human summary + risk verdict for uncommitted changes or a Work Order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "project": { "type": "string" },
+                    "work_order_id": { "type": "string" },
+                    "reviewer_engine": { "type": "string", "enum": ["local", "codex", "claude", "gemini"] }
+                },
+                "required": ["repo_path"]
             }
         }
     ])

@@ -42,6 +42,7 @@ pub struct SetupStatus {
     pub gemini_connected: bool,
     pub protocols_synced: bool,
     pub offload_mode: String,
+    pub terse_mode: String,
     pub offload_skill_installed: bool,
     pub enforce_hooks: bool,
     pub hooks_installed: bool,
@@ -100,6 +101,7 @@ pub async fn get_setup_status(
         gemini_connected,
         protocols_synced: check_protocols_synced(),
         offload_mode: cfg.routing.offload_mode.clone(),
+        terse_mode: cfg.routing.terse_mode.clone(),
         offload_skill_installed: check_offload_skill_installed(),
         enforce_hooks: cfg.routing.enforce_hooks,
         hooks_installed,
@@ -1358,8 +1360,100 @@ fn check_json_has_equinox(path: &PathBuf) -> bool {
 
 const PROTOCOL_BEGIN: &str = "<!-- EQUINOX:BEGIN -->";
 const PROTOCOL_END: &str = "<!-- EQUINOX:END -->";
+const TERSE_BEGIN: &str = "<!-- EQUINOX:TERSE:BEGIN -->";
+const TERSE_END: &str = "<!-- EQUINOX:TERSE:END -->";
 const RULES_BEGIN: &str = "<!-- EQUINOX:RULES:BEGIN -->";
 const RULES_END: &str = "<!-- EQUINOX:RULES:END -->";
+
+pub fn terse_mode_block(mode: &str) -> Option<&'static str> {
+    match mode {
+        "direct" => Some(
+            r#"<!-- EQUINOX:TERSE:BEGIN -->
+## Modo Direto (Economia de Saída — Equinox)
+- Corte 40–60% do volume de resposta sem perder precisão técnica: sem saudações, sem repetir a pergunta, sem encerramentos genéricos ("Espero ter ajudado!").
+- Vá direto ao código, diagnóstico ou bullets objetivos com `arquivo:linha`.
+<!-- EQUINOX:TERSE:END -->"#,
+        ),
+        "ultra" => Some(
+            r#"<!-- EQUINOX:TERSE:BEGIN -->
+## Modo Ultra-Enxuto / Caveman (Economia Máxima de Saída — Equinox)
+- Comunique-se em estilo telegráfico de altíssima densidade (-65% tokens de output): zero prosa, zero rodeios, zero explicações óbvias.
+- Responda apenas com: causa em 1 linha, diff/código exato, comando de teste e status final. Mantenha 100% da exatidão técnica.
+<!-- EQUINOX:TERSE:END -->"#,
+        ),
+        _ => None,
+    }
+}
+
+pub async fn set_terse_mode(
+    mode: &str,
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+) -> Result<Value> {
+    let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "normal" | "desligado" => "off",
+        "ultra" | "caveman" | "max" => "ultra",
+        _ => "direct",
+    };
+    {
+        let mut cfg = cfg_lock.write().await;
+        cfg.routing.terse_mode = normalized.to_string();
+        cfg.save()?;
+    }
+
+    let maybe_block = terse_mode_block(normalized);
+    let mut touched = 0usize;
+    for path in protocol_target_files() {
+        if let Some(parent) = path.parent() {
+            if maybe_block.is_none() && !path.exists() {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let cleaned = strip_named_fenced_block(&existing, TERSE_BEGIN, TERSE_END);
+        let updated = if let Some(b) = maybe_block {
+            if cleaned.trim().is_empty() {
+                format!("{b}\n")
+            } else {
+                format!("{}\n\n{}\n", cleaned.trim_end(), b)
+            }
+        } else if cleaned.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", cleaned.trim_end())
+        };
+        let _ = std::fs::write(&path, updated);
+        touched += 1;
+    }
+
+    let message = match normalized {
+        "ultra" => format!("Modo Ultra-Enxuto (Caveman) ativado nas {touched} IAs (-60% tokens de saída)."),
+        "direct" => format!("Modo Direto ativado nas {touched} IAs (-40% tokens de saída sem perder clareza)."),
+        _ => "Modo Direto desativado — respostas voltam ao estilo padrão.".to_string(),
+    };
+    let _ = db.log_event("kaizen", "equinox", "Modo de concisão atualizado", &message, 0, 0);
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"terse_mode": normalized}}).to_string());
+    Ok(json!({ "ok": true, "terse_mode": normalized, "message": message }))
+}
+
+fn strip_named_fenced_block(content: &str, begin: &str, end: &str) -> String {
+    if let (Some(s), Some(e)) = (content.find(begin), content.find(end)) {
+        if e >= s {
+            let after = e + end.len();
+            let before = content[..s].trim_end();
+            let rest = content[after..].trim_start();
+            return match (before.is_empty(), rest.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => rest.to_string(),
+                (false, true) => before.to_string(),
+                (false, false) => format!("{before}\n\n{rest}"),
+            };
+        }
+    }
+    content.to_string()
+}
 
 fn equinox_protocol_block(offload_mode: &str) -> &'static str {
     if offload_mode == "maximum" {

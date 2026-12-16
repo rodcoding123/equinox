@@ -1,5 +1,7 @@
+use crate::agora;
 use crate::bootstrap;
 use crate::brain;
+use crate::codemap;
 use crate::config::{self, EquinoxConfig, LocalEngineConfig};
 use crate::db::{Db, NewMemory};
 use crate::filter;
@@ -12,10 +14,12 @@ use crate::ombro;
 use crate::orchestrator;
 use crate::providers;
 use crate::remote;
+use crate::review;
 use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
 use crate::setup::{self, InstallJobState};
 use crate::telemetry::{self, CaptureHandoffReq};
+use crate::wiki;
 use crate::worker::{self, DispatchWorkOrderReq};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, Uri, header};
@@ -135,6 +139,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/remote/rotate", post(rotate_remote_credentials))
         .route("/api/remote/pair", post(pair_remote_device))
         .route("/manifest.webmanifest", get(serve_pwa_manifest))
+        // Equinox v5.0 Maestro: Project-First Agora, Modo Direto (Caveman), Context-Mode, CodeMap, Wiki/Auto-Mem & Review Cards
+        .route("/api/agora", get(get_agora_snapshot))
+        .route("/api/agora/summarize", post(summarize_agora_gpu))
+        .route("/api/setup/terse-mode", post(set_terse_mode_api))
+        .route("/api/context-mode/search", get(search_context_blob_api))
+        .route("/api/codemap/build", post(build_codemap_api))
+        .route("/api/codemap/search", get(search_codemap_api))
+        .route("/api/wiki", get(list_wiki_api))
+        .route("/api/wiki/compile", post(compile_wiki_api))
+        .route("/api/wiki/auto-mem", post(run_auto_mem_api))
+        .route("/api/reviews", get(list_reviews_api))
+        .route("/api/reviews/generate", post(generate_review_api))
+        .route("/api/reviews/{id}/approve", post(approve_review_api))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -1890,4 +1907,155 @@ async fn serve_pwa_manifest() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "application/manifest+json")],
         manifest.to_string(),
     )
+}
+
+// ---------- EQUINOX v5.0: AGORA, TERSE MODE, CONTEXT-MODE, CODEMAP, WIKI & REVIEW CARDS ----------
+
+async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    let cfg = state.cfg.read().await.clone();
+    match tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db, &cfg)).await {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn summarize_agora_gpu(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let snap = agora::summarize_agora_with_gpu(&state.db, &cfg, &state.engine).await;
+    Json(snap)
+}
+
+#[derive(Deserialize)]
+struct TerseModeBody {
+    mode: String,
+}
+
+async fn set_terse_mode_api(
+    State(state): State<AppState>,
+    Json(body): Json<TerseModeBody>,
+) -> impl IntoResponse {
+    match setup::set_terse_mode(&body.mode, &state.cfg, &state.db, &state.tx).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextSearchQuery {
+    blob_id: String,
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn search_context_blob_api(
+    State(state): State<AppState>,
+    Query(q): Query<ContextSearchQuery>,
+) -> impl IntoResponse {
+    match state.db.search_context_blob(&q.blob_id, &q.q, q.limit.unwrap_or(6)) {
+        Ok(hits) => (StatusCode::OK, Json(json!({ "hits": hits }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RepoBody {
+    repo_path: String,
+    use_gpu: Option<bool>,
+}
+
+async fn build_codemap_api(Json(body): Json<RepoBody>) -> impl IntoResponse {
+    let repo = body.repo_path;
+    match tokio::task::spawn_blocking(move || codemap::build_code_map(&repo)).await {
+        Ok(Ok(sum)) => (StatusCode::OK, Json(sum)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SymbolQuery {
+    repo_path: String,
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn search_codemap_api(Query(q): Query<SymbolQuery>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || codemap::find_symbols(&q.repo_path, &q.q, q.limit.unwrap_or(12))).await {
+        Ok(Ok(hits)) => (StatusCode::OK, Json(json!({ "symbols": hits }))).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WikiQuery {
+    repo_path: String,
+}
+
+async fn list_wiki_api(Query(q): Query<WikiQuery>) -> impl IntoResponse {
+    let pages = wiki::list_wiki_pages(&q.repo_path);
+    Json(json!({ "pages": pages }))
+}
+
+async fn compile_wiki_api(
+    State(state): State<AppState>,
+    Json(body): Json<RepoBody>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match wiki::compile_project_wiki(
+        &state.db,
+        &cfg,
+        &state.engine,
+        &state.tx,
+        &body.repo_path,
+        body.use_gpu.unwrap_or(true),
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn run_auto_mem_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let res = wiki::run_passive_auto_mem(&state.db, &cfg, &state.engine, &state.tx, true).await;
+    Json(res)
+}
+
+#[derive(Deserialize)]
+struct ReviewQuery {
+    project: Option<String>,
+}
+
+async fn list_reviews_api(
+    State(state): State<AppState>,
+    Query(q): Query<ReviewQuery>,
+) -> impl IntoResponse {
+    match state.db.list_review_cards(q.project.as_deref(), 20) {
+        Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn generate_review_api(
+    State(state): State<AppState>,
+    Json(req): Json<review::GenerateReviewReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match review::generate_review_card(&state.db, &cfg, &state.engine, &state.tx, req).await {
+        Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn approve_review_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.approve_review_card(&id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

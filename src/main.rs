@@ -1,7 +1,9 @@
+mod agora;
 mod api;
 mod bootstrap;
 mod brain;
 mod catalog;
+mod codemap;
 mod config;
 mod db;
 mod filter;
@@ -16,10 +18,12 @@ mod ombro;
 mod orchestrator;
 mod providers;
 mod remote;
+mod review;
 mod router;
 mod scheduler;
 mod setup;
 mod telemetry;
+mod wiki;
 mod worker;
 
 use anyhow::Result;
@@ -146,6 +150,33 @@ enum Commands {
         summary: String,
         #[arg(long, default_value = "Continuar próxima etapa")]
         next: String,
+    },
+    /// Semantic Code Cartographer (<150ms, 0 GPU): writes compact .equinox/map.md with file:line symbols
+    Map {
+        #[arg(default_value = ".")]
+        repo: String,
+    },
+    /// Serena-style symbol search: jump directly to exact file:line without reading whole files
+    Symbol {
+        query: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+    },
+    /// Karpathy-style LLM Wiki compiler: generates .equinox/wiki/{index,architecture,decisions,gotchas,log}.md
+    Wiki {
+        #[arg(default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        gpu: bool,
+    },
+    /// Generate a 3-bullet Executive Review Card for uncommitted git diff (local GPU or peer AI)
+    Review {
+        #[arg(default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "local")]
+        engine: String,
     },
 }
 
@@ -485,6 +516,59 @@ async fn main() -> Result<()> {
                 },
             )?;
             println!("Handoff salvo: {} (branch: {:?})", saved.id, saved.git_branch);
+        }
+        Commands::Map { repo } => {
+            let summary = codemap::build_code_map(&repo)?;
+            println!(
+                "CodeMap gerado em {} ({} arquivos · {} símbolos · {} rotas · {}ms)",
+                summary.map_path,
+                summary.files_scanned,
+                summary.symbols_indexed,
+                summary.routes_found,
+                summary.duration_ms
+            );
+        }
+        Commands::Symbol { query, repo, limit } => {
+            let hits = codemap::find_symbols(&repo, &query, limit)?;
+            if hits.is_empty() {
+                println!("Nenhum símbolo encontrado para `{query}`.");
+            } else {
+                for h in hits {
+                    println!("{}:{} [{}] {}", h.file, h.line, h.kind, h.signature);
+                }
+            }
+        }
+        Commands::Wiki { repo, gpu } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let engine = LocalEngineManager::new(&cfg.local_engine);
+            let (tx, _) = broadcast::channel::<String>(8);
+            let res = wiki::compile_project_wiki(&db, &cfg, &engine, &tx, &repo, gpu).await?;
+            println!("{} ({} páginas em {})", res.message, res.pages_written.len(), res.wiki_dir);
+        }
+        Commands::Review { repo, engine: rev_engine } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let local_eng = LocalEngineManager::new(&cfg.local_engine);
+            let (tx, _) = broadcast::channel::<String>(8);
+            let card = review::generate_review_card(
+                &db,
+                &cfg,
+                &local_eng,
+                &tx,
+                review::GenerateReviewReq {
+                    repo_path: repo,
+                    project: None,
+                    work_order_id: None,
+                    reviewer_engine: Some(rev_engine),
+                },
+            )
+            .await?;
+            println!("[{}] {}", card.verdict.to_uppercase(), card.headline_pt);
+            for c in &card.changes_pt {
+                println!("  • {c}");
+            }
+            for r in &card.risks_pt {
+                println!("  ! RISCO: {r}");
+            }
         }
         Commands::ImportTasks => {
             let db = Db::open(&EquinoxConfig::db_path())?;

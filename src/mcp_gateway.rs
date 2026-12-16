@@ -637,15 +637,47 @@ pub async fn call_gateway_tool(
         call_stdio_mcp_tool(&srv, tool_name, arguments).await?
     };
 
-    let _ = db.log_event(
-        "mcp_gateway",
-        &srv.source_provider,
-        &format!("Lazy MCP call: {}.{}", srv.name, tool_name),
-        "Executado sob demanda sem carregar schemas globais no Turno 0",
-        0,
-        EST_TOKENS_PER_MCP_SERVER,
-    );
-    Ok(res)
+    let serialized = serde_json::to_string_pretty(&res).unwrap_or_default();
+    const CONTEXT_MODE_THRESHOLD_CHARS: usize = 5_500;
+    let final_res = if serialized.len() > CONTEXT_MODE_THRESHOLD_CHARS {
+        let label = format!("{}.{}", srv.name, tool_name);
+        if let Ok((blob_id, chunks, raw_chars)) = db.stash_context_blob(&label, &serialized) {
+            let preview: String = serialized.chars().take(1_100).collect();
+            let tokens_saved = ((raw_chars - 1_100).max(0) / 4) + EST_TOKENS_PER_MCP_SERVER;
+            let _ = db.log_event(
+                "context_mode",
+                &srv.source_provider,
+                &format!("Context-Mode sandboxing: {label}"),
+                &format!("{} chars -> 1.1k preview ({chunks} chunks FTS5 em {blob_id})", raw_chars),
+                0,
+                tokens_saved,
+            );
+            json!({
+                "context_mode": true,
+                "blob_id": blob_id,
+                "label": label,
+                "raw_chars": raw_chars,
+                "chunks": chunks,
+                "est_tokens_saved": tokens_saved,
+                "how_to_read": format!("Output grande armazenado em SQLite FTS5 local para economizar 95%+ de contexto. Chame equinox_search_output(blob_id=\"{blob_id}\", query=\"<palavras-chave>\") para ler apenas os trechos relevantes."),
+                "preview": preview
+            })
+        } else {
+            res
+        }
+    } else {
+        let _ = db.log_event(
+            "mcp_gateway",
+            &srv.source_provider,
+            &format!("Lazy MCP call: {}.{}", srv.name, tool_name),
+            "Executado sob demanda sem carregar schemas globais no Turno 0",
+            0,
+            EST_TOKENS_PER_MCP_SERVER,
+        );
+        res
+    };
+
+    Ok(final_res)
 }
 
 async fn fetch_http_tools_list(url: &str, headers_json: &str) -> Result<Vec<Value>> {

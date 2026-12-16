@@ -507,6 +507,17 @@ pub fn spawn_scheduler_loop(
                     let _ = crate::insights::maybe_run_idle_insights(&db_i, &cfg_i, &eng_i, &tx_i).await;
                 });
             }
+            // v5.0: Passive Auto-Mem (claude-mem style across Claude + Codex + Antigravity) every 20m when idle
+            if now_local.minute() % 20 == 0 && cfg.routing.auto_wiki_enabled && worker::queue_is_empty() {
+                let db_w = db.clone();
+                let cfg_w = cfg.clone();
+                let eng_w = engine.clone();
+                let tx_w = tx.clone();
+                tokio::spawn(async move {
+                    let _ = crate::wiki::run_passive_auto_mem(&db_w, &cfg_w, &eng_w, &tx_w, true).await;
+                });
+            }
+
             // v3.0: Idle AutoResearch local model shootout (checks every 15 min; runs at most 1x / 72h when PC idle >= 20m)
             if now_local.minute() % 15 == 0 {
                 let db_a = db.clone();
