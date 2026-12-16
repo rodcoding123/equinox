@@ -1019,3 +1019,486 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ============================================================================
+// 6. LIVE SPATIAL TOPOLOGY + LOCAL GPU FIFO QUEUE SNAPSHOT (v5.6.0)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologySessionBrief {
+    pub id: String,
+    pub provider: String,
+    pub project: String,
+    pub repo_path: Option<String>,
+    pub git_branch: Option<String>,
+    pub dirty_files_count: usize,
+    /// "working" | "needs_attention" | "idle"
+    pub state: String,
+    pub activity_pt: String,
+    pub last_active_label: String,
+    pub billable_tokens: u64,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyProviderNode {
+    /// "claude" | "codex" | "gemini"
+    pub provider: String,
+    pub label: String,
+    /// "working" | "attention" | "idle"
+    pub state: String,
+    pub active_count: usize,
+    pub attention_count: usize,
+    pub current_project: Option<String>,
+    pub current_activity_pt: String,
+    pub meta_pt: String,
+    pub owns_local_job: bool,
+    pub sessions: Vec<TopologySessionBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalQueueItem {
+    pub id: String,
+    /// 0 = currently running on GPU; 1..N = waiting in FIFO queue
+    pub position: usize,
+    /// "running" | "queued"
+    pub status: String,
+    pub title: String,
+    pub project: String,
+    pub requested_by: String,
+    pub steps_taken: i64,
+    pub max_steps: i64,
+    pub last_step_pt: String,
+    pub elapsed_secs: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentLocalJob {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub requested_by: String,
+    pub status: String,
+    pub duration_secs: f32,
+    pub quality_score: i64,
+    pub tokens_saved: i64,
+    pub finished_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalGpuTopologyNode {
+    pub model: String,
+    pub engine_status: String,
+    pub busy: bool,
+    pub arena_running: bool,
+    pub arena_status_pt: Option<String>,
+    pub arena_percent: u8,
+    pub max_concurrent: usize,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub pressure: String,
+    pub pressure_summary_pt: String,
+    pub vram_free_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    pub ram_free_mb: u64,
+    pub ram_total_mb: u64,
+    pub running_jobs: Vec<LocalQueueItem>,
+    pub queued_jobs: Vec<LocalQueueItem>,
+    pub recent_jobs: Vec<RecentLocalJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubTopologyNode {
+    pub active_ais: usize,
+    pub leases_count: usize,
+    pub unread_messages: usize,
+    pub pending_handoffs: usize,
+    pub notes_count: usize,
+    pub memories_count: usize,
+    pub tokens_saved_total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTopologySnapshot {
+    pub generated_at: String,
+    pub providers: Vec<TopologyProviderNode>,
+    pub hub: HubTopologyNode,
+    pub local_gpu: LocalGpuTopologyNode,
+}
+
+fn short_rel_age(iso: &str) -> String {
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return "recente".into();
+    };
+    let secs = (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0);
+    if secs < 60 {
+        format!("há {secs}s")
+    } else if secs < 3600 {
+        format!("há {}m", secs / 60)
+    } else if secs < 86400 {
+        format!("há {}h", secs / 3600)
+    } else {
+        format!("há {}d", secs / 86400)
+    }
+}
+
+fn project_from_repo(repo_path: &str) -> String {
+    Path::new(repo_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Projeto")
+        .to_string()
+}
+
+fn norm_provider_tag(raw: &str) -> &'static str {
+    let l = raw.to_ascii_lowercase();
+    if l.contains("claude") {
+        "claude"
+    } else if l.contains("codex") {
+        "codex"
+    } else if l.contains("gemini") || l.contains("antigravity") {
+        "gemini"
+    } else {
+        "local"
+    }
+}
+
+fn clean_activity_line(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Builds a live, low-latency (<10ms) snapshot of what every node on the Fluxo topology map is
+/// ACTUALLY working on right now, including the exact in-memory FIFO queue for the Local GPU.
+pub async fn build_live_topology_snapshot(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> LiveTopologySnapshot {
+    let (queue, eng_st) = tokio::join!(
+        worker::queue_status(cfg, engine),
+        engine.status(&cfg.local_engine),
+    );
+    let arena_prog = crate::arena::get_progress();
+
+    // Reuse cached Agora snapshot (<1ms) whenever available; fallback to fast blocking build
+    let agora_snap: crate::agora::AgoraSnapshot = if let Some(hit) = crate::warm_cache::get("agora") {
+        serde_json::from_value(hit.value).unwrap_or_else(|_| crate::agora::build_agora_snapshot(db, cfg))
+    } else {
+        let db_c = db.clone();
+        let cfg_c = cfg.clone();
+        tokio::task::spawn_blocking(move || crate::agora::build_agora_snapshot(&db_c, &cfg_c))
+            .await
+            .unwrap_or_else(|_| crate::agora::build_agora_snapshot(db, cfg))
+    };
+
+    // 1. Build live Local GPU running & queued FIFO lists
+    let mut running_jobs: Vec<LocalQueueItem> = Vec::new();
+    let mut queued_jobs: Vec<LocalQueueItem> = Vec::new();
+    let mut seen_wo_ids: HashSet<String> = HashSet::new();
+
+    let build_queue_item = |wo: &crate::db::WorkOrder, pos: usize, forced_status: &str| -> LocalQueueItem {
+        let steps = db.list_work_order_steps(&wo.id).unwrap_or_default();
+        let last_step_pt = steps
+            .last()
+            .map(|st| {
+                let txt = if !st.input_summary.trim().is_empty() {
+                    &st.input_summary
+                } else {
+                    &st.output_summary
+                };
+                clean_activity_line(txt, 76)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if forced_status == "queued" {
+                    format!("Na fila FIFO (#{pos}) aguardando slot livre da GPU")
+                } else {
+                    "Executando na GPU local…".into()
+                }
+            });
+        let ref_ts = wo.started_at.as_deref().unwrap_or(&wo.created_at);
+        let elapsed_secs = chrono::DateTime::parse_from_rfc3339(ref_ts)
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0) as u64)
+            .unwrap_or(0);
+        LocalQueueItem {
+            id: wo.id.clone(),
+            position: pos,
+            status: forced_status.to_string(),
+            title: clean_activity_line(&wo.title, 72),
+            project: project_from_repo(&wo.repo_path),
+            requested_by: wo.requested_by.clone(),
+            steps_taken: wo.steps_taken,
+            max_steps: wo.max_steps,
+            last_step_pt,
+            elapsed_secs,
+            created_at: wo.created_at.clone(),
+        }
+    };
+
+    for id in &queue.running_ids {
+        if seen_wo_ids.insert(id.clone()) {
+            if let Ok(Some(wo)) = db.get_work_order(id) {
+                running_jobs.push(build_queue_item(&wo, 0, "running"));
+            }
+        }
+    }
+    for (idx, id) in queue.queued_ids.iter().enumerate() {
+        if seen_wo_ids.insert(id.clone()) {
+            if let Ok(Some(wo)) = db.get_work_order(id) {
+                queued_jobs.push(build_queue_item(&wo, idx + 1, "queued"));
+            }
+        }
+    }
+
+    // Also include any live DB work order not yet in memory map (and sweep orphans cleanly!)
+    let recent_wos = db.list_work_orders(35).unwrap_or_default();
+    let mut recent_jobs: Vec<RecentLocalJob> = Vec::new();
+    for mut wo in recent_wos {
+        if wo.assigned_engine != "local" {
+            continue;
+        }
+        if wo.status == "running" || wo.status == "queued" {
+            if worker::fail_if_stale_orphan(db, &mut wo) {
+                continue;
+            }
+            if seen_wo_ids.insert(wo.id.clone()) {
+                if wo.status == "running" {
+                    running_jobs.push(build_queue_item(&wo, 0, "running"));
+                } else {
+                    let pos = queued_jobs.len() + 1;
+                    queued_jobs.push(build_queue_item(&wo, pos, "queued"));
+                }
+            }
+        } else if recent_jobs.len() < 6
+            && matches!(wo.status.as_str(), "succeeded" | "applied" | "failed")
+        {
+            let fin = wo
+                .finished_at
+                .as_deref()
+                .unwrap_or(&wo.created_at);
+            recent_jobs.push(RecentLocalJob {
+                id: wo.id.clone(),
+                title: clean_activity_line(&wo.title, 68),
+                project: project_from_repo(&wo.repo_path),
+                requested_by: wo.requested_by.clone(),
+                status: wo.status.clone(),
+                duration_secs: ((wo.duration_ms as f32 / 1000.0) * 10.0).round() / 10.0,
+                quality_score: wo.quality_score,
+                tokens_saved: wo.frontier_tokens_saved,
+                finished_label: short_rel_age(fin),
+            });
+        }
+    }
+
+    let local_requesters: HashSet<&'static str> = running_jobs
+        .iter()
+        .chain(queued_jobs.iter())
+        .map(|j| norm_provider_tag(&j.requested_by))
+        .collect();
+
+    // 2. Map live Agora project summaries & sessions to Claude / Codex / Antigravity nodes
+    let is_generic_text = |raw: &str| -> bool {
+        let low = raw.trim().to_ascii_lowercase();
+        low.is_empty()
+            || low == "ativo agora"
+            || low.contains("ativo recentemente")
+            || low.starts_with("sessão ")
+            || low.starts_with("sessao ")
+            || low.contains("trabalhando ativamente em")
+    };
+
+    let mut sessions_by_provider: HashMap<&'static str, Vec<(i64, TopologySessionBrief)>> =
+        HashMap::new();
+    for proj in &agora_snap.projects {
+        for s in &proj.sessions {
+            let pkey = norm_provider_tag(&s.provider);
+            let activity = if proj.summarized_by_gpu && !is_generic_text(&proj.headline_pt) {
+                clean_activity_line(&proj.headline_pt, 68)
+            } else if !is_generic_text(&s.title) {
+                clean_activity_line(&s.title, 68)
+            } else if !is_generic_text(&proj.headline_pt) {
+                clean_activity_line(&proj.headline_pt, 68)
+            } else if !is_generic_text(&proj.status_pt) {
+                clean_activity_line(&proj.status_pt, 68)
+            } else if !is_generic_text(&s.state_reason) {
+                clean_activity_line(&s.state_reason, 68)
+            } else {
+                format!("Trabalhando em {}", proj.project)
+            };
+            let state = match s.state.as_str() {
+                "needs_attention" => "needs_attention",
+                "working" | "running" => "working",
+                _ => "idle",
+            }
+            .to_string();
+            sessions_by_provider.entry(pkey).or_default().push((
+                s.idle_seconds.max(0),
+                TopologySessionBrief {
+                    id: s.id.clone(),
+                    provider: pkey.to_string(),
+                    project: proj.project.clone(),
+                    repo_path: s.repo_path.clone().or_else(|| proj.repo_path.clone()),
+                    git_branch: proj.pending_handoff.as_ref().and_then(|h| h.git_branch.clone()),
+                    dirty_files_count: s.dirty_files_count,
+                    state,
+                    activity_pt: activity,
+                    last_active_label: short_rel_age(&s.last_active_at),
+                    billable_tokens: s.billable_tokens,
+                    model: None,
+                },
+            ));
+        }
+    }
+
+    let mut providers = Vec::new();
+    let mut active_ais = 0usize;
+
+    for (pkey, label, idle_fallback) in [
+        ("claude", "Claude", "Livre · pronto p/ arquitetura & revisão"),
+        ("codex", "Codex", "Livre · pronto p/ edições pesadas"),
+        ("gemini", "Antigravity", "Livre · pronto p/ pesquisa & visual"),
+    ] {
+        let mut raw_list = sessions_by_provider.remove(pkey).unwrap_or_default();
+        // Sort: needs_attention -> working -> idle, then named project first, then most recently active!
+        raw_list.sort_by_key(|(idle_s, s)| {
+            let st_rank = match s.state.as_str() {
+                "needs_attention" => 0,
+                "working" => 1,
+                _ => 2,
+            };
+            let generic_proj = if s.project.eq_ignore_ascii_case("sessões gerais") { 1 } else { 0 };
+            (st_rank, generic_proj, *idle_s)
+        });
+        let list: Vec<TopologySessionBrief> = raw_list.into_iter().map(|(_, s)| s).collect();
+        let attention_count = list.iter().filter(|s| s.state == "needs_attention").count();
+        let working_count = list.iter().filter(|s| s.state == "working").count();
+        let active_count = attention_count + working_count;
+        if active_count > 0 {
+            active_ais += 1;
+        }
+        let state = if attention_count > 0 {
+            "attention"
+        } else if working_count > 0 {
+            "working"
+        } else {
+            "idle"
+        }
+        .to_string();
+
+        let lead = list.first();
+        let current_project = lead.map(|s| s.project.clone());
+        let current_activity_pt = if let Some(top) = lead {
+            if active_count > 0 {
+                top.activity_pt.clone()
+            } else {
+                format!("{} ({})", top.activity_pt, top.last_active_label)
+            }
+        } else {
+            idle_fallback.to_string()
+        };
+
+        let meta_pt = if let Some(top) = lead {
+            let mut parts = Vec::new();
+            if active_count > 1 {
+                parts.push(format!("{active_count} sessões ativas"));
+            } else if let Some(ref br) = top.git_branch {
+                parts.push(br.clone());
+            }
+            if top.dirty_files_count > 0 {
+                parts.push(format!("{} arq.", top.dirty_files_count));
+            }
+            if parts.is_empty() {
+                parts.push(top.last_active_label.clone());
+            }
+            parts.join(" · ")
+        } else {
+            "Sem sessão ativa".into()
+        };
+
+        providers.push(TopologyProviderNode {
+            provider: pkey.to_string(),
+            label: label.to_string(),
+            state,
+            active_count,
+            attention_count,
+            current_project,
+            current_activity_pt,
+            meta_pt,
+            owns_local_job: local_requesters.contains(pkey),
+            sessions: list,
+        });
+    }
+
+    // 3. Hub summary counts
+    let leases_count = db.list_active_leases(None).map(|v| v.len()).unwrap_or(0);
+    let unread_messages = db
+        .list_agent_messages(None, true, 50)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let pending_handoffs = db
+        .list_session_handoffs(None, None, 20)
+        .map(|v| v.into_iter().filter(|h| h.status != "completed").count())
+        .unwrap_or(0);
+    let notes_count = list_project_notes(None).map(|v| v.len()).unwrap_or(0);
+    let stats = db.meridian_stats().ok();
+
+    let model_name = if !eng_st.active_model.trim().is_empty() {
+        eng_st.active_model.clone()
+    } else if !cfg.local_engine.model.trim().is_empty() {
+        cfg.local_engine.model.clone()
+    } else {
+        "GPU Local".into()
+    };
+
+    let running_count = running_jobs.len().max(queue.running_count);
+    let queued_count = queued_jobs.len().max(queue.queued_count);
+    let busy = running_count > 0 || queued_count > 0 || arena_prog.running;
+
+    LiveTopologySnapshot {
+        generated_at: Utc::now().to_rfc3339(),
+        providers,
+        hub: HubTopologyNode {
+            active_ais,
+            leases_count,
+            unread_messages,
+            pending_handoffs,
+            notes_count,
+            memories_count: stats.as_ref().map(|s| s.memory_count as usize).unwrap_or(0),
+            tokens_saved_total: stats.as_ref().map(|s| s.frontier_tokens_saved).unwrap_or(0),
+        },
+        local_gpu: LocalGpuTopologyNode {
+            model: model_name,
+            engine_status: eng_st.status,
+            busy,
+            arena_running: arena_prog.running,
+            arena_status_pt: if arena_prog.running {
+                Some(arena_prog.status_pt)
+            } else {
+                None
+            },
+            arena_percent: arena_prog.percent,
+            max_concurrent: queue.max_concurrent,
+            running_count,
+            queued_count,
+            pressure: queue.pressure,
+            pressure_summary_pt: queue.summary_pt,
+            vram_free_mb: queue.vram_free_mb,
+            vram_total_mb: queue.vram_total_mb,
+            ram_free_mb: queue.ram_free_mb,
+            ram_total_mb: queue.ram_total_mb,
+            running_jobs,
+            queued_jobs,
+            recent_jobs,
+        },
+    }
+}

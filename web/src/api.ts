@@ -653,6 +653,97 @@ export interface MissionWithNodes {
   done_count: number;
 }
 
+export interface TopologySessionBrief {
+  id: string;
+  provider: string;
+  project: string;
+  repo_path: string | null;
+  git_branch: string | null;
+  dirty_files_count: number;
+  state: 'working' | 'needs_attention' | 'idle' | string;
+  activity_pt: string;
+  last_active_label: string;
+  billable_tokens: number;
+  model: string | null;
+}
+
+export interface TopologyProviderNode {
+  provider: 'claude' | 'codex' | 'gemini' | string;
+  label: string;
+  state: 'working' | 'attention' | 'idle' | string;
+  active_count: number;
+  attention_count: number;
+  current_project: string | null;
+  current_activity_pt: string;
+  meta_pt: string;
+  owns_local_job: boolean;
+  sessions: TopologySessionBrief[];
+}
+
+export interface LocalQueueItem {
+  id: string;
+  position: number;
+  status: 'running' | 'queued' | string;
+  title: string;
+  project: string;
+  requested_by: string;
+  steps_taken: number;
+  max_steps: number;
+  last_step_pt: string;
+  elapsed_secs: number;
+  created_at: string;
+}
+
+export interface RecentLocalJob {
+  id: string;
+  title: string;
+  project: string;
+  requested_by: string;
+  status: string;
+  duration_secs: number;
+  quality_score: number;
+  tokens_saved: number;
+  finished_label: string;
+}
+
+export interface LocalGpuTopologyNode {
+  model: string;
+  engine_status: string;
+  busy: boolean;
+  arena_running: boolean;
+  arena_status_pt: string | null;
+  arena_percent: number;
+  max_concurrent: number;
+  running_count: number;
+  queued_count: number;
+  pressure: 'smooth' | 'busy' | 'tight' | 'protected' | string;
+  pressure_summary_pt: string;
+  vram_free_mb: number | null;
+  vram_total_mb: number | null;
+  ram_free_mb: number;
+  ram_total_mb: number;
+  running_jobs: LocalQueueItem[];
+  queued_jobs: LocalQueueItem[];
+  recent_jobs: RecentLocalJob[];
+}
+
+export interface HubTopologyNode {
+  active_ais: number;
+  leases_count: number;
+  unread_messages: number;
+  pending_handoffs: number;
+  notes_count: number;
+  memories_count: number;
+  tokens_saved_total: number;
+}
+
+export interface LiveTopologySnapshot {
+  generated_at: string;
+  providers: TopologyProviderNode[];
+  hub: HubTopologyNode;
+  local_gpu: LocalGpuTopologyNode;
+}
+
 export interface OrchestratorOverview {
   leases: AgentFileLease[];
   messages: AgentMessage[];
@@ -1921,6 +2012,7 @@ export const api = {
   autoresearchRun: () =>
     req<AutoResearchResult>('/api/kaizen/autoresearch/run', { method: 'POST', body: '{}' }),
   orchestratorOverview: () => req<OrchestratorOverview>('/api/orchestrator/overview'),
+  orchestratorTopology: () => req<LiveTopologySnapshot>('/api/orchestrator/topology'),
   orchestratorLeaseAcquire: (body: {
     repo_path: string;
     files: string[];

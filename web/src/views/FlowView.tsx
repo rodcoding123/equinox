@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Check,
+  Cpu,
   FileText,
   Layers,
   Lock,
   Mail,
   Play,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   X,
@@ -16,12 +19,14 @@ import {
   fmtCronHuman,
   fmtTime,
   fmtTokens,
+  LiveTopologySnapshot,
   MissionNode,
   MissionTemplate,
   MissionWithNodes,
   OrchestratorOverview,
   ProjectNote,
   ScheduledTask,
+  TopologyProviderNode,
   WorkOrder,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
@@ -59,9 +64,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>(
     () => getCached<{ items: WorkOrder[] }>('work_orders')?.items ?? []
   );
-  const [activeMissionId, setActiveMissionId] = useState<string | null>(
-    () => getCached<OrchestratorOverview>('orch')?.missions[0]?.mission.id ?? null
-  );
+  const [topology, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
+  const [activeMissionId, setActiveMissionId] = useState<string | null>(null);
+  const [inspectedProvider, setInspectedProvider] = useState<string | null>(null);
+  const [gpuInspectorOpen, setGpuInspectorOpen] = useState(false);
+  const [refreshingTopo, setRefreshingTopo] = useState(false);
+  const flowDebounceRef = useRef<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   // Popovers & Drawers (ZERO exposed forms on the canvas!)
@@ -94,16 +102,34 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
 
   const [selectedNode, setSelectedNode] = useState<MissionNode | null>(null);
 
+  async function loadTopology(force = false) {
+    if (force) setRefreshingTopo(true);
+    try {
+      const t = await fetchCached('topology', () => api.orchestratorTopology(), {
+        maxAgeMs: 6_000,
+        force,
+      });
+      setTopology(t);
+    } catch {
+      // keep existing topology snapshot
+    } finally {
+      setRefreshingTopo(false);
+    }
+  }
+
   async function loadAll(force = false) {
-    const [o, tpls, tsk, wos] = await Promise.all([
+    const [o, tpls, tsk, wos, topo] = await Promise.all([
       fetchCached('orch', () => api.orchestratorOverview(), { maxAgeMs: 20_000, force }).catch(() => null),
       fetchCached('templates', () => api.templatesList(), { maxAgeMs: 60_000, force }).catch(() => ({ items: [] })),
       fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => ({ tasks: [], runs: [] })),
       fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 20_000, force }).catch(() => ({ items: [] })),
+      fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 6_000, force }).catch(() => null),
     ]);
     if (o) {
       setOrch(o);
-      setActiveMissionId((cur) => cur ?? o.missions[0]?.mission.id ?? null);
+    }
+    if (topo) {
+      setTopology(topo);
     }
     setTemplates(tpls.items);
     setTasks(tsk.tasks);
@@ -114,14 +140,30 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
     loadAll(refreshTick > 0);
   }, [refreshTick]);
 
+  // Real-time SSE push updates for live topology & local GPU FIFO queue (debounced 350ms, zero polling!)
+  useEffect(() => {
+    const onFlow = () => {
+      if (flowDebounceRef.current) window.clearTimeout(flowDebounceRef.current);
+      flowDebounceRef.current = window.setTimeout(() => {
+        loadTopology(true);
+      }, 350);
+    };
+    window.addEventListener('equinox:flow', onFlow);
+    return () => {
+      window.removeEventListener('equinox:flow', onFlow);
+      if (flowDebounceRef.current) window.clearTimeout(flowDebounceRef.current);
+    };
+  }, []);
+
   const activeMission: MissionWithNodes | null = useMemo(() => {
-    if (!orch || orch.missions.length === 0) return null;
-    return (
-      orch.missions.find((m) => m.mission.id === activeMissionId) ??
-      orch.missions[0] ??
-      null
-    );
+    if (!activeMissionId || !orch || orch.missions.length === 0) return null;
+    return orch.missions.find((m) => m.mission.id === activeMissionId) ?? null;
   }, [orch, activeMissionId]);
+
+  const inspectedProviderObj: TopologyProviderNode | null = useMemo(() => {
+    if (!inspectedProvider || !topology) return null;
+    return topology.providers.find((p) => p.provider === inspectedProvider) ?? null;
+  }, [inspectedProvider, topology]);
 
   async function loadNotes(repo?: string) {
     try {
@@ -389,9 +431,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
         <>
           <div className="st-canvas-shell">
             <div className="st-canvas-toolbar">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {orch && orch.missions.length > 0 ? (
-                  orch.missions.slice(0, 5).map((m) => (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  className={`eq-btn sm ${!activeMission ? 'primary' : 'soft'}`}
+                  onClick={() => setActiveMissionId(null)}
+                >
+                  <Activity size={12} /> Topologia ao vivo
+                </button>
+                {orch &&
+                  orch.missions.slice(0, 4).map((m) => (
                     <button
                       key={m.mission.id}
                       className={`eq-btn sm ${activeMission?.mission.id === m.mission.id ? 'primary' : 'soft'}`}
@@ -399,15 +447,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     >
                       {m.mission.title}
                     </button>
-                  ))
-                ) : (
-                  <span style={{ fontSize: 12.5, color: 'var(--eq-ink-3)' }}>
-                    Topologia ativa das suas IAs · Escolha uma Partitura ou crie uma missão
-                  </span>
-                )}
+                  ))}
               </div>
 
-              {activeMission && (
+              {activeMission ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <button
                     className="eq-btn primary sm"
@@ -423,10 +466,39 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       await api.orchestratorMissionDelete(activeMission.mission.id);
                       setActiveMissionId(null);
                       onToast('Missão removida.');
-                      await loadAll();
+                      await loadAll(true);
                     }}
                   >
                     <Trash2 size={13} />
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {topology && (
+                    <span style={{ fontSize: 12, color: 'var(--eq-ink-2)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span className={`eq-dot ${topology.local_gpu.busy || topology.hub.active_ais > 0 ? 'green' : 'gray'}`} />
+                      <span>
+                        {topology.hub.active_ais > 0
+                          ? `${topology.hub.active_ais} IA(s) ativa(s)`
+                          : 'IAs em espera'}
+                      </span>
+                      <span style={{ color: 'var(--eq-ink-4)' }}>·</span>
+                      <span>
+                        {topology.local_gpu.running_count > 0 || topology.local_gpu.queued_count > 0
+                          ? `Fila local: ${topology.local_gpu.running_count} rodando, ${topology.local_gpu.queued_count} aguardando`
+                          : topology.local_gpu.arena_running
+                            ? `Arena local ${topology.local_gpu.arena_percent}%`
+                            : 'Fila local livre'}
+                      </span>
+                    </span>
+                  )}
+                  <button
+                    className="st-icon-btn"
+                    title="Atualizar topologia agora"
+                    disabled={refreshingTopo}
+                    onClick={() => loadTopology(true)}
+                  >
+                    <RefreshCw size={12} className={refreshingTopo ? 'spin' : ''} />
                   </button>
                 </div>
               )}
@@ -510,93 +582,423 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   })}
                 </div>
               ) : (
-                /* Live Default Spatial Topology Canvas when no mission created yet */
-                <div style={{ position: 'relative', width: 740, height: 290, margin: '0 auto' }}>
-                  <svg width={740} height={290} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
-                    {[
-                      'M 192 52 C 245 52, 245 142, 290 142',
-                      'M 192 142 C 240 142, 245 142, 290 142',
-                      'M 192 232 C 245 232, 245 142, 290 142',
-                      'M 454 142 C 500 142, 505 84, 548 84',
-                      'M 454 142 C 500 142, 505 202, 548 202',
-                    ].map((d, i) => (
-                      <path
-                        key={i}
-                        d={d}
-                        fill="none"
-                        stroke={i === 3 ? '#0066ff' : 'rgba(17,17,17,0.2)'}
-                        strokeWidth={i === 3 ? 2 : 1.5}
-                        strokeDasharray="6 5"
-                        className={i === 3 ? 'st-cable-animated' : ''}
-                      />
-                    ))}
-                  </svg>
+                /* Live Spatial Topology Canvas: real activity per AI node + real-time Local GPU FIFO queue! */
+                (() => {
+                  const fallbackProviders: TopologyProviderNode[] = [
+                    {
+                      provider: 'claude',
+                      label: 'Claude',
+                      state: 'idle',
+                      active_count: 0,
+                      attention_count: 0,
+                      current_project: null,
+                      current_activity_pt: 'Arquiteto & revisão',
+                      meta_pt: 'Carregando sessões…',
+                      owns_local_job: false,
+                      sessions: [],
+                    },
+                    {
+                      provider: 'codex',
+                      label: 'Codex',
+                      state: 'idle',
+                      active_count: 0,
+                      attention_count: 0,
+                      current_project: null,
+                      current_activity_pt: 'Implementação pesada',
+                      meta_pt: 'Carregando sessões…',
+                      owns_local_job: false,
+                      sessions: [],
+                    },
+                    {
+                      provider: 'gemini',
+                      label: 'Antigravity',
+                      state: 'idle',
+                      active_count: 0,
+                      attention_count: 0,
+                      current_project: null,
+                      current_activity_pt: 'Pesquisa & visual',
+                      meta_pt: 'Carregando sessões…',
+                      owns_local_job: false,
+                      sessions: [],
+                    },
+                  ];
+                  const provNodes = topology?.providers?.length ? topology.providers : fallbackProviders;
+                  const hub = topology?.hub;
+                  const gpu = topology?.local_gpu;
+                  const gpuBusy = Boolean(gpu?.busy || gpu?.arena_running);
+                  const gpuRun0 = gpu?.running_jobs?.[0] ?? null;
+                  const gpuQueued = gpu?.queued_jobs ?? [];
+                  const gpuLast = gpu?.recent_jobs?.[0] ?? null;
 
-                  {[
-                    { name: 'Claude', sub: 'Arquiteto & revisão', color: '#c25e2c', top: 18 },
-                    { name: 'Codex', sub: 'Implementação pesada', color: '#111111', top: 108 },
-                    { name: 'Antigravity', sub: 'Pesquisa & visual', color: '#0066ff', top: 198 },
-                  ].map((ag) => (
-                    <div
-                      key={ag.name}
-                      className="st-node-card"
-                      style={{ position: 'absolute', left: 16, top: ag.top, width: 176 }}
-                      onClick={() => setPartiturasOpen(true)}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
-                        <span style={{ width: 7, height: 7, borderRadius: '50%', background: ag.color }} />
-                        {ag.name}
+                  const leftTops = [14, 126, 238];
+                  const leftCenterYs = [60, 172, 284];
+                  const hubCenterY = 172;
+                  const gpuCenterY = 112;
+                  const notesCenterY = 278;
+
+                  const vramFreeGb =
+                    gpu?.vram_free_mb != null ? (gpu.vram_free_mb / 1024).toFixed(1) : null;
+                  const ramFreeGb = gpu ? (gpu.ram_free_mb / 1024).toFixed(1) : null;
+
+                  return (
+                    <div style={{ position: 'relative', width: 868, height: 348, margin: '0 auto' }}>
+                      <svg
+                        width={868}
+                        height={348}
+                        style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
+                      >
+                        {/* Cables: Frontier Providers -> Equinox Hub */}
+                        {provNodes.slice(0, 3).map((pn, i) => {
+                          const y1 = leftCenterYs[i] ?? 172;
+                          const d = `M 262 ${y1} C 300 ${y1}, 300 ${hubCenterY}, 338 ${hubCenterY}`;
+                          const active = pn.state === 'working' || pn.state === 'attention' || pn.owns_local_job;
+                          const stroke = pn.owns_local_job
+                            ? '#15803d'
+                            : pn.state === 'attention'
+                              ? '#d97706'
+                              : pn.state === 'working'
+                                ? '#0066ff'
+                                : 'rgba(17,17,17,0.16)';
+                          return (
+                            <g key={pn.provider}>
+                              <path
+                                d={d}
+                                fill="none"
+                                stroke={stroke}
+                                strokeWidth={active ? 2.2 : 1.4}
+                                strokeDasharray="6 5"
+                                className={active ? 'st-cable-animated' : ''}
+                              />
+                              <circle cx={262} cy={y1} r={3.5} fill={active ? stroke : '#71717a'} />
+                            </g>
+                          );
+                        })}
+
+                        {/* Cable: Equinox Hub -> GPU Local */}
+                        <path
+                          d={`M 514 ${hubCenterY} C 550 ${hubCenterY}, 550 ${gpuCenterY}, 584 ${gpuCenterY}`}
+                          fill="none"
+                          stroke={gpuBusy ? '#15803d' : 'rgba(21,128,61,0.34)'}
+                          strokeWidth={gpuBusy ? 2.5 : 1.6}
+                          strokeDasharray="6 5"
+                          className={gpuBusy ? 'st-cable-animated' : ''}
+                        />
+                        <circle cx={584} cy={gpuCenterY} r={3.5} fill={gpuBusy ? '#15803d' : '#71717a'} />
+
+                        {/* Cable: Equinox Hub -> Notas .md & Memória */}
+                        <path
+                          d={`M 514 ${hubCenterY} C 550 ${hubCenterY}, 550 ${notesCenterY}, 584 ${notesCenterY}`}
+                          fill="none"
+                          stroke={(hub?.leases_count ?? 0) > 0 ? '#0066ff' : 'rgba(17,17,17,0.16)'}
+                          strokeWidth={(hub?.leases_count ?? 0) > 0 ? 1.8 : 1.4}
+                          strokeDasharray="6 5"
+                          className={(hub?.leases_count ?? 0) > 0 ? 'st-cable-animated' : ''}
+                        />
+                        <circle cx={584} cy={notesCenterY} r={3.5} fill="#71717a" />
+                        <circle cx={338} cy={hubCenterY} r={3.5} fill="#111111" />
+                        <circle cx={514} cy={hubCenterY} r={3.5} fill="#111111" />
+                      </svg>
+
+                      {/* LEFT COLUMN: Live Claude / Codex / Antigravity Nodes */}
+                      {provNodes.slice(0, 3).map((pn, i) => {
+                        const em = ENGINE_META[pn.provider] ?? { label: pn.label, color: '#52525b' };
+                        const cardStateClass =
+                          pn.state === 'working'
+                            ? 'running'
+                            : pn.state === 'attention'
+                              ? 'failed'
+                              : '';
+                        const pillClass =
+                          pn.state === 'working'
+                            ? 'blue'
+                            : pn.state === 'attention'
+                              ? 'amber'
+                              : 'gray';
+                        const pillText =
+                          pn.state === 'working'
+                            ? pn.active_count > 1
+                              ? `${pn.active_count} ativas`
+                              : 'Trabalhando'
+                            : pn.state === 'attention'
+                              ? 'Atenção'
+                              : 'Livre';
+
+                        return (
+                          <div
+                            key={pn.provider}
+                            className={`st-node-card ${cardStateClass}`}
+                            style={{
+                              position: 'absolute',
+                              left: 14,
+                              top: leftTops[i],
+                              width: 248,
+                              height: 94,
+                              padding: '10px 13px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              justifyContent: 'space-between',
+                              borderColor:
+                                pn.state === 'attention'
+                                  ? 'rgba(217,119,6,0.55)'
+                                  : pn.owns_local_job
+                                    ? 'rgba(21,128,61,0.55)'
+                                    : undefined,
+                            }}
+                            onClick={() => setInspectedProvider(pn.provider)}
+                            title="Clique para inspecionar sessões ativas desta IA"
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
+                                <span style={{ width: 7, height: 7, borderRadius: '50%', background: em.color }} />
+                                {pn.label}
+                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                {pn.owns_local_job && (
+                                  <span className="eq-pill green" style={{ fontSize: 9.5, padding: '1px 5px' }}>
+                                    → GPU
+                                  </span>
+                                )}
+                                <span className={`eq-pill ${pillClass}`} style={{ fontSize: 10, padding: '1px 6px' }}>
+                                  {pillText}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                fontSize: 12,
+                                fontWeight: pn.current_project ? 600 : 500,
+                                color: pn.current_project ? 'var(--eq-ink)' : 'var(--eq-ink-2)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {pn.current_project ? pn.current_project : pn.meta_pt}
+                            </div>
+
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: 'var(--eq-ink-3)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {pn.current_activity_pt}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {/* CENTER COLUMN: Live Equinox Hub */}
+                      <div
+                        className="st-node-card"
+                        style={{
+                          position: 'absolute',
+                          left: 338,
+                          top: 108,
+                          width: 176,
+                          height: 128,
+                          background: '#111111',
+                          color: '#ffffff',
+                          borderColor: '#111111',
+                          padding: '13px 14px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                        }}
+                        onClick={() => setPartiturasOpen(true)}
+                        title="Abrir Partituras de Missão"
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 600 }}>Equinox Hub</span>
+                          <span className={`eq-dot ${gpuBusy || (hub?.active_ais ?? 0) > 0 ? 'green' : 'gray'}`} />
+                        </div>
+                        <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.78)', lineHeight: 1.45, fontVariantNumeric: 'tabular-nums' }}>
+                          <div>{hub ? `${hub.active_ais} IA(s) ativa(s) · ${hub.leases_count} trava(s)` : 'Sincronizando hub…'}</div>
+                          <div>{hub ? `${hub.unread_messages} recado(s) · ${hub.pending_handoffs} bastão` : 'Partituras · SLA 150s'}</div>
+                        </div>
+                        <div style={{ fontSize: 10.5, color: '#4ade80', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                          {hub && hub.tokens_saved_total > 0
+                            ? `~${fmtTokens(hub.tokens_saved_total)} tok poupados`
+                            : 'Memória & Fila FIFO'}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 3 }}>{ag.sub}</div>
-                    </div>
-                  ))}
 
-                  <div
-                    className="st-node-card"
-                    style={{
-                      position: 'absolute',
-                      left: 290,
-                      top: 98,
-                      width: 164,
-                      background: '#111111',
-                      color: '#ffffff',
-                      borderColor: '#111111',
-                      textAlign: 'center',
-                    }}
-                    onClick={() => setPartiturasOpen(true)}
-                  >
-                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>Equinox Hub</div>
-                    <div style={{ fontSize: 11.5, color: 'rgba(255,255,255,0.68)', marginTop: 4 }}>
-                      Partituras · Memória · SLA
-                    </div>
-                  </div>
+                      {/* RIGHT TOP: Live GPU Local + Embedded Real-Time FIFO Queue! */}
+                      <div
+                        className={`st-node-card ${gpuBusy ? 'running' : 'done'}`}
+                        style={{
+                          position: 'absolute',
+                          left: 584,
+                          top: 14,
+                          width: 270,
+                          height: 196,
+                          padding: '11px 13px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          borderColor: gpuBusy ? '#15803d' : undefined,
+                          boxShadow: gpuBusy ? '0 0 0 3px rgba(21,128,61,0.12)' : undefined,
+                        }}
+                        onClick={() => setGpuInspectorOpen(true)}
+                        title="Clique para inspecionar a execução e a fila FIFO da GPU local"
+                      >
+                        {/* Header: Model + Queue Pill */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span className={`eq-dot ${gpuBusy ? 'green' : gpu?.engine_status === 'offline' ? 'gray' : 'green'}`} />
+                            <span style={{ fontWeight: 600, fontSize: 12.5 }}>GPU Local</span>
+                          </div>
+                          <span
+                            className={`eq-pill ${
+                              gpu && (gpu.running_count > 0 || gpu.queued_count > 0)
+                                ? 'blue'
+                                : gpu?.arena_running
+                                  ? 'amber'
+                                  : 'green'
+                            }`}
+                            style={{ fontSize: 10, padding: '1px 6px', fontVariantNumeric: 'tabular-nums' }}
+                          >
+                            {gpu?.arena_running
+                              ? `Arena ${gpu.arena_percent}%`
+                              : gpu && (gpu.running_count > 0 || gpu.queued_count > 0)
+                                ? `${gpu.running_count} rodando · ${gpu.queued_count} fila`
+                                : 'Livre · 0 fila'}
+                          </span>
+                        </div>
 
-                  <div
-                    className="st-node-card done"
-                    style={{ position: 'absolute', left: 548, top: 48, width: 176 }}
-                    onClick={() => setPartiturasOpen(true)}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
-                      <span className="eq-dot green" /> GPU Local
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 3 }}>
-                      Testes & resumos grátis
-                    </div>
-                  </div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                          <span className="mono" style={{ fontWeight: 600, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {gpu?.model || 'Ollama local'}
+                          </span>
+                          <span style={{ fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
+                            {vramFreeGb ? `${vramFreeGb} GB VRAM` : ramFreeGb ? `${ramFreeGb} GB RAM` : '$0'}
+                          </span>
+                        </div>
 
-                  <div
-                    className="st-node-card"
-                    style={{ position: 'absolute', left: 548, top: 166, width: 176 }}
-                    onClick={openNotesDrawer}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
-                      <FileText size={13} /> Notas .md
+                        {/* Current Execution Slot */}
+                        <div
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: gpuRun0 || gpu?.arena_running ? 'rgba(0, 102, 255, 0.06)' : 'var(--eq-canvas)',
+                            border: '1px solid var(--eq-line)',
+                          }}
+                        >
+                          {gpuRun0 ? (
+                            <>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, fontWeight: 600, color: '#0066ff' }}>
+                                <span>Rodando (via {gpuRun0.requested_by})</span>
+                                <span className="mono">{gpuRun0.steps_taken}/{gpuRun0.max_steps} · {gpuRun0.elapsed_secs}s</span>
+                              </div>
+                              <div style={{ fontSize: 11.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                {gpuRun0.title}
+                              </div>
+                              <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {gpuRun0.last_step_pt}
+                              </div>
+                            </>
+                          ) : gpu?.arena_running ? (
+                            <>
+                              <div style={{ fontSize: 10.5, fontWeight: 600, color: '#b45309' }}>
+                                Benchmark Arena em andamento ({gpu.arena_percent}%)
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                {gpu.arena_status_pt}
+                              </div>
+                            </>
+                          ) : gpuLast ? (
+                            <>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                                <span>Última ({gpuLast.requested_by})</span>
+                                <span>{gpuLast.duration_secs}s · {gpuLast.finished_label}</span>
+                              </div>
+                              <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                {gpuLast.title}
+                              </div>
+                            </>
+                          ) : (
+                            <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                              Pronta para offload gratuito ($0) · máx. {gpu?.max_concurrent ?? 1}/vez
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Live FIFO Queue Strip */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                            <span>Fila FIFO ({gpuQueued.length})</span>
+                            <span>máx. {gpu?.max_concurrent ?? 1} por vez</span>
+                          </div>
+                          {gpuQueued.length > 0 ? (
+                            gpuQueued.slice(0, 2).map((q) => (
+                              <div
+                                key={q.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 6,
+                                  fontSize: 10.5,
+                                  padding: '2px 6px',
+                                  borderRadius: 6,
+                                  background: 'rgba(217, 119, 6, 0.08)',
+                                  color: 'var(--eq-ink)',
+                                }}
+                              >
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  <strong>#{q.position}</strong> {q.title}
+                                </span>
+                                <span style={{ color: 'var(--eq-ink-3)', flexShrink: 0 }}>{q.requested_by}</span>
+                              </div>
+                            ))
+                          ) : (
+                            <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                              Vazia · clique para ver fila &amp; entregas recentes
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* RIGHT BOTTOM: Live Notas .md & Shared Brain */}
+                      <div
+                        className="st-node-card"
+                        style={{
+                          position: 'absolute',
+                          left: 584,
+                          top: 226,
+                          width: 270,
+                          height: 104,
+                          padding: '11px 13px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                        }}
+                        onClick={openNotesDrawer}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
+                            <FileText size={13} /> Notas .md &amp; Memória
+                          </span>
+                          <span className="eq-pill gray" style={{ fontSize: 10, padding: '1px 6px' }}>
+                            {hub?.notes_count ?? 0} .md
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                          {hub
+                            ? `${hub.memories_count} memórias no cérebro · ${hub.leases_count} arquivo(s) protegidos`
+                            : 'Contexto vivo em disco'}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                          Clique para abrir e editar notas Markdown compartilhadas
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 3 }}>
-                      Contexto vivo em disco
-                    </div>
-                  </div>
-                </div>
+                  );
+                })()
               )}
             </div>
           </div>
@@ -1078,6 +1480,238 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 <div className="st-panel-pad">
                   <div className="st-section-label" style={{ marginBottom: 6 }}>Resultado</div>
                   <pre className="eq-code-box">{selectedNode.output_summary}</pre>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SLIDE-OVER DRAWER: Live Frontier AI Node Inspector */}
+      {inspectedProviderObj && (
+        <div className="st-backdrop" onClick={() => setInspectedProvider(null)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <div>
+                <h3 className="st-drawer-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: '50%',
+                      background: ENGINE_META[inspectedProviderObj.provider]?.color ?? '#111111',
+                    }}
+                  />
+                  {inspectedProviderObj.label} — Trabalho ao vivo
+                </h3>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                  {inspectedProviderObj.active_count > 0
+                    ? `${inspectedProviderObj.active_count} sessão(ões) ativa(s)`
+                    : 'Nenhuma sessão rodando agora'}
+                  {inspectedProviderObj.owns_local_job ? ' · Usando GPU Local agora' : ''}
+                </div>
+              </div>
+              <button className="st-icon-btn" onClick={() => setInspectedProvider(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    setMsgTo(inspectedProviderObj.provider);
+                    setInspectedProvider(null);
+                    setMsgModal(true);
+                  }}
+                >
+                  <Mail size={12} /> Enviar recado para {inspectedProviderObj.label}
+                </button>
+              </div>
+
+              {inspectedProviderObj.sessions.length === 0 ? (
+                <div className="eq-empty">
+                  Nenhuma sessão recente detectada para {inspectedProviderObj.label}.
+                </div>
+              ) : (
+                <div className="st-panel">
+                  {inspectedProviderObj.sessions.map((s) => (
+                    <div key={s.id} className="st-row" style={{ alignItems: 'flex-start', gap: 10 }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span>{s.project}</span>
+                          <span
+                            className={`eq-pill ${
+                              s.state === 'working'
+                                ? 'blue'
+                                : s.state === 'needs_attention'
+                                  ? 'amber'
+                                  : 'gray'
+                            }`}
+                            style={{ fontSize: 10 }}
+                          >
+                            {s.state === 'working'
+                              ? 'Trabalhando'
+                              : s.state === 'needs_attention'
+                                ? 'Aguardando você'
+                                : 'Em pausa'}
+                          </span>
+                          {s.dirty_files_count > 0 && (
+                            <span className="eq-pill gray" style={{ fontSize: 10 }}>
+                              {s.dirty_files_count} arq. abertos
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginTop: 3, lineHeight: 1.4 }}>
+                          {s.activity_pt}
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <span>{s.last_active_label}</span>
+                          {s.git_branch && <span className="mono">· {s.git_branch}</span>}
+                          {s.billable_tokens > 0 && <span>· {fmtTokens(s.billable_tokens)} tok</span>}
+                          {s.repo_path && <span className="mono" style={{ opacity: 0.75 }}>{s.repo_path}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SLIDE-OVER DRAWER: Live Local GPU Queue & Execution Inspector */}
+      {gpuInspectorOpen && topology?.local_gpu && (
+        <div className="st-backdrop" onClick={() => setGpuInspectorOpen(false)}>
+          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <div>
+                <h3 className="st-drawer-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Cpu size={15} color="#15803d" />
+                  GPU Local — Execução &amp; Fila FIFO
+                </h3>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                  <span className="mono">{topology.local_gpu.model}</span> · {topology.local_gpu.pressure_summary_pt}
+                </div>
+              </div>
+              <button className="st-icon-btn" onClick={() => setGpuInspectorOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Hardware Headroom Strip */}
+              <div className="st-panel">
+                <div className="st-row" style={{ background: 'var(--eq-canvas)' }}>
+                  <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                    <strong>Capacidade:</strong> máx. {topology.local_gpu.max_concurrent} rodando por vez ·{' '}
+                    {topology.local_gpu.running_count} ativo(s) · {topology.local_gpu.queued_count} na fila
+                  </div>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                    {topology.local_gpu.vram_free_mb != null
+                      ? `${(topology.local_gpu.vram_free_mb / 1024).toFixed(1)}/${((topology.local_gpu.vram_total_mb ?? 0) / 1024).toFixed(0)} GB VRAM`
+                      : `${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB RAM livre`}
+                  </span>
+                </div>
+              </div>
+
+              {/* Currently Running on GPU */}
+              <div>
+                <div className="st-section-label" style={{ marginBottom: 6 }}>
+                  Rodando agora na GPU ({topology.local_gpu.running_jobs.length + (topology.local_gpu.arena_running ? 1 : 0)})
+                </div>
+                <div className="st-panel">
+                  {topology.local_gpu.arena_running && (
+                    <div className="st-row" style={{ background: 'rgba(217, 119, 6, 0.05)' }}>
+                      <div style={{ flex: 1 }}>
+                        <div className="st-row-title">Benchmark Arena Local ({topology.local_gpu.arena_percent}%)</div>
+                        <div className="st-row-sub">{topology.local_gpu.arena_status_pt}</div>
+                      </div>
+                      <span className="eq-pill amber">Arena</span>
+                    </div>
+                  )}
+                  {topology.local_gpu.running_jobs.length === 0 && !topology.local_gpu.arena_running ? (
+                    <div className="eq-empty" style={{ padding: 16 }}>
+                      GPU livre agora — pronta para o próximo offload gratuito ($0).
+                    </div>
+                  ) : (
+                    topology.local_gpu.running_jobs.map((job) => (
+                      <div key={job.id} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <div className="st-row-title">{job.title}</div>
+                          <span className="eq-pill blue mono">
+                            passo {job.steps_taken}/{job.max_steps} · {job.elapsed_secs}s
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>{job.last_step_pt}</div>
+                        <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                          Projeto: <strong>{job.project}</strong> · pedido por <strong>{job.requested_by}</strong> · <span className="mono">{job.id}</span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* FIFO Waiting Queue */}
+              <div>
+                <div className="st-section-label" style={{ marginBottom: 6 }}>
+                  Fila FIFO aguardando ({topology.local_gpu.queued_jobs.length})
+                </div>
+                <div className="st-panel">
+                  {topology.local_gpu.queued_jobs.length === 0 ? (
+                    <div className="eq-empty" style={{ padding: 16 }}>
+                      Nenhum job na fila de espera — política single-flight evita gargalos de RAM/VRAM.
+                    </div>
+                  ) : (
+                    topology.local_gpu.queued_jobs.map((q) => (
+                      <div key={q.id} className="st-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="st-row-title">
+                            <span className="eq-pill amber" style={{ marginRight: 6 }}>#{q.position}</span>
+                            {q.title}
+                          </div>
+                          <div className="st-row-sub">
+                            {q.project} · pedido por {q.requested_by} · aguardando há {q.elapsed_secs}s
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Recent Local GPU Deliveries */}
+              {topology.local_gpu.recent_jobs.length > 0 && (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <div className="st-section-label">Últimas entregas na GPU local</div>
+                    <button
+                      className="eq-btn ghost sm"
+                      onClick={() => {
+                        setGpuInspectorOpen(false);
+                        setSub('runs');
+                      }}
+                    >
+                      Ver todas →
+                    </button>
+                  </div>
+                  <div className="st-panel">
+                    {topology.local_gpu.recent_jobs.map((r) => (
+                      <div key={r.id} className="st-row">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="st-row-title" style={{ fontSize: 12.5 }}>{r.title}</div>
+                          <div className="st-row-sub">
+                            {r.project} · via {r.requested_by} · {r.duration_secs}s · nota {r.quality_score}/100 · {r.finished_label}
+                            {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}
+                          </div>
+                        </div>
+                        <span className={`eq-pill ${r.status === 'failed' ? 'red' : 'green'}`} style={{ fontSize: 10.5 }}>
+                          {r.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

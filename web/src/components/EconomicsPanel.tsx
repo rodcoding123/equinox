@@ -241,7 +241,8 @@ export function EconomicsPanel({
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              GPU + filtro · Cache {fmtMoney(report.savings.cache_savings_usd, cur, fx, { compact: true })}
+              GPU {money(report.savings.local_gpu_savings_usd)} · Filtro{' '}
+              {money(report.savings.cli_and_context_savings_usd)} · Luz -{money(report.savings.local_gpu_power_usd)}
             </span>
           </div>
         </div>

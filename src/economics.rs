@@ -160,14 +160,21 @@ pub fn model_pricing_per_m(provider: &str, model: Option<&str>) -> (f64, f64, f6
     let m = model.unwrap_or("").to_ascii_lowercase();
     match provider {
         "claude" => {
-            if m.contains("opus-4-6") || m.contains("opus-4.6") || m.contains("opus-4-5") || m.contains("opus-4.5") {
-                (5.00, 0.50, 25.00)
-            } else if m.contains("opus") {
+            if m.contains("opus-3")
+                || m.contains("opus-4-0")
+                || m.contains("opus-4.0")
+                || m.contains("opus-4-1")
+                || m.contains("opus-4.1")
+            {
+                // Legacy Opus 3 / 4.0 / 4.1 pricing
                 (15.00, 1.50, 75.00)
+            } else if m.contains("opus") {
+                // Modern Claude Opus 4.5 / 4.6 / 5.x pricing ($5 / $0.50 / $25)
+                (5.00, 0.50, 25.00)
             } else if m.contains("haiku") {
                 (0.80, 0.08, 4.00)
             } else {
-                // Claude Sonnet 4.x default
+                // Claude Sonnet 4.x / 5.x default
                 (3.00, 0.30, 15.00)
             }
         }
@@ -636,6 +643,8 @@ mod tests {
     fn pricing_and_cost_breakdown_compute_realistic_usd_and_cache_savings() {
         let (in_r, cr_r, out_r) = model_pricing_per_m("claude", Some("claude-sonnet-4-6"));
         assert_eq!((in_r, cr_r, out_r), (3.0, 0.30, 15.0));
+        assert_eq!(model_pricing_per_m("claude", Some("claude-opus-5-5")), (5.0, 0.50, 25.0));
+        assert_eq!(model_pricing_per_m("claude", Some("claude-opus-4-1")), (15.0, 1.50, 75.0));
 
         let f = SessionFacet {
             provider: "claude".into(),

@@ -121,6 +121,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/kaizen/autoresearch/run", post(run_autoresearch_now))
         // Equinox v3.0: Orchestrator (File Leases, Agent Inbox & Mission DAG Board)
         .route("/api/orchestrator/overview", get(get_orchestrator_overview))
+        .route("/api/orchestrator/topology", get(get_orchestrator_topology))
         .route("/api/orchestrator/leases", post(acquire_orchestrator_leases))
         .route("/api/orchestrator/leases/{id}", delete(release_orchestrator_lease))
         .route("/api/orchestrator/messages", post(send_orchestrator_message))
@@ -1835,6 +1836,12 @@ async fn get_orchestrator_overview(State(state): State<AppState>) -> impl IntoRe
         "messages": messages,
         "missions": missions,
     }))
+}
+
+async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let snap = orchestrator::build_live_topology_snapshot(&state.db, &cfg, &state.engine).await;
+    Json(snap)
 }
 
 async fn acquire_orchestrator_leases(

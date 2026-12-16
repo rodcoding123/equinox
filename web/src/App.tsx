@@ -116,8 +116,10 @@ export default function App() {
           msg.type === 'arena_updated'
         ) {
           window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
+          window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
           if (msg.type === 'arena_finished' || msg.type === 'arena_updated') {
             invalidateCachedPrefix('arena');
+            invalidateCachedPrefix('topology');
           }
           return;
         }
@@ -131,10 +133,21 @@ export default function App() {
           invalidateCachedPrefix('models:');
           invalidateCachedPrefix('profile:');
           invalidateCachedPrefix('agora');
+          invalidateCachedPrefix('topology');
         }
-        if (msg.type === 'work_order_step') {
-          // High-frequency step ticks shouldn't re-fetch heavy analytics pages
-          return;
+        if (
+          msg.type === 'work_order_step' ||
+          msg.type === 'queue_updated' ||
+          msg.type === 'work_order_updated' ||
+          msg.type === 'lease_updated' ||
+          msg.type === 'message_updated'
+        ) {
+          invalidateCachedPrefix('topology');
+          window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
+          if (msg.type === 'work_order_step') {
+            // High-frequency step ticks refresh the live Flow topology without reloading heavy analytics pages
+            return;
+          }
         }
       } catch {
         // non-JSON heartbeat
