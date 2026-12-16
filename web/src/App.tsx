@@ -128,6 +128,11 @@ export default function App() {
           invalidateCachedPrefix('adaptive');
           invalidateCachedPrefix('topology');
         }
+        if (msg.type === 'active_economy_updated') {
+          invalidateCachedPrefix('topology');
+          invalidateCachedPrefix('overview');
+          window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
+        }
         if (msg.type === 'setup_updated') {
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {

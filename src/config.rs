@@ -24,6 +24,52 @@ pub struct EquinoxConfig {
     pub resource_budget: ResourceBudgetConfig,
     #[serde(default)]
     pub weekly_quota: WeeklyQuotaConfig,
+    #[serde(default)]
+    pub active_economy: ActiveEconomyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveEconomyConfig {
+    /// Master switch: when local GPU is idle while Claude/Codex/Gemini are working, proactively solicit work
+    #[serde(default = "default_ae_true")]
+    pub enabled: bool,
+    /// Allow idle local GPU to run read-only Shadow Pre-Review & Test Blueprints on active repo `git diff` ($0, zero file conflict)
+    #[serde(default = "default_ae_true")]
+    pub shadow_copilot_enabled: bool,
+    /// Minutes the local GPU must be idle before proactively asking active providers for work
+    #[serde(default = "default_ae_idle_mins")]
+    pub idle_trigger_mins: u64,
+    /// Minimum minutes between proactive hook/inbox work solicitations per provider (prevents spam)
+    #[serde(default = "default_ae_solicit_cd")]
+    pub solicitation_cooldown_mins: u64,
+    /// Minimum minutes between autonomous Shadow Copilot diff analyses per repository
+    #[serde(default = "default_ae_shadow_cd")]
+    pub shadow_cooldown_mins: u64,
+}
+
+fn default_ae_true() -> bool {
+    true
+}
+fn default_ae_idle_mins() -> u64 {
+    2
+}
+fn default_ae_solicit_cd() -> u64 {
+    5
+}
+fn default_ae_shadow_cd() -> u64 {
+    10
+}
+
+impl Default for ActiveEconomyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shadow_copilot_enabled: true,
+            idle_trigger_mins: default_ae_idle_mins(),
+            solicitation_cooldown_mins: default_ae_solicit_cd(),
+            shadow_cooldown_mins: default_ae_shadow_cd(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,6 +595,7 @@ impl Default for EquinoxConfig {
             user_profile: UserProfileConfig::default(),
             resource_budget: ResourceBudgetConfig::default(),
             weekly_quota: WeeklyQuotaConfig::default(),
+            active_economy: ActiveEconomyConfig::default(),
         }
     }
 }

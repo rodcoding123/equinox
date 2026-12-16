@@ -161,6 +161,11 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
 
     let inspection = parse_tool_inspection(provider, payload);
     if !inspection.is_edit_tool {
+        // Non-blocking Economia Ativa whisper: when local GPU is idle while Claude/Codex are
+        // actively reading/running commands, gently ask for 1 offload slice (rate-limited <=1x/5m).
+        if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
+            return emit_allow_with_whisper(provider, &whisper);
+        }
         return emit_allow(provider, "pre-tool");
     }
 
@@ -180,6 +185,9 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
                     &inspection.target_paths,
                     inspection.changed_lines,
                 );
+            }
+            if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
+                return emit_allow_with_whisper(provider, &whisper);
             }
             emit_allow(provider, "pre-tool")
         }
@@ -265,7 +273,7 @@ fn handle_session_start(cfg: &EquinoxConfig, provider: &HookProvider) -> i32 {
 }
 
 fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value) -> i32 {
-    if !cfg.routing.enforce_hooks || cfg.routing.offload_mode != "maximum" {
+    if !cfg.routing.enforce_hooks {
         return 0;
     }
     let prompt_text = payload
@@ -274,7 +282,11 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
         .and_then(|v| v.as_str())
         .unwrap_or("");
     // Skip tiny greetings / trivial acknowledgements
-    if prompt_text.trim().len() < 20 {
+    if prompt_text.trim().len() < 16 {
+        return 0;
+    }
+    let whisper = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id());
+    if cfg.routing.offload_mode != "maximum" && whisper.is_none() {
         return 0;
     }
     let adaptive_line = Db::open(&EquinoxConfig::db_path())
@@ -283,8 +295,11 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
         .unwrap_or_else(|| {
             "Para micro-fatias (1–2 arquivos <=450 linhas, testes/i18n/helpers), delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`).".to_string()
         });
+    let whisper_suffix = whisper
+        .map(|w| format!("\n{w}"))
+        .unwrap_or_default();
     let msg = format!(
-        "[Equinox Hub — Economia Adaptativa] {adaptive_line} Delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`); NUNCA empilhe workers nem agende timers."
+        "[Equinox Hub — Economia Adaptativa] {adaptive_line} Delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`); NUNCA empilhe workers nem agende timers.{whisper_suffix}"
     );
     match provider {
         HookProvider::Gemini => {
@@ -324,6 +339,28 @@ pub fn build_session_start_message(cfg: &EquinoxConfig, ready_handoffs: usize) -
         "[Equinox Hub Ativo] {mode_desc}. Modelo local configurado: `{}`.{handoff_note}",
         cfg.local_engine.model
     )
+}
+
+fn emit_allow_with_whisper(provider: &HookProvider, whisper: &str) -> i32 {
+    match provider {
+        HookProvider::Gemini => {
+            // Antigravity PreToolUse protojson is strict — keep clean allow here (whispers go via inbox/SessionStart)
+            println!("{}", json!({ "decision": "allow" }));
+        }
+        HookProvider::Claude | HookProvider::Codex => {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "additionalContext": whisper
+                    }
+                })
+            );
+        }
+    }
+    0
 }
 
 fn emit_allow(provider: &HookProvider, event: &str) -> i32 {

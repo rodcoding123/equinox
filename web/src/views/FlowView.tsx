@@ -13,6 +13,7 @@ import {
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   api,
@@ -485,13 +486,68 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       </span>
                       <span style={{ color: 'var(--eq-ink-4)' }}>·</span>
                       <span>
-                        {topology.local_gpu.running_count > 0 || topology.local_gpu.queued_count > 0
-                          ? `Fila local: ${topology.local_gpu.running_count} rodando, ${topology.local_gpu.queued_count} aguardando`
-                          : topology.local_gpu.arena_running
-                            ? `Arena local ${topology.local_gpu.arena_percent}%`
-                            : 'Fila local livre'}
+                        {topology.local_gpu.active_economy?.running_shadow
+                          ? 'Shadow Copilot ativo'
+                          : topology.local_gpu.running_count > 0 || topology.local_gpu.queued_count > 0
+                            ? `Fila local: ${topology.local_gpu.running_count} rodando, ${topology.local_gpu.queued_count} aguardando`
+                            : topology.local_gpu.arena_running
+                              ? `Arena local ${topology.local_gpu.arena_percent}%`
+                              : 'Fila local livre'}
                       </span>
                     </span>
+                  )}
+                  {topology?.local_gpu.active_economy && (
+                    <>
+                      <button
+                        className={`eq-btn sm ${topology.local_gpu.active_economy.enabled ? 'soft' : 'ghost'}`}
+                        style={{
+                          fontSize: 11.5,
+                          gap: 5,
+                          borderColor: topology.local_gpu.active_economy.enabled ? 'rgba(21,128,61,0.35)' : undefined,
+                          color: topology.local_gpu.active_economy.enabled ? '#15803d' : undefined,
+                        }}
+                        title="Quando ligada, a GPU ociosa pede trabalho proativamente às IAs ativas e roda Shadow Pre-Review grátis ($0)"
+                        disabled={busy === 'ae_toggle'}
+                        onClick={async () => {
+                          const next = !topology.local_gpu.active_economy!.enabled;
+                          setBusy('ae_toggle');
+                          try {
+                            await api.activeEconomyConfig({ enabled: next });
+                            onToast(
+                              next
+                                ? 'Economia Ativa ligada — GPU ociosa agora pede trabalho às IAs ativas!'
+                                : 'Economia Ativa pausada.'
+                            );
+                            await loadTopology(true);
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                      >
+                        <Zap size={11} />
+                        {topology.local_gpu.active_economy.enabled ? 'Economia Ativa' : 'Passiva'}
+                      </button>
+                      <button
+                        className="eq-btn primary sm"
+                        style={{ fontSize: 11.5, gap: 5 }}
+                        disabled={busy === 'ae_trigger' || topology.local_gpu.active_economy.running_shadow}
+                        onClick={async () => {
+                          setBusy('ae_trigger');
+                          try {
+                            const r = await api.activeEconomyTrigger(true);
+                            onToast(r.message || 'Pedindo trabalho às IAs ativas…');
+                            await loadTopology(true);
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : 'Erro ao acionar Economia Ativa.');
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                      >
+                        <Sparkles size={11} />
+                        {topology.local_gpu.active_economy.running_shadow ? 'Revisando…' : 'Pedir trabalho'}
+                      </button>
+                    </>
                   )}
                   <button
                     className="st-icon-btn"
@@ -959,6 +1015,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                 {gpuRun0.last_step_pt}
                               </div>
                             </>
+                          ) : gpu?.active_economy?.running_shadow ? (
+                            <>
+                              <div style={{ fontSize: 10.5, fontWeight: 600, color: '#15803d', display: 'flex', alignItems: 'center', gap: 4 }}>
+                                <Zap size={10} /> Economia Ativa · Shadow Copilot ($0)
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 2 }}>
+                                {gpu.active_economy.current_action_pt || 'Analisando diff ativo…'}
+                              </div>
+                            </>
                           ) : gpu?.arena_running ? (
                             <>
                               <div style={{ fontSize: 10.5, fontWeight: 600, color: '#b45309' }}>
@@ -966,6 +1031,25 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               </div>
                               <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
                                 {gpu.arena_status_pt}
+                              </div>
+                            </>
+                          ) : gpu?.active_economy?.recent_shadows?.[0] ? (
+                            <>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: '#15803d', fontWeight: 600 }}>
+                                <span>⚡ Shadow ({gpu.active_economy.recent_shadows[0].project})</span>
+                                <span>~{fmtTokens(gpu.active_economy.recent_shadows[0].tokens_saved)} tok</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                {gpu.active_economy.recent_shadows[0].summary_pt}
+                              </div>
+                            </>
+                          ) : gpu?.active_economy?.last_solicitation_pt ? (
+                            <>
+                              <div style={{ fontSize: 10.5, fontWeight: 600, color: '#15803d' }}>
+                                ⚡ {gpu.active_economy.last_solicitation_pt}
+                              </div>
+                              <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                {gpuLast ? `Última entrega: ${gpuLast.title}` : 'Aguardando 1 fatia das IAs ativas…'}
                               </div>
                             </>
                           ) : gpuLast ? (
@@ -1720,6 +1804,97 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   </span>
                 </div>
               </div>
+
+              {/* Economia Ativa Control & Shadow Copilot Feed */}
+              {topology.local_gpu.active_economy && (() => {
+                const ae = topology.local_gpu.active_economy!;
+                return (
+                  <div className="st-panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                        <Zap size={13} color="#15803d" />
+                        Economia Ativa &amp; Shadow Copilot
+                      </div>
+                      <button
+                        className="eq-btn primary sm"
+                        disabled={busy === 'ae_trigger' || ae.running_shadow}
+                        onClick={async () => {
+                          setBusy('ae_trigger');
+                          try {
+                            const r = await api.activeEconomyTrigger(true);
+                            onToast(r.message);
+                            await loadTopology(true);
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                      >
+                        <Sparkles size={11} /> {ae.running_shadow ? 'Revisando diff…' : 'Pedir trabalho + Shadow'}
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={ae.enabled}
+                          onChange={async (e) => {
+                            await api.activeEconomyConfig({ enabled: e.target.checked });
+                            await loadTopology(true);
+                          }}
+                        />
+                        Pedir trabalho quando ociosa (hooks + inbox)
+                      </label>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={ae.shadow_copilot_enabled}
+                          onChange={async (e) => {
+                            await api.activeEconomyConfig({ shadow_copilot_enabled: e.target.checked });
+                            await loadTopology(true);
+                          }}
+                        />
+                        Shadow Pre-Review em git diff ($0)
+                      </label>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                      {ae.total_offers_sent} oferta(s) enviada(s) · {ae.total_shadow_runs} Shadow review(s) · ~{fmtTokens(ae.total_tokens_saved)} tok poupados
+                    </div>
+                    {ae.active_offers.length > 0 && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {ae.active_offers.map((o) => (
+                          <span key={o.provider} className="eq-pill green" style={{ fontSize: 10.5 }}>
+                            ⚡ {o.provider_label} ({o.project} · {o.level_code})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {ae.recent_shadows.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--eq-line)', paddingTop: 8 }}>
+                        {ae.recent_shadows.slice(0, 3).map((sh) => (
+                          <div key={sh.id} style={{ padding: 9, borderRadius: 8, background: 'var(--eq-canvas)', border: '1px solid var(--eq-line)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, fontWeight: 600 }}>
+                              <span>Shadow · {sh.project} → {sh.provider}</span>
+                              <span style={{ color: '#15803d' }}>~{fmtTokens(sh.tokens_saved)} tok · {(sh.duration_ms / 1000).toFixed(1)}s</span>
+                            </div>
+                            <pre
+                              style={{
+                                margin: '6px 0 0',
+                                fontSize: 11,
+                                whiteSpace: 'pre-wrap',
+                                fontFamily: 'inherit',
+                                color: 'var(--eq-ink-2)',
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {sh.findings_md}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Currently Running on GPU */}
               <div>

@@ -1137,6 +1137,7 @@ pub struct LocalGpuTopologyNode {
     pub running_jobs: Vec<LocalQueueItem>,
     pub queued_jobs: Vec<LocalQueueItem>,
     pub recent_jobs: Vec<RecentLocalJob>,
+    pub active_economy: crate::active_economy::ActiveEconomyStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1551,9 +1552,10 @@ pub async fn build_live_topology_snapshot(
         "GPU Local".into()
     };
 
+    let active_economy = crate::active_economy::get_status(cfg);
     let running_count = running_jobs.len().max(queue.running_count);
     let queued_count = queued_jobs.len().max(queue.queued_count);
-    let busy = running_count > 0 || queued_count > 0 || arena_prog.running;
+    let busy = running_count > 0 || queued_count > 0 || arena_prog.running || active_economy.running_shadow;
 
     LiveTopologySnapshot {
         generated_at: Utc::now().to_rfc3339(),
@@ -1590,6 +1592,7 @@ pub async fn build_live_topology_snapshot(
             running_jobs,
             queued_jobs,
             recent_jobs,
+            active_economy,
         },
     }
 }

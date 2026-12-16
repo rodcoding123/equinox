@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod active_economy;
 mod adaptive;
 mod agora;
 mod api;
@@ -262,6 +263,13 @@ async fn main() -> Result<()> {
             let cfg_lock = Arc::new(RwLock::new(cfg.clone()));
 
             scheduler::spawn_scheduler_loop(
+                db.clone(),
+                cfg_lock.clone(),
+                engine.clone(),
+                tx.clone(),
+            );
+
+            active_economy::spawn_active_economy_loop(
                 db.clone(),
                 cfg_lock.clone(),
                 engine.clone(),

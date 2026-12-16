@@ -163,6 +163,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/adaptive/budget", post(update_adaptive_budget_api))
         .route("/api/adaptive/profile", post(update_adaptive_profile_api))
         .route("/api/adaptive/weekly", post(update_adaptive_weekly_api))
+        .route("/api/active-economy", get(get_active_economy_api))
+        .route("/api/active-economy/config", post(update_active_economy_config_api))
+        .route("/api/active-economy/trigger", post(trigger_active_economy_api))
         // Equinox v5.3–v5.4: Background Warm-Cache Telemetry & Custom Local Benchmark Arena v2
         .route("/api/system/perf", get(get_system_perf))
         .route("/api/arena", get(get_arena_overview_api))
@@ -2495,6 +2498,46 @@ async fn update_adaptive_weekly_api(
     economics::invalidate_economics_cache();
     let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
     (StatusCode::OK, Json(wq)).into_response()
+}
+
+async fn get_active_economy_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    Json(crate::active_economy::get_status(&cfg))
+}
+
+async fn update_active_economy_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<crate::active_economy::UpdateActiveEconomyReq>,
+) -> impl IntoResponse {
+    let updated = {
+        let mut cfg = state.cfg.write().await;
+        crate::active_economy::update_config(&mut cfg, req)
+    };
+    let _ = state.tx.send(json!({"type": "active_economy_updated"}).to_string());
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+async fn trigger_active_economy_api(
+    State(state): State<AppState>,
+    body: Option<Json<crate::active_economy::TriggerActiveEconomyReq>>,
+) -> impl IntoResponse {
+    let run_shadow = body.map(|b| b.0.run_shadow).unwrap_or(true);
+    let db = state.db.clone();
+    let cfg = state.cfg.read().await.clone();
+    let engine = state.engine.clone();
+    let tx = state.tx.clone();
+    // Run solicitation + shadow copilot asynchronously so UI responds immediately and streams via SSE
+    tokio::spawn(async move {
+        let _ = crate::active_economy::run_patrol_once(&db, &cfg, &engine, &tx, true, run_shadow).await;
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "message": "Economia Ativa disparada — solicitando trabalho às IAs ativas e iniciando Shadow Copilot."
+        })),
+    )
+        .into_response()
 }
 
 async fn get_system_perf() -> impl IntoResponse {

@@ -424,11 +424,23 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
     let local_queue_busy = !crate::worker::queue_is_empty();
     let b = &cfg.resource_budget;
 
+    // VRAM-Aware Isolation: models that run 100% inside dedicated GPU VRAM (0 RAM spill,
+    // e.g. granite4:tiny-h / qwen3.5:9b / rnj-1 / cogito:14b on a 16 GB GPU) do NOT consume
+    // system RAM or CPU inference cycles, so parallel IDE/test CPU spikes must not starve the GPU!
+    let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+    let pure_vram_model = hw.gpu.is_some()
+        && cfg.estimated_ram_spill_mb(vram_total_mb) == 0
+        && vram_free_gb.unwrap_or(0.0) >= 2.2;
+
     let mut blocking_reasons: Vec<String> = Vec::new();
-    if ram_free_gb < b.min_free_ram_gb {
+    let effective_ram_floor = if pure_vram_model {
+        b.min_free_ram_gb.min(0.7)
+    } else {
+        b.min_free_ram_gb
+    };
+    if ram_free_gb < effective_ram_floor {
         blocking_reasons.push(format!(
-            "RAM livre ({ram_free_gb:.1} GB) abaixo do piso ({:.1} GB)",
-            b.min_free_ram_gb
+            "RAM livre ({ram_free_gb:.1} GB) abaixo do piso ({effective_ram_floor:.1} GB)"
         ));
     }
     if let Some(vp) = vram_used_pct {
@@ -436,7 +448,7 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
             blocking_reasons.push(format!("VRAM em {vp}% (teto {}%)", b.max_vram_pct));
         }
     }
-    if cpu_load_pct > b.max_cpu_pct {
+    if !pure_vram_model && cpu_load_pct > b.max_cpu_pct {
         blocking_reasons.push(format!("CPU em {cpu_load_pct}% (teto {}%)", b.max_cpu_pct));
     }
     if !local_queue_busy {
@@ -458,10 +470,10 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
     };
 
     // Headroom score 0..=100 representing how comfortably we sit inside the user's resource limits
-    let ram_margin = if ram_total_gb > b.min_free_ram_gb {
-        ((ram_free_gb - b.min_free_ram_gb) / (ram_total_gb - b.min_free_ram_gb).max(1.0))
+    let ram_margin = if ram_total_gb > effective_ram_floor {
+        ((ram_free_gb - effective_ram_floor) / (ram_total_gb - effective_ram_floor).max(1.0))
             .clamp(0.0, 1.0)
-    } else if ram_free_gb >= b.min_free_ram_gb {
+    } else if ram_free_gb >= effective_ram_floor {
         1.0
     } else {
         0.0
@@ -484,9 +496,12 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
         _ => 0.85,
     };
     let headroom_pct = if within_budget {
-        (((ram_margin * 0.30 + vram_margin * 0.30 + cpu_margin * 0.25 + gpu_margin * 0.15) * 100.0)
-            .round() as u8)
-            .clamp(5, 100)
+        let weighted = if pure_vram_model {
+            vram_margin * 0.55 + gpu_margin * 0.35 + ram_margin * 0.10
+        } else {
+            ram_margin * 0.30 + vram_margin * 0.30 + cpu_margin * 0.25 + gpu_margin * 0.15
+        };
+        ((weighted * 100.0).round() as u8).clamp(5, 100)
     } else {
         0
     };

@@ -722,6 +722,50 @@ export interface RecentLocalJob {
   finished_label: string;
 }
 
+export interface ActiveWorkOffer {
+  provider: string;
+  provider_label: string;
+  project: string;
+  repo_path: string | null;
+  dirty_files: number;
+  gpu_model: string;
+  vram_free_gb: number;
+  gpu_idle_mins: number;
+  level_code: string;
+  whisper_pt: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ShadowReviewItem {
+  id: string;
+  provider: string;
+  project: string;
+  repo_path: string;
+  diff_hash: string;
+  model: string;
+  summary_pt: string;
+  findings_md: string;
+  tokens_saved: number;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface ActiveEconomyStatus {
+  enabled: boolean;
+  shadow_copilot_enabled: boolean;
+  running_shadow: boolean;
+  current_action_pt: string | null;
+  gpu_idle_mins: number;
+  active_offers: ActiveWorkOffer[];
+  recent_shadows: ShadowReviewItem[];
+  total_offers_sent: number;
+  total_shadow_runs: number;
+  total_tokens_saved: number;
+  last_patrol_at: string | null;
+  last_solicitation_pt: string | null;
+}
+
 export interface LocalGpuTopologyNode {
   model: string;
   engine_status: string;
@@ -741,6 +785,7 @@ export interface LocalGpuTopologyNode {
   running_jobs: LocalQueueItem[];
   queued_jobs: LocalQueueItem[];
   recent_jobs: RecentLocalJob[];
+  active_economy?: ActiveEconomyStatus;
 }
 
 export interface HubTopologyNode {
@@ -2418,6 +2463,24 @@ export const api = {
     req<WeeklyQuotaConfig>('/api/adaptive/weekly', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  // v5.9.0: Economia Ativa (Proactive Work Solicitation + Autonomous Shadow Copilot)
+  activeEconomyStatus: () => req<ActiveEconomyStatus>('/api/active-economy'),
+  activeEconomyConfig: (body: {
+    enabled?: boolean;
+    shadow_copilot_enabled?: boolean;
+    idle_trigger_mins?: number;
+    solicitation_cooldown_mins?: number;
+    shadow_cooldown_mins?: number;
+  }) =>
+    req<Record<string, unknown>>('/api/active-economy/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  activeEconomyTrigger: (run_shadow = true) =>
+    req<{ ok: boolean; message: string }>('/api/active-economy/trigger', {
+      method: 'POST',
+      body: JSON.stringify({ run_shadow }),
     }),
   // v5.3–v5.4: Background Warm-Cache Telemetry & Custom Local Benchmark Arena v2
   systemPerf: () => req<SystemPerfStats>('/api/system/perf'),
