@@ -86,6 +86,22 @@ pub struct ArenaTaskOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaSystemContext {
+    pub captured_at: String,
+    pub gpu_util_pct: Option<u8>,
+    pub vram_used_gb: Option<f32>,
+    pub vram_total_gb: Option<f32>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_used_pct: u8,
+    pub cpu_load_pct: u8,
+    pub active_ai_sessions: usize,
+    /// "calm" | "moderate" | "heavy"
+    pub load_level: String,
+    pub label_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaModelResult {
     pub model: String,
     pub rank: usize,
@@ -97,6 +113,12 @@ pub struct ArenaModelResult {
     pub checks_total: usize,
     pub pass_rate_pct: f32,
     pub tasks: Vec<ArenaTaskOutcome>,
+    #[serde(default)]
+    pub system_context: Option<ArenaSystemContext>,
+    #[serde(default)]
+    pub tested_at: Option<String>,
+    #[serde(default)]
+    pub reused_from_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +146,14 @@ pub struct ArenaRunResult {
     pub blind_votes: HashMap<String, String>,
     #[serde(default)]
     pub judge_verdict: Option<ArenaJudgeVerdict>,
+    #[serde(default)]
+    pub tasks_fingerprint: String,
+    #[serde(default)]
+    pub system_context: Option<ArenaSystemContext>,
+    #[serde(default)]
+    pub fresh_models_count: usize,
+    #[serde(default)]
+    pub reused_models_count: usize,
     pub created_at: String,
 }
 
@@ -162,6 +192,11 @@ pub struct ArenaOverview {
     pub tasks: Vec<ArenaTaskRow>,
     pub progress: ArenaProgressState,
     pub runs: Vec<ArenaRunResult>,
+    #[serde(default)]
+    pub current_system_context: Option<ArenaSystemContext>,
+    /// Maps each suite id -> installed models already tested on that suite's current enabled tasks
+    #[serde(default)]
+    pub tested_by_suite: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -190,6 +225,9 @@ pub struct StartArenaRunReq {
     pub models: Vec<String>,
     #[serde(default)]
     pub task_ids: Vec<String>,
+    /// Default true: skips models already tested on this exact suite/task set and merges them into the podium
+    #[serde(default = "default_true")]
+    pub skip_tested: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1723,6 +1761,164 @@ fn suite_label(suite: &str) -> &'static str {
     }
 }
 
+/// Deterministic FNV-1a fingerprint of the exact task list so incremental runs only reuse
+/// results that ran on the exact same prompts & checks.
+pub fn compute_tasks_fingerprint(tasks: &[ArenaTaskRow]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    for t in tasks {
+        mix(&mut h, t.id.as_bytes());
+        mix(&mut h, t.prompt.as_bytes());
+        mix(&mut h, &[u8::from(t.require_json), t.weight]);
+        if let Some(mw) = t.max_words {
+            mix(&mut h, &mw.to_le_bytes());
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// Captures live PC load (GPU util, VRAM, RAM, CPU, active AI sessions) so every Arena score
+/// and tok/s measurement carries its exact real-world operating condition.
+pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
+    let hw = config::detect_hardware();
+    let ram_total_gb = ((hw.ram_total_mb as f32 / 1024.0) * 10.0).round() / 10.0;
+    let ram_used_mb = hw.ram_total_mb.saturating_sub(hw.ram_available_mb);
+    let ram_used_gb = ((ram_used_mb as f32 / 1024.0) * 10.0).round() / 10.0;
+    let ram_used_pct = if hw.ram_total_mb > 0 {
+        (((ram_used_mb as f32 / hw.ram_total_mb as f32) * 100.0).round() as u8).min(100)
+    } else {
+        0
+    };
+
+    let (gpu_util_pct, vram_used_gb, vram_total_gb) = if let Some(ref g) = hw.gpu {
+        (
+            Some(g.utilization_pct.min(100) as u8),
+            Some(((g.vram_used_mb as f32 / 1024.0) * 10.0).round() / 10.0),
+            Some(((g.vram_total_mb as f32 / 1024.0) * 10.0).round() / 10.0),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let cpu_load_pct = if include_cpu_sample {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_usage();
+        std::thread::sleep(Duration::from_millis(120));
+        sys.refresh_cpu_usage();
+        sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8
+    } else {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_usage();
+        sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8
+    };
+
+    // Fast 0ms active AI session count from warm Agora cache
+    let active_ai_sessions = crate::warm_cache::get("agora")
+        .and_then(|hit| serde_json::from_value::<crate::agora::AgoraSnapshot>(hit.value).ok())
+        .map(|ag| {
+            ag.projects
+                .iter()
+                .flat_map(|p| p.sessions.iter())
+                .filter(|s| s.state == "working" || s.state == "needs_attention")
+                .count()
+        })
+        .unwrap_or(0);
+
+    let gpu_u = gpu_util_pct.unwrap_or(0);
+    let (load_level, load_word) = if gpu_u >= 55 || ram_used_pct >= 85 || cpu_load_pct >= 72 {
+        ("heavy", "Carga alta")
+    } else if gpu_u >= 20 || ram_used_pct >= 70 || cpu_load_pct >= 40 || active_ai_sessions >= 2 {
+        ("moderate", "Carga média")
+    } else {
+        ("calm", "PC livre")
+    };
+
+    let mut parts = vec![load_word.to_string()];
+    if let Some(gu) = gpu_util_pct {
+        parts.push(format!("GPU {gu}%"));
+    }
+    parts.push(format!("RAM {ram_used_pct}%"));
+    if cpu_load_pct > 0 {
+        parts.push(format!("CPU {cpu_load_pct}%"));
+    }
+    if active_ai_sessions > 0 {
+        parts.push(format!("{active_ai_sessions} IA(s)"));
+    }
+
+    ArenaSystemContext {
+        captured_at: Utc::now().to_rfc3339(),
+        gpu_util_pct,
+        vram_used_gb,
+        vram_total_gb,
+        ram_used_gb,
+        ram_total_gb,
+        ram_used_pct,
+        cpu_load_pct,
+        active_ai_sessions,
+        load_level: load_level.to_string(),
+        label_pt: parts.join(" · "),
+    }
+}
+
+/// Finds the newest complete cached `ArenaModelResult` for each model that already ran
+/// on the exact same task set (`tasks_fingerprint` match, or exact `task_id` list for legacy runs).
+pub fn find_reusable_model_results(
+    runs: &[ArenaRunResult],
+    suite: &str,
+    selected_tasks: &[ArenaTaskRow],
+    tasks_fp: &str,
+) -> HashMap<String, (ArenaModelResult, String, String)> {
+    let mut out: HashMap<String, (ArenaModelResult, String, String)> = HashMap::new();
+    if selected_tasks.is_empty() {
+        return out;
+    }
+    let expected_ids: Vec<&str> = selected_tasks.iter().map(|t| t.id.as_str()).collect();
+    for run in runs {
+        if run.cancelled || run.suite != suite {
+            continue;
+        }
+        let fp_matches = !run.tasks_fingerprint.is_empty() && run.tasks_fingerprint == tasks_fp;
+        for mr in &run.results {
+            if mr.tasks.len() != expected_ids.len() {
+                continue;
+            }
+            let ids_match = fp_matches
+                || mr
+                    .tasks
+                    .iter()
+                    .map(|t| t.task_id.as_str())
+                    .eq(expected_ids.iter().copied());
+            if !ids_match {
+                continue;
+            }
+            let key = mr.model.to_ascii_lowercase();
+            // Runs are ordered newest-first, so first match is the freshest valid run for this model
+            out.entry(key).or_insert_with(|| {
+                let mut cloned = mr.clone();
+                if cloned.system_context.is_none() {
+                    cloned.system_context = run.system_context.clone();
+                }
+                if cloned.tested_at.is_none() {
+                    cloned.tested_at = Some(run.created_at.clone());
+                }
+                let origin_id = cloned
+                    .reused_from_run_id
+                    .clone()
+                    .unwrap_or_else(|| run.id.clone());
+                (cloned, origin_id, run.created_at.clone())
+            });
+        }
+    }
+    out
+}
+
 pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let _ = ensure_builtin_tasks(db);
     let tasks = db.list_arena_tasks().unwrap_or_default();
@@ -1761,7 +1957,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         .collect();
 
     let mut runs = Vec::new();
-    if let Ok(raws) = db.list_arena_runs(12) {
+    if let Ok(raws) = db.list_arena_runs(25) {
         for r in raws {
             if let Ok(parsed) = serde_json::from_str::<ArenaRunResult>(&r) {
                 runs.push(parsed);
@@ -1770,6 +1966,30 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     }
 
     let count_suite = |s: &str| tasks.iter().filter(|t| t.suite == s && t.enabled).count();
+    let suite_ids = ["personal", "codigo_tools", "raciocinio", "velocidade_resumo", "custom"];
+    let mut tested_by_suite: HashMap<String, Vec<String>> = HashMap::new();
+    for sid in suite_ids {
+        let stasks: Vec<ArenaTaskRow> = tasks
+            .iter()
+            .filter(|t| t.suite == sid && t.enabled)
+            .cloned()
+            .collect();
+        if stasks.is_empty() {
+            tested_by_suite.insert(sid.to_string(), Vec::new());
+            continue;
+        }
+        let fp = compute_tasks_fingerprint(&stasks);
+        let reusable = find_reusable_model_results(&runs, sid, &stasks, &fp);
+        let tested: Vec<String> = installed_models
+            .iter()
+            .filter(|m| reusable.contains_key(&m.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        tested_by_suite.insert(sid.to_string(), tested);
+    }
+
+    let current_system_context = Some(capture_system_context(false));
+
     let suites = vec![
         ArenaSuiteInfo {
             id: "personal".into(),
@@ -1813,6 +2033,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         tasks,
         progress: get_progress(),
         runs,
+        current_system_context,
+        tested_by_suite,
     }
 }
 
@@ -1949,19 +2171,60 @@ pub async fn start_arena_run(
     }
 
     let run_id = format!("arn_{}", &Uuid::new_v4().simple().to_string()[..10]);
-    let total_steps = models.len() * selected_tasks.len();
+    let tasks_fp = compute_tasks_fingerprint(&selected_tasks);
+
+    // Incremental Reuse: when skip_tested=true, reuse prior results on this exact suite/task set
+    // and ONLY run models that have NOT been tested yet!
+    let mut reused_results: Vec<ArenaModelResult> = Vec::new();
+    let mut models_to_run: Vec<String> = Vec::new();
+    if req.skip_tested {
+        let prior_runs: Vec<ArenaRunResult> = db
+            .list_arena_runs(25)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str::<ArenaRunResult>(&raw).ok())
+            .collect();
+        let reusable_map = find_reusable_model_results(&prior_runs, &suite, &selected_tasks, &tasks_fp);
+        for m in &models {
+            if let Some((mut prev, origin_id, orig_ts)) = reusable_map.get(&m.to_ascii_lowercase()).cloned() {
+                prev.reused_from_run_id = Some(origin_id);
+                if prev.tested_at.is_none() {
+                    prev.tested_at = Some(orig_ts);
+                }
+                reused_results.push(prev);
+            } else {
+                models_to_run.push(m.clone());
+            }
+        }
+        // If EVERY selected model was already tested, automatically run all fresh (re-test under current PC load!)
+        if models_to_run.is_empty() {
+            reused_results.clear();
+            models_to_run = models.clone();
+        }
+    } else {
+        models_to_run = models.clone();
+    }
+
+    let fresh_count = models_to_run.len();
+    let reused_count = reused_results.len();
+    let total_steps = models_to_run.len() * selected_tasks.len();
+    let reuse_note = if reused_count > 0 {
+        format!(" (+{reused_count} já testado(s) reaproveitado(s))")
+    } else {
+        String::new()
+    };
     let initial = ArenaProgressState {
         running: true,
         run_id: Some(run_id.clone()),
         suite: suite.clone(),
-        current_model: models.first().cloned(),
+        current_model: models_to_run.first().cloned(),
         current_task_title: selected_tasks.first().map(|t| t.title.clone()),
         completed_steps: 0,
         total_steps,
         percent: 2,
         status_pt: format!(
-            "Iniciando Arena: {} modelo(s) × {} tarefa(s)…",
-            models.len(),
+            "Iniciando Arena: {} novo(s) × {} tarefa(s){reuse_note}…",
+            models_to_run.len(),
             selected_tasks.len()
         ),
         last_tps: None,
@@ -1985,25 +2248,37 @@ pub async fn start_arena_run(
         let _guard = Guard;
 
         let run_t0 = Instant::now();
+        let run_system_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
+            .await
+            .unwrap_or_else(|_| capture_system_context(false));
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let mut model_results: Vec<ArenaModelResult> = Vec::new();
+        let mut model_results: Vec<ArenaModelResult> = reused_results;
         let mut completed_steps = 0usize;
         let mut cancelled = false;
 
-        for (mi, model) in models.iter().enumerate() {
+        for (mi, model) in models_to_run.iter().enumerate() {
             if ARENA_CANCEL.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
             }
 
+            let model_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
+                .await
+                .unwrap_or_else(|_| run_system_ctx.clone());
+
             if let Ok(mut g) = live_progress().lock() {
                 g.current_model = Some(model.clone());
                 g.current_task_title = Some("Aquecendo VRAM…".into());
-                g.status_pt = format!("Carregando {model} na GPU ({}/{})…", mi + 1, models.len());
+                g.status_pt = format!(
+                    "Carregando {model} na GPU ({}/{}) · {}…",
+                    mi + 1,
+                    models_to_run.len(),
+                    model_ctx.label_pt
+                );
             }
             let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
             let _ = run_single_ollama_prompt(&client, model, "Responda OK.", 8).await;
@@ -2023,7 +2298,7 @@ pub async fn start_arena_run(
                     g.status_pt = format!(
                         "Testando {model} ({}/{}) · tarefa {}/{}: {}",
                         mi + 1,
-                        models.len(),
+                        models_to_run.len(),
                         ti + 1,
                         selected_tasks.len(),
                         task.title
@@ -2107,6 +2382,9 @@ pub async fn start_arena_run(
                     checks_total,
                     pass_rate_pct: (pass_rate_pct * 10.0).round() / 10.0,
                     tasks: outcomes,
+                    system_context: Some(model_ctx),
+                    tested_at: Some(Utc::now().to_rfc3339()),
+                    reused_from_run_id: None,
                 });
             }
         }
@@ -2127,9 +2405,14 @@ pub async fn start_arena_run(
 
         let winner_model = model_results.first().map(|r| r.model.clone());
         let summary_pt = if let Some(top) = model_results.first() {
+            let incr_suffix = if reused_count > 0 {
+                format!(" ({fresh_count} novo(s) + {reused_count} reaproveitado(s))")
+            } else {
+                String::new()
+            };
             if let Some(second) = model_results.get(1) {
                 format!(
-                    "{} venceu com {:.1}/100 ({:.0} tok/s · {}/{} checks), à frente de {} ({:.1}/100 · {:.0} tok/s).",
+                    "{} venceu com {:.1}/100 ({:.0} tok/s · {}/{} checks), à frente de {} ({:.1}/100 · {:.0} tok/s){incr_suffix}.",
                     top.model,
                     top.overall_score,
                     top.speed_avg_tps,
@@ -2141,7 +2424,7 @@ pub async fn start_arena_run(
                 )
             } else {
                 format!(
-                    "{} marcou {:.1}/100 ({:.0} tok/s · {}/{} checks aprovados).",
+                    "{} marcou {:.1}/100 ({:.0} tok/s · {}/{} checks aprovados){incr_suffix}.",
                     top.model, top.overall_score, top.speed_avg_tps, top.checks_passed, top.checks_total
                 )
             }
@@ -2163,6 +2446,10 @@ pub async fn start_arena_run(
             results: model_results,
             blind_votes: HashMap::new(),
             judge_verdict: None,
+            tasks_fingerprint: tasks_fp,
+            system_context: Some(run_system_ctx),
+            fresh_models_count: fresh_count,
+            reused_models_count: reused_count,
             created_at: created_at.clone(),
         };
 
@@ -2176,6 +2463,10 @@ pub async fn start_arena_run(
                 &created_at,
             );
         }
+
+        // Refresh catalog Match % & profile advisor with the new Arena measurements!
+        crate::warm_cache::evict_prefix("models:");
+        crate::warm_cache::evict_prefix("profile:");
 
         if let Ok(mut g) = live_progress().lock() {
             g.running = false;
@@ -2289,5 +2580,90 @@ mod tests {
         assert_eq!(curated[0].curated_by, "claude");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_reuse_fingerprint_and_system_context_work() {
+        let now = Utc::now().to_rfc3339();
+        let t1 = ArenaTaskRow {
+            id: "t1".into(),
+            suite: "codigo_tools".into(),
+            title: "Task 1".into(),
+            category: "coding".into(),
+            prompt: "Write a clean function".into(),
+            must_contain: vec![],
+            must_not_contain: vec![],
+            require_json: false,
+            max_words: None,
+            weight: 2,
+            enabled: true,
+            is_builtin: true,
+            curated_by: "builtin".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let fp1 = compute_tasks_fingerprint(&[t1.clone()]);
+        let mut t1_edited = t1.clone();
+        t1_edited.prompt = "Write a different prompt".into();
+        let fp2 = compute_tasks_fingerprint(&[t1_edited.clone()]);
+        assert_ne!(fp1, fp2);
+
+        let sys_ctx = capture_system_context(false);
+        assert!(sys_ctx.ram_total_gb > 0.0);
+        assert!(!sys_ctx.label_pt.is_empty());
+
+        let run = ArenaRunResult {
+            id: "arn_prev".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código".into(),
+            models_tested: vec!["qwen3.5:9b".into()],
+            tasks_count: 1,
+            winner_model: Some("qwen3.5:9b".into()),
+            summary_pt: "ok".into(),
+            duration_secs: 4.2,
+            cancelled: false,
+            results: vec![ArenaModelResult {
+                model: "qwen3.5:9b".into(),
+                rank: 1,
+                overall_score: 94.0,
+                quality_avg: 94.0,
+                speed_avg_tps: 78.0,
+                avg_latency_secs: 0.6,
+                checks_passed: 4,
+                checks_total: 4,
+                pass_rate_pct: 100.0,
+                tasks: vec![ArenaTaskOutcome {
+                    task_id: "t1".into(),
+                    task_title: "Task 1".into(),
+                    category: "coding".into(),
+                    weight: 2,
+                    quality_score: 94,
+                    speed_score: 94,
+                    total_score: 94,
+                    passed_checks: 4,
+                    total_checks: 4,
+                    checks: vec![],
+                    duration_ms: 600,
+                    tokens_per_sec: 78.0,
+                    output_tokens: 40,
+                    output_preview: "ok".into(),
+                    error: None,
+                }],
+                system_context: Some(sys_ctx.clone()),
+                tested_at: Some(now.clone()),
+                reused_from_run_id: None,
+            }],
+            blind_votes: HashMap::new(),
+            judge_verdict: None,
+            tasks_fingerprint: fp1.clone(),
+            system_context: Some(sys_ctx),
+            fresh_models_count: 1,
+            reused_models_count: 0,
+            created_at: now,
+        };
+
+        let reusable = find_reusable_model_results(&[run], "codigo_tools", &[t1], &fp1);
+        assert!(reusable.contains_key("qwen3.5:9b"));
+        assert_eq!(reusable.get("qwen3.5:9b").unwrap().1, "arn_prev");
     }
 }

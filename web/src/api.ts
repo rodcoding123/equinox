@@ -1501,6 +1501,20 @@ export interface ArenaTaskOutcome {
   error: string | null;
 }
 
+export interface ArenaSystemContext {
+  captured_at: string;
+  gpu_util_pct: number | null;
+  vram_used_gb: number | null;
+  vram_total_gb: number | null;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_used_pct: number;
+  cpu_load_pct: number;
+  active_ai_sessions: number;
+  load_level: 'calm' | 'moderate' | 'heavy' | string;
+  label_pt: string;
+}
+
 export interface ArenaModelResult {
   model: string;
   rank: number;
@@ -1512,6 +1526,9 @@ export interface ArenaModelResult {
   checks_total: number;
   pass_rate_pct: number;
   tasks: ArenaTaskOutcome[];
+  system_context?: ArenaSystemContext | null;
+  tested_at?: string | null;
+  reused_from_run_id?: string | null;
 }
 
 export interface ArenaJudgeVerdict {
@@ -1535,6 +1552,10 @@ export interface ArenaRunResult {
   results: ArenaModelResult[];
   blind_votes: Record<string, string>;
   judge_verdict: ArenaJudgeVerdict | null;
+  tasks_fingerprint?: string;
+  system_context?: ArenaSystemContext | null;
+  fresh_models_count?: number;
+  reused_models_count?: number;
   created_at: string;
 }
 
@@ -1582,6 +1603,8 @@ export interface ArenaOverview {
   tasks: ArenaTask[];
   progress: ArenaProgressState;
   runs: ArenaRunResult[];
+  current_system_context?: ArenaSystemContext | null;
+  tested_by_suite?: Record<string, string[]>;
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
@@ -2210,7 +2233,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ task_id, winner_model }),
     }),
-  arenaRun: (body: { suite?: string; models?: string[]; task_ids?: string[] }) =>
+  arenaRun: (body: {
+    suite?: string;
+    models?: string[];
+    task_ids?: string[];
+    skip_tested?: boolean;
+  }) =>
     req<ArenaProgressState>('/api/arena/run', {
       method: 'POST',
       body: JSON.stringify(body),

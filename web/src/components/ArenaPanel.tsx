@@ -131,6 +131,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const [blindMode, setBlindMode] = useState(false);
   const [blindReveal, setBlindReveal] = useState(false);
 
+  // Incremental reuse toggle (default ON: only run untested models on this suite!)
+  const [skipTested, setSkipTested] = useState(true);
+  const [expandedHistoryModel, setExpandedHistoryModel] = useState<string | null>(null);
+
   // Cross-Provider Judge picker bar
   const [judgePickerOpen, setJudgePickerOpen] = useState(false);
 
@@ -232,6 +236,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       onToast('Selecione pelo menos 1 modelo Ollama instalado para testar.');
       return;
     }
+    const effectiveSkip = skipTested && untestedSelected.length > 0;
     setBusy('run');
     setInspectedCell(null);
     setBlindMode(false);
@@ -240,9 +245,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       const prog = await api.arenaRun({
         suite: selectedSuite,
         models: selectedModels,
+        skip_tested: effectiveSkip,
       });
       setProgress(prog);
-      onToast(`Arena iniciada: ${selectedModels.length} modelo(s) na suite selecionada.`);
+      onToast(
+        effectiveSkip && reusedSelected.length > 0
+          ? `Arena incremental iniciada: ${untestedSelected.length} novo(s) + ${reusedSelected.length} reaproveitado(s).`
+          : `Arena iniciada: ${selectedModels.length} modelo(s) sob a carga atual do PC.`
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao iniciar Arena.');
     } finally {
@@ -485,6 +495,65 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const activeRun: ArenaRunResult | null =
     runs.find((r) => r.id === activeRunId) ?? runs[0] ?? null;
 
+  const testedInSuiteSet = useMemo(() => {
+    const arr = data?.tested_by_suite?.[selectedSuite] ?? [];
+    return new Set(arr.map((m) => m.toLowerCase()));
+  }, [data, selectedSuite]);
+
+  const untestedSelected = useMemo(
+    () => selectedModels.filter((m) => !testedInSuiteSet.has(m.toLowerCase())),
+    [selectedModels, testedInSuiteSet]
+  );
+  const reusedSelected = useMemo(
+    () => selectedModels.filter((m) => testedInSuiteSet.has(m.toLowerCase())),
+    [selectedModels, testedInSuiteSet]
+  );
+
+  // Per-model multi-run history on activeRun.suite (only fresh executions, newest first)
+  const historyByModel = useMemo(() => {
+    const map: Record<
+      string,
+      Array<{
+        runId: string;
+        at: string;
+        score: number;
+        tps: number;
+        latency: number;
+        loadLabel: string;
+        loadLevel: string;
+      }>
+    > = {};
+    if (!activeRun) return map;
+    for (const r of runs) {
+      if (r.suite !== activeRun.suite || r.cancelled) continue;
+      for (const mr of r.results) {
+        if (mr.reused_from_run_id) continue;
+        const ctx = mr.system_context ?? r.system_context ?? null;
+        const entry = {
+          runId: r.id,
+          at: mr.tested_at || r.created_at,
+          score: mr.overall_score,
+          tps: mr.speed_avg_tps,
+          latency: mr.avg_latency_secs,
+          loadLabel: ctx?.label_pt || 'Sem telemetria de carga',
+          loadLevel: ctx?.load_level || 'calm',
+        };
+        const arr = (map[mr.model] = map[mr.model] || []);
+        if (!arr.some((x) => x.runId === r.id)) {
+          arr.push(entry);
+        }
+      }
+    }
+    return map;
+  }, [runs, activeRun]);
+
+  const loadTone = (lvl?: string): 'green' | 'amber' | 'red' | 'gray' => {
+    if (lvl === 'calm') return 'green';
+    if (lvl === 'moderate') return 'amber';
+    if (lvl === 'heavy') return 'red';
+    return 'gray';
+  };
+
   // Blind A/B summary tally
   const blindTally = useMemo(() => {
     if (!activeRun) return { totalVotes: 0, counts: {} as Record<string, number>, ties: 0 };
@@ -507,9 +576,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       <div className="st-panel">
         <div className="st-row" style={{ alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ flex: 1, minWidth: 230 }}>
-            <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
               <FlaskConical size={14} />
               <span>Arena Local — Benchmark Customizado ($0)</span>
+              {data?.current_system_context && (
+                <span
+                  className={`eq-pill ${loadTone(data.current_system_context.load_level)}`}
+                  style={{ fontSize: 10.5, fontWeight: 500 }}
+                  title="Carga real do seu sistema agora (gravada em cada modelo testado)"
+                >
+                  {data.current_system_context.label_pt}
+                </span>
+              )}
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
               Duelo justo na sua GPU usando o DNA real do seu repositório, replay das suas tarefas ou co-criado com seu Claude, Codex e Gemini.
@@ -549,8 +627,20 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 className="eq-btn primary sm"
                 disabled={busy === 'run' || selectedModels.length === 0}
                 onClick={handleRunArena}
+                title={
+                  skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
+                    ? `Testa só os ${untestedSelected.length} novos e junta os ${reusedSelected.length} já testados no mesmo pódio`
+                    : skipTested && untestedSelected.length === 0
+                      ? 'Todos os selecionados já foram testados nesta suite — clique para re-testar sob a carga atual do PC'
+                      : 'Testa todos os modelos selecionados sob a carga atual do PC'
+                }
               >
-                <Play size={12} /> Rodar Arena ({selectedModels.length})
+                <Play size={12} />{' '}
+                {skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
+                  ? `Rodar novos (${untestedSelected.length})`
+                  : skipTested && untestedSelected.length === 0 && selectedModels.length > 0
+                    ? `Re-testar (${selectedModels.length})`
+                    : `Rodar Arena (${selectedModels.length})`}
               </button>
             )}
           </div>
@@ -558,33 +648,56 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
         {/* Model Selector Chips */}
         <div style={{ padding: '10px 16px', borderTop: '1px solid var(--eq-line)', background: 'var(--eq-canvas)' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
-              Modelos na sua máquina ({selectedModels.length}/{installedModels.length} selecionados)
+              Modelos na sua máquina ({selectedModels.length}/{installedModels.length} selecionados
+              {reusedSelected.length > 0 ? ` · ${reusedSelected.length} já testado(s) nesta suite` : ''})
             </span>
-            {installedModels.length > 1 && (
-              <button
-                className="eq-btn ghost sm"
-                style={{ padding: '1px 6px', fontSize: 11 }}
-                onClick={() =>
-                  setSelectedModels(
-                    selectedModels.length === installedModels.length ? [] : installedModels
-                  )
-                }
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontSize: 11,
+                  color: 'var(--eq-ink-2)',
+                  cursor: 'pointer',
+                }}
+                title="Pula modelos que já têm nota nesta suite exata e os une no pódio; desmarque para re-testar sob nova carga do PC"
               >
-                {selectedModels.length === installedModels.length ? 'Limpar' : 'Todos'}
-              </button>
-            )}
+                <input
+                  type="checkbox"
+                  checked={skipTested}
+                  disabled={progress.running}
+                  onChange={(e) => setSkipTested(e.target.checked)}
+                />
+                Pular já testados
+              </label>
+              {installedModels.length > 1 && (
+                <button
+                  className="eq-btn ghost sm"
+                  style={{ padding: '1px 6px', fontSize: 11 }}
+                  onClick={() =>
+                    setSelectedModels(
+                      selectedModels.length === installedModels.length ? [] : installedModels
+                    )
+                  }
+                >
+                  {selectedModels.length === installedModels.length ? 'Limpar' : 'Todos'}
+                </button>
+              )}
+            </div>
           </div>
           {installedModels.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Radar</strong>.
+              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Perfil</strong>.
             </div>
           ) : (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {installedModels.map((m) => {
                 const picked = selectedModels.includes(m);
                 const isActive = data?.active_model === m;
+                const alreadyTested = testedInSuiteSet.has(m.toLowerCase());
                 return (
                   <button
                     key={m}
@@ -593,9 +706,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     className={`eq-btn sm ${picked ? 'primary' : 'soft'}`}
                     style={{ fontSize: 11.5, padding: '4px 10px' }}
                     onClick={() => toggleModel(m)}
+                    title={alreadyTested ? 'Já testado nesta suite (reaproveitado automaticamente se "Pular já testados" estiver ativo)' : 'Ainda não testado nesta suite'}
                   >
                     {picked && <Check size={11} />}
                     <span className="mono">{m}</span>
+                    {alreadyTested && <span style={{ opacity: 0.78, fontSize: 10 }}>· ✓</span>}
                     {isActive && <span style={{ opacity: 0.7, fontSize: 10 }}>· ativo</span>}
                   </button>
                 );
@@ -708,6 +823,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 <Trophy size={14} color="#15803d" />
                 <span>{activeRun.suite_label_pt}</span>
                 <span className="eq-pill green">{activeRun.duration_secs}s</span>
+                {activeRun.system_context && (
+                  <span className={`eq-pill ${loadTone(activeRun.system_context.load_level)}`} style={{ fontSize: 10.5 }}>
+                    {activeRun.system_context.label_pt}
+                  </span>
+                )}
+                {(activeRun.reused_models_count ?? 0) > 0 && (
+                  <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
+                    +{activeRun.reused_models_count} reaproveitado(s)
+                  </span>
+                )}
                 <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--eq-ink-2)' }}>
                   {fmtTime(activeRun.created_at)}
                 </span>
@@ -760,7 +885,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 >
                   {runs.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.suite_label_pt} · {fmtTime(r.created_at)} ({r.winner_model || '—'})
+                      {r.suite_label_pt} · {fmtTime(r.created_at)}
+                      {r.system_context ? ` · ${r.system_context.label_pt.split(' · ')[0]}` : ''} ({r.winner_model || '—'})
                     </option>
                   ))}
                 </select>
@@ -991,56 +1117,138 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
                 const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
                 const bWins = blindTally.counts[mr.model] || 0;
+                const mCtx = mr.system_context ?? activeRun.system_context ?? null;
+                const hist = historyByModel[mr.model] ?? [];
+                const histOpen = expandedHistoryModel === mr.model;
+                const minTps = hist.length > 1 ? Math.min(...hist.map((h) => h.tps)) : 0;
+                const maxTps = hist.length > 1 ? Math.max(...hist.map((h) => h.tps)) : 0;
+
                 return (
-                  <div key={mr.model} className="st-row" style={{ alignItems: 'center' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-                      <span className={`eq-pill ${mr.rank === 1 ? 'green' : 'gray'}`}>#{mr.rank}</span>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="st-row-title mono" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span>{mr.model}</span>
-                          {mr.model === data?.active_model && (
-                            <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
-                              Ativo
-                            </span>
-                          )}
-                          {jScore != null && (
-                            <span className="eq-pill blue" style={{ fontFamily: 'inherit' }}>
-                              Juiz: {Math.round(jScore)}/100
-                            </span>
-                          )}
-                          {bWins > 0 && (
-                            <span className="eq-pill amber" style={{ fontFamily: 'inherit' }}>
-                              Cego: {bWins}v
-                            </span>
-                          )}
-                        </div>
-                        <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                          Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
-                        </div>
-                        {jNote && (
-                          <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 3 }}>
-                            “{jNote}”
+                  <div key={mr.model} style={{ borderBottom: '1px solid var(--eq-line)' }}>
+                    <div className="st-row" style={{ alignItems: 'center', borderBottom: 'none' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                        <span className={`eq-pill ${mr.rank === 1 ? 'green' : 'gray'}`}>#{mr.rank}</span>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="st-row-title mono" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span>{mr.model}</span>
+                            {mr.model === data?.active_model && (
+                              <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
+                                Ativo
+                              </span>
+                            )}
+                            {mr.reused_from_run_id && (
+                              <span
+                                className="eq-pill gray"
+                                style={{ fontFamily: 'inherit', fontSize: 10 }}
+                                title={`Nota reaproveitada da rodada ${mr.reused_from_run_id} (${fmtTime(mr.tested_at)})`}
+                              >
+                                Reaproveitado{mr.tested_at ? ` · ${fmtTime(mr.tested_at)}` : ''}
+                              </span>
+                            )}
+                            {jScore != null && (
+                              <span className="eq-pill blue" style={{ fontFamily: 'inherit' }}>
+                                Juiz: {Math.round(jScore)}/100
+                              </span>
+                            )}
+                            {bWins > 0 && (
+                              <span className="eq-pill amber" style={{ fontFamily: 'inherit' }}>
+                                Cego: {bWins}v
+                              </span>
+                            )}
+                            {hist.length > 1 && (
+                              <button
+                                type="button"
+                                className="eq-pill blue"
+                                style={{ fontFamily: 'inherit', fontSize: 10, cursor: 'pointer', border: 'none' }}
+                                onClick={() => setExpandedHistoryModel(histOpen ? null : mr.model)}
+                                title="Ver histórico de velocidade e carga do PC em múltiplas rodadas"
+                              >
+                                {hist.length} rodadas ({minTps.toFixed(0)}–{maxTps.toFixed(0)} t/s)
+                              </button>
+                            )}
                           </div>
+                          <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                            Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                          </div>
+                          {mCtx && (
+                            <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span className={`eq-pill ${loadTone(mCtx.load_level)}`} style={{ fontSize: 9.5, padding: '0px 6px' }}>
+                                {mCtx.label_pt}
+                              </span>
+                              {mCtx.vram_used_gb != null && mCtx.vram_total_gb != null && (
+                                <span className="mono" style={{ fontSize: 10.5 }}>
+                                  VRAM {mCtx.vram_used_gb.toFixed(1)}/{mCtx.vram_total_gb.toFixed(0)} GB
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {jNote && (
+                            <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 3 }}>
+                              “{jNote}”
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                        <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                          <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: '-0.02em' }}>
+                            {mr.overall_score.toFixed(1)}
+                            <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
+                          </div>
+                        </div>
+                        {mr.model !== data?.active_model && (
+                          <button
+                            className="eq-btn soft sm"
+                            disabled={busy === `act_${mr.model}`}
+                            onClick={() => handleActivateWinner(mr.model)}
+                          >
+                            Usar
+                          </button>
                         )}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                      <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                        <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: '-0.02em' }}>
-                          {mr.overall_score.toFixed(1)}
-                          <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
+
+                    {/* Expandable Multi-Run Load Comparison History for this Model */}
+                    {histOpen && hist.length > 1 && (
+                      <div
+                        style={{
+                          padding: '8px 16px 12px 54px',
+                          background: 'var(--eq-canvas)',
+                          borderTop: '1px solid var(--eq-line)',
+                        }}
+                      >
+                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 6 }}>
+                          Histórico de {mr.model} em "{activeRun.suite_label_pt}" sob diferentes cargas do PC
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {hist.map((h) => (
+                            <div
+                              key={h.runId}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 10,
+                                fontSize: 11.5,
+                                fontVariantNumeric: 'tabular-nums',
+                                padding: '4px 8px',
+                                borderRadius: 7,
+                                background: '#ffffff',
+                                border: '1px solid var(--eq-line)',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span style={{ color: 'var(--eq-ink-2)' }}>{fmtTime(h.at)}</span>
+                              <strong>{h.score.toFixed(1)}/100</strong>
+                              <span className="mono">{h.tps.toFixed(1)} tok/s · {h.latency.toFixed(1)}s</span>
+                              <span className={`eq-pill ${loadTone(h.loadLevel)}`} style={{ fontSize: 10 }}>
+                                {h.loadLabel}
+                              </span>
+                            </div>
+                          ))}
                         </div>
                       </div>
-                      {mr.model !== data?.active_model && (
-                        <button
-                          className="eq-btn soft sm"
-                          disabled={busy === `act_${mr.model}`}
-                          onClick={() => handleActivateWinner(mr.model)}
-                        >
-                          Usar
-                        </button>
-                      )}
-                    </div>
+                    )}
                   </div>
                 );
               })}

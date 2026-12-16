@@ -1440,9 +1440,16 @@ mod tests {
                 checks_total: 8,
                 pass_rate_pct: 100.0,
                 tasks: vec![],
+                system_context: None,
+                tested_at: None,
+                reused_from_run_id: None,
             }],
             blind_votes,
             judge_verdict: None,
+            tasks_fingerprint: String::new(),
+            system_context: None,
+            fresh_models_count: 1,
+            reused_models_count: 0,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         db.insert_arena_run(

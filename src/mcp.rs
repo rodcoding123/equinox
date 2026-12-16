@@ -802,6 +802,10 @@ async fn dispatch_tool_call(
                         .collect()
                 })
                 .unwrap_or_default();
+            let skip_tested = args
+                .get("skip_tested")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
             let wait_timeout_secs = args
                 .get("wait_timeout_secs")
@@ -816,6 +820,7 @@ async fn dispatch_tool_call(
                     suite: suite.clone(),
                     models,
                     task_ids,
+                    skip_tested,
                 },
             )
             .await
@@ -1373,6 +1378,7 @@ fn mcp_tool_definitions() -> Value {
                     "suite": { "type": "string", "description": "Suite id (default 'personal')" },
                     "models": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of installed Ollama models; defaults to all installed chat models" },
                     "task_ids": { "type": "array", "items": { "type": "string" } },
+                    "skip_tested": { "type": "boolean", "description": "Skip models already tested on this exact suite and merge their results into the podium (default true)" },
                     "wait": { "type": "boolean", "description": "Wait synchronously for the scorecard (default true)" },
                     "wait_timeout_secs": { "type": "integer", "description": "Bounded wait cap in seconds (default 115, max 180)" }
                 }
