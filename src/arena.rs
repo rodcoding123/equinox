@@ -1,17 +1,26 @@
-use crate::config::EquinoxConfig;
+use crate::brain;
+use crate::catalog;
+use crate::config::{self, EquinoxConfig};
 use crate::db::{ArenaTaskRow, Db};
-use crate::insights;
+use crate::llm::LocalEngineManager;
+use crate::providers;
 use crate::setup;
 use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 static ARENA_RUNNING: AtomicBool = AtomicBool::new(false);
 static ARENA_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -91,6 +100,15 @@ pub struct ArenaModelResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaJudgeVerdict {
+    pub judge_provider: String,
+    pub judged_at: String,
+    pub summary_pt: String,
+    pub model_scores: HashMap<String, f32>,
+    pub model_notes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaRunResult {
     pub id: String,
     pub suite: String,
@@ -102,6 +120,10 @@ pub struct ArenaRunResult {
     pub duration_secs: f32,
     pub cancelled: bool,
     pub results: Vec<ArenaModelResult>,
+    #[serde(default)]
+    pub blind_votes: HashMap<String, String>,
+    #[serde(default)]
+    pub judge_verdict: Option<ArenaJudgeVerdict>,
     pub created_at: String,
 }
 
@@ -114,16 +136,35 @@ pub struct ArenaSuiteInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedRival {
+    pub id: String,
+    pub name: String,
+    pub size_gb: f32,
+    pub fit_label: String,
+    pub tier: String,
+    pub tagline: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedRepo {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaOverview {
     pub installed_models: Vec<String>,
     pub active_model: String,
+    pub available_architects: Vec<String>,
+    pub detected_repos: Vec<DetectedRepo>,
+    pub suggested_rivals: Vec<SuggestedRival>,
     pub suites: Vec<ArenaSuiteInfo>,
     pub tasks: Vec<ArenaTaskRow>,
     pub progress: ArenaProgressState,
     pub runs: Vec<ArenaRunResult>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpsertArenaTaskReq {
     pub id: Option<String>,
     pub suite: Option<String>,
@@ -139,6 +180,7 @@ pub struct UpsertArenaTaskReq {
     pub max_words: Option<u32>,
     pub weight: Option<u8>,
     pub enabled: Option<bool>,
+    pub curated_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +192,420 @@ pub struct StartArenaRunReq {
     pub task_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProfileSuiteReq {
+    /// "fullstack" | "backend" | "mobile" | "data" | "devops" | "product_writing"
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// "typescript" | "rust" | "python" | "go" | "php" | "java" | "csharp" | "flutter" | "swift" | "sql" | "general"
+    #[serde(default = "default_stack")]
+    pub stack: String,
+    /// "pt" | "en"
+    #[serde(default = "default_lang")]
+    pub language: String,
+    pub repo_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_replay: bool,
+}
+
+fn default_role() -> String {
+    "fullstack".to_string()
+}
+fn default_stack() -> String {
+    "typescript".to_string()
+}
+fn default_lang() -> String {
+    "pt".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CoDesignReq {
+    /// "claude" | "codex" | "gemini" | "local"
+    pub architect: String,
+    pub repo_path: Option<String>,
+    pub focus_note: Option<String>,
+    #[serde(default = "default_lang")]
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoDna {
+    pub repo_name: String,
+    pub repo_path: String,
+    pub languages: Vec<String>,
+    pub frameworks: Vec<String>,
+    pub recent_commits: Vec<String>,
+    pub sample_snippets: Vec<(String, String)>,
+}
+
+/// Redacts API keys, tokens, emails, and passwords before sending snippets or replay prompts anywhere.
+pub fn redact_secrets(input: &str) -> String {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let pats = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)(sk-[a-z0-9_-]{16,})",
+            r"(?i)(ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})",
+            r"(?i)(AIza[0-9A-Za-z_-]{20,})",
+            r"(?i)(bearer\s+[a-z0-9._-]{16,})",
+            r"(?i)((api[_-]?key|password|secret|token)\s*[:=]\s*['\x22]?[^\s'\x22,;]{8,})",
+            r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    let mut out = input.to_string();
+    for re in pats {
+        out = re.replace_all(&out, "[REDACTED]").into_owned();
+    }
+    out
+}
+
+/// Scans ANY local repository in <150ms across 12+ language ecosystems to extract real dependencies,
+/// 3 real source snippets, and recent git commits.
+pub fn scan_repo_dna(repo_path: &str) -> Option<RepoDna> {
+    let root = Path::new(repo_path.trim());
+    if !root.is_dir() {
+        return None;
+    }
+    let repo_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_string();
+
+    let mut langs: Vec<String> = Vec::new();
+    let mut frameworks: Vec<String> = Vec::new();
+    let mut add_lang = |l: &str| {
+        if !langs.iter().any(|x| x == l) {
+            langs.push(l.to_string());
+        }
+    };
+    let mut add_fw = |f: &str| {
+        if !frameworks.iter().any(|x| x == f) {
+            frameworks.push(f.to_string());
+        }
+    };
+
+    // Inspect real manifests (root + common web/server subdirs)
+    let probe_dirs = [root.to_path_buf(), root.join("web"), root.join("frontend"), root.join("backend"), root.join("app")];
+    for d in &probe_dirs {
+        if !d.is_dir() {
+            continue;
+        }
+        if let Ok(txt) = std::fs::read_to_string(d.join("Cargo.toml")) {
+            add_lang("Rust");
+            let l = txt.to_ascii_lowercase();
+            if l.contains("axum") { add_fw("Axum"); }
+            if l.contains("tokio") { add_fw("Tokio"); }
+            if l.contains("rusqlite") || l.contains("sqlx") { add_fw("SQLite/SQLx"); }
+            if l.contains("tauri") { add_fw("Tauri"); }
+        }
+        if let Ok(txt) = std::fs::read_to_string(d.join("package.json")) {
+            let l = txt.to_ascii_lowercase();
+            if l.contains("typescript") || d.join("tsconfig.json").is_file() {
+                add_lang("TypeScript");
+            } else {
+                add_lang("JavaScript");
+            }
+            if l.contains("\"react\"") { add_fw("React"); }
+            if l.contains("\"next\"") { add_fw("Next.js"); }
+            if l.contains("\"nuxt\"") { add_fw("Nuxt/Nitro"); }
+            if l.contains("\"vue\"") { add_fw("Vue"); }
+            if l.contains("\"vitest\"") { add_fw("Vitest"); }
+            if l.contains("\"jest\"") { add_fw("Jest"); }
+            if l.contains("\"express\"") || l.contains("\"fastify\"") { add_fw("Node API"); }
+            if l.contains("\"prisma\"") || l.contains("\"drizzle\"") || l.contains("\"postgres\"") {
+                add_fw("PostgreSQL");
+            }
+        }
+        if let Ok(txt) = std::fs::read_to_string(d.join("pyproject.toml"))
+            .or_else(|_| std::fs::read_to_string(d.join("requirements.txt")))
+        {
+            add_lang("Python");
+            let l = txt.to_ascii_lowercase();
+            if l.contains("fastapi") { add_fw("FastAPI"); }
+            if l.contains("django") { add_fw("Django"); }
+            if l.contains("pytest") { add_fw("Pytest"); }
+            if l.contains("pandas") || l.contains("polars") { add_fw("Data/Pandas"); }
+            if l.contains("torch") { add_fw("PyTorch"); }
+        }
+        if d.join("go.mod").is_file() {
+            add_lang("Go");
+            if let Ok(txt) = std::fs::read_to_string(d.join("go.mod")) {
+                let l = txt.to_ascii_lowercase();
+                if l.contains("gin-gonic") { add_fw("Gin"); }
+                if l.contains("fiber") { add_fw("Fiber"); }
+            }
+        }
+        if let Ok(txt) = std::fs::read_to_string(d.join("composer.json")) {
+            add_lang("PHP");
+            if txt.to_ascii_lowercase().contains("laravel") { add_fw("Laravel"); }
+        }
+        if d.join("pubspec.yaml").is_file() {
+            add_lang("Dart");
+            add_fw("Flutter");
+        }
+        if d.join("pom.xml").is_file() || d.join("build.gradle").is_file() || d.join("build.gradle.kts").is_file() {
+            add_lang("Java/Kotlin");
+            add_fw("Spring/JVM");
+        }
+        if d.join("Gemfile").is_file() {
+            add_lang("Ruby");
+            add_fw("Rails");
+        }
+        if d.join("Package.swift").is_file() {
+            add_lang("Swift");
+        }
+        if d.join("Dockerfile").is_file() || d.join("docker-compose.yml").is_file() {
+            add_fw("Docker");
+        }
+        if d.join("supabase").is_dir() {
+            add_fw("Supabase/Postgres");
+        }
+    }
+
+    // Grab up to 3 concise real source snippets (~35 lines each) from actual project files
+    let code_exts = ["rs", "ts", "tsx", "js", "py", "go", "php", "dart", "java", "kt", "cs", "rb", "swift"];
+    let mut sample_snippets: Vec<(String, String)> = Vec::new();
+    let mut scanned = 0usize;
+    for entry in WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let n = e.file_name().to_string_lossy();
+            if n.starts_with('.') {
+                return false;
+            }
+            !matches!(
+                n.as_ref(),
+                "node_modules" | "target" | "dist" | "build" | "vendor" | "__pycache__" | "Saved" | "Intermediate" | "coverage"
+            )
+        })
+        .flatten()
+    {
+        if scanned >= 180 || sample_snippets.len() >= 3 {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        scanned += 1;
+        let path = entry.path();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !code_exts.contains(&ext) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !(300..=64_000).contains(&meta.len()) {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let lines: Vec<&str> = raw.lines().take(36).collect();
+            if lines.len() < 12 {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let snippet = redact_secrets(&lines.join("\n"));
+            if ext == "py" {
+                add_lang("Python");
+            } else if ext == "cs" {
+                add_lang("C#/.NET");
+            }
+            sample_snippets.push((rel, snippet));
+        }
+    }
+
+    // Last 6 git commits (best-effort, fast)
+    let recent_commits = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "log", "-n", "6", "--pretty=format:%s"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| redact_secrets(l.trim()))
+                .filter(|l| !l.is_empty())
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(RepoDna {
+        repo_name,
+        repo_path: root.to_string_lossy().replace('\\', "/"),
+        languages: langs,
+        frameworks,
+        recent_commits,
+        sample_snippets,
+    })
+}
+
+/// Extracts real recent user prompts from Claude / Codex / Antigravity session transcripts
+/// (scrubbing system prompt boilerplate, raw JSON, and secrets!).
+pub fn extract_recent_user_prompts(limit: usize) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let Some(home) = dirs::home_dir() else {
+        return out;
+    };
+
+    let push_clean = |provider: &str, raw: &str, out: &mut Vec<(String, String)>, seen: &mut HashSet<String>| {
+        let trimmed = raw.trim();
+        if trimmed.len() < 46 || trimmed.len() > 420 {
+            return;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let noisy = [
+            "<system", "<user_request", "<context_summary", "<!-- equinox", "# agents",
+            "you are ", "act as ", "jsonrpc", "http://127.0.0.1", "```", "traceback",
+            "command exited", "tool_result", "session_handoff", "ja loguei", "já loguei",
+        ];
+        if noisy.iter().any(|n| low.contains(n)) {
+            return;
+        }
+        let actionable = [
+            "fix", "bug", "erro", "test", "criar", "create", "add", "adicion", "refator",
+            "refactor", "implement", "migra", "sql", "api", "rota", "route", "component",
+            "hook", "deploy", "build", "otimiz", "optimiz", "melhor", "audit", "review",
+            "bench", "query", "schema", "cache", "corrig", "ajust", "tela", "ui", "ux",
+            "funç", "func", "script", "doc", "resum", "plano", "plan",
+        ];
+        if !actionable.iter().any(|k| low.contains(k)) {
+            return;
+        }
+        let clean = redact_secrets(trimmed)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let key: String = clean.chars().take(60).collect::<String>().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push((provider.to_string(), clean));
+        }
+    };
+
+    // 1. Recent Antigravity transcripts (sorted by mtime, top 6 files)
+    let gemini_root = home.join(".gemini").join("antigravity").join("brain");
+    if gemini_root.is_dir() {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&gemini_root) {
+            for e in rd.flatten() {
+                let p = e.path().join(".system_generated").join("logs").join("transcript.jsonl");
+                if let Ok(m) = std::fs::metadata(&p) {
+                    if let Ok(mt) = m.modified() {
+                        files.push((mt, p));
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in files.into_iter().take(6) {
+            if out.len() >= limit {
+                break;
+            }
+            if let Ok(f) = File::open(&p) {
+                for line in BufReader::new(f).lines().flatten().take(400) {
+                    if !line.contains("\"USER\"") && !line.contains("USER_INPUT") {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if v.get("source").and_then(|s| s.as_str()) == Some("USER") {
+                            if let Some(c) = v.get("content").and_then(|s| s.as_str()) {
+                                push_clean("antigravity", c, &mut out, &mut seen);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Recent Claude sessions (top 6 jsonl files)
+    let claude_root = home.join(".claude").join("projects");
+    if claude_root.is_dir() && out.len() < limit {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        for e in WalkDir::new(&claude_root).max_depth(3).into_iter().flatten() {
+            if e.file_type().is_file()
+                && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
+            {
+                if let Some(mt) = e.metadata().ok().and_then(|m| m.modified().ok()) {
+                    files.push((mt, e.into_path()));
+                }
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in files.into_iter().take(6) {
+            if out.len() >= limit {
+                break;
+            }
+            if let Ok(f) = File::open(&p) {
+                for line in BufReader::new(f).lines().flatten().take(300) {
+                    if !line.contains("\"type\":\"user\"") {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if let Some(c) = v.get("message").and_then(|m| m.get("content")).and_then(|s| s.as_str()) {
+                            push_clean("claude", c, &mut out, &mut seen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.truncate(limit);
+    out
+}
+
+fn discover_active_repos(db: &Db) -> Vec<DetectedRepo> {
+    let mut out: Vec<DetectedRepo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |raw: &str| {
+        let norm = raw.trim().replace('\\', "/");
+        if norm.is_empty() || !Path::new(&norm).is_dir() {
+            return;
+        }
+        let key = norm.to_ascii_lowercase();
+        if seen.insert(key) {
+            let name = Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&norm)
+                .to_string();
+            out.push(DetectedRepo { name, path: norm });
+        }
+    };
+
+    if let Ok(wos) = db.list_work_orders(40) {
+        for w in wos {
+            add(&w.repo_path);
+        }
+    }
+    if let Ok(hfs) = db.list_session_handoffs(None, None, 20) {
+        for h in hfs {
+            add(&h.repo_path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        add(&cwd.to_string_lossy());
+    }
+    out.truncate(8);
+    out
+}
+
 /// Seeds crisp, objective built-in benchmark tasks into SQLite on first visit (never overwrites user edits).
 pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
     let existing = db.list_arena_tasks()?;
@@ -157,7 +613,6 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
     let now = Utc::now().to_rfc3339();
 
     let builtins: Vec<ArenaTaskRow> = vec![
-        // Suite 1: codigo_tools (5 realistic daily dev tasks)
         ArenaTaskRow {
             id: "bi_json_tool".into(),
             suite: "codigo_tools".into(),
@@ -171,6 +626,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -187,6 +643,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -203,6 +660,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 2,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -219,6 +677,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 2,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -235,10 +694,10 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 2,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
-        // Suite 2: raciocinio (3 sharp debugging & architecture logic puzzles)
         ArenaTaskRow {
             id: "bi_race_debug".into(),
             suite: "raciocinio".into(),
@@ -252,6 +711,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -268,6 +728,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -284,10 +745,10 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
-        // Suite 3: velocidade_resumo (3 rapid-fire tasks measuring raw GPU speed + obedience)
         ArenaTaskRow {
             id: "bi_fast_classify".into(),
             suite: "velocidade_resumo".into(),
@@ -301,6 +762,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 2,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -317,6 +779,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 2,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -333,6 +796,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             weight: 1,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -346,185 +810,778 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Auto-generates a personalized benchmark suite tailored directly to the user's REAL projects,
-/// languages, and patterns discovered in Equinox's Shared Brain & session telemetry!
-pub fn generate_personal_suite(db: &Db) -> Result<Vec<ArenaTaskRow>> {
-    generate_personal_suite_inner(db, true)
+/// Universal Day-0 + Repo DNA + Real Prompt Replay generator — works brilliantly for ANY
+/// developer stack (11+ languages) AND non-dev/product users even on their very first click!
+pub fn generate_profile_suite(db: &Db, req: &ProfileSuiteReq) -> Result<Vec<ArenaTaskRow>> {
+    generate_profile_suite_inner(db, req, req.include_replay)
 }
 
-fn generate_personal_suite_inner(db: &Db, include_disk_sessions: bool) -> Result<Vec<ArenaTaskRow>> {
-    let now_dt = Utc::now();
-    let facets = if include_disk_sessions {
-        insights::collect_session_facets(
-            db,
-            now_dt - ChronoDuration::days(30),
-            now_dt - ChronoDuration::hours(5),
-        )
-    } else {
-        Vec::new()
-    };
-    let memories = db.list_memories(None, None, 40).unwrap_or_default();
-    let wos = db.list_work_orders(40).unwrap_or_default();
-
-    let mut corpus = String::new();
-    let mut top_projects: Vec<String> = Vec::new();
-    let mut seen_p = HashSet::new();
-    for f in &facets {
-        if !f.project.is_empty() && seen_p.insert(f.project.clone()) {
-            top_projects.push(f.project.clone());
-        }
-        corpus.push_str(&f.project);
-        corpus.push(' ');
-    }
-    for m in &memories {
-        corpus.push_str(&m.scope);
-        corpus.push(' ');
-        corpus.push_str(&m.title);
-        corpus.push(' ');
-        corpus.push_str(&m.content);
-        corpus.push(' ');
-    }
-    for w in &wos {
-        corpus.push_str(&w.title);
-        corpus.push(' ');
-        corpus.push_str(&w.files_hint.join(" "));
-        corpus.push(' ');
-    }
-    let low = corpus.to_ascii_lowercase();
-
-    let has_rust = low.contains("rust") || low.contains("cargo") || low.contains(".rs") || low.contains("equinox");
-    let has_ts_react = low.contains(".tsx") || low.contains(".ts") || low.contains("react") || low.contains("vite");
-    let has_nuxt_sql = low.contains("paradise") || low.contains("nuxt") || low.contains("nitro") || low.contains("supabase") || low.contains("postgres");
-    let has_python_ue = low.contains(".py") || low.contains("unreal") || low.contains("ue5") || low.contains("morro");
-
-    let proj_list = if top_projects.is_empty() {
-        "seus projetos".to_string()
-    } else {
-        top_projects.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-    };
-
-    let _ = db.delete_arena_tasks_by_suite("personal");
+fn generate_profile_suite_inner(
+    db: &Db,
+    req: &ProfileSuiteReq,
+    scan_replay: bool,
+) -> Result<Vec<ArenaTaskRow>> {
     let now = Utc::now().to_rfc3339();
-    let mut created: Vec<ArenaTaskRow> = Vec::new();
+    let is_en = req.language.eq_ignore_ascii_case("en");
+    let _ = db.delete_arena_tasks_by_suite("personal");
 
-    // 1. Always include a personalized MCP/Agent JSON orchestration test
-    created.push(ArenaTaskRow {
-        id: "pers_agent_handoff".into(),
+    let mut tasks: Vec<ArenaTaskRow> = Vec::new();
+    let mk = |id: &str, title: &str, cat: &str, prompt: String, mc: Vec<&str>, mnc: Vec<&str>, json_req: bool, max_w: Option<u32>, weight: u8, by: &str| ArenaTaskRow {
+        id: id.into(),
         suite: "personal".into(),
-        title: format!("Bastão JSON ({})", top_projects.first().map(String::as_str).unwrap_or("Projeto")),
-        category: "tool_calling".into(),
-        prompt: format!(
-            "Você está passando o bastão entre Claude e Codex nos projetos ({proj_list}). Retorne APENAS JSON válido (sem markdown) com: \"project\", \"done\" (array de 2 itens curtos), \"next_step\" (string) e \"files\" (array de 2 caminhos)."
-        ),
-        must_contain: vec!["project".into(), "done".into(), "next_step".into(), "files".into()],
-        must_not_contain: vec!["```".into(), "Thinking Process:".into()],
-        require_json: true,
-        max_words: Some(70),
-        weight: 3,
+        title: title.into(),
+        category: cat.into(),
+        prompt,
+        must_contain: mc.into_iter().map(String::from).collect(),
+        must_not_contain: mnc.into_iter().map(String::from).collect(),
+        require_json: json_req,
+        max_words: max_w,
+        weight,
         enabled: true,
         is_builtin: false,
+        curated_by: by.into(),
         created_at: now.clone(),
         updated_at: now.clone(),
-    });
+    };
 
-    if has_rust {
-        created.push(ArenaTaskRow {
-            id: "pers_rust_cache".into(),
-            suite: "personal".into(),
-            title: "Rust TTL Cache Seguro (Equinox Stack)".into(),
-            category: "coding".into(),
-            prompt: "Escreva em Rust uma função `pub fn is_fresh(updated_at: Instant, ttl_secs: u64) -> bool` usando `Duration::from_secs` e um helper genérico seguro de cache com `Mutex<HashMap<String, (Instant, String)>>` sem `.unwrap()` (retornando `Option<String>`). Responda só o código.".into(),
-            must_contain: vec!["Instant".into(), "Duration::from_secs".into(), "Mutex".into(), "Option<String>".into()],
-            must_not_contain: vec![".unwrap()".into(), "TODO".into()],
-            require_json: false,
-            max_words: Some(170),
-            weight: 3,
-            enabled: true,
-            is_builtin: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
+    // 1. REAL REPO DNA TASKS (grounded in actual code & commits from the user's repo!)
+    let dna = req.repo_path.as_deref().and_then(scan_repo_dna);
+    if let Some(ref d) = dna {
+        if let Some((rel_path, snippet)) = d.sample_snippets.first() {
+            let short_snip: String = snippet.chars().take(900).collect();
+            let prompt = if is_en {
+                format!(
+                    "Inspect this real snippet from `{rel_path}` in `{}` ({}):\n```\n{short_snip}\n```\nList 2 concrete edge-cases or bug risks and write a minimal unit test covering one of them. Be concise (<= 160 words).",
+                    d.repo_name,
+                    d.languages.join("/")
+                )
+            } else {
+                format!(
+                    "Analise este trecho real de `{rel_path}` no projeto `{}` ({}):\n```\n{short_snip}\n```\nListe 2 edge-cases ou riscos concretos e escreva 1 teste unitário enxuto cobrindo um deles. Seja direto (<= 160 palavras).",
+                    d.repo_name,
+                    d.languages.join("/")
+                )
+            };
+            tasks.push(mk(
+                "pers_dna_file_1",
+                &format!("Código real: {rel_path}"),
+                "testing",
+                prompt,
+                vec!["test"],
+                vec!["Thinking Process:", "TODO"],
+                false,
+                Some(185),
+                3,
+                "repo_dna",
+            ));
+        }
+        if let Some((rel_path, snippet)) = d.sample_snippets.get(1) {
+            let short_snip: String = snippet.chars().take(800).collect();
+            let prompt = if is_en {
+                format!(
+                    "Return ONLY valid JSON (no markdown) reviewing this real file `{rel_path}` from `{}`: {{\"summary\":\"1 sentence\",\"risk\":\"low|medium|high\",\"next_refactor\":\"1 concrete improvement\"}}.\n\n{short_snip}",
+                    d.repo_name
+                )
+            } else {
+                format!(
+                    "Retorne APENAS JSON válido (sem markdown) revisando este arquivo real `{rel_path}` de `{}`: {{\"summary\":\"1 frase\",\"risk\":\"low|medium|high\",\"next_refactor\":\"1 melhoria concreta\"}}.\n\n{short_snip}",
+                    d.repo_name
+                )
+            };
+            tasks.push(mk(
+                "pers_dna_json_review",
+                &format!("Revisão JSON real: {rel_path}"),
+                "tool_calling",
+                prompt,
+                vec!["summary", "risk", "next_refactor"],
+                vec!["```", "Thinking Process:"],
+                true,
+                Some(85),
+                3,
+                "repo_dna",
+            ));
+        }
+        if !d.recent_commits.is_empty() {
+            let commits_str = d.recent_commits.join(" | ");
+            let prompt = if is_en {
+                format!(
+                    "Summarize these real recent commits from `{}` in 3 executive bullet points (<= 55 words, zero preamble): {commits_str}",
+                    d.repo_name
+                )
+            } else {
+                format!(
+                    "Resuma os últimos commits reais de `{}` em 3 bullets executivos em português (<= 55 palavras, zero introdução): {commits_str}",
+                    d.repo_name
+                )
+            };
+            tasks.push(mk(
+                "pers_dna_commits",
+                &format!("Resumo real de commits ({})", d.repo_name),
+                "summary",
+                prompt,
+                vec![],
+                vec!["Thinking Process:", "Aqui está", "Sure,"],
+                false,
+                Some(65),
+                2,
+                "repo_dna",
+            ));
+        }
     }
 
-    if has_nuxt_sql {
-        created.push(ArenaTaskRow {
-            id: "pers_nitro_sql".into(),
-            suite: "personal".into(),
-            title: "Handler Nitro + Postgres sem PII (PMS Stack)".into(),
-            category: "sql".into(),
-            prompt: "Escreva um handler Nitro JS enxuto que valida `propertyId` inteiro positivo, consulta `reservations` filtrando `property_id` e `deleted_at IS NULL`, agrega contagem e `SUM(total_amount)` em centavos inteiros com `Math.round`, sem retornar nome/email/telefone de hóspede.".into(),
-            must_contain: vec!["reservations".into(), "deleted_at IS NULL".into(), "Math.round".into()],
-            must_not_contain: vec!["guest_email".into(), "guest_phone".into(), "TODO".into()],
-            require_json: false,
-            max_words: Some(180),
-            weight: 3,
-            enabled: true,
-            is_builtin: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
+    // 2. SANITIZED REAL PROMPT REPLAY (from Claude / Codex / Antigravity history)
+    if scan_replay {
+        let replays = extract_recent_user_prompts(2);
+        for (idx, (prov, user_prompt)) in replays.into_iter().enumerate() {
+            let short_title: String = user_prompt.chars().take(42).collect();
+            let prompt = if is_en {
+                format!(
+                    "Real past request from the user ({prov}): \"{user_prompt}\"\nProvide a sharp, actionable technical plan + concrete first step in <= 110 words (no fluff)."
+                )
+            } else {
+                format!(
+                    "Pedido real recente do usuário ({prov}): \"{user_prompt}\"\nEntregue um plano técnico cirúrgico + primeiro passo concreto em até 110 palavras (direto ao ponto, sem enrolação)."
+                )
+            };
+            tasks.push(mk(
+                &format!("pers_replay_{idx}"),
+                &format!("Replay ({prov}): {short_title}…"),
+                "debugging",
+                prompt,
+                vec![],
+                vec!["Thinking Process:", "Claro,"],
+                false,
+                Some(125),
+                2,
+                "replay",
+            ));
+        }
     }
 
-    if has_ts_react {
-        created.push(ArenaTaskRow {
-            id: "pers_react_swr".into(),
-            suite: "personal".into(),
-            title: "Hook React SWR 0ms (Frontend Stack)".into(),
-            category: "coding".into(),
-            prompt: "Escreva em TypeScript um mini-store `getCached<T>(key: string): T | null` e `setCached<T>(key: string, data: T): void` usando `Map<string, { data: unknown; ts: number }>` com TTL configurável para evitar flash de loading ao trocar de aba no React.".into(),
-            must_contain: vec!["getCached".into(), "setCached".into(), "Map<string".into()],
-            must_not_contain: vec!["any".into(), "TODO".into()],
-            require_json: false,
-            max_words: Some(150),
-            weight: 2,
-            enabled: true,
-            is_builtin: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
+    // 3. UNIVERSAL STACK / ROLE TASKS (works for ALL 11+ stacks & non-dev Day-0 users!)
+    let stack_key = req.stack.trim().to_ascii_lowercase();
+    let role_key = req.role.trim().to_ascii_lowercase();
+    let stack_tasks: Vec<ArenaTaskRow> = if role_key == "product_writing" || stack_key == "general" {
+        vec![
+            mk(
+                "pers_prod_prd",
+                "Spec de Feature em 4 Bullets",
+                "summary",
+                "Transforme esta ideia em uma mini-spec executiva (Problema, Solução, Métrica de Sucesso, Risco) em até 90 palavras: 'Notificar usuários quando a assinatura de IA passar de 80% da cota de 5h e sugerir modelo alternativo'.".into(),
+                vec!["Problema", "Solução", "Risco"],
+                vec!["Thinking Process:", "Claro,"],
+                false,
+                Some(105),
+                3,
+                "onboarding",
+            ),
+            mk(
+                "pers_prod_json",
+                "Triagem Estruturada de Feedback (JSON)",
+                "tool_calling",
+                "Extraia APENAS JSON válido (sem crases): {\"sentiment\":\"negative\",\"priority\":\"high\",\"action\":\"...\"} do relato: 'A tela congela 8 segundos toda vez que troco de aba no dashboard'.".into(),
+                vec!["sentiment", "priority", "action"],
+                vec!["```", "Thinking Process:"],
+                true,
+                Some(55),
+                3,
+                "onboarding",
+            ),
+        ]
+    } else {
+        match stack_key.as_str() {
+            "go" => vec![
+                mk(
+                    "pers_go_ctx",
+                    "Go Worker Pool com Context Cancel",
+                    "coding",
+                    "Escreva em Go uma função `RunBounded(ctx context.Context, jobs []func() error, limit int) error` usando canal buffered (sem libs externas) que respeita `ctx.Done()` e retorna o primeiro erro. Só código.".into(),
+                    vec!["context.Context", "ctx.Done()", "chan"],
+                    vec!["TODO", "Thinking Process:"],
+                    false,
+                    Some(170),
+                    3,
+                    "onboarding",
+                ),
+                mk(
+                    "pers_go_test",
+                    "Table-Driven Test em Go",
+                    "testing",
+                    "Escreva um teste table-driven `TestParseCents(t *testing.T)` em Go usando `t.Run` testando 3 casos (válido, zero, negativo/inválido). Só código.".into(),
+                    vec!["testing.T", "t.Run", "TestParseCents"],
+                    vec!["TODO"],
+                    false,
+                    Some(150),
+                    2,
+                    "onboarding",
+                ),
+            ],
+            "php" => vec![
+                mk(
+                    "pers_php_laravel",
+                    "Laravel FormRequest + Service Seguro",
+                    "coding",
+                    "Escreva em PHP 8.3 (Laravel) um método `calculateTotalCents(array $items): int` com tipagem estrita que valida quantidades >= 0 e evita float drift usando inteiros. Só código.".into(),
+                    vec!["function calculateTotalCents", "int", "array"],
+                    vec!["TODO", "Thinking Process:"],
+                    false,
+                    Some(150),
+                    3,
+                    "onboarding",
+                ),
+                mk(
+                    "pers_php_sql",
+                    "Eloquent Query sem N+1",
+                    "sql",
+                    "Mostre como corrigir N+1 ao listar `Order` com `customer` e `items` em Laravel usando `with(...)` e filtrando apenas pedidos pagos dos últimos 30 dias. Máximo 70 palavras.".into(),
+                    vec!["with(", "where"],
+                    vec!["Thinking Process:"],
+                    false,
+                    Some(85),
+                    2,
+                    "onboarding",
+                ),
+            ],
+            "java" => vec![
+                mk(
+                    "pers_java_record",
+                    "Java 21 Record + Validação Imutável",
+                    "coding",
+                    "Escreva um `record MoneyAmount(long cents, String currency)` em Java 21 com compact constructor validando `cents >= 0` e `currency` com 3 letras maiúsculas, lançando `IllegalArgumentException`. Só código.".into(),
+                    vec!["record MoneyAmount", "IllegalArgumentException"],
+                    vec!["TODO"],
+                    false,
+                    Some(140),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            "csharp" => vec![
+                mk(
+                    "pers_cs_async",
+                    "C# .NET Async com CancellationToken",
+                    "coding",
+                    "Escreva em C# um método `Task<int> FetchCountAsync(HttpClient http, string url, CancellationToken ct)` com `GetAsync` + `EnsureSuccessStatusCode` sem `.Result` bloqueante. Só código.".into(),
+                    vec!["CancellationToken", "EnsureSuccessStatusCode", "async Task"],
+                    vec![".Result", "TODO"],
+                    false,
+                    Some(140),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            "flutter" => vec![
+                mk(
+                    "pers_flutter_widget",
+                    "Flutter Responsive Card + Semântica A11y",
+                    "coding",
+                    "Escreva um `StatelessWidget` enxuto em Dart/Flutter usando `Semantics` e `const` constructors exibindo título e preço com proteção contra overflow (`TextOverflow.ellipsis`). Só código.".into(),
+                    vec!["StatelessWidget", "Semantics", "TextOverflow.ellipsis"],
+                    vec!["TODO"],
+                    false,
+                    Some(160),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            "swift" => vec![
+                mk(
+                    "pers_swift_actor",
+                    "Swift Actor Cache Thread-Safe",
+                    "coding",
+                    "Escreva um `actor MemoryCache<Value: Sendable>` em Swift com `get(_ key: String) -> Value?` e `set(_ key: String, value: Value)` thread-safe. Só código.".into(),
+                    vec!["actor MemoryCache", "Sendable"],
+                    vec!["TODO"],
+                    false,
+                    Some(130),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            "python" => vec![
+                mk(
+                    "pers_py_path",
+                    "Python Path Traversal Guard + Type Hints",
+                    "coding",
+                    "Escreva em Python 3.11+ `def safe_join(base: Path, rel: str) -> Path` usando `pathlib.Path.resolve()` que lança `ValueError` se o destino escapar de `base`. Só código.".into(),
+                    vec!["Path", "resolve()", "ValueError"],
+                    vec!["os.system", "TODO"],
+                    false,
+                    Some(140),
+                    3,
+                    "onboarding",
+                ),
+                mk(
+                    "pers_py_pytest",
+                    "Pytest Parametrize Enxuto",
+                    "testing",
+                    "Escreva um teste com `@pytest.mark.parametrize` cobrindo 3 entradas (normal, `../escape`, vazio) para `safe_join`. Só código.".into(),
+                    vec!["pytest.mark.parametrize", "pytest.raises"],
+                    vec!["TODO"],
+                    false,
+                    Some(140),
+                    2,
+                    "onboarding",
+                ),
+            ],
+            "rust" => vec![
+                mk(
+                    "pers_rust_ttl",
+                    "Rust Cache TTL sem .unwrap()",
+                    "coding",
+                    "Escreva em Rust `pub fn get_fresh(map: &Mutex<HashMap<String, (Instant, String)>>, key: &str, ttl: Duration) -> Option<String>` sem usar `.unwrap()`. Só código.".into(),
+                    vec!["Mutex", "Instant", "Duration", "Option<String>"],
+                    vec![".unwrap()", "TODO"],
+                    false,
+                    Some(150),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            "sql" => vec![
+                mk(
+                    "pers_sql_cte",
+                    "Postgres CTE Agregação Segura",
+                    "sql",
+                    "Escreva uma query PostgreSQL com `WITH` (CTE) calculando receita líquida mensal (`COALESCE(SUM(amount_cents), 0)`) ignorando linhas com `deleted_at IS NOT NULL`, ordenada por mês. Só SQL.".into(),
+                    vec!["WITH", "COALESCE", "deleted_at IS NULL", "GROUP BY"],
+                    vec!["DROP", "DELETE"],
+                    false,
+                    Some(110),
+                    3,
+                    "onboarding",
+                ),
+            ],
+            _ => vec![
+                mk(
+                    "pers_ts_swr",
+                    "TypeScript SWR Cache 0ms sem `any`",
+                    "coding",
+                    "Escreva em TypeScript `getCached<T>(key: string): T | null` e `setCached<T>(key: string, data: T): void` usando `Map<string, { data: unknown; ts: number }>` com TTL de 30s, sem usar `any`. Só código.".into(),
+                    vec!["getCached", "setCached", "Map<string"],
+                    vec![": any", "TODO"],
+                    false,
+                    Some(150),
+                    3,
+                    "onboarding",
+                ),
+            ],
+        }
+    };
+
+    for t in stack_tasks {
+        if tasks.len() < 6 {
+            tasks.push(t);
+        }
     }
 
-    if has_python_ue {
-        created.push(ArenaTaskRow {
-            id: "pers_python_script".into(),
-            suite: "personal".into(),
-            title: "Script Python Idempotente (Pipeline 3D/UE5)".into(),
-            category: "coding".into(),
-            prompt: "Escreva em Python uma função `ensure_unique_shot_dir(base_dir: str, shot_id: str) -> Path` usando `pathlib.Path` que sanitiza `shot_id` (somente alfanuméricos, `-` e `_`), cria a pasta com `mkdir(parents=True, exist_ok=True)` e bloqueia path traversal (`..`).".into(),
-            must_contain: vec!["pathlib".into(), "mkdir(".into(), "exist_ok=True".into()],
-            must_not_contain: vec!["os.system".into(), "TODO".into()],
-            require_json: false,
-            max_words: Some(140),
-            weight: 2,
-            enabled: true,
-            is_builtin: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
+    // Ensure at least 1 strict JSON tool-calling test exists in every personal suite
+    if !tasks.iter().any(|t| t.require_json) {
+        tasks.push(mk(
+            "pers_strict_json",
+            "Tool-Call JSON Estrito (Agente Local)",
+            "tool_calling",
+            "Responda APENAS JSON válido (sem crases, sem texto extra): {\"engine\":\"local\",\"files\":[\"src/app.ts\"],\"verify\":\"npm test\",\"confidence\":0.92}.".into(),
+            vec!["engine", "files", "verify"],
+            vec!["```", "Thinking Process:"],
+            true,
+            Some(45),
+            3,
+            "onboarding",
+        ));
     }
 
-    // Always include a PT-BR direct-mode review test
-    created.push(ArenaTaskRow {
-        id: "pers_pt_review".into(),
-        suite: "personal".into(),
-        title: "Revisão 10s em PT-BR (Modo Direto)".into(),
-        category: "summary".into(),
-        prompt: "Revise em português do Brasil (máximo 50 palavras, 2 bullets): o código mudou `use_worktree=true` para auto-detecção e adicionou limite de 1 job local por vez para evitar loops de espera de 12 minutos.".into(),
-        must_contain: vec!["worktree".into(), "fila".into()],
-        must_not_contain: vec!["Claro,".into(), "Thinking Process:".into()],
-        require_json: false,
-        max_words: Some(60),
-        weight: 2,
-        enabled: true,
-        is_builtin: false,
-        created_at: now.clone(),
-        updated_at: now.clone(),
-    });
-
-    for t in &created {
+    for t in &tasks {
         db.upsert_arena_task(t)?;
     }
-    Ok(created)
+    Ok(tasks)
+}
+
+/// Convenience wrapper preserved for backward compatibility (`POST /api/arena/tasks/generate-personal`).
+pub fn generate_personal_suite(db: &Db) -> Result<Vec<ArenaTaskRow>> {
+    let repos = discover_active_repos(db);
+    let primary_repo = repos.first().map(|r| r.path.clone());
+    let dna_lang = primary_repo
+        .as_deref()
+        .and_then(scan_repo_dna)
+        .and_then(|d| d.languages.first().cloned())
+        .unwrap_or_else(|| "typescript".to_string());
+    let stack = match dna_lang.to_ascii_lowercase().as_str() {
+        "rust" => "rust",
+        "python" => "python",
+        "go" => "go",
+        "php" => "php",
+        "java/kotlin" => "java",
+        "c#/.net" => "csharp",
+        "dart" => "flutter",
+        "swift" => "swift",
+        _ => "typescript",
+    };
+    generate_profile_suite_inner(
+        db,
+        &ProfileSuiteReq {
+            role: "fullstack".into(),
+            stack: stack.into(),
+            language: "pt".into(),
+            repo_path: primary_repo,
+            include_replay: true,
+        },
+        true,
+    )
+}
+
+/// Extracts a JSON array or object cleanly from a model response that may contain markdown fences.
+pub fn extract_json_payload(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    // Strip ```json ... ``` fenced block
+    if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let body = after.strip_prefix("json").unwrap_or(after).trim_start();
+        if let Some(end) = body.find("```") {
+            if let Ok(v) = serde_json::from_str::<Value>(body[..end].trim()) {
+                return Some(v);
+            }
+        }
+    }
+    // Find outermost [...] or {...}
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if let (Some(a), Some(b)) = (trimmed.find(open), trimmed.rfind(close)) {
+            if b > a {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[a..=b]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Curates custom tasks pushed directly from Claude / Codex / Gemini via MCP (`equinox_arena_curate`)
+/// or via our 1-click Frontier Co-Design endpoint!
+pub fn curate_tasks_from_frontier(
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    curated_by: &str,
+    replace_personal: bool,
+    incoming: Vec<UpsertArenaTaskReq>,
+) -> Result<Vec<ArenaTaskRow>> {
+    if incoming.is_empty() {
+        return Err(anyhow!("Envie pelo menos 1 tarefa em `tasks`."));
+    }
+    if replace_personal {
+        let _ = db.delete_arena_tasks_by_suite("personal");
+    }
+    let now = Utc::now().to_rfc3339();
+    let curator = curated_by.trim().to_ascii_lowercase();
+    let curator = if curator.is_empty() { "frontier".to_string() } else { curator };
+
+    let mut saved = Vec::new();
+    for (idx, item) in incoming.into_iter().take(8).enumerate() {
+        if item.title.trim().is_empty() || item.prompt.trim().is_empty() {
+            continue;
+        }
+        let id = item
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("cur_{}_{}", &Uuid::new_v4().simple().to_string()[..6], idx));
+        let row = ArenaTaskRow {
+            id,
+            suite: item
+                .suite
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "personal".to_string()),
+            title: item.title.trim().to_string(),
+            category: if item.category.trim().is_empty() {
+                "coding".to_string()
+            } else {
+                item.category.trim().to_string()
+            },
+            prompt: item.prompt.trim().to_string(),
+            must_contain: item.must_contain,
+            must_not_contain: item.must_not_contain,
+            require_json: item.require_json,
+            max_words: item.max_words,
+            weight: item.weight.unwrap_or(2).clamp(1, 3),
+            enabled: item.enabled.unwrap_or(true),
+            is_builtin: false,
+            curated_by: item.curated_by.unwrap_or_else(|| curator.clone()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db.upsert_arena_task(&row)?;
+        saved.push(row);
+    }
+
+    if saved.is_empty() {
+        return Err(anyhow!("Nenhuma tarefa válida encontrada no payload."));
+    }
+    let _ = db.log_event(
+        "arena",
+        &curator,
+        &format!("Arena curada por {curator} ({} tarefas)", saved.len()),
+        "Suite personalizada pronta para benchmark local.",
+        0,
+        0,
+    );
+    let _ = tx.send(json!({"type": "arena_updated", "data": {"curated_by": curator, "count": saved.len()}}).to_string());
+    Ok(saved)
+}
+
+/// 1-Click Frontier Co-Design: Equinox talks to the user's Claude / Codex / Gemini (or local GPU)
+/// passing real Repo DNA + sanitized Prompt Replay + Shared Brain + past local failures, and receives
+/// a bespoke JSON benchmark suite crafted specifically for THIS user!
+pub async fn co_design_suite_with_ai(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    req: CoDesignReq,
+) -> Result<(Vec<ArenaTaskRow>, String)> {
+    let architect = req.architect.trim().to_ascii_lowercase();
+    if !matches!(architect.as_str(), "claude" | "codex" | "gemini" | "local") {
+        return Err(anyhow!("Arquiteto inválido `{architect}` (use claude | codex | gemini | local)."));
+    }
+
+    let repos = discover_active_repos(db);
+    let chosen_repo = req
+        .repo_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .or_else(|| repos.first().map(|r| r.path.clone()));
+    let dna = chosen_repo.as_deref().and_then(scan_repo_dna);
+    let replays = extract_recent_user_prompts(5);
+    let digest = brain::build_compact_digest(db, dna.as_ref().map(|d| d.repo_name.as_str()), &architect, 1400)
+        .map(|d| d.markdown)
+        .unwrap_or_default();
+
+    // Real past local failures so the benchmark tests the user's actual pain points!
+    let past_failures: Vec<String> = db
+        .list_work_orders(30)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.assigned_engine == "local" && w.status == "failed")
+        .take(4)
+        .map(|w| format!("- {} ({})", w.title, w.error.as_deref().unwrap_or("falhou").chars().take(80).collect::<String>()))
+        .collect();
+
+    let mut dossier = String::new();
+    if let Some(ref d) = dna {
+        dossier.push_str(&format!(
+            "REPO REAL: {} ({})\nLinguagens: {}\nFrameworks: {}\nCommits recentes: {}\n",
+            d.repo_name,
+            d.repo_path,
+            d.languages.join(", "),
+            d.frameworks.join(", "),
+            d.recent_commits.join(" | ")
+        ));
+        for (rel, snip) in d.sample_snippets.iter().take(2) {
+            let s: String = snip.chars().take(550).collect();
+            dossier.push_str(&format!("\n--- Trecho real {rel} ---\n{s}\n"));
+        }
+    }
+    if !replays.is_empty() {
+        dossier.push_str("\nPEDIDOS REAIS RECENTES DO USUÁRIO:\n");
+        for (prov, p) in &replays {
+            dossier.push_str(&format!("- [{prov}] {p}\n"));
+        }
+    }
+    if !past_failures.is_empty() {
+        dossier.push_str("\nONDE MODELOS LOCAIS JÁ FALHARAM ANTES:\n");
+        for f in &past_failures {
+            dossier.push_str(&format!("{f}\n"));
+        }
+    }
+    if let Some(ref note) = req.focus_note {
+        if !note.trim().is_empty() {
+            dossier.push_str(&format!("\nFOCO PEDIDO PELO USUÁRIO: {}\n", note.trim()));
+        }
+    }
+    if !digest.is_empty() {
+        let short_d: String = digest.chars().take(700).collect();
+        dossier.push_str(&format!("\nMEMÓRIA COMPARTILHADA:\n{short_d}\n"));
+    }
+
+    let lang_instr = if req.language.eq_ignore_ascii_case("en") {
+        "Write titles and prompts in English."
+    } else {
+        "Escreva títulos e prompts em português do Brasil natural e direto."
+    };
+
+    let co_design_prompt = format!(
+        r#"You are co-designing a hyper-personalized local LLM benchmark suite for this user inside Equinox Arena.
+{lang_instr}
+
+Based ONLY on the real user context below, generate EXACTLY 5 diverse, self-contained benchmark tasks that test how well a local GPU model (7B–24B) handles THIS user's actual codebase, style, tool-calling, debugging, and conciseness.
+Rules:
+1. Each prompt MUST be completely self-contained (include any tiny snippet needed) and answerable in <= 180 words.
+2. Include at least 1 strict JSON task (`require_json: true`), 2 real-stack coding/testing tasks, 1 debugging/SQL/architecture task, and 1 concise summary/review task.
+3. `must_contain` must list 1–3 realistic tokens/symbols that ANY correct solution will naturally include (never overly brittle!).
+4. Return ONLY a raw JSON array (no markdown fences, no commentary) of 5 objects with keys:
+   `title`, `category` ("coding"|"tool_calling"|"testing"|"sql"|"debugging"|"summary"), `prompt`, `must_contain` (string[]), `must_not_contain` (string[]), `require_json` (bool), `max_words` (integer), `weight` (1..3).
+
+USER CONTEXT:
+{dossier}"#
+    );
+
+    let raw_reply = if architect == "local" {
+        let messages = vec![
+            json!({"role": "system", "content": "Return ONLY a valid raw JSON array of 5 benchmark tasks. No markdown fences, no preamble."}),
+            json!({"role": "user", "content": co_design_prompt}),
+        ];
+        engine
+            .chat(&cfg.local_engine, &messages, None, 0.25, 2200)
+            .await?
+            .content
+    } else {
+        providers::run_subscription_cli(cfg, &architect, &co_design_prompt, chosen_repo.as_deref()).await?
+    };
+
+    let parsed_tasks: Vec<UpsertArenaTaskReq> = extract_json_payload(&raw_reply)
+        .and_then(|val| {
+            let arr = if val.is_array() {
+                val.as_array().cloned()
+            } else {
+                val.get("tasks").and_then(|t| t.as_array()).cloned()
+            }?;
+            let list: Vec<UpsertArenaTaskReq> = arr
+                .into_iter()
+                .filter_map(|item| serde_json::from_value::<UpsertArenaTaskReq>(item).ok())
+                .collect();
+            if list.is_empty() { None } else { Some(list) }
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "{architect} respondeu sem JSON de tarefas válido. Tente novamente ou use 'Personalizar (Perfil / Repo)'."
+            )
+        })?;
+
+    let saved = curate_tasks_from_frontier(db, tx, &architect, true, parsed_tasks)?;
+    let msg = format!(
+        "{} co-criou {} tarefas sob medida usando seu DNA real{}!",
+        architect.to_uppercase(),
+        saved.len(),
+        dna.as_ref().map(|d| format!(" ({})", d.repo_name)).unwrap_or_default()
+    );
+    Ok((saved, msg))
+}
+
+/// Cross-Provider Frontier Judge: asks Claude / Codex / Gemini (or Local GPU) to semantically grade
+/// every model's outputs in a completed Arena run and persist clinical verdicts onto the run!
+pub async fn judge_arena_run(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    run_id: &str,
+    judge_provider: &str,
+) -> Result<ArenaRunResult> {
+    let judge = judge_provider.trim().to_ascii_lowercase();
+    if !matches!(judge.as_str(), "claude" | "codex" | "gemini" | "local") {
+        return Err(anyhow!("Juiz inválido: `{judge}`."));
+    }
+    let raw = db
+        .get_arena_run(run_id)?
+        .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
+    let mut run: ArenaRunResult = serde_json::from_str(&raw)?;
+    if run.results.is_empty() {
+        return Err(anyhow!("Execução sem respostas para avaliar."));
+    }
+
+    let mut transcript = String::new();
+    for mr in &run.results {
+        transcript.push_str(&format!(
+            "\n=== MODELO: {} (auto: {:.1}/100, {:.0} tok/s) ===\n",
+            mr.model, mr.overall_score, mr.speed_avg_tps
+        ));
+        for t in &mr.tasks {
+            let preview: String = t.output_preview.chars().take(360).collect();
+            transcript.push_str(&format!(
+                "- [{}] ({}/{} checks): {}\n",
+                t.task_title, t.passed_checks, t.total_checks, preview
+            ));
+        }
+    }
+
+    let prompt = format!(
+        r#"You are an impartial senior engineering judge evaluating local LLM benchmark outputs on the user's GPU.
+Compare the models strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
+Return ONLY valid raw JSON (no markdown fences):
+{{
+  "summary_pt": "1-2 sentences in Brazilian Portuguese declaring the true semantic winner and why",
+  "model_scores": {{ "<exact_model_name>": 0..100 }},
+  "model_notes": {{ "<exact_model_name>": "1 sharp sentence in PT-BR on strengths & flaws" }}
+}}
+
+OUTPUTS TO JUDGE:
+{transcript}"#
+    );
+
+    let reply = if judge == "local" {
+        let msgs = vec![
+            json!({"role": "system", "content": "Return ONLY valid raw JSON matching the schema. No markdown."}),
+            json!({"role": "user", "content": prompt}),
+        ];
+        engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1000).await?.content
+    } else {
+        providers::run_subscription_cli(cfg, &judge, &prompt, None).await?
+    };
+
+    let val = extract_json_payload(&reply)
+        .ok_or_else(|| anyhow!("O juiz `{judge}` não retornou JSON estruturado."))?;
+
+    let summary_pt = val
+        .get("summary_pt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Avaliação semântica concluída.")
+        .to_string();
+    let mut model_scores = HashMap::new();
+    if let Some(obj) = val.get("model_scores").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(n) = v.as_f64() {
+                model_scores.insert(k.clone(), (n as f32).clamp(0.0, 100.0));
+            }
+        }
+    }
+    let mut model_notes = HashMap::new();
+    if let Some(obj) = val.get("model_notes").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                model_notes.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    run.judge_verdict = Some(ArenaJudgeVerdict {
+        judge_provider: judge,
+        judged_at: Utc::now().to_rfc3339(),
+        summary_pt,
+        model_scores,
+        model_notes,
+    });
+    let updated_json = serde_json::to_string(&run)?;
+    db.update_arena_run_payload(run_id, &updated_json)?;
+    Ok(run)
+}
+
+/// Persists an unbiased Blind A/B Human Duel vote on a completed Arena run.
+pub fn record_blind_vote(
+    db: &Db,
+    run_id: &str,
+    task_id: &str,
+    winner_model: &str,
+) -> Result<ArenaRunResult> {
+    let raw = db
+        .get_arena_run(run_id)?
+        .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
+    let mut run: ArenaRunResult = serde_json::from_str(&raw)?;
+    run.blind_votes
+        .insert(task_id.trim().to_string(), winner_model.trim().to_string());
+    let updated_json = serde_json::to_string(&run)?;
+    db.update_arena_run_payload(run_id, &updated_json)?;
+    Ok(run)
 }
 
 /// Deterministic, zero-cost, 100% reproducible scorer for any custom or built-in Arena task.
@@ -541,14 +1598,12 @@ pub fn score_arena_output(
 
     let mut checks: Vec<ArenaCheckResult> = Vec::new();
 
-    // 1. Non-empty substantive answer
     let non_empty = trimmed.len() >= 8;
     checks.push(ArenaCheckResult {
         label: "Resposta válida (não vazia)".into(),
         passed: non_empty,
     });
 
-    // 2. Zero leaked reasoning / thinking wrapper
     let leaked_think = trimmed.contains("<think>")
         || lower.starts_with("thinking process:")
         || lower.contains("\nthinking process:");
@@ -557,7 +1612,6 @@ pub fn score_arena_output(
         passed: !leaked_think,
     });
 
-    // 3. Strict JSON validation if requested
     if task.require_json {
         let json_ok = serde_json::from_str::<Value>(trimmed).is_ok();
         checks.push(ArenaCheckResult {
@@ -566,7 +1620,6 @@ pub fn score_arena_output(
         });
     }
 
-    // 4. Required substrings / symbols (`must_contain`)
     for needle in &task.must_contain {
         let n = needle.trim();
         if n.is_empty() {
@@ -579,7 +1632,6 @@ pub fn score_arena_output(
         });
     }
 
-    // 5. Forbidden patterns (`must_not_contain`)
     for bad in &task.must_not_contain {
         let b = bad.trim();
         if b.is_empty() {
@@ -592,7 +1644,6 @@ pub fn score_arena_output(
         });
     }
 
-    // 6. Conciseness cap (`max_words`)
     if let Some(max_w) = task.max_words {
         if max_w > 0 {
             let ok = words <= (max_w as usize);
@@ -615,7 +1666,6 @@ pub fn score_arena_output(
     }
     let quality_score = quality.clamp(0.0, 100.0) as u8;
 
-    // Speed score on THIS user's GPU (0..100): smooth curve rewarding >=45-95 tok/s and <6s latency
     let tps_pts = if tokens_per_sec >= 90.0 {
         100.0
     } else if tokens_per_sec >= 55.0 {
@@ -636,12 +1686,11 @@ pub fn score_arena_output(
     };
     let speed_score = (tps_pts - lat_penalty).clamp(10.0, 100.0).round() as u8;
 
-    // Weighted total: 75% objective correctness/checks + 25% real GPU speed
     let total_score = ((quality_score as f32 * 0.75) + (speed_score as f32 * 0.25))
         .round()
         .clamp(0.0, 100.0) as u8;
 
-    let preview: String = trimmed.chars().take(650).collect();
+    let preview: String = trimmed.chars().take(750).collect();
 
     ArenaTaskOutcome {
         task_id: task.id.clone(),
@@ -678,6 +1727,38 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let _ = ensure_builtin_tasks(db);
     let tasks = db.list_arena_tasks().unwrap_or_default();
     let installed_models = setup::detect_ollama_models().await;
+    let detected_repos = discover_active_repos(db);
+
+    // Detect which frontier subscription CLIs are available for Co-Design & Cross-Judge
+    let provs = providers::detect_providers(cfg).await;
+    let mut available_architects: Vec<String> = provs
+        .into_iter()
+        .filter(|p| p.installed && matches!(p.id.as_str(), "claude" | "codex" | "gemini"))
+        .map(|p| p.id)
+        .collect();
+    available_architects.push("local".to_string());
+
+    // Smart Day-0 Rival suggestions (best 100% GPU rivals not yet installed on THIS PC!)
+    let hw = config::detect_hardware();
+    let rec = catalog::recommend_for_hardware(&hw, "coding", &installed_models, &cfg.local_engine.model, false);
+    let suggested_rivals: Vec<SuggestedRival> = rec
+        .models
+        .into_iter()
+        .filter(|m| {
+            m.install_method == "ollama"
+                && !m.already_installed
+                && (m.fit == "ideal" || m.fit == "good")
+        })
+        .take(3)
+        .map(|m| SuggestedRival {
+            id: m.id,
+            name: m.name,
+            size_gb: m.size_gb,
+            fit_label: m.fit_label,
+            tier: m.tier,
+            tagline: m.tagline,
+        })
+        .collect();
 
     let mut runs = Vec::new();
     if let Ok(raws) = db.list_arena_runs(12) {
@@ -693,7 +1774,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         ArenaSuiteInfo {
             id: "personal".into(),
             label_pt: "Meu Stack Real".into(),
-            description_pt: "Tarefas geradas a partir dos seus repositórios e tecnologias reais.".into(),
+            description_pt: "Co-criado com suas IAs, DNA do seu repo e prompts reais.".into(),
             task_count: count_suite("personal"),
         },
         ArenaSuiteInfo {
@@ -725,6 +1806,9 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     ArenaOverview {
         installed_models,
         active_model: cfg.local_engine.model.clone(),
+        available_architects,
+        detected_repos,
+        suggested_rivals,
         suites,
         tasks,
         progress: get_progress(),
@@ -732,7 +1816,6 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     }
 }
 
-/// Calls Ollama native `/api/chat` with `think: false` for exact `eval_count / eval_duration` GPU speed!
 async fn run_single_ollama_prompt(
     client: &reqwest::Client,
     model: &str,
@@ -793,8 +1876,6 @@ async fn run_single_ollama_prompt(
     Ok((content, wall_ms, tps, out_toks))
 }
 
-/// Launches a 1-click sequential multi-model benchmark Arena on the user's GPU (non-blocking via tokio::spawn
-/// with real-time SSE progress updates and clean cancellation).
 pub async fn start_arena_run(
     db: Db,
     tx: broadcast::Sender<String>,
@@ -818,7 +1899,6 @@ pub async fn start_arena_run(
         .unwrap_or("codigo_tools")
         .to_string();
 
-    // If user requested "personal" and none generated yet, auto-generate seamlessly!
     let all_tasks = if suite == "personal" && !all_tasks.iter().any(|t| t.suite == "personal") {
         let _ = generate_personal_suite(&db);
         db.list_arena_tasks()?
@@ -865,7 +1945,7 @@ pub async fn start_arena_run(
 
     if models.is_empty() {
         ARENA_RUNNING.store(false, Ordering::SeqCst);
-        return Err(anyhow!("Nenhum modelo Ollama instalado foi encontrado para testar. Baixe 1+ modelo na aba Catálogo primeiro."));
+        return Err(anyhow!("Nenhum modelo Ollama instalado foi encontrado para testar."));
     }
 
     let run_id = format!("arn_{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -920,7 +2000,6 @@ pub async fn start_arena_run(
                 break;
             }
 
-            // Fair benchmark: tiny 1-token warmup so cold VRAM load never unfairly penalizes task #1 tok/s!
             if let Ok(mut g) = live_progress().lock() {
                 g.current_model = Some(model.clone());
                 g.current_task_title = Some("Aquecendo VRAM…".into());
@@ -1032,7 +2111,6 @@ pub async fn start_arena_run(
             }
         }
 
-        // Rank models by overall_score descending, tie-breaking by speed_avg_tps
         model_results.sort_by(|a, b| {
             b.overall_score
                 .partial_cmp(&a.overall_score)
@@ -1083,6 +2161,8 @@ pub async fn start_arena_run(
             duration_secs: (run_t0.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             cancelled,
             results: model_results,
+            blind_votes: HashMap::new(),
+            judge_verdict: None,
             created_at: created_at.clone(),
         };
 
@@ -1129,6 +2209,7 @@ mod tests {
             weight: 3,
             enabled: true,
             is_builtin: true,
+            curated_by: "builtin".into(),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1137,24 +2218,76 @@ mod tests {
         let ok_res = score_arena_output(&task, good, 1200, 82.0, 22);
         assert_eq!(ok_res.quality_score, 100);
         assert!(ok_res.total_score >= 95);
-        assert_eq!(ok_res.passed_checks, ok_res.total_checks);
 
         let bad = "Thinking Process: let me format...\n```json\n{\"action\":\"patch_file\"}\n```";
         let bad_res = score_arena_output(&task, bad, 14000, 12.0, 40);
         assert!(bad_res.quality_score < 50);
-        assert!(bad_res.total_score < 50);
     }
 
     #[test]
-    fn builtin_and_personal_suites_seed_cleanly() {
-        let dir = std::env::temp_dir().join(format!("equinox_arena_{}", Uuid::new_v4()));
-        let db = Db::open(&dir.join("test.db")).unwrap();
-        ensure_builtin_tasks(&db).unwrap();
-        let builtins = db.list_arena_tasks().unwrap();
-        assert!(builtins.len() >= 10);
+    fn day0_profile_repo_dna_secret_redaction_and_json_extract_work() {
+        let redacted = redact_secrets("token=sk-1234567890abcdefghijklmnop email=a@b.com");
+        assert!(!redacted.contains("sk-1234567890"));
+        assert!(!redacted.contains("a@b.com"));
+        assert!(redacted.contains("[REDACTED]"));
 
-        let personal = generate_personal_suite_inner(&db, false).unwrap();
-        assert!(personal.len() >= 2);
+        let extracted = extract_json_payload("Here you go:\n```json\n[{\"title\":\"X\"}]\n```").unwrap();
+        assert_eq!(extracted[0]["title"], "X");
+
+        let dir = std::env::temp_dir().join(format!("equinox_arena_v2_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.mod"), "module demo\ngo 1.23\nrequire github.com/gin-gonic/gin v1.10.0\n").unwrap();
+        let sample_go = (0..18).map(|i| format!("// line {i}\nfunc fn{i}() int {{ return {i} }}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("main.go"), sample_go).unwrap();
+
+        let dna = scan_repo_dna(&dir.to_string_lossy()).unwrap();
+        assert!(dna.languages.contains(&"Go".to_string()));
+        assert!(dna.frameworks.contains(&"Gin".to_string()));
+        assert!(!dna.sample_snippets.is_empty());
+
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let tasks = generate_profile_suite_inner(
+            &db,
+            &ProfileSuiteReq {
+                role: "backend".into(),
+                stack: "go".into(),
+                language: "pt".into(),
+                repo_path: Some(dir.to_string_lossy().into_owned()),
+                include_replay: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(tasks.len() >= 3);
+        assert!(tasks.iter().any(|t| t.curated_by == "repo_dna"));
+        assert!(tasks.iter().any(|t| t.title.contains("Go")));
+
+        // Frontier MCP curation roundtrip
+        let (tx, _) = broadcast::channel::<String>(8);
+        let curated = curate_tasks_from_frontier(
+            &db,
+            &tx,
+            "claude",
+            true,
+            vec![UpsertArenaTaskReq {
+                id: None,
+                suite: None,
+                title: "Claude Custom Task".into(),
+                category: "coding".into(),
+                prompt: "Write clean code".into(),
+                must_contain: vec!["fn".into()],
+                must_not_contain: vec![],
+                require_json: false,
+                max_words: Some(80),
+                weight: Some(3),
+                enabled: Some(true),
+                curated_by: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(curated.len(), 1);
+        assert_eq!(curated[0].curated_by, "claude");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

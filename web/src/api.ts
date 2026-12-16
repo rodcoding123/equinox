@@ -1291,6 +1291,7 @@ export interface ArenaTask {
   weight: number;
   enabled: boolean;
   is_builtin: boolean;
+  curated_by: string;
   created_at: string;
   updated_at: string;
 }
@@ -1331,6 +1332,14 @@ export interface ArenaModelResult {
   tasks: ArenaTaskOutcome[];
 }
 
+export interface ArenaJudgeVerdict {
+  judge_provider: string;
+  judged_at: string;
+  summary_pt: string;
+  model_scores: Record<string, number>;
+  model_notes: Record<string, string>;
+}
+
 export interface ArenaRunResult {
   id: string;
   suite: string;
@@ -1342,6 +1351,8 @@ export interface ArenaRunResult {
   duration_secs: number;
   cancelled: boolean;
   results: ArenaModelResult[];
+  blind_votes: Record<string, string>;
+  judge_verdict: ArenaJudgeVerdict | null;
   created_at: string;
 }
 
@@ -1350,6 +1361,20 @@ export interface ArenaSuiteInfo {
   label_pt: string;
   description_pt: string;
   task_count: number;
+}
+
+export interface SuggestedRival {
+  id: string;
+  name: string;
+  size_gb: number;
+  fit_label: string;
+  tier: string;
+  tagline: string;
+}
+
+export interface DetectedRepo {
+  name: string;
+  path: string;
 }
 
 export interface ArenaProgressState {
@@ -1368,6 +1393,9 @@ export interface ArenaProgressState {
 export interface ArenaOverview {
   installed_models: string[];
   active_model: string;
+  available_architects: string[];
+  detected_repos: DetectedRepo[];
+  suggested_rivals: SuggestedRival[];
   suites: ArenaSuiteInfo[];
   tasks: ArenaTask[];
   progress: ArenaProgressState;
@@ -1934,7 +1962,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  // v5.3: Background Warm-Cache Telemetry & Custom Local Benchmark Arena
+  // v5.3–v5.4: Background Warm-Cache Telemetry & Custom Local Benchmark Arena v2
   systemPerf: () => req<SystemPerfStats>('/api/system/perf'),
   arenaOverview: () => req<ArenaOverview>('/api/arena'),
   arenaUpsertTask: (body: {
@@ -1949,6 +1977,7 @@ export const api = {
     max_words?: number | null;
     weight?: number;
     enabled?: boolean;
+    curated_by?: string;
   }) =>
     req<ArenaTask>('/api/arena/tasks', {
       method: 'POST',
@@ -1961,6 +1990,37 @@ export const api = {
       '/api/arena/tasks/generate-personal',
       { method: 'POST', body: '{}' }
     ),
+  arenaProfileSuite: (body: {
+    role: string;
+    stack: string;
+    language: string;
+    repo_path?: string | null;
+    include_replay?: boolean;
+  }) =>
+    req<{ ok: boolean; count: number; tasks: ArenaTask[]; message: string }>(
+      '/api/arena/tasks/profile',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  arenaCoDesign: (body: {
+    architect: string;
+    repo_path?: string | null;
+    focus_note?: string | null;
+    language?: string;
+  }) =>
+    req<{ ok: boolean; count: number; tasks: ArenaTask[]; message: string }>(
+      '/api/arena/co-design',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  arenaJudgeRun: (runId: string, judge_provider: string) =>
+    req<ArenaRunResult>(`/api/arena/runs/${encodeURIComponent(runId)}/judge`, {
+      method: 'POST',
+      body: JSON.stringify({ judge_provider }),
+    }),
+  arenaBlindVote: (runId: string, task_id: string, winner_model: string) =>
+    req<ArenaRunResult>(`/api/arena/runs/${encodeURIComponent(runId)}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ task_id, winner_model }),
+    }),
   arenaRun: (body: { suite?: string; models?: string[]; task_ids?: string[] }) =>
     req<ArenaProgressState>('/api/arena/run', {
       method: 'POST',

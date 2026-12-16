@@ -836,6 +836,7 @@ impl Db {
                 weight INTEGER NOT NULL DEFAULT 2,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 is_builtin INTEGER NOT NULL DEFAULT 0,
+                curated_by TEXT NOT NULL DEFAULT 'builtin',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -871,6 +872,7 @@ impl Db {
             "ALTER TABLE work_orders ADD COLUMN tool_errors INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
+            "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -3157,7 +3159,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
-                    require_json, max_words, weight, enabled, is_builtin, created_at, updated_at
+                    require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at
              FROM arena_tasks
              ORDER BY is_builtin ASC, suite ASC, created_at ASC",
         )?;
@@ -3178,8 +3180,9 @@ impl Db {
                     weight: (r.get::<_, i64>(9)?).clamp(1, 3) as u8,
                     enabled: r.get::<_, i64>(10)? != 0,
                     is_builtin: r.get::<_, i64>(11)? != 0,
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
+                    curated_by: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3191,14 +3194,15 @@ impl Db {
         conn.execute(
             "INSERT INTO arena_tasks (
                 id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
-                require_json, max_words, weight, enabled, is_builtin, created_at, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(id) DO UPDATE SET
                 suite=excluded.suite, title=excluded.title, category=excluded.category,
                 prompt=excluded.prompt, must_contain_json=excluded.must_contain_json,
                 must_not_contain_json=excluded.must_not_contain_json,
                 require_json=excluded.require_json, max_words=excluded.max_words,
-                weight=excluded.weight, enabled=excluded.enabled, updated_at=excluded.updated_at",
+                weight=excluded.weight, enabled=excluded.enabled,
+                curated_by=excluded.curated_by, updated_at=excluded.updated_at",
             params![
                 t.id,
                 t.suite,
@@ -3212,6 +3216,7 @@ impl Db {
                 t.weight as i64,
                 if t.enabled { 1 } else { 0 },
                 if t.is_builtin { 1 } else { 0 },
+                t.curated_by,
                 t.created_at,
                 t.updated_at,
             ],
@@ -3249,6 +3254,26 @@ impl Db {
         Ok(())
     }
 
+    pub fn get_arena_run(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM arena_runs WHERE id = ?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_arena_run_payload(&self, id: &str, payload_json: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE arena_runs SET payload_json = ?1 WHERE id = ?2",
+            params![payload_json, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_arena_runs(&self, limit: usize) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -3275,8 +3300,14 @@ pub struct ArenaTaskRow {
     pub weight: u8,
     pub enabled: bool,
     pub is_builtin: bool,
+    #[serde(default = "default_curated_by")]
+    pub curated_by: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_curated_by() -> String {
+    "builtin".to_string()
 }
 
 fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {

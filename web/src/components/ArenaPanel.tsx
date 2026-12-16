@@ -1,14 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
   FlaskConical,
   Play,
   Plus,
+  Scale,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
   Trophy,
+  Wand2,
   X,
   XCircle,
   Zap,
@@ -29,10 +36,65 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+const ROLE_OPTIONS = [
+  { id: 'fullstack', label: 'Full-Stack Dev' },
+  { id: 'backend', label: 'Backend / APIs' },
+  { id: 'mobile', label: 'Mobile (iOS/Android/Flutter)' },
+  { id: 'data', label: 'Dados / SQL / IA' },
+  { id: 'devops', label: 'DevOps / Infra' },
+  { id: 'product_writing', label: 'Produto / Escrita / Negócios' },
+];
+
+const STACK_OPTIONS = [
+  { id: 'typescript', label: 'TypeScript / React / Next / Node' },
+  { id: 'rust', label: 'Rust / Systems' },
+  { id: 'python', label: 'Python / FastAPI / ML' },
+  { id: 'go', label: 'Go / Cloud' },
+  { id: 'php', label: 'PHP / Laravel' },
+  { id: 'java', label: 'Java / Kotlin / Spring' },
+  { id: 'csharp', label: 'C# / .NET' },
+  { id: 'flutter', label: 'Flutter / Dart' },
+  { id: 'swift', label: 'Swift / iOS' },
+  { id: 'sql', label: 'SQL / PostgreSQL / Supabase' },
+  { id: 'general', label: 'Geral / Escrita / Estratégia' },
+];
+
+const ARCHITECT_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  gemini: 'Gemini',
+  local: 'GPU Local ($0)',
+};
+
 function scoreTone(score: number): 'green' | 'amber' | 'red' {
   if (score >= 78) return 'green';
   if (score >= 52) return 'amber';
   return 'red';
+}
+
+function curatedBadge(curatedBy?: string): { label: string; tone: 'blue' | 'green' | 'amber' | 'gray' } | null {
+  const c = (curatedBy || '').trim().toLowerCase();
+  if (!c || c === 'builtin') return null;
+  if (c === 'claude') return { label: 'Curado: Claude', tone: 'blue' };
+  if (c === 'codex') return { label: 'Curado: Codex', tone: 'blue' };
+  if (c === 'gemini' || c === 'antigravity') return { label: 'Curado: Gemini', tone: 'blue' };
+  if (c === 'local') return { label: 'Curado: GPU Local', tone: 'green' };
+  if (c === 'repo_dna') return { label: 'DNA do Repo', tone: 'green' };
+  if (c === 'prompt_replay' || c === 'replay') return { label: 'Replay real', tone: 'amber' };
+  if (c === 'profile' || c === 'onboarding') return { label: 'Perfil', tone: 'gray' };
+  if (c === 'user') return { label: 'Custom', tone: 'gray' };
+  return { label: `Curado: ${c}`, tone: 'blue' };
+}
+
+/** Deterministic unbiased A/B flip per (run_id, task_id) so Model A isn't always the same model. */
+function isFlippedPair(runId: string, taskId: string): boolean {
+  let h = 2166136261;
+  const s = `${runId}:${taskId}`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h & 1) === 1;
 }
 
 export function ArenaPanel({ onRefresh, onToast }: Props) {
@@ -62,8 +124,30 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     model: string;
     outcome: ArenaTaskOutcome;
   } | null>(null);
-
   const [busy, setBusy] = useState<string | null>(null);
+
+  // Blind A/B Duel state
+  const [blindMode, setBlindMode] = useState(false);
+  const [blindReveal, setBlindReveal] = useState(false);
+
+  // Cross-Provider Judge picker bar
+  const [judgePickerOpen, setJudgePickerOpen] = useState(false);
+
+  // Day-0 Profile / Repo DNA / Prompt Replay Modal (hidden at rest)
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [pRole, setPRole] = useState('fullstack');
+  const [pStack, setPStack] = useState('typescript');
+  const [pLang, setPLang] = useState('pt');
+  const [pRepoPath, setPRepoPath] = useState('');
+  const [pIncludeReplay, setPIncludeReplay] = useState(true);
+
+  // Frontier Co-Design Modal (Claude / Codex / Gemini / Local + Copy MCP prompt)
+  const [coDesignOpen, setCoDesignOpen] = useState(false);
+  const [coArchitect, setCoArchitect] = useState('claude');
+  const [coRepoPath, setCoRepoPath] = useState('');
+  const [coFocusNote, setCoFocusNote] = useState('');
+  const [coLang, setCoLang] = useState('pt');
+  const [mcpCopied, setMcpCopied] = useState(false);
 
   // New Task Modal state (cleanly hidden at rest!)
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -87,6 +171,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       setSelectedModels((prev) => (prev.length > 0 ? prev : ov.installed_models));
       if (!activeRunId && ov.runs[0]) {
         setActiveRunId(ov.runs[0].id);
+      }
+      if (!pRepoPath && ov.detected_repos?.[0]) {
+        setPRepoPath(ov.detected_repos[0].path);
+      }
+      if (!coRepoPath && ov.detected_repos?.[0]) {
+        setCoRepoPath(ov.detected_repos[0].path);
+      }
+      if (ov.available_architects?.length > 0 && !ov.available_architects.includes(coArchitect)) {
+        setCoArchitect(ov.available_architects[0]);
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao carregar Arena local.');
@@ -112,6 +205,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         invalidateCachedPrefix('arena');
         loadArena(true);
         onToast(finished.summary_pt);
+      } else if (detail.type === 'arena_updated') {
+        invalidateCachedPrefix('arena');
+        loadArena(true);
       }
     };
     window.addEventListener('equinox:arena', onArenaEvent);
@@ -131,6 +227,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     }
     setBusy('run');
     setInspectedCell(null);
+    setBlindMode(false);
+    setBlindReveal(false);
     try {
       const prog = await api.arenaRun({
         suite: selectedSuite,
@@ -154,16 +252,121 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleGeneratePersonal() {
-    setBusy('personal');
+  async function handleGenerateProfileSuite(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy('profile');
     try {
-      const r = await api.arenaGeneratePersonal();
+      const r = await api.arenaProfileSuite({
+        role: pRole,
+        stack: pStack,
+        language: pLang,
+        repo_path: pRepoPath.trim() ? pRepoPath.trim() : null,
+        include_replay: pIncludeReplay,
+      });
+      setProfileOpen(false);
       setSelectedSuite('personal');
       invalidateCachedPrefix('arena');
       await loadArena(true);
       onToast(r.message);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao gerar suite personalizada.');
+      onToast(err instanceof Error ? err.message : 'Erro ao personalizar suite.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCoDesignSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(`codesign_${coArchitect}`);
+    try {
+      const r = await api.arenaCoDesign({
+        architect: coArchitect,
+        repo_path: coRepoPath.trim() ? coRepoPath.trim() : null,
+        focus_note: coFocusNote.trim() ? coFocusNote.trim() : null,
+        language: coLang,
+      });
+      setCoDesignOpen(false);
+      setSelectedSuite('personal');
+      invalidateCachedPrefix('arena');
+      await loadArena(true);
+      onToast(r.message);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro na co-criação com IA.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCopyMcpPrompt() {
+    const repoHint = coRepoPath.trim() ? ` (repo: ${coRepoPath.trim()})` : '';
+    const focusHint = coFocusNote.trim() ? ` Foco extra: ${coFocusNote.trim()}.` : '';
+    const prompt =
+      `Usando o que você já sabe sobre meu projeto${repoHint}, meu estilo de código e as tarefas que fizemos juntos, chame a tool MCP \`equinox_arena_curate\` para criar 5 desafios realistas e verificáveis na minha Arena local (suite="personal") e em seguida rode \`equinox_arena_run(suite="personal", wait=true)\` para comparar meus modelos locais na GPU e me recomendar o melhor.${focusHint}`;
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setMcpCopied(true);
+      onToast('Prompt MCP copiado! Cole no seu chat ativo do Claude, Codex ou Antigravity.');
+      setTimeout(() => setMcpCopied(false), 2600);
+    } catch {
+      onToast('Não foi possível copiar para a área de transferência.');
+    }
+  }
+
+  async function handleJudgeRun(provider: string) {
+    if (!activeRun) return;
+    setBusy(`judge_${provider}`);
+    try {
+      const updated = await api.arenaJudgeRun(activeRun.id, provider);
+      setJudgePickerOpen(false);
+      if (data) {
+        const next: ArenaOverview = {
+          ...data,
+          runs: data.runs.map((r) => (r.id === updated.id ? updated : r)),
+        };
+        setData(next);
+        setCached('arena', next);
+      }
+      invalidateCachedPrefix('arena');
+      onToast(`Avaliação semântica concluída por ${ARCHITECT_LABELS[provider] ?? provider}!`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao executar Juiz IA.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleBlindVote(taskId: string, winnerModel: string) {
+    if (!activeRun) return;
+    setBusy(`vote_${taskId}`);
+    try {
+      const updated = await api.arenaBlindVote(activeRun.id, taskId, winnerModel);
+      if (data) {
+        const next: ArenaOverview = {
+          ...data,
+          runs: data.runs.map((r) => (r.id === updated.id ? updated : r)),
+        };
+        setData(next);
+        setCached('arena', next);
+      }
+      invalidateCachedPrefix('arena');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao registrar voto cego.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleInstallRival(modelId: string, name: string) {
+    setBusy(`rival_${modelId}`);
+    try {
+      await api.setupInstallModel(modelId);
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('arena');
+      onToast(`Baixando rival ${name} em segundo plano — acompanhe na barra superior!`);
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao iniciar download do rival.');
     } finally {
       setBusy(null);
     }
@@ -192,6 +395,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         max_words: tMaxWords.trim() ? Math.max(10, Number(tMaxWords) || 120) : null,
         weight: tWeight,
         enabled: true,
+        curated_by: 'user',
       });
       setTTitle('');
       setTPrompt('');
@@ -222,6 +426,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         max_words: task.max_words,
         weight: task.weight,
         enabled: !task.enabled,
+        curated_by: task.curated_by,
       });
       if (data) {
         const next = {
@@ -265,34 +470,61 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   }
 
   const installedModels = data?.installed_models ?? [];
+  const architects = data?.available_architects?.length ? data.available_architects : ['local'];
+  const detectedRepos = data?.detected_repos ?? [];
+  const suggestedRivals = data?.suggested_rivals ?? [];
   const suiteTasks = (data?.tasks ?? []).filter((t) => t.suite === selectedSuite);
   const runs = data?.runs ?? [];
   const activeRun: ArenaRunResult | null =
     runs.find((r) => r.id === activeRunId) ?? runs[0] ?? null;
+
+  // Blind A/B summary tally
+  const blindTally = useMemo(() => {
+    if (!activeRun) return { totalVotes: 0, counts: {} as Record<string, number>, ties: 0 };
+    const votes = activeRun.blind_votes || {};
+    const counts: Record<string, number> = {};
+    let ties = 0;
+    let totalVotes = 0;
+    for (const v of Object.values(votes)) {
+      if (!v) continue;
+      totalVotes += 1;
+      if (v === 'tie') ties += 1;
+      else counts[v] = (counts[v] || 0) + 1;
+    }
+    return { totalVotes, counts, ties };
+  }, [activeRun]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* 1. 1-Click Benchmark Launcher Card */}
       <div className="st-panel">
         <div className="st-row" style={{ alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
-          <div style={{ flex: 1, minWidth: 240 }}>
+          <div style={{ flex: 1, minWidth: 230 }}>
             <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
               <FlaskConical size={14} />
               <span>Arena Local — Benchmark Customizado ($0)</span>
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
-              Testa vários modelos na sua própria GPU em sequência justa (1 por vez, com aquecimento de VRAM) usando tarefas reais do seu dia a dia.
+              Duelo justo na sua GPU usando o DNA real do seu repositório, replay das suas tarefas ou co-criado com seu Claude, Codex e Gemini.
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
               className="eq-btn soft sm"
-              disabled={busy === 'personal' || progress.running}
-              onClick={handleGeneratePersonal}
-              title="Analisa seus projetos e memórias para criar uma suite feita sob medida pro seu stack"
+              disabled={progress.running}
+              onClick={() => setProfileOpen(true)}
+              title="Wizard de 10s: escolhe seu perfil, stack, repositório real e replay de tarefas"
             >
-              <Sparkles size={12} /> {busy === 'personal' ? 'Gerando…' : 'Gerar do meu stack'}
+              <SlidersHorizontal size={12} /> Personalizar
+            </button>
+            <button
+              className="eq-btn soft sm"
+              disabled={progress.running}
+              onClick={() => setCoDesignOpen(true)}
+              title="Peça ao Claude, Codex, Gemini ou GPU Local para desenhar 5 desafios sob medida (ou copie o prompt MCP)"
+            >
+              <Wand2 size={12} /> Co-criar com IA
             </button>
             <button
               className="eq-btn soft sm"
@@ -339,7 +571,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           </div>
           {installedModels.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo & Radar</strong>.
+              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Radar</strong>.
             </div>
           ) : (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -361,6 +593,56 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {/* Day-0 Rival Suggestion Strip when user has <= 1 installed model */}
+          {installedModels.length <= 1 && suggestedRivals.length > 0 && (
+            <div
+              style={{
+                marginTop: 10,
+                padding: '9px 12px',
+                borderRadius: 10,
+                border: '1px dashed var(--eq-line-strong)',
+                background: 'var(--eq-surface)',
+              }}
+            >
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)', marginBottom: 6 }}>
+                Baixe 1 rival que cabe 100% na sua GPU para comparar lado a lado:
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {suggestedRivals.slice(0, 3).map((rv) => (
+                  <div
+                    key={rv.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--eq-line)',
+                      background: 'var(--eq-canvas)',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{rv.name}</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                        {rv.size_gb.toFixed(1)} GB · {rv.fit_label}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="eq-btn soft sm"
+                      style={{ padding: '3px 8px', fontSize: 11 }}
+                      disabled={busy === `rival_${rv.id}`}
+                      onClick={() => handleInstallRival(rv.id, rv.name)}
+                    >
+                      <Download size={11} /> {busy === `rival_${rv.id}` ? 'Baixando…' : 'Baixar'}
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -410,11 +692,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         )}
       </div>
 
-      {/* 2. Podium & Head-to-Head Matrix (Latest or Selected Run) */}
+      {/* 2. Podium, Blind A/B Duel, Cross-Provider Judge & Matrix */}
       {activeRun && activeRun.results.length > 0 && (
         <div className="st-panel">
-          <div className="st-row" style={{ background: 'var(--eq-green-bg)', alignItems: 'center' }}>
-            <div style={{ minWidth: 0 }}>
+          <div className="st-row" style={{ background: 'var(--eq-green-bg)', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ minWidth: 200, flex: 1 }}>
               <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                 <Trophy size={14} color="#15803d" />
                 <span>{activeRun.suite_label_pt}</span>
@@ -424,11 +706,40 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </span>
               </div>
               <div className="st-row-sub" style={{ marginTop: 2, color: 'var(--eq-ink)' }}>
-                {activeRun.summary_pt}
+                {blindMode && !blindReveal
+                  ? 'Modo Cego ativo — nomes ocultos até você votar ou revelar.'
+                  : activeRun.summary_pt}
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center', flexWrap: 'wrap' }}>
+              {activeRun.results.length >= 2 && (
+                <button
+                  type="button"
+                  className={`eq-btn sm ${blindMode ? 'primary' : 'soft'}`}
+                  onClick={() => {
+                    setBlindMode((v) => !v);
+                    setBlindReveal(false);
+                    setInspectedCell(null);
+                  }}
+                  title="Esconde os nomes dos modelos e mostra respostas lado a lado (A vs B) para voto humano imparcial"
+                >
+                  {blindMode ? <Eye size={12} /> : <EyeOff size={12} />}
+                  {blindMode ? 'Ver Pódio' : 'Modo Cego (A vs B)'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className={`eq-btn sm ${judgePickerOpen ? 'primary' : 'soft'}`}
+                disabled={busy?.startsWith('judge_')}
+                onClick={() => setJudgePickerOpen((v) => !v)}
+                title="Peça ao Claude, Codex, Gemini ou GPU Local para julgar semanticamente as respostas"
+              >
+                <Scale size={12} />
+                {busy?.startsWith('judge_') ? 'Julgando…' : activeRun.judge_verdict ? 'Re-julgar IA' : 'Juiz IA'}
+              </button>
+
               {runs.length > 1 && (
                 <select
                   className="eq-input"
@@ -437,6 +748,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   onChange={(e) => {
                     setActiveRunId(e.target.value);
                     setInspectedCell(null);
+                    setBlindReveal(false);
                   }}
                 >
                   {runs.map((r) => (
@@ -446,7 +758,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   ))}
                 </select>
               )}
-              {activeRun.winner_model && activeRun.winner_model !== data?.active_model && (
+
+              {!blindMode && activeRun.winner_model && activeRun.winner_model !== data?.active_model && (
                 <button
                   className="eq-btn primary sm"
                   disabled={busy === `act_${activeRun.winner_model}`}
@@ -458,204 +771,682 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             </div>
           </div>
 
-          {/* Ranked Podium Rows */}
-          {activeRun.results.map((mr) => (
-            <div key={mr.model} className="st-row" style={{ alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <span className={`eq-pill ${mr.rank === 1 ? 'green' : 'gray'}`}>#{mr.rank}</span>
-                <div style={{ minWidth: 0 }}>
-                  <div className="st-row-title mono" style={{ fontSize: 13 }}>
-                    {mr.model}
-                    {mr.model === data?.active_model && (
-                      <span className="eq-pill green" style={{ marginLeft: 6, fontFamily: 'inherit' }}>
-                        Ativo
-                      </span>
-                    )}
-                  </div>
-                  <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
-                  </div>
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                  <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: '-0.02em' }}>
-                    {mr.overall_score.toFixed(1)}
-                    <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
-                  </div>
-                </div>
-                {mr.model !== data?.active_model && (
+          {/* Inline Cross-Provider Judge Picker Strip (only when toggled) */}
+          {judgePickerOpen && (
+            <div
+              style={{
+                padding: '10px 16px',
+                borderTop: '1px solid var(--eq-line)',
+                background: 'var(--eq-canvas)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                Escolha qual IA vai ler e dar nota semântica (0–100) para cada resposta desta rodada:
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {architects.map((arch) => (
                   <button
+                    key={arch}
+                    type="button"
                     className="eq-btn soft sm"
-                    disabled={busy === `act_${mr.model}`}
-                    onClick={() => handleActivateWinner(mr.model)}
+                    disabled={busy !== null}
+                    onClick={() => handleJudgeRun(arch)}
                   >
-                    Usar
+                    <Scale size={11} />{' '}
+                    {busy === `judge_${arch}` ? 'Avaliando…' : ARCHITECT_LABELS[arch] ?? arch}
                   </button>
-                )}
+                ))}
               </div>
             </div>
-          ))}
+          )}
 
-          {/* Interactive Task × Model Comparison Matrix */}
-          {activeRun.results[0]?.tasks.length > 0 && (
-            <div style={{ padding: '12px 16px', borderTop: '1px solid var(--eq-line)', overflowX: 'auto' }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 8 }}>
-                Matriz Tarefa × Modelo (clique em qualquer nota para ver a resposta e as checagens)
+          {/* Semantic Judge Verdict Banner (when present and not hidden in blind mode) */}
+          {activeRun.judge_verdict && (!blindMode || blindReveal) && (
+            <div
+              style={{
+                padding: '10px 16px',
+                borderTop: '1px solid var(--eq-line)',
+                background: 'rgba(0, 102, 255, 0.045)',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 10,
+              }}
+            >
+              <span className="eq-pill blue" style={{ flexShrink: 0, marginTop: 1 }}>
+                Juiz: {ARCHITECT_LABELS[activeRun.judge_verdict.judge_provider] ?? activeRun.judge_verdict.judge_provider}
+              </span>
+              <div style={{ fontSize: 12.5, color: 'var(--eq-ink)', lineHeight: 1.45 }}>
+                {activeRun.judge_verdict.summary_pt}
               </div>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                <thead>
-                  <tr style={{ borderBottom: '1px solid var(--eq-line)', textAlign: 'left', color: 'var(--eq-ink-3)' }}>
-                    <th style={{ padding: '6px 8px 6px 0', fontWeight: 600 }}>Tarefa</th>
-                    {activeRun.results.map((mr) => (
-                      <th key={mr.model} className="mono" style={{ padding: '6px 8px', fontWeight: 600, fontSize: 11.5 }}>
-                        {mr.model}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {activeRun.results[0].tasks.map((tRef, idx) => (
-                    <tr key={tRef.task_id} style={{ borderBottom: '1px solid rgba(0,0,0,0.045)' }}>
-                      <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink)' }}>
-                        <div style={{ fontWeight: 500 }}>{tRef.task_title}</div>
-                        <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
-                      </td>
-                      {activeRun.results.map((mr) => {
-                        const cell = mr.tasks[idx];
-                        if (!cell) return <td key={mr.model} style={{ padding: '7px 8px' }}>—</td>;
-                        const selected =
-                          inspectedCell?.model === mr.model &&
-                          inspectedCell?.outcome.task_id === cell.task_id;
-                        return (
-                          <td key={mr.model} style={{ padding: '7px 8px' }}>
-                            <button
-                              type="button"
-                              className={`eq-pill ${scoreTone(cell.total_score)}`}
-                              style={{
-                                cursor: 'pointer',
-                                border: selected ? '1.5px solid #111111' : '1px solid transparent',
-                                fontVariantNumeric: 'tabular-nums',
-                              }}
-                              onClick={() => setInspectedCell({ model: mr.model, outcome: cell })}
-                            >
-                              {cell.total_score} · {cell.tokens_per_sec.toFixed(0)} t/s
-                            </button>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            </div>
+          )}
 
-              {/* Side-by-side Response & Check Inspector */}
-              {inspectedCell && (
+          {/* BLIND A/B HUMAN DUEL VIEW */}
+          {blindMode && activeRun.results.length >= 2 ? (
+            <div style={{ padding: '14px 16px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                  <strong>Duelo Cego Imparcial:</strong> leia Modelo A vs Modelo B em cada tarefa e vote no que realmente te entrega melhor resultado ({blindTally.totalVotes}/{activeRun.results[0].tasks.length} votadas).
+                </div>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => setBlindReveal((v) => !v)}
+                >
+                  {blindReveal ? <EyeOff size={12} /> : <Eye size={12} />}
+                  {blindReveal ? 'Ocultar nomes' : 'Revelar nomes'}
+                </button>
+              </div>
+
+              {blindReveal && blindTally.totalVotes > 0 && (
                 <div
                   style={{
-                    marginTop: 12,
-                    padding: 12,
+                    padding: '10px 12px',
                     borderRadius: 10,
-                    background: 'var(--eq-canvas)',
-                    border: '1px solid var(--eq-line)',
+                    background: 'var(--eq-green-bg)',
+                    border: '1px solid rgba(21, 128, 61, 0.2)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                    fontSize: 12.5,
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      <span className="mono">{inspectedCell.model}</span> — {inspectedCell.outcome.task_title}
-                      <span style={{ marginLeft: 8, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
-                        {inspectedCell.outcome.tokens_per_sec} tok/s · {(inspectedCell.outcome.duration_ms / 1000).toFixed(1)}s
-                      </span>
+                  <strong>Placar Cego Revelado:</strong>
+                  {activeRun.results.slice(0, 2).map((mr) => (
+                    <span key={mr.model} className="eq-pill green mono">
+                      {mr.model}: {blindTally.counts[mr.model] || 0} vitória(s)
+                    </span>
+                  ))}
+                  {blindTally.ties > 0 && <span className="eq-pill gray">Empates: {blindTally.ties}</span>}
+                </div>
+              )}
+
+              {activeRun.results[0].tasks.map((tRef, idx) => {
+                const m0 = activeRun.results[0];
+                const m1 = activeRun.results[1];
+                const flipped = isFlippedPair(activeRun.id, tRef.task_id);
+                const leftModel = flipped ? m1 : m0;
+                const rightModel = flipped ? m0 : m1;
+                const leftTask = leftModel.tasks[idx];
+                const rightTask = rightModel.tasks[idx];
+                const currentVote = activeRun.blind_votes?.[tRef.task_id];
+
+                return (
+                  <div
+                    key={tRef.task_id}
+                    style={{
+                      border: '1px solid var(--eq-line)',
+                      borderRadius: 10,
+                      overflow: 'hidden',
+                      background: 'var(--eq-canvas)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: '8px 12px',
+                        borderBottom: '1px solid var(--eq-line)',
+                        background: 'var(--eq-surface)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                      }}
+                    >
+                      <div>
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tRef.task_title}</span>
+                        <span className="eq-pill gray" style={{ marginLeft: 7, fontSize: 10 }}>
+                          {tRef.category}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 5 }}>
+                        <button
+                          type="button"
+                          disabled={busy === `vote_${tRef.task_id}`}
+                          className={`eq-btn sm ${currentVote === leftModel.model ? 'primary' : 'soft'}`}
+                          onClick={() => handleBlindVote(tRef.task_id, leftModel.model)}
+                        >
+                          {blindReveal ? leftModel.model : 'Modelo A'} melhor
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy === `vote_${tRef.task_id}`}
+                          className={`eq-btn sm ${currentVote === 'tie' ? 'primary' : 'soft'}`}
+                          onClick={() => handleBlindVote(tRef.task_id, 'tie')}
+                        >
+                          Empate
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy === `vote_${tRef.task_id}`}
+                          className={`eq-btn sm ${currentVote === rightModel.model ? 'primary' : 'soft'}`}
+                          onClick={() => handleBlindVote(tRef.task_id, rightModel.model)}
+                        >
+                          {blindReveal ? rightModel.model : 'Modelo B'} melhor
+                        </button>
+                      </div>
                     </div>
-                    <button className="st-icon-btn" onClick={() => setInspectedCell(null)}>
-                      <X size={13} />
-                    </button>
-                  </div>
 
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                    {inspectedCell.outcome.checks.map((c) => (
-                      <span
-                        key={c.label}
-                        className={`eq-pill ${c.passed ? 'green' : 'red'}`}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}
-                      >
-                        {c.passed ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
-                        {c.label}
-                      </span>
-                    ))}
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                        gap: 10,
+                        padding: 10,
+                      }}
+                    >
+                      {[
+                        { label: 'Modelo A', mr: leftModel, outcome: leftTask },
+                        { label: 'Modelo B', mr: rightModel, outcome: rightTask },
+                      ].map((side) => {
+                        const isVoted = currentVote === side.mr.model;
+                        return (
+                          <div
+                            key={side.label}
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              background: 'var(--eq-surface)',
+                              border: isVoted ? '1.5px solid #15803d' : '1px solid var(--eq-line)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600 }} className={blindReveal ? 'mono' : ''}>
+                                {blindReveal ? `${side.label} → ${side.mr.model}` : side.label}
+                              </span>
+                              {side.outcome && (
+                                <span style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                                  {(side.outcome.duration_ms / 1000).toFixed(1)}s · {side.outcome.tokens_per_sec.toFixed(0)} t/s
+                                </span>
+                              )}
+                            </div>
+                            <pre className="eq-code-box" style={{ maxHeight: 165, overflow: 'auto', margin: 0, fontSize: 11.5 }}>
+                              {side.outcome?.error || side.outcome?.output_preview || '(vazio)'}
+                            </pre>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
+                );
+              })}
+            </div>
+          ) : (
+            <>
+              {/* Ranked Podium Rows */}
+              {activeRun.results.map((mr) => {
+                const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
+                const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
+                const bWins = blindTally.counts[mr.model] || 0;
+                return (
+                  <div key={mr.model} className="st-row" style={{ alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                      <span className={`eq-pill ${mr.rank === 1 ? 'green' : 'gray'}`}>#{mr.rank}</span>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="st-row-title mono" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span>{mr.model}</span>
+                          {mr.model === data?.active_model && (
+                            <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
+                              Ativo
+                            </span>
+                          )}
+                          {jScore != null && (
+                            <span className="eq-pill blue" style={{ fontFamily: 'inherit' }}>
+                              Juiz: {Math.round(jScore)}/100
+                            </span>
+                          )}
+                          {bWins > 0 && (
+                            <span className="eq-pill amber" style={{ fontFamily: 'inherit' }}>
+                              Cego: {bWins}v
+                            </span>
+                          )}
+                        </div>
+                        <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                        </div>
+                        {jNote && (
+                          <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 3 }}>
+                            “{jNote}”
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                      <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                        <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: '-0.02em' }}>
+                          {mr.overall_score.toFixed(1)}
+                          <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
+                        </div>
+                      </div>
+                      {mr.model !== data?.active_model && (
+                        <button
+                          className="eq-btn soft sm"
+                          disabled={busy === `act_${mr.model}`}
+                          onClick={() => handleActivateWinner(mr.model)}
+                        >
+                          Usar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
 
-                  {inspectedCell.outcome.error ? (
-                    <div style={{ fontSize: 12, color: 'var(--eq-red)' }}>{inspectedCell.outcome.error}</div>
-                  ) : (
-                    <pre className="eq-code-box" style={{ maxHeight: 170, overflow: 'auto', margin: 0 }}>
-                      {inspectedCell.outcome.output_preview || '(vazio)'}
-                    </pre>
+              {/* Interactive Task × Model Comparison Matrix */}
+              {activeRun.results[0]?.tasks.length > 0 && (
+                <div style={{ padding: '12px 16px', borderTop: '1px solid var(--eq-line)', overflowX: 'auto' }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 8 }}>
+                    Matriz Tarefa × Modelo (clique em qualquer nota para ver a resposta e as checagens)
+                  </div>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid var(--eq-line)', textAlign: 'left', color: 'var(--eq-ink-3)' }}>
+                        <th style={{ padding: '6px 8px 6px 0', fontWeight: 600 }}>Tarefa</th>
+                        {activeRun.results.map((mr) => (
+                          <th key={mr.model} className="mono" style={{ padding: '6px 8px', fontWeight: 600, fontSize: 11.5 }}>
+                            {mr.model}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activeRun.results[0].tasks.map((tRef, idx) => (
+                        <tr key={tRef.task_id} style={{ borderBottom: '1px solid rgba(0,0,0,0.045)' }}>
+                          <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink)' }}>
+                            <div style={{ fontWeight: 500 }}>{tRef.task_title}</div>
+                            <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
+                          </td>
+                          {activeRun.results.map((mr) => {
+                            const cell = mr.tasks[idx];
+                            if (!cell) return <td key={mr.model} style={{ padding: '7px 8px' }}>—</td>;
+                            const selected =
+                              inspectedCell?.model === mr.model &&
+                              inspectedCell?.outcome.task_id === cell.task_id;
+                            return (
+                              <td key={mr.model} style={{ padding: '7px 8px' }}>
+                                <button
+                                  type="button"
+                                  className={`eq-pill ${scoreTone(cell.total_score)}`}
+                                  style={{
+                                    cursor: 'pointer',
+                                    border: selected ? '1.5px solid #111111' : '1px solid transparent',
+                                    fontVariantNumeric: 'tabular-nums',
+                                  }}
+                                  onClick={() => setInspectedCell({ model: mr.model, outcome: cell })}
+                                >
+                                  {cell.total_score} · {cell.tokens_per_sec.toFixed(0)} t/s
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {/* Side-by-side Response & Check Inspector */}
+                  {inspectedCell && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        padding: 12,
+                        borderRadius: 10,
+                        background: 'var(--eq-canvas)',
+                        border: '1px solid var(--eq-line)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          <span className="mono">{inspectedCell.model}</span> — {inspectedCell.outcome.task_title}
+                          <span style={{ marginLeft: 8, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
+                            {inspectedCell.outcome.tokens_per_sec} tok/s · {(inspectedCell.outcome.duration_ms / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                        <button className="st-icon-btn" onClick={() => setInspectedCell(null)}>
+                          <X size={13} />
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                        {inspectedCell.outcome.checks.map((c) => (
+                          <span
+                            key={c.label}
+                            className={`eq-pill ${c.passed ? 'green' : 'red'}`}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                          >
+                            {c.passed ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
+                            {c.label}
+                          </span>
+                        ))}
+                      </div>
+
+                      {inspectedCell.outcome.error ? (
+                        <div style={{ fontSize: 12, color: 'var(--eq-red)' }}>{inspectedCell.outcome.error}</div>
+                      ) : (
+                        <pre className="eq-code-box" style={{ maxHeight: 170, overflow: 'auto', margin: 0 }}>
+                          {inspectedCell.outcome.output_preview || '(vazio)'}
+                        </pre>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
-            </div>
+            </>
           )}
         </div>
       )}
 
-      {/* 3. Suite Tasks List (Toggle / Customize / Delete) */}
+      {/* 3. Suite Tasks List (Toggle / Provenance / Delete) */}
       <div className="st-panel">
         <div className="st-row" style={{ background: 'var(--eq-canvas)' }}>
           <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
             Tarefas nesta suite ({suiteTasks.filter((t) => t.enabled).length} ativas de {suiteTasks.length})
           </div>
           {selectedSuite === 'personal' && suiteTasks.length === 0 && (
-            <button className="eq-btn primary sm" onClick={handleGeneratePersonal}>
-              <Sparkles size={12} /> Criar agora do meu stack
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button className="eq-btn soft sm" onClick={() => setProfileOpen(true)}>
+                <SlidersHorizontal size={12} /> Personalizar em 10s
+              </button>
+              <button className="eq-btn primary sm" onClick={() => setCoDesignOpen(true)}>
+                <Wand2 size={12} /> Co-criar com IA
+              </button>
+            </div>
           )}
         </div>
 
         {suiteTasks.length === 0 ? (
           <div className="eq-empty" style={{ padding: 22 }}>
             {selectedSuite === 'personal'
-              ? 'Clique em "Gerar do meu stack" para criar tarefas baseadas nos seus projetos reais.'
+              ? 'Clique em "Personalizar" (DNA do Repo + Perfil) ou "Co-criar com IA" (Claude/Codex/Gemini) para gerar tarefas sob medida.'
               : 'Nenhuma tarefa customizada ainda — clique em "+ Nova tarefa" para testar seus próprios prompts.'}
           </div>
         ) : (
-          suiteTasks.map((t) => (
-            <div key={t.id} className="st-row" style={{ opacity: t.enabled ? 1 : 0.52 }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, flex: 1, minWidth: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={t.enabled}
-                  onChange={() => handleToggleTask(t)}
-                  style={{ marginTop: 4, cursor: 'pointer' }}
-                />
-                <div style={{ minWidth: 0 }}>
-                  <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span>{t.title}</span>
-                    <span className="eq-pill gray" style={{ fontSize: 10 }}>{t.category}</span>
-                    {t.require_json && <span className="eq-pill blue" style={{ fontSize: 10 }}>JSON</span>}
-                    {t.max_words && <span className="eq-pill gray" style={{ fontSize: 10 }}>≤{t.max_words}w</span>}
-                    <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>peso {t.weight}×</span>
-                  </div>
-                  <div className="st-row-sub" style={{ marginTop: 2 }}>
-                    {t.prompt.length > 130 ? `${t.prompt.slice(0, 130)}…` : t.prompt}
+          suiteTasks.map((t) => {
+            const badge = curatedBadge(t.curated_by);
+            return (
+              <div key={t.id} className="st-row" style={{ opacity: t.enabled ? 1 : 0.52 }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, flex: 1, minWidth: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={t.enabled}
+                    onChange={() => handleToggleTask(t)}
+                    style={{ marginTop: 4, cursor: 'pointer' }}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span>{t.title}</span>
+                      <span className="eq-pill gray" style={{ fontSize: 10 }}>{t.category}</span>
+                      {badge && (
+                        <span className={`eq-pill ${badge.tone}`} style={{ fontSize: 10 }}>
+                          {badge.label}
+                        </span>
+                      )}
+                      {t.require_json && <span className="eq-pill blue" style={{ fontSize: 10 }}>JSON</span>}
+                      {t.max_words && <span className="eq-pill gray" style={{ fontSize: 10 }}>≤{t.max_words}w</span>}
+                      <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>peso {t.weight}×</span>
+                    </div>
+                    <div className="st-row-sub" style={{ marginTop: 2 }}>
+                      {t.prompt.length > 135 ? `${t.prompt.slice(0, 135)}…` : t.prompt}
+                    </div>
                   </div>
                 </div>
+                {!t.is_builtin && (
+                  <button
+                    className="st-icon-btn"
+                    title="Remover tarefa"
+                    onClick={() => handleDeleteTask(t.id)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
               </div>
-              {!t.is_builtin && (
-                <button
-                  className="st-icon-btn"
-                  title="Remover tarefa"
-                  onClick={() => handleDeleteTask(t.id)}
-                >
-                  <Trash2 size={13} />
-                </button>
-              )}
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
-      {/* Clean New Custom Task Modal */}
+      {/* MODAL 1: Day-0 10-Second Personalization (Profile + Real Repo DNA + Prompt Replay) */}
+      {profileOpen && (
+        <div className="st-backdrop center" onClick={() => setProfileOpen(false)}>
+          <div className="st-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Personalizar Arena em 10 segundos</h3>
+              <button className="st-icon-btn" onClick={() => setProfileOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <form
+              onSubmit={handleGenerateProfileSuite}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
+                Funciona mesmo no Dia 0 (zero histórico). Combina seu perfil, o <strong>DNA real do seu repositório</strong> (arquivos + commits) e pedidos recentes sanitizados.
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    Seu papel principal
+                  </label>
+                  <select className="eq-input" value={pRole} onChange={(e) => setPRole(e.target.value)}>
+                    {ROLE_OPTIONS.map((r) => (
+                      <option key={r.id} value={r.id}>{r.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    Idioma das respostas
+                  </label>
+                  <select className="eq-input" value={pLang} onChange={(e) => setPLang(e.target.value)}>
+                    <option value="pt">Português (Brasil)</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                  Stack principal (11+ linguagens)
+                </label>
+                <select className="eq-input" value={pStack} onChange={(e) => setPStack(e.target.value)}>
+                  {STACK_OPTIONS.map((s) => (
+                    <option key={s.id} value={s.id}>{s.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                  Pasta do projeto para ler DNA real (opcional)
+                </label>
+                {detectedRepos.length > 0 && (
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 6 }}>
+                    {detectedRepos.slice(0, 5).map((r) => (
+                      <button
+                        key={r.path}
+                        type="button"
+                        className={`eq-btn sm ${pRepoPath === r.path ? 'primary' : 'soft'}`}
+                        style={{ fontSize: 11, padding: '2px 8px' }}
+                        onClick={() => setPRepoPath(r.path)}
+                      >
+                        {r.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <input
+                  className="eq-input mono"
+                  placeholder="Ex: D:/Dev/meu-projeto"
+                  value={pRepoPath}
+                  onChange={(e) => setPRepoPath(e.target.value)}
+                />
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={pIncludeReplay}
+                  onChange={(e) => setPIncludeReplay(e.target.checked)}
+                />
+                Incluir Replay sanitizado dos meus pedidos recentes no Claude / Antigravity (chaves e e-mails removidos)
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                <button type="button" className="eq-btn soft" onClick={() => setProfileOpen(false)}>
+                  Cancelar
+                </button>
+                <button type="submit" className="eq-btn primary" disabled={busy === 'profile'}>
+                  <Sparkles size={12} /> {busy === 'profile' ? 'Gerando suite…' : 'Gerar minha suite'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: Co-Design with Claude / Codex / Gemini / Local + 1-Click MCP Prompt */}
+      {coDesignOpen && (
+        <div className="st-backdrop center" onClick={() => setCoDesignOpen(false)}>
+          <div className="st-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <h3 className="st-drawer-title">Co-criar Benchmark com sua IA Frontier</h3>
+              <button className="st-icon-btn" onClick={() => setCoDesignOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <form
+              onSubmit={handleCoDesignSubmit}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
+                O Equinox envia um dossiê enxuto e sanitizado (DNA do repo + histórico real + falhas antigas da GPU local) para a IA que você escolher desenhar <strong>5 desafios sob medida</strong>.
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+                  Escolha o arquiteto
+                </label>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {architects.map((arch) => (
+                    <button
+                      key={arch}
+                      type="button"
+                      className={`eq-btn sm ${coArchitect === arch ? 'primary' : 'soft'}`}
+                      onClick={() => setCoArchitect(arch)}
+                    >
+                      {coArchitect === arch && <Check size={11} />}
+                      {ARCHITECT_LABELS[arch] ?? arch}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 125px', gap: 8 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    Projeto alvo (opcional)
+                  </label>
+                  <input
+                    className="eq-input mono"
+                    placeholder="Ex: D:/Dev/meu-projeto"
+                    value={coRepoPath}
+                    onChange={(e) => setCoRepoPath(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    Idioma
+                  </label>
+                  <select className="eq-input" value={coLang} onChange={(e) => setCoLang(e.target.value)}>
+                    <option value="pt">PT-BR</option>
+                    <option value="en">EN</option>
+                  </select>
+                </div>
+              </div>
+
+              {detectedRepos.length > 0 && (
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: -6 }}>
+                  {detectedRepos.slice(0, 5).map((r) => (
+                    <button
+                      key={r.path}
+                      type="button"
+                      className={`eq-btn sm ${coRepoPath === r.path ? 'primary' : 'soft'}`}
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      onClick={() => setCoRepoPath(r.path)}
+                    >
+                      {r.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                  Foco extra (opcional)
+                </label>
+                <input
+                  className="eq-input"
+                  placeholder="Ex: priorizar testes Vitest, refatoração de hooks React e migrações SQL"
+                  value={coFocusNote}
+                  onChange={(e) => setCoFocusNote(e.target.value)}
+                />
+              </div>
+
+              {/* Direct MCP Bridge Box for already-warm Claude/Codex/Antigravity chats */}
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: 'var(--eq-canvas)',
+                  border: '1px solid var(--eq-line)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
+                  <strong>Dica Ouro (MCP ao vivo):</strong> já está numa sessão quente no Claude, Codex ou Antigravity? Copie o comando para ele usar a memória viva da conversa e chamar <code className="mono">equinox_arena_curate</code>.
+                </div>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={handleCopyMcpPrompt}
+                >
+                  {mcpCopied ? <Check size={12} /> : <Copy size={12} />}
+                  {mcpCopied ? 'Copiado!' : 'Copiar prompt MCP'}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2 }}>
+                <button type="button" className="eq-btn soft" onClick={() => setCoDesignOpen(false)}>
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="eq-btn primary"
+                  disabled={busy !== null}
+                >
+                  <Wand2 size={12} />
+                  {busy?.startsWith('codesign_')
+                    ? `Co-criando com ${ARCHITECT_LABELS[coArchitect] ?? coArchitect}…`
+                    : `Co-criar com ${ARCHITECT_LABELS[coArchitect] ?? coArchitect}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: Clean New Custom Task Modal */}
       {newTaskOpen && (
         <div className="st-backdrop center" onClick={() => setNewTaskOpen(false)}>
           <div className="st-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
@@ -688,11 +1479,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   </label>
                   <select className="eq-input" value={tCategory} onChange={(e) => setTCategory(e.target.value)}>
                     <option value="coding">coding</option>
-                    <option value="tool_calling">tool_calling</option>
-                    <option value="testing">testing</option>
-                    <option value="sql">sql</option>
-                    <option value="debugging">debugging</option>
-                    <option value="summary">summary</option>
+                    <option value="json">json</option>
+                    <option value="debug">debug</option>
+                    <option value="refactor">refactor</option>
+                    <option value="review">review</option>
+                    <option value="writing">writing</option>
                   </select>
                 </div>
               </div>

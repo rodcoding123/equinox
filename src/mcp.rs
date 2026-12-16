@@ -744,6 +744,147 @@ async fn dispatch_tool_call(
             .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&serde_json::to_string_pretty(&card).unwrap()))
         }
+        "equinox_arena_curate" => {
+            let curated_by = args
+                .get("curated_by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("frontier")
+                .to_string();
+            let replace_personal = args
+                .get("replace_personal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let raw_tasks = args
+                .get("tasks")
+                .ok_or((-32602, "Missing required array `tasks`".to_string()))?;
+            let incoming: Vec<crate::arena::UpsertArenaTaskReq> =
+                serde_json::from_value(raw_tasks.clone())
+                    .map_err(|e| (-32602, format!("Invalid `tasks` array: {e}")))?;
+            let saved = crate::arena::curate_tasks_from_frontier(
+                db,
+                tx,
+                &curated_by,
+                replace_personal,
+                incoming,
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
+            let summary_lines: Vec<String> = saved
+                .iter()
+                .map(|t| format!("- `{}` [{}] {} (suite={}, peso={})", t.id, t.category, t.title, t.suite, t.weight))
+                .collect();
+            Ok(tool_text_ok(&format!(
+                "Arena Local curada com sucesso por `{curated_by}` ({} tarefas salvas na suite personalizada):\n{}\n\nPróximo passo opcional: chame `equinox_arena_run(suite=\"personal\", wait=true)` para rodar o duelo ao vivo na GPU local do usuário e comparar os modelos instalados.",
+                saved.len(),
+                summary_lines.join("\n")
+            )))
+        }
+        "equinox_arena_run" => {
+            let suite = args
+                .get("suite")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| Some("personal".to_string()));
+            let models: Vec<String> = args
+                .get("models")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let task_ids: Vec<String> = args
+                .get("task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+            let wait_timeout_secs = args
+                .get("wait_timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(115)
+                .clamp(10, 180);
+
+            let progress = crate::arena::start_arena_run(
+                db.clone(),
+                tx.clone(),
+                crate::arena::StartArenaRunReq {
+                    suite: suite.clone(),
+                    models,
+                    task_ids,
+                },
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+
+            let run_id = progress.run_id.clone().unwrap_or_default();
+            if !wait {
+                return Ok(tool_text_ok(&format!(
+                    "Arena `{run_id}` iniciada na GPU local ({} etapas na suite `{}`). Acompanhe no painel Equinox → GPU Local → Arena.",
+                    progress.total_steps,
+                    progress.suite
+                )));
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout_secs);
+            while std::time::Instant::now() < deadline {
+                let p = crate::arena::get_progress();
+                if !p.running || p.run_id.as_deref() != Some(run_id.as_str()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+
+            if let Ok(Some(raw)) = db.get_arena_run(&run_id) {
+                if let Ok(run) = serde_json::from_str::<crate::arena::ArenaRunResult>(&raw) {
+                    let mut md = format!(
+                        "## Arena Local Concluída (`{}` — {})\n- **Resumo:** {}\n- **Vencedor:** `{}` · **Duração:** {:.1}s · **Tarefas:** {}\n\n| # | Modelo | Nota Geral | Qualidade | Velocidade | Checks |\n|---|--------|------------|-----------|------------|--------|\n",
+                        run.id,
+                        run.suite_label_pt,
+                        run.summary_pt,
+                        run.winner_model.as_deref().unwrap_or("—"),
+                        run.duration_secs,
+                        run.tasks_count
+                    );
+                    for mr in &run.results {
+                        md.push_str(&format!(
+                            "| #{} | `{}` | **{:.1}/100** | {:.0}/100 | {:.1} tok/s ({:.1}s) | {}/{} ({:.0}%) |\n",
+                            mr.rank,
+                            mr.model,
+                            mr.overall_score,
+                            mr.quality_avg,
+                            mr.speed_avg_tps,
+                            mr.avg_latency_secs,
+                            mr.checks_passed,
+                            mr.checks_total,
+                            mr.pass_rate_pct
+                        ));
+                    }
+                    md.push_str("\n### Prévia das respostas por tarefa\n");
+                    for mr in &run.results {
+                        md.push_str(&format!("\n**`{}`**:\n", mr.model));
+                        for t in &mr.tasks {
+                            let prev: String = t.output_preview.chars().take(220).collect();
+                            md.push_str(&format!(
+                                "- [{}] {}/{} checks ({:.1} tok/s): {}\n",
+                                t.task_title, t.passed_checks, t.total_checks, t.tokens_per_sec, prev.replace('\n', " ")
+                            ));
+                        }
+                    }
+                    return Ok(tool_text_ok(&md));
+                }
+            }
+
+            let latest_p = crate::arena::get_progress();
+            Ok(tool_text_ok(&format!(
+                "Arena `{run_id}` ainda em execução ({}% — {}). Acompanhe ao vivo no Dashboard do Equinox (`GPU Local → Arena`).",
+                latest_p.percent, latest_p.status_pt
+            )))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -1065,6 +1206,51 @@ fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["repo_path"]
             }
+        },
+        {
+            "name": "equinox_arena_curate",
+            "description": "Co-create a hyper-personalized Local GPU Benchmark Arena suite directly from your current conversation knowledge about the user's real stack, repo, style, and recent tasks. Saves up to 8 verifiable benchmark tasks into Equinox Arena (suite='personal').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "curated_by": { "type": "string", "description": "Your provider name: claude | codex | gemini | antigravity" },
+                    "replace_personal": { "type": "boolean", "description": "Replace previous 'personal' suite tasks (default true)" },
+                    "tasks": {
+                        "type": "array",
+                        "description": "Up to 8 concise, realistic local-model benchmark tasks",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "category": { "type": "string", "enum": ["coding", "json", "debug", "refactor", "writing", "review"] },
+                                "prompt": { "type": "string", "description": "Self-contained prompt executable in 1-shot by a local GPU model" },
+                                "must_contain": { "type": "array", "items": { "type": "string" } },
+                                "must_not_contain": { "type": "array", "items": { "type": "string" } },
+                                "require_json": { "type": "boolean" },
+                                "max_words": { "type": "integer" },
+                                "weight": { "type": "integer", "description": "1..3" },
+                                "suite": { "type": "string", "description": "Default 'personal'" }
+                            },
+                            "required": ["title", "category", "prompt"]
+                        }
+                    }
+                },
+                "required": ["tasks"]
+            }
+        },
+        {
+            "name": "equinox_arena_run",
+            "description": "Run the Equinox Local GPU Benchmark Arena comparing installed Ollama models head-to-head on a suite (e.g. 'personal', 'codigo_tools', 'raciocinio_pt', 'custom') and return the ranked scorecard (quality, tok/s, checks, previews).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "suite": { "type": "string", "description": "Suite id (default 'personal')" },
+                    "models": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of installed Ollama models; defaults to all installed chat models" },
+                    "task_ids": { "type": "array", "items": { "type": "string" } },
+                    "wait": { "type": "boolean", "description": "Wait synchronously for the scorecard (default true)" },
+                    "wait_timeout_secs": { "type": "integer", "description": "Bounded wait cap in seconds (default 115, max 180)" }
+                }
+            }
         }
     ])
 }
@@ -1214,6 +1400,38 @@ mod tests {
         assert!(md.contains("Codex refactored parser"));
         assert!(md.contains("Local GPU Offload Engine"));
         assert!(md.contains("equinox_apply_work_order"));
+
+        let curated = handle_rpc(
+            json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{
+                    "name":"equinox_arena_curate",
+                    "arguments":{
+                        "curated_by":"claude",
+                        "replace_personal":true,
+                        "tasks":[
+                            {
+                                "title":"JSON de contrato MCP",
+                                "category":"json",
+                                "prompt":"Retorne JSON com ok=true e model='local'.",
+                                "must_contain":["\"ok\"", "true"],
+                                "require_json":true,
+                                "weight":2
+                            }
+                        ]
+                    }
+                }
+            }),
+            &db,
+            &cfg_lock,
+            &engine,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let cur_txt = curated["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(cur_txt.contains("claude"));
+        assert!(cur_txt.contains("JSON de contrato MCP"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -110,9 +110,13 @@ export default function App() {
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data) as { type?: string; data?: unknown };
-        if (msg.type === 'arena_progress' || msg.type === 'arena_finished') {
+        if (
+          msg.type === 'arena_progress' ||
+          msg.type === 'arena_finished' ||
+          msg.type === 'arena_updated'
+        ) {
           window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
-          if (msg.type === 'arena_finished') {
+          if (msg.type === 'arena_finished' || msg.type === 'arena_updated') {
             invalidateCachedPrefix('arena');
           }
           return;

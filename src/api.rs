@@ -158,13 +158,17 @@ pub fn build_router(state: AppState) -> Router {
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
         .route("/api/economics/config", post(update_economics_config))
-        // Equinox v5.3: Background Warm-Cache Telemetry & Custom Local Benchmark Arena
+        // Equinox v5.3–v5.4: Background Warm-Cache Telemetry & Custom Local Benchmark Arena v2
         .route("/api/system/perf", get(get_system_perf))
         .route("/api/arena", get(get_arena_overview_api))
         .route("/api/arena/tasks", post(upsert_arena_task_api))
         .route("/api/arena/tasks/{id}", put(update_arena_task_api).delete(delete_arena_task_api))
         .route("/api/arena/tasks/generate-personal", post(generate_personal_arena_suite_api))
+        .route("/api/arena/tasks/profile", post(generate_profile_arena_suite_api))
+        .route("/api/arena/co-design", post(co_design_arena_api))
         .route("/api/arena/run", post(start_arena_run_api))
+        .route("/api/arena/runs/{id}/judge", post(judge_arena_run_api))
+        .route("/api/arena/runs/{id}/vote", post(vote_arena_blind_api))
         .route("/api/arena/cancel", post(cancel_arena_run_api))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
@@ -2438,11 +2442,18 @@ async fn upsert_arena_task_api(
         weight: req.weight.unwrap_or(2).clamp(1, 3),
         enabled: req.enabled.unwrap_or(true),
         is_builtin: false,
+        curated_by: req
+            .curated_by
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "user".to_string()),
         created_at: now.clone(),
         updated_at: now,
     };
     match state.db.upsert_arena_task(&row) {
-        Ok(()) => (StatusCode::CREATED, Json(row)).into_response(),
+        Ok(()) => {
+            let _ = state.tx.send(json!({"type": "arena_updated"}).to_string());
+            (StatusCode::CREATED, Json(row)).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2461,7 +2472,10 @@ async fn delete_arena_task_api(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.db.delete_arena_task(&id) {
-        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Ok(ok) => {
+            let _ = state.tx.send(json!({"type": "arena_updated"}).to_string());
+            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2469,18 +2483,108 @@ async fn delete_arena_task_api(
 async fn generate_personal_arena_suite_api(State(state): State<AppState>) -> impl IntoResponse {
     let db = state.db.clone();
     match tokio::task::spawn_blocking(move || arena::generate_personal_suite(&db)).await {
-        Ok(Ok(tasks)) => (
+        Ok(Ok(tasks)) => {
+            let _ = state.tx.send(json!({"type": "arena_updated"}).to_string());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "count": tasks.len(),
+                    "tasks": tasks,
+                    "message": format!("{} tarefas criadas sob medida para o seu stack real!", tasks.len())
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn generate_profile_arena_suite_api(
+    State(state): State<AppState>,
+    Json(req): Json<arena::ProfileSuiteReq>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || arena::generate_profile_suite(&db, &req)).await {
+        Ok(Ok(tasks)) => {
+            let _ = state.tx.send(json!({"type": "arena_updated"}).to_string());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "count": tasks.len(),
+                    "tasks": tasks,
+                    "message": format!("{} tarefas geradas com o DNA do seu perfil e projeto!", tasks.len())
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn co_design_arena_api(
+    State(state): State<AppState>,
+    Json(req): Json<arena::CoDesignReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match arena::co_design_suite_with_ai(&state.db, &cfg, &state.engine, &state.tx, req).await {
+        Ok((tasks, summary)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "count": tasks.len(),
                 "tasks": tasks,
-                "message": format!("{} tarefas criadas sob medida para o seu stack real!", tasks.len())
+                "message": summary
             })),
         )
             .into_response(),
-        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct JudgeArenaRunReq {
+    judge_provider: String,
+}
+
+async fn judge_arena_run_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<JudgeArenaRunReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match arena::judge_arena_run(&state.db, &cfg, &state.engine, &id, &req.judge_provider).await {
+        Ok(run) => {
+            let _ = state.tx.send(json!({"type": "arena_updated", "data": {"run_id": id}}).to_string());
+            (StatusCode::OK, Json(run)).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct BlindVoteReq {
+    task_id: String,
+    winner_model: String,
+}
+
+async fn vote_arena_blind_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<BlindVoteReq>,
+) -> impl IntoResponse {
+    if req.task_id.trim().is_empty() || req.winner_model.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Informe task_id e winner_model.".into());
+    }
+    match arena::record_blind_vote(&state.db, &id, &req.task_id, &req.winner_model) {
+        Ok(run) => {
+            let _ = state.tx.send(json!({"type": "arena_updated", "data": {"run_id": id}}).to_string());
+            (StatusCode::OK, Json(run)).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
