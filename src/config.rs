@@ -14,6 +14,15 @@ pub struct EquinoxConfig {
     pub remote: RemoteConfig,
     #[serde(default)]
     pub economics: EconomicsConfig,
+    #[serde(default)]
+    pub model_intel: ModelIntelConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelIntelConfig {
+    /// Optional free API key from Artificial Analysis (https://artificialanalysis.ai) for live Intelligence/Coding indices
+    #[serde(default)]
+    pub artificial_analysis_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +302,7 @@ impl Default for EquinoxConfig {
             },
             remote: RemoteConfig::default(),
             economics: EconomicsConfig::default(),
+            model_intel: ModelIntelConfig::default(),
         }
     }
 }

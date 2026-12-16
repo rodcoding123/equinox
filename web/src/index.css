@@ -673,8 +673,8 @@ body,
 }
 
 .st-modal.wide {
-  width: min(860px, 100%);
-  height: min(640px, 88vh);
+  width: min(980px, 96vw);
+  height: min(740px, 90vh);
 }
 
 /* macOS Preferences Split Layout inside Settings Sheet */

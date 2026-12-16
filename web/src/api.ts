@@ -794,21 +794,87 @@ export interface BenchmarkScore {
   benchmark: string;
   score: number;
   display: string;
+  source?: string;
+}
+
+export interface ModelAxisScores {
+  code: number;
+  agents: number;
+  reasoning: number;
+  efficiency: number;
+  overall: number;
+}
+
+export interface LiveModelIntel {
+  hf_likes: number | null;
+  hf_downloads: number | null;
+  hf_trending: number | null;
+  aider_polyglot_pct: number | null;
+  evalplus_humaneval_pct: number | null;
+  evalplus_mbpp_pct: number | null;
+  aa_intelligence_index: number | null;
+  aa_coding_index: number | null;
+  aa_speed_tps: number | null;
+  sources: string[];
+}
+
+export interface LocalPerfStats {
+  tasks_run: number;
+  avg_quality: number;
+  avg_duration_secs: number;
+  success_rate_pct: number;
+}
+
+export interface HfDiscoveredGem {
+  repo_id: string;
+  ollama_pull_ref: string;
+  display_name: string;
+  architecture: string;
+  params_b: number;
+  est_q4_gb: number;
+  context_k: number;
+  likes: number;
+  downloads: number;
+  trending_score: number;
+  gem_score: number;
+  fit: 'ideal' | 'good' | 'tight' | 'too_heavy' | string;
+  fit_label: string;
+  why_gem_pt: string;
+  already_installed: boolean;
+  active: boolean;
 }
 
 export interface ModelRecommendation {
   id: string;
   name: string;
+  family: string;
+  architecture: string;
+  params_label: string;
+  context_k: number;
+  license: string;
+  tier: 'mainstream' | 'hidden_gem' | 'specialist' | string;
   tagline: string;
   reason: string;
+  tradeoff: string;
   install_method: string;
   source_ref: string;
+  hf_repo: string | null;
   size_gb: number;
+  kv_cache_gb: number;
+  total_vram_needed_gb: number;
+  ram_spill_gb: number;
+  vram_headroom_gb: number;
   speed_hint: string;
   highlights: string[];
+  best_for: string[];
+  scores: ModelAxisScores;
   benchmarks: BenchmarkScore[];
+  live_intel: LiveModelIntel | null;
+  local_perf: LocalPerfStats | null;
   fit: 'ideal' | 'good' | 'tight' | 'too_heavy' | string;
   fit_label: string;
+  fit_detail_pt: string;
+  why_for_you_pt: string;
   recommended: boolean;
   already_installed: boolean;
   active: boolean;
@@ -818,8 +884,15 @@ export interface CatalogResponse {
   use_case: string;
   hardware_tier_label: string;
   effective_vram_gb: number;
+  usable_vram_gb: number;
   ram_gb: number;
+  advisor_headline_pt: string;
+  advisor_detail_pt: string;
+  active_sources: string[];
+  aa_key_configured: boolean;
+  intel_updated_at: string | null;
   models: ModelRecommendation[];
+  hf_gems: HfDiscoveredGem[];
 }
 
 export interface QueueStatus {
@@ -1421,8 +1494,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model_id }),
     }),
-  modelsRecommend: (use_case: 'coding' | 'balanced' | 'fast' = 'coding') =>
-    req<CatalogResponse>(`/api/models/recommend?use_case=${use_case}`),
+  modelsRecommend: (
+    use_case: 'coding' | 'balanced' | 'fast' | 'reasoning' | 'gems' = 'coding',
+    refresh = false
+  ) =>
+    req<CatalogResponse>(
+      `/api/models/recommend?use_case=${use_case}${refresh ? '&refresh=true' : ''}`
+    ),
+  modelsHfSearch: (q: string) =>
+    req<{ gems: HfDiscoveredGem[] }>(`/api/models/hf-search?q=${encodeURIComponent(q)}`),
+  modelsIntelConfig: (artificial_analysis_api_key: string) =>
+    req<{ ok: boolean; aa_key_configured: boolean; message: string }>('/api/models/intel/config', {
+      method: 'POST',
+      body: JSON.stringify({ artificial_analysis_api_key }),
+    }),
   setupTestLocal: () =>
     req<{ ok: boolean; model: string; reply: string; latency_ms: number }>(
       '/api/setup/test-local',

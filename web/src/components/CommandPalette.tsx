@@ -102,8 +102,8 @@ export function CommandPalette({
     },
     {
       id: 'local',
-      label: 'Gerenciar GPU Local & Torneio AutoResearch',
-      hint: 'Ajustes',
+      label: 'Modelos Locais, Joias Escondidas & Radar Hugging Face',
+      hint: 'GPU Local',
       icon: Cpu,
       run: () => onOpenSettings('local'),
     },

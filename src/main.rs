@@ -14,6 +14,7 @@ mod kaizen;
 mod llm;
 mod mcp;
 mod mcp_gateway;
+mod model_intel;
 mod notify;
 mod ombro;
 mod orchestrator;

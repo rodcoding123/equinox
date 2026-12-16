@@ -341,9 +341,11 @@ pub fn has_qwen4_fable_files() -> bool {
 }
 
 pub async fn recommend_catalog(
+    db: &Db,
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
     use_case: &str,
+    force_refresh: bool,
 ) -> catalog::CatalogResponse {
     let hw = config::detect_hardware();
     let eng_st = engine.status(&cfg.local_engine).await;
@@ -352,13 +354,52 @@ pub async fn recommend_catalog(
     } else {
         vec![]
     };
-    catalog::recommend_for_hardware(
+    let base = catalog::recommend_for_hardware(
         &hw,
         use_case,
         &ollama_models,
         &eng_st.active_model,
         has_qwen4_fable_files(),
+    );
+    crate::model_intel::enrich_catalog_response(
+        db,
+        cfg,
+        base,
+        &ollama_models,
+        &eng_st.active_model,
+        force_refresh,
     )
+    .await
+}
+
+pub async fn search_hf_models_for_hardware(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    query: &str,
+) -> Vec<catalog::HfDiscoveredGem> {
+    let hw = config::detect_hardware();
+    let eng_st = engine.status(&cfg.local_engine).await;
+    let ollama_models = if which_binary("ollama").is_some() {
+        detect_ollama_models().await
+    } else {
+        vec![]
+    };
+    let base = catalog::recommend_for_hardware(
+        &hw,
+        "coding",
+        &ollama_models,
+        &eng_st.active_model,
+        has_qwen4_fable_files(),
+    );
+    crate::model_intel::search_hf_gguf(
+        query,
+        base.effective_vram_gb,
+        base.usable_vram_gb,
+        base.ram_gb,
+        &ollama_models,
+        &eng_st.active_model,
+    )
+    .await
 }
 
 /// Unified 1-click installer/activator for ANY catalog model (Ollama streaming pull OR auto llama-server CUDA + Qwen4 Fable-5 + PLE).
@@ -373,16 +414,27 @@ pub async fn install_or_activate_model(
     // Allow instant switching to ANY already-installed Ollama model (even if not in the curated 9-model catalog, e.g. qwen2.5:1.5b)
     let catalog_spec = catalog::all_models()
         .into_iter()
-        .find(|m| m.id == model_id);
+        .find(|m| m.id == model_id || m.source_ref == model_id);
 
-    if catalog_spec.is_none() {
+    let spec = if let Some(found) = catalog_spec {
+        found
+    } else {
+        let trimmed = model_id.trim();
+        let safe_ref = !trimmed.is_empty()
+            && trimmed.len() <= 180
+            && !trimmed.chars().any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '`'));
+        if !safe_ref {
+            return Err(anyhow!("Identificador de modelo inválido: `{model_id}`."));
+        }
         let bin = which_binary("ollama").ok_or_else(|| {
             anyhow!("Modelo `{model_id}` não encontrado no catálogo e Ollama não está instalado.")
         })?;
         ensure_ollama_running(&bin).await?;
         let existing = detect_ollama_models().await;
-        if let Some(matched) = existing.iter().find(|im| im.as_str() == model_id) {
-            // Stop managed llama-server if running so VRAM is free for Ollama
+        if let Some(matched) = existing.iter().find(|im| {
+            im.eq_ignore_ascii_case(trimmed)
+                || im.to_ascii_lowercase().starts_with(&format!("{}:", trimmed.to_ascii_lowercase()))
+        }) {
             let _ = engine.unload_managed().await;
             {
                 let mut cfg = cfg_lock.write().await;
@@ -402,10 +454,44 @@ pub async fn install_or_activate_model(
             let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
             return Ok(done);
         }
-        return Err(anyhow!("Modelo `{model_id}` não encontrado no catálogo nem no Ollama."));
-    }
 
-    let spec = catalog_spec.unwrap();
+        // Allow 1-click pull of ANY Hugging Face GGUF (`hf.co/owner/repo`) or custom Ollama tag!
+        let pretty = trimmed
+            .trim_start_matches("hf.co/")
+            .split('/')
+            .next_back()
+            .unwrap_or(trimmed)
+            .to_string();
+        catalog::ModelSpec {
+            id: trimmed.to_string(),
+            name: pretty,
+            family: if trimmed.starts_with("hf.co/") { "Hugging Face".into() } else { "Ollama".into() },
+            architecture: "GGUF".into(),
+            params_label: "Custom".into(),
+            context_k: 64,
+            license: "Open".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Modelo comunitário via Ollama".into(),
+            reason: String::new(),
+            tradeoff: String::new(),
+            install_method: "ollama".into(),
+            source_ref: trimmed.to_string(),
+            hf_repo: trimmed.strip_prefix("hf.co/").map(String::from),
+            size_gb: 8.0,
+            kv_cache_gb: 2.0,
+            min_vram_gb: 8.0,
+            ideal_vram_gb: 12.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["gems".into()],
+            speed_hint: String::new(),
+            highlights: vec![],
+            code_score: 75,
+            agent_score: 70,
+            reasoning_score: 75,
+            tool_score: 75,
+            benchmarks: vec![],
+        }
+    };
 
     if spec.install_method == "llama_server_qwen4" {
         // If Qwen4 Fable-5 files + llama-server are ALREADY installed on disk, just switch active config immediately!

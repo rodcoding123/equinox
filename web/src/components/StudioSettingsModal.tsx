@@ -5,24 +5,21 @@ import {
   Check,
   Copy,
   Cpu,
-  Download,
   Plug,
   RefreshCw,
   Smartphone,
   Sparkles,
   Trash2,
-  Trophy,
   X,
 } from 'lucide-react';
 import {
   api,
-  AutoResearchResult,
-  CatalogResponse,
   MemoryItem,
   RemoteStatus,
   SetupStatus,
   SsotRule,
 } from '../api';
+import { LocalModelExplorer } from './LocalModelExplorer';
 
 export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote';
 
@@ -44,8 +41,6 @@ export function StudioSettingsModal({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
 
-  const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
-  const [autoRun, setAutoRun] = useState<AutoResearchResult | null>(null);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [memQuery, setMemQuery] = useState('');
   const [newMemTitle, setNewMemTitle] = useState('');
@@ -62,10 +57,7 @@ export function StudioSettingsModal({
   }, [initialTab]);
 
   useEffect(() => {
-    if (tab === 'local') {
-      api.modelsRecommend('coding').then(setCatalog).catch(() => {});
-      api.kaizenDashboard().then((k) => setAutoRun(k.latest_autoresearch)).catch(() => {});
-    } else if (tab === 'memory') {
+    if (tab === 'memory') {
       api.brainList({ q: memQuery || undefined }).then((r) => setMemories(r.items)).catch(() => {});
     } else if (tab === 'rules') {
       api.rulesList().then((r) => setRules(r.rules)).catch(() => {});
@@ -82,19 +74,6 @@ export function StudioSettingsModal({
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao conectar.');
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleAutoresearch() {
-    setBusy('autoresearch');
-    try {
-      const r = await api.autoresearchRun();
-      setAutoRun(r);
-      onToast(`Vencedor na sua GPU: ${r.winner_model || 'concluído'}.`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro no torneio local.');
     } finally {
       setBusy(null);
     }
@@ -266,101 +245,9 @@ equinox filter -- git status`;
               </div>
             )}
 
-            {/* TAB 2: LOCAL GPU & AUTORESEARCH */}
+            {/* TAB 2: LOCAL GPU INTELLIGENCE & HIDDEN-GEM EXPLORER */}
             {tab === 'local' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <div className="st-panel">
-                  <div className="st-row">
-                    <div>
-                      <div className="st-row-title">Modelo ativo: {setup?.active_local_model || 'Nenhum'}</div>
-                      <div className="st-row-sub">{catalog?.hardware_tier_label || 'Detectando GPU…'}</div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        className="eq-btn soft sm"
-                        onClick={async () => {
-                          const r = await api.setupTestLocal();
-                          onToast(r.ok ? `GPU respondeu em ${r.latency_ms}ms.` : r.reply);
-                        }}
-                      >
-                        Testar GPU
-                      </button>
-                      <button
-                        className="eq-btn primary sm"
-                        disabled={busy === 'autoresearch'}
-                        onClick={handleAutoresearch}
-                      >
-                        <Trophy size={12} /> {busy === 'autoresearch' ? 'Testando…' : 'Torneio local'}
-                      </button>
-                    </div>
-                  </div>
-                  {autoRun && (
-                    <div className="st-row" style={{ background: 'var(--eq-green-bg)' }}>
-                      <div>
-                        <div className="st-row-title">Melhor modelo na sua GPU: {autoRun.winner_model}</div>
-                        <div className="st-row-sub">{autoRun.summary_pt}</div>
-                      </div>
-                      {autoRun.winner_model && (
-                        <button
-                          className="eq-btn primary sm"
-                          onClick={async () => {
-                            await api.setupInstallModel(autoRun.winner_model);
-                            onToast(`Ativando ${autoRun.winner_model}…`);
-                            onRefresh();
-                          }}
-                        >
-                          Ativar
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="st-panel">
-                  {(catalog?.models ?? []).slice(0, 6).map((m) => (
-                    <div key={m.id} className="st-row">
-                      <div style={{ minWidth: 0 }}>
-                        <div className="st-row-title">
-                          {m.name}{' '}
-                          {m.active && <span className="eq-pill green">Ativo</span>}
-                          {m.recommended && !m.active && <span className="eq-pill blue">Recomendado</span>}
-                        </div>
-                        <div className="st-row-sub">
-                          {m.size_gb} GB · {m.speed_hint} · {m.tagline}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        {!m.active && (
-                          <button
-                            className="eq-btn soft sm"
-                            onClick={async () => {
-                              await api.setupInstallModel(m.id);
-                              onToast(`Instalando/ativando ${m.name}…`);
-                              onRefresh();
-                            }}
-                          >
-                            <Download size={12} /> {m.already_installed ? 'Usar' : 'Baixar'}
-                          </button>
-                        )}
-                        {m.already_installed && (
-                          <button
-                            className="st-icon-btn"
-                            title="Remover modelo"
-                            onClick={async () => {
-                              const r = await api.setupUninstallModel(m.id);
-                              onToast(r.message);
-                              api.modelsRecommend('coding').then(setCatalog).catch(() => {});
-                              onRefresh();
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <LocalModelExplorer setup={setup} onRefresh={onRefresh} onToast={onToast} />
             )}
 
             {/* TAB 3: SHARED MEMORY */}

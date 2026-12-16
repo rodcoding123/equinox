@@ -185,6 +185,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/uninstall-model", post(uninstall_model_oneclick))
         .route("/api/setup/test-local", post(test_local_oneclick))
         .route("/api/models/recommend", get(recommend_models))
+        .route("/api/models/hf-search", get(search_hf_models_api))
+        .route("/api/models/intel/config", post(update_model_intel_config))
         .route("/api/providers", get(get_providers))
         .route("/api/providers/peer-ask", post(peer_ask))
         .route("/api/local-engine/start", post(start_local_engine))
@@ -948,6 +950,7 @@ async fn uninstall_model_oneclick(
 #[derive(Deserialize)]
 struct RecommendQuery {
     use_case: Option<String>,
+    refresh: Option<bool>,
 }
 
 async fn recommend_models(
@@ -956,8 +959,67 @@ async fn recommend_models(
 ) -> impl IntoResponse {
     let cfg = state.cfg.read().await.clone();
     let uc = q.use_case.as_deref().unwrap_or("coding");
-    let res = setup::recommend_catalog(&cfg, &state.engine, uc).await;
+    let res = setup::recommend_catalog(
+        &state.db,
+        &cfg,
+        &state.engine,
+        uc,
+        q.refresh.unwrap_or(false),
+    )
+    .await;
     Json(res)
+}
+
+#[derive(Deserialize)]
+struct HfSearchQuery {
+    q: String,
+}
+
+async fn search_hf_models_api(
+    State(state): State<AppState>,
+    Query(q): Query<HfSearchQuery>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let gems = setup::search_hf_models_for_hardware(&cfg, &state.engine, &q.q).await;
+    Json(json!({ "gems": gems }))
+}
+
+#[derive(Deserialize)]
+struct ModelIntelConfigReq {
+    artificial_analysis_api_key: Option<String>,
+}
+
+async fn update_model_intel_config(
+    State(state): State<AppState>,
+    Json(req): Json<ModelIntelConfigReq>,
+) -> impl IntoResponse {
+    let configured = {
+        let mut cfg = state.cfg.write().await;
+        let clean = req
+            .artificial_analysis_api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.model_intel.artificial_analysis_api_key = clean.clone();
+        if let Err(e) = cfg.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        clean.is_some()
+    };
+    crate::model_intel::invalidate_intel_cache();
+    let _ = state.tx.send(json!({"type": "models_intel_updated"}).to_string());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "aa_key_configured": configured,
+            "message": if configured {
+                "Chave da Artificial Analysis salva! Scores ao vivo serão sincronizados."
+            } else {
+                "Chave removida — mantendo Hugging Face, Aider Polyglot e EvalPlus ativos."
+            }
+        })),
+    )
+        .into_response()
 }
 
 async fn test_local_oneclick(State(state): State<AppState>) -> impl IntoResponse {

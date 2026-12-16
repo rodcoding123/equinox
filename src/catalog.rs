@@ -3,33 +3,111 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkScore {
-    /// Human-friendly category in Portuguese (e.g. "Agentes de Código", "Código", "Raciocínio")
+    /// Human-friendly category in Portuguese (e.g. "Agentes", "Código", "Raciocínio")
     pub label: String,
-    /// Official benchmark name (e.g. "SWE-bench Verified", "LiveCodeBench v6", "BFCL v4")
+    /// Official benchmark name (e.g. "SWE-bench Verified", "LiveCodeBench v6", "Aider Polyglot")
     pub benchmark: String,
     /// Numeric percentage 0..100 for bar width
     pub score: f32,
-    /// Display string (e.g. "61.8%", "76.0%+")
+    /// Display string (e.g. "68.0%", "88.4%")
     pub display: String,
+    /// Attribution tag (e.g. "Publicado", "Aider ao vivo", "EvalPlus ao vivo", "AA Index")
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelAxisScores {
+    /// Coding accuracy (0..100)
+    pub code: u8,
+    /// Multi-step agentic repo editing & tool calling (0..100)
+    pub agents: u8,
+    /// Deep logic, debugging & math reasoning (0..100)
+    pub reasoning: u8,
+    /// Efficiency on THIS machine: quality per GB VRAM + zero-spill stability (0..100)
+    pub efficiency: u8,
+    /// Weighted match score for the selected use case & hardware (0..100)
+    pub overall: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveModelIntel {
+    pub hf_likes: Option<u64>,
+    pub hf_downloads: Option<u64>,
+    pub hf_trending: Option<f64>,
+    pub aider_polyglot_pct: Option<f32>,
+    pub evalplus_humaneval_pct: Option<f32>,
+    pub evalplus_mbpp_pct: Option<f32>,
+    pub aa_intelligence_index: Option<f32>,
+    pub aa_coding_index: Option<f32>,
+    pub aa_speed_tps: Option<f32>,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPerfStats {
+    pub tasks_run: u64,
+    pub avg_quality: f32,
+    pub avg_duration_secs: f32,
+    pub success_rate_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfDiscoveredGem {
+    pub repo_id: String,
+    pub ollama_pull_ref: String,
+    pub display_name: String,
+    pub architecture: String,
+    pub params_b: f32,
+    pub est_q4_gb: f32,
+    pub context_k: u32,
+    pub likes: u64,
+    pub downloads: u64,
+    pub trending_score: f64,
+    /// 0..100 hidden-gem score combining love ratio (likes/downloads), coding/reasoning focus & hardware fit
+    pub gem_score: u8,
+    /// "ideal" | "good" | "tight" | "too_heavy"
+    pub fit: String,
+    pub fit_label: String,
+    pub why_gem_pt: String,
+    pub already_installed: bool,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub id: String,
     pub name: String,
+    pub family: String,
+    pub architecture: String,
+    pub params_label: String,
+    pub context_k: u32,
+    pub license: String,
+    /// "mainstream" | "hidden_gem" | "specialist"
+    pub tier: String,
     pub tagline: String,
     pub reason: String,
+    pub tradeoff: String,
     /// "ollama" | "llama_server_qwen4"
     pub install_method: String,
-    /// Ollama tag (e.g. "qwen4") or HuggingFace repo ID
+    /// Exact verified Ollama tag or HuggingFace repo ID
     pub source_ref: String,
+    pub hf_repo: Option<String>,
+    /// Verified real download footprint in GB
     pub size_gb: f32,
+    /// Realistic 32K KV-cache VRAM overhead in GB (Mamba-2 hybrids use ~3x less!)
+    pub kv_cache_gb: f32,
     pub min_vram_gb: f32,
     pub ideal_vram_gb: f32,
     pub min_ram_gb: f32,
-    pub best_for: Vec<String>, // "coding" | "balanced" | "fast"
+    /// "coding" | "reasoning" | "balanced" | "fast" | "gems"
+    pub best_for: Vec<String>,
     pub speed_hint: String,
     pub highlights: Vec<String>,
+    pub code_score: u8,
+    pub agent_score: u8,
+    pub reasoning_score: u8,
+    pub tool_score: u8,
     pub benchmarks: Vec<BenchmarkScore>,
 }
 
@@ -37,17 +115,35 @@ pub struct ModelSpec {
 pub struct ModelRecommendation {
     pub id: String,
     pub name: String,
+    pub family: String,
+    pub architecture: String,
+    pub params_label: String,
+    pub context_k: u32,
+    pub license: String,
+    pub tier: String,
     pub tagline: String,
     pub reason: String,
+    pub tradeoff: String,
     pub install_method: String,
     pub source_ref: String,
+    pub hf_repo: Option<String>,
     pub size_gb: f32,
+    pub kv_cache_gb: f32,
+    pub total_vram_needed_gb: f32,
+    pub ram_spill_gb: f32,
+    pub vram_headroom_gb: f32,
     pub speed_hint: String,
     pub highlights: Vec<String>,
+    pub best_for: Vec<String>,
+    pub scores: ModelAxisScores,
     pub benchmarks: Vec<BenchmarkScore>,
+    pub live_intel: Option<LiveModelIntel>,
+    pub local_perf: Option<LocalPerfStats>,
     /// "ideal" | "good" | "tight" | "too_heavy"
     pub fit: String,
     pub fit_label: String,
+    pub fit_detail_pt: String,
+    pub why_for_you_pt: String,
     pub recommended: bool,
     pub already_installed: bool,
     pub active: bool,
@@ -58,8 +154,15 @@ pub struct CatalogResponse {
     pub use_case: String,
     pub hardware_tier_label: String,
     pub effective_vram_gb: f32,
+    pub usable_vram_gb: f32,
     pub ram_gb: f32,
+    pub advisor_headline_pt: String,
+    pub advisor_detail_pt: String,
+    pub active_sources: Vec<String>,
+    pub aa_key_configured: bool,
+    pub intel_updated_at: Option<String>,
     pub models: Vec<ModelRecommendation>,
+    pub hf_gems: Vec<HfDiscoveredGem>,
 }
 
 fn bm(label: &str, benchmark: &str, score: f32, display: &str) -> BenchmarkScore {
@@ -68,107 +171,571 @@ fn bm(label: &str, benchmark: &str, score: f32, display: &str) -> BenchmarkScore
         benchmark: benchmark.into(),
         score,
         display: display.into(),
+        source: "Publicado".into(),
     }
 }
 
 pub fn all_models() -> Vec<ModelSpec> {
     vec![
+        // ========================
+        // 1. SWEET SPOT 12–16 GB VRAM (100% GPU · Zero RAM spill)
+        // ========================
         ModelSpec {
-            id: "qwen4".into(),
-            name: "Qwen 4 (35B-A3B)".into(),
-            tagline: "Mais novo e eficiente para código + agentes".into(),
-            reason: "Lançamento mais recente (MoE 35B com só 3B ativos): velocidade absurda com qualidade de modelo grande, 1 clique via Ollama.".into(),
+            id: "devstral-small-2".into(),
+            name: "Devstral Small 2 (24B)".into(),
+            family: "Mistral".into(),
+            architecture: "Dense".into(),
+            params_label: "24B".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "Rei de agentes de código e diffs em 16 GB VRAM".into(),
+            reason: "Criado pela Mistral + All Hands AI especificamente para edição agêntica de repositórios, leitura de múltiplos arquivos e tool-calling (68% no SWE-bench Verified).".into(),
+            tradeoff: "Usa quase toda a VRAM em placas de 16 GB (contexto curto ~16–24K) — melhor quando não há outros processos pesados na GPU.".into(),
             install_method: "ollama".into(),
-            source_ref: "qwen4".into(),
-            size_gb: 20.0,
-            min_vram_gb: 14.0,
-            ideal_vram_gb: 15.5,
-            min_ram_gb: 24.0,
-            best_for: vec!["coding".into(), "balanced".into()],
-            speed_hint: "~35–55 tok/s".into(),
-            highlights: vec!["Código & Agentes".into(), "Tool Calling".into(), "1 clique (Ollama)".into()],
-            benchmarks: vec![
-                bm("Agentes", "DeepSWE", 61.8, "61.8%"),
-                bm("Código", "LiveCodeBench v6", 76.0, "76.0%"),
-                bm("Ferramentas", "BFCL v4", 80.0, "80.0%"),
-                bm("Raciocínio", "GPQA Diamond", 86.9, "86.9%"),
-            ],
-        },
-        ModelSpec {
-            id: "qwen4-fable5".into(),
-            name: "Qwen4 35B Coding (Fable-5)".into(),
-            tagline: "Versão destilada especialista em programação".into(),
-            reason: "Ajustado em trajetórias avançadas de código e debug sobre o Qwen4-35B. O Equinox baixa automaticamente o motor CUDA + modelo IQ4_XS + tabela PLE.".into(),
-            install_method: "llama_server_qwen4".into(),
-            source_ref: "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF".into(),
-            size_gb: 26.0,
+            source_ref: "devstral-small-2".into(),
+            hf_repo: Some("mistralai/Devstral-Small-2505".into()),
+            size_gb: 14.1,
+            kv_cache_gb: 2.0,
             min_vram_gb: 14.5,
-            ideal_vram_gb: 15.5,
-            min_ram_gb: 28.0,
+            ideal_vram_gb: 18.0,
+            min_ram_gb: 24.0,
             best_for: vec!["coding".into()],
-            speed_hint: "~30–50 tok/s".into(),
-            highlights: vec!["Destilado p/ Código".into(), "Híbrido GPU + RAM".into(), "Precisa ~15 GB RAM livre".into()],
+            speed_hint: "~32–48 tok/s".into(),
+            highlights: vec!["68% SWE-bench".into(), "Mistral + All Hands".into(), "Apache 2.0".into()],
+            code_score: 82,
+            agent_score: 94,
+            reasoning_score: 76,
+            tool_score: 93,
             benchmarks: vec![
-                bm("Agentes", "Base DeepSWE + LoRA Fable-5", 64.0, "61.8%+"),
-                bm("Código", "Base LiveCode v6 + LoRA", 78.0, "76.0%+"),
-                bm("Ferramentas", "Base BFCL v4", 80.0, "80.0%"),
-                bm("Raciocínio", "Base GPQA Diamond", 86.9, "86.9%"),
+                bm("Agentes", "SWE-bench Verified", 68.0, "68.0%"),
+                bm("Código", "LiveCodeBench", 48.0, "48.0%"),
+                bm("Ferramentas", "Tool Calling / Diffs", 91.0, "Elite"),
             ],
         },
         ModelSpec {
             id: "qwen2.5-coder:14b".into(),
-            name: "Qwen 2.5 Coder 14B (Especialista)".into(),
-            tagline: "Especialista em código · 100% VRAM em 16 GB".into(),
-            reason: "Treinado 100% em código (9 GB): cabe inteiro em 16 GB VRAM com 7 GB de folga para contexto longo, sem spill na CPU e sem falsas recusas.".into(),
+            name: "Qwen 2.5 Coder 14B".into(),
+            family: "Qwen".into(),
+            architecture: "Dense".into(),
+            params_label: "14B".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "Especialista puro em código com 4+ GB de folga em 16 GB".into(),
+            reason: "Com 8.4 GB reais, roda 100% dentro de GPUs 12–16 GB com folga enorme para contexto longo, zero spill na RAM e altíssima fidelidade em testes unitários, TypeScript, Python e Rust.".into(),
+            tradeoff: "Não tem cadeia de pensamento longa para matemática avançada — brilha em micro-fatias cirúrgicas e código limpo.".into(),
             install_method: "ollama".into(),
             source_ref: "qwen2.5-coder:14b".into(),
-            size_gb: 9.0,
-            min_vram_gb: 10.0,
-            ideal_vram_gb: 15.0,
+            hf_repo: Some("Qwen/Qwen2.5-Coder-14B-Instruct".into()),
+            size_gb: 8.4,
+            kv_cache_gb: 2.1,
+            min_vram_gb: 10.5,
+            ideal_vram_gb: 12.0,
             min_ram_gb: 16.0,
             best_for: vec!["coding".into(), "balanced".into()],
             speed_hint: "~55–80 tok/s".into(),
-            highlights: vec!["Especialista Código".into(), "100% VRAM · 0 GB RAM".into(), "Zero Recusas".into()],
+            highlights: vec!["100% GPU · 0 RAM".into(), "88.4% HumanEval+".into(), "Zero recusas".into()],
+            code_score: 89,
+            agent_score: 82,
+            reasoning_score: 75,
+            tool_score: 86,
             benchmarks: vec![
-                bm("Código", "LiveCodeBench / HumanEval+", 88.4, "88.4%"),
-                bm("Folga VRAM", "9 GB em placa 16 GB", 92.0, "Excelente"),
-                bm("Estabilidade", "Sem spill CPU / sem recusa", 95.0, "95%"),
+                bm("Código", "EvalPlus HumanEval+", 88.4, "88.4%"),
+                bm("Código", "MBPP+", 79.2, "79.2%"),
+                bm("Estabilidade", "Sem spill / sem recusa", 95.0, "95%"),
+            ],
+        },
+        ModelSpec {
+            id: "cogito:14b".into(),
+            name: "Cogito 14B (DeepCogito)".into(),
+            family: "Cogito".into(),
+            architecture: "Dense".into(),
+            params_label: "14B".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida: raciocínio híbrido IDA superando pares de 14B".into(),
+            reason: "Treinado com Iterated Distillation & Amplification (IDA), supera Qwen e Llama do mesmo tamanho em raciocínio, instruções estruturadas e tool calling — rodando 100% na VRAM com apenas 8.4 GB.".into(),
+            tradeoff: "Menos conhecido na comunidade, mas consistente e sem desperdício de tokens em 'thinking' infinito.".into(),
+            install_method: "ollama".into(),
+            source_ref: "cogito:14b".into(),
+            hf_repo: Some("deepcogito/cogito-v1-preview-qwen-14B".into()),
+            size_gb: 8.4,
+            kv_cache_gb: 2.1,
+            min_vram_gb: 10.5,
+            ideal_vram_gb: 12.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["gems".into(), "coding".into(), "reasoning".into(), "balanced".into()],
+            speed_hint: "~55–78 tok/s".into(),
+            highlights: vec!["Joia Escondida".into(), "100% GPU · 8.4 GB".into(), "Raciocínio Híbrido".into()],
+            code_score: 84,
+            agent_score: 83,
+            reasoning_score: 88,
+            tool_score: 87,
+            benchmarks: vec![
+                bm("Raciocínio", "MMLU-Pro", 71.5, "71.5%"),
+                bm("Instruções", "IFEval", 86.2, "86.2%"),
+                bm("Código", "LiveCodeBench", 64.0, "64.0%"),
+            ],
+        },
+        ModelSpec {
+            id: "qwen3:14b".into(),
+            name: "Qwen 3 14B (Híbrido)".into(),
+            family: "Qwen".into(),
+            architecture: "Dense".into(),
+            params_label: "14B".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "Equilíbrio moderno: alterna modo rápido e pensamento profundo".into(),
+            reason: "8.6 GB reais com excelente aderência a JSON/ferramentas e português natural — cabe com sobra em GPUs de 12–16 GB mantendo o PC leve.".into(),
+            tradeoff: "Em modo 'thinking' gasta mais tokens; o Equinox desativa automaticamente em chamadas rápidas.".into(),
+            install_method: "ollama".into(),
+            source_ref: "qwen3:14b".into(),
+            hf_repo: Some("Qwen/Qwen3-14B".into()),
+            size_gb: 8.6,
+            kv_cache_gb: 2.1,
+            min_vram_gb: 10.5,
+            ideal_vram_gb: 12.5,
+            min_ram_gb: 16.0,
+            best_for: vec!["balanced".into(), "coding".into(), "reasoning".into()],
+            speed_hint: "~52–75 tok/s".into(),
+            highlights: vec!["100% GPU · 8.6 GB".into(), "Tool Calling forte".into(), "Apache 2.0".into()],
+            code_score: 84,
+            agent_score: 84,
+            reasoning_score: 85,
+            tool_score: 89,
+            benchmarks: vec![
+                bm("Código", "LiveCodeBench", 67.5, "67.5%"),
+                bm("Ferramentas", "BFCL v3", 70.4, "70.4%"),
+                bm("Raciocínio", "GPQA Diamond", 64.0, "64.0%"),
+            ],
+        },
+        ModelSpec {
+            id: "qwen3.5:9b".into(),
+            name: "Qwen 3.5 9B".into(),
+            family: "Qwen".into(),
+            architecture: "Dense".into(),
+            params_label: "9B".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "Ultra-ágil em 6.1 GB: 51% SWE deixando 8+ GB de VRAM livres".into(),
+            reason: "Surpreende no SWE-bench (51.2%) e LiveCodeBench (69.8%) ocupando apenas 6.1 GB — ideal para quem roda 3 IAs + IDE + navegador sem nunca travar a RAM.".into(),
+            tradeoff: "Para arquivos >450 linhas ou lógica multi-arquivo pesada, modelos 14B–24B erram menos.".into(),
+            install_method: "ollama".into(),
+            source_ref: "qwen3.5:9b".into(),
+            hf_repo: Some("Qwen/Qwen3.5-9B".into()),
+            size_gb: 6.1,
+            kv_cache_gb: 1.6,
+            min_vram_gb: 7.5,
+            ideal_vram_gb: 9.0,
+            min_ram_gb: 12.0,
+            best_for: vec!["fast".into(), "coding".into(), "balanced".into()],
+            speed_hint: "~75–115 tok/s".into(),
+            highlights: vec!["6.1 GB · 0 spill".into(), "51.2% SWE-bench".into(), "Ideal c/ 3 IAs".into()],
+            code_score: 83,
+            agent_score: 81,
+            reasoning_score: 79,
+            tool_score: 85,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 51.2, "51.2%"),
+                bm("Código", "LiveCodeBench v6", 69.8, "69.8%"),
+            ],
+        },
+        ModelSpec {
+            id: "phi4-reasoning".into(),
+            name: "Phi-4 Reasoning (14B)".into(),
+            family: "Microsoft".into(),
+            architecture: "Dense".into(),
+            params_label: "14B".into(),
+            context_k: 32,
+            license: "MIT".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida: raciocínio científico e algorítmico nível 70B".into(),
+            reason: "A Microsoft treinou o Phi-4-Reasoning em cadeias sintéticas verificadas — bate 77.8% em GPQA Diamond e brilha em debugging lógico, SQL complexo e algoritmos em apenas 10.4 GB.".into(),
+            tradeoff: "Janela de contexto menor (32K) e menos focado em edição multi-arquivo de repositório.".into(),
+            install_method: "ollama".into(),
+            source_ref: "phi4-reasoning".into(),
+            hf_repo: Some("microsoft/Phi-4-reasoning".into()),
+            size_gb: 10.4,
+            kv_cache_gb: 1.8,
+            min_vram_gb: 12.0,
+            ideal_vram_gb: 14.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["reasoning".into(), "gems".into(), "coding".into()],
+            speed_hint: "~45–68 tok/s".into(),
+            highlights: vec!["Joia Escondida".into(), "77.8% GPQA".into(), "MIT · 100% GPU".into()],
+            code_score: 81,
+            agent_score: 70,
+            reasoning_score: 92,
+            tool_score: 76,
+            benchmarks: vec![
+                bm("Raciocínio", "GPQA Diamond", 77.8, "77.8%"),
+                bm("Código", "LiveCodeBench", 55.0, "55.0%"),
+                bm("Matemática", "AIME / MATH", 88.0, "88.0%"),
+            ],
+        },
+        ModelSpec {
+            id: "deepseek-r1:14b".into(),
+            name: "DeepSeek-R1 Distill 14B".into(),
+            family: "DeepSeek".into(),
+            architecture: "Dense".into(),
+            params_label: "14B".into(),
+            context_k: 128,
+            license: "MIT".into(),
+            tier: "specialist".into(),
+            tagline: "Especialista em cadeia de pensamento e debug difícil em 8.4 GB".into(),
+            reason: "Destilação do DeepSeek-R1 sobre Qwen-14B: excelente para investigar causas-raiz complexas, matemática e provas lógicas rodando 100% na GPU.".into(),
+            tradeoff: "Gera blocos `<think>` verbosos — ótimo para análise/debug, menos indicado para tool-calling ultra-rápido.".into(),
+            install_method: "ollama".into(),
+            source_ref: "deepseek-r1:14b".into(),
+            hf_repo: Some("deepseek-ai/DeepSeek-R1-Distill-Qwen-14B".into()),
+            size_gb: 8.4,
+            kv_cache_gb: 2.1,
+            min_vram_gb: 10.5,
+            ideal_vram_gb: 12.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["reasoning".into()],
+            speed_hint: "~55–78 tok/s".into(),
+            highlights: vec!["Cadeia R1".into(), "8.4 GB · MIT".into(), "Debug lógico".into()],
+            code_score: 78,
+            agent_score: 64,
+            reasoning_score: 89,
+            tool_score: 68,
+            benchmarks: vec![
+                bm("Matemática", "MATH-500", 93.9, "93.9%"),
+                bm("Código", "LiveCodeBench", 53.1, "53.1%"),
+                bm("Raciocínio", "GPQA Diamond", 59.1, "59.1%"),
+            ],
+        },
+        ModelSpec {
+            id: "mistral-small3.2".into(),
+            name: "Mistral Small 3.2 (24B)".into(),
+            family: "Mistral".into(),
+            architecture: "Dense".into(),
+            params_label: "24B".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida: 24B sem frescuras, visão + tool-calling cirúrgico".into(),
+            reason: "Versão refinada 2506 da Mistral: corrige erros de repetição, entrega function-calling rock-solid em JSON e visão nativa sem recusas chatas — cabe justo em 16 GB.".into(),
+            tradeoff: "Não é um modelo de 'reasoning' profundo; brilha em automação, JSON, resumos visuais e código direto.".into(),
+            install_method: "ollama".into(),
+            source_ref: "mistral-small3.2".into(),
+            hf_repo: Some("mistralai/Mistral-Small-3.2-24B-Instruct-2506".into()),
+            size_gb: 14.1,
+            kv_cache_gb: 2.0,
+            min_vram_gb: 14.5,
+            ideal_vram_gb: 18.0,
+            min_ram_gb: 24.0,
+            best_for: vec!["gems".into(), "balanced".into(), "coding".into()],
+            speed_hint: "~32–48 tok/s".into(),
+            highlights: vec!["Joia Escondida".into(), "JSON & Tools 92%".into(), "Visão + 128K".into()],
+            code_score: 79,
+            agent_score: 82,
+            reasoning_score: 77,
+            tool_score: 92,
+            benchmarks: vec![
+                bm("Ferramentas", "Tool Calling / JSON", 92.0, "92.0%"),
+                bm("Geral", "MMLU-Pro", 70.0, "70.0%"),
+                bm("Instruções", "IFEval", 88.0, "88.0%"),
             ],
         },
         ModelSpec {
             id: "gpt-oss:20b".into(),
-            name: "GPT-OSS 20B (OpenAI)".into(),
-            tagline: "Raciocínio geral 21B MoE (justo em 16 GB)".into(),
-            reason: "MoE de 21B (3.6B ativos) da OpenAI. Rápido quando cabe 100% na VRAM, mas fica justo em 16 GB e pode ter falsas recusas em código complexo — prefira Qwen 2.5 Coder 14B ou Devstral para coding.".into(),
+            name: "GPT-OSS 20B (OpenAI MoE)".into(),
+            family: "OpenAI".into(),
+            architecture: "MoE".into(),
+            params_label: "21B (3.6B ativos)".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "MoE aberto da OpenAI: velocidade absurda em 12.8 GB".into(),
+            reason: "Com apenas 3.6B parâmetros ativos por token, dispara 60–95 tok/s dentro de 16 GB VRAM com 60.7% em SWE-bench e ótimo raciocínio geral.".into(),
+            tradeoff: "Pode ter falsas recusas em edições defensivas ou gastar passos extras em tool-calling complexo.".into(),
             install_method: "ollama".into(),
             source_ref: "gpt-oss:20b".into(),
-            size_gb: 13.7,
-            min_vram_gb: 14.5,
-            ideal_vram_gb: 20.0,
+            hf_repo: Some("openai/gpt-oss-20b".into()),
+            size_gb: 12.8,
+            kv_cache_gb: 1.9,
+            min_vram_gb: 13.5,
+            ideal_vram_gb: 16.0,
             min_ram_gb: 16.0,
-            best_for: vec!["balanced".into()],
-            speed_hint: "~45–90 tok/s".into(),
-            highlights: vec!["Justo em 16 GB".into(), "Raciocínio Geral".into(), "OpenAI Open".into()],
+            best_for: vec!["balanced".into(), "reasoning".into(), "coding".into()],
+            speed_hint: "~60–95 tok/s".into(),
+            highlights: vec!["MoE 3.6B ativos".into(), "60.7% SWE-bench".into(), "100% GPU 16 GB".into()],
+            code_score: 83,
+            agent_score: 81,
+            reasoning_score: 86,
+            tool_score: 80,
             benchmarks: vec![
                 bm("Agentes", "SWE-bench Verified", 60.7, "60.7%"),
                 bm("Código", "LiveCodeBench (high)", 70.0, "70.0%"),
-                bm("Folga VRAM", "13.7 GB em placa 16 GB", 52.0, "Justa"),
+            ],
+        },
+        ModelSpec {
+            id: "gemma4:12b".into(),
+            name: "Gemma 4 12B (Google)".into(),
+            family: "Google".into(),
+            architecture: "Dense".into(),
+            params_label: "12B".into(),
+            context_k: 128,
+            license: "Gemma".into(),
+            tier: "mainstream".into(),
+            tagline: "Multimodal rápido com português excelente em 7.5 GB".into(),
+            reason: "Ótimo em resumos executivos, wikis, texto em português e leitura de imagens/prints — cabe inteiro em GPUs de 10–16 GB com muita folga.".into(),
+            tradeoff: "Para refatoração pesada de agentes SWE, Devstral ou Qwen Coder ainda são mais precisos.".into(),
+            install_method: "ollama".into(),
+            source_ref: "gemma4:12b".into(),
+            hf_repo: Some("google/gemma-4-12b-it".into()),
+            size_gb: 7.5,
+            kv_cache_gb: 1.8,
+            min_vram_gb: 9.0,
+            ideal_vram_gb: 11.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["balanced".into(), "fast".into()],
+            speed_hint: "~60–90 tok/s".into(),
+            highlights: vec!["7.5 GB · 100% GPU".into(), "Português + Visão".into(), "Google Gemma 4".into()],
+            code_score: 79,
+            agent_score: 71,
+            reasoning_score: 81,
+            tool_score: 78,
+            benchmarks: vec![
+                bm("Geral", "MMLU-Pro", 77.2, "77.2%"),
+                bm("Código", "LiveCodeBench v6", 72.0, "72.0%"),
+                bm("Conhecimento", "MMLU", 85.9, "85.9%"),
+            ],
+        },
+
+        // ========================
+        // 2. ULTRA-LIGHTWEIGHT HIDDEN GEMS (4–8 GB VRAM & Laptops)
+        // ========================
+        ModelSpec {
+            id: "rnj-1".into(),
+            name: "RNJ-1 (Essential AI 8B)".into(),
+            family: "Essential AI".into(),
+            architecture: "Dense".into(),
+            params_label: "8B".into(),
+            context_k: 32,
+            license: "Apache 2.0".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida de 4.8 GB: treinado do zero para código & STEM".into(),
+            reason: "Criado pelos autores originais do paper Transformer (Essential AI) focado em código e raciocínio técnico — desempenho surpreendente ocupando só 4.8 GB.".into(),
+            tradeoff: "Janela de 32K e menos conhecido; perfeito para micro-fatias rápidas, testes e PCs de 6–8 GB VRAM.".into(),
+            install_method: "ollama".into(),
+            source_ref: "rnj-1".into(),
+            hf_repo: Some("EssentialAI/rnj-1-instruct".into()),
+            size_gb: 4.8,
+            kv_cache_gb: 1.2,
+            min_vram_gb: 6.0,
+            ideal_vram_gb: 7.5,
+            min_ram_gb: 12.0,
+            best_for: vec!["gems".into(), "fast".into(), "coding".into()],
+            speed_hint: "~85–130 tok/s".into(),
+            highlights: vec!["Joia Escondida".into(), "4.8 GB · Apache 2.0".into(), "Código & STEM".into()],
+            code_score: 79,
+            agent_score: 74,
+            reasoning_score: 77,
+            tool_score: 79,
+            benchmarks: vec![
+                bm("Código", "Código & STEM 8B", 79.0, "Top 8B"),
+                bm("Eficiência", "4.8 GB VRAM total", 96.0, "Ultra-leve"),
+            ],
+        },
+        ModelSpec {
+            id: "granite4:tiny-h".into(),
+            name: "Granite 4 Tiny-H (IBM Mamba-2)".into(),
+            family: "IBM".into(),
+            architecture: "Hybrid Mamba-2".into(),
+            params_label: "7B MoE (1B ativo)".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida Mamba-2: KV cache minúsculo e JSON impecável".into(),
+            reason: "Arquitetura híbrida Mamba-2 + MoE da IBM (3.9 GB): consome ~70% menos memória em contextos longos que Transformers comuns e raramente quebra schemas JSON/ferramentas.".into(),
+            tradeoff: "Focado em velocidade, RAG, resumos e chamadas de ferramenta — não substitui modelos 14B+ em algoritmos complexos.".into(),
+            install_method: "ollama".into(),
+            source_ref: "granite4:tiny-h".into(),
+            hf_repo: Some("ibm-granite/granite-4.0-h-tiny".into()),
+            size_gb: 3.9,
+            kv_cache_gb: 0.6,
+            min_vram_gb: 4.5,
+            ideal_vram_gb: 6.0,
+            min_ram_gb: 8.0,
+            best_for: vec!["gems".into(), "fast".into(), "balanced".into()],
+            speed_hint: "~110–170 tok/s".into(),
+            highlights: vec!["Joia Mamba-2".into(), "3.9 GB · 0.6 GB ctx".into(), "JSON/Tools Elite".into()],
+            code_score: 72,
+            agent_score: 76,
+            reasoning_score: 71,
+            tool_score: 90,
+            benchmarks: vec![
+                bm("Ferramentas", "BFCL / Enterprise JSON", 88.0, "88.0%"),
+                bm("Memória", "KV Cache Mamba-2", 97.0, "-70% RAM"),
+            ],
+        },
+        ModelSpec {
+            id: "olmo-3:7b".into(),
+            name: "OLMo 3 7B (AllenAI 100% Open)".into(),
+            family: "AllenAI".into(),
+            architecture: "Dense".into(),
+            params_label: "7B".into(),
+            context_k: 64,
+            license: "Apache 2.0".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia escondida: dados, código e pesos 100% abertos em 4.2 GB".into(),
+            reason: "Lançamento mais novo do Allen Institute for AI: transparência total de treino sem caixa-preta, excelente relação qualidade/GB para notebooks e GPUs de 8 GB.".into(),
+            tradeoff: "Menos especializado em diffs grandes do que modelos 14B–24B.".into(),
+            install_method: "ollama".into(),
+            source_ref: "olmo-3:7b".into(),
+            hf_repo: Some("allenai/Olmo-3-7B-Instruct".into()),
+            size_gb: 4.2,
+            kv_cache_gb: 1.2,
+            min_vram_gb: 5.5,
+            ideal_vram_gb: 7.0,
+            min_ram_gb: 8.0,
+            best_for: vec!["gems".into(), "fast".into(), "balanced".into()],
+            speed_hint: "~85–130 tok/s".into(),
+            highlights: vec!["Joia Open Data".into(), "4.2 GB · Apache 2.0".into(), "Roda em 8 GB".into()],
+            code_score: 74,
+            agent_score: 70,
+            reasoning_score: 76,
+            tool_score: 78,
+            benchmarks: vec![
+                bm("Geral", "MMLU-Pro / IFEval", 76.0, "Top Open 7B"),
+                bm("Transparência", "Dados + Código Abertos", 100.0, "100% Open"),
+            ],
+        },
+        ModelSpec {
+            id: "gemma4:e4b".into(),
+            name: "Gemma 4 E4B (Edge)".into(),
+            family: "Google".into(),
+            architecture: "Dense".into(),
+            params_label: "4B Efetivo".into(),
+            context_k: 128,
+            license: "Gemma".into(),
+            tier: "mainstream".into(),
+            tagline: "Roda até em notebooks sem GPU dedicada".into(),
+            reason: "Pensado pela Google para dispositivos comuns e laptops (6.1 GB): faz resumos, wikis, triagens e tarefas corriqueiras sem exigir placa gamer.".into(),
+            tradeoff: "Indicado para notebook/CPU ou tarefas leves; em GPU de 12–16 GB prefira Qwen 3.5 9B ou Qwen 2.5 Coder 14B.".into(),
+            install_method: "ollama".into(),
+            source_ref: "gemma4:e4b".into(),
+            hf_repo: Some("google/gemma-4-E4B-it".into()),
+            size_gb: 6.1,
+            kv_cache_gb: 1.2,
+            min_vram_gb: 0.0,
+            ideal_vram_gb: 7.5,
+            min_ram_gb: 12.0,
+            best_for: vec!["fast".into(), "balanced".into()],
+            speed_hint: "~65–110 tok/s".into(),
+            highlights: vec!["Roda em CPU/Laptop".into(), "Multimodal".into(), "Google Edge".into()],
+            code_score: 64,
+            agent_score: 58,
+            reasoning_score: 69,
+            tool_score: 72,
+            benchmarks: vec![
+                bm("Geral", "MMLU-Pro", 69.4, "69.4%"),
+                bm("Código", "LiveCodeBench v6", 52.0, "52.0%"),
+            ],
+        },
+
+        // ========================
+        // 3. HEAVYWEIGHTS & 24 GB+ / HYBRID TIER (Honest size math!)
+        // ========================
+        ModelSpec {
+            id: "glm-4.7-flash".into(),
+            name: "GLM-4.7 Flash (Z.ai 30B MoE)".into(),
+            family: "GLM".into(),
+            architecture: "MoE".into(),
+            params_label: "30B (3B ativos)".into(),
+            context_k: 198,
+            license: "MIT".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia fora do radar ocidental: 59.2% SWE + UI/Frontend absurdo".into(),
+            reason: "Lançamento da Z.ai (Zhipu) com 30B MoE (só 3B ativos), 198K contexto e parser nativo de ferramentas — brilha em frontend, código e agentes onde poucos olham.".into(),
+            tradeoff: "Com 17.7 GB, roda 100% GPU em 24 GB VRAM; em 16 GB faz spill parcial (~4–5 GB) para RAM.".into(),
+            install_method: "ollama".into(),
+            source_ref: "glm-4.7-flash".into(),
+            hf_repo: Some("zai-org/GLM-4.7-Flash".into()),
+            size_gb: 17.7,
+            kv_cache_gb: 2.3,
+            min_vram_gb: 16.0,
+            ideal_vram_gb: 22.0,
+            min_ram_gb: 28.0,
+            best_for: vec!["gems".into(), "coding".into(), "balanced".into()],
+            speed_hint: "~35–65 tok/s (24 GB) / ~18 tok/s (16 GB)".into(),
+            highlights: vec!["Joia Escondida".into(), "59.2% SWE · 198K".into(), "MIT · MoE 3B".into()],
+            code_score: 88,
+            agent_score: 90,
+            reasoning_score: 86,
+            tool_score: 90,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 59.2, "59.2%"),
+                bm("Código", "LiveCodeBench", 64.0, "64.0%"),
+                bm("Contexto", "Janela nativa", 92.0, "198K"),
+            ],
+        },
+        ModelSpec {
+            id: "qwen3.5:27b".into(),
+            name: "Qwen 3.5 27B (Dense)".into(),
+            family: "Qwen".into(),
+            architecture: "Dense".into(),
+            params_label: "27B".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "Teto denso para 24 GB VRAM (ou híbrido em 16 GB + 32 GB RAM)".into(),
+            reason: "Qualidade densa de 27B parâmetros com contexto 256K — salta um patamar real em engenharia de software e raciocínio complexo.".into(),
+            tradeoff: "16.3 GB excede placas de 16 GB com KV cache (spill parcial em RAM); ideal em RTX 4090 / 24 GB+ ou Mac 32 GB+.".into(),
+            install_method: "ollama".into(),
+            source_ref: "qwen3.5:27b".into(),
+            hf_repo: Some("Qwen/Qwen3.5-27B".into()),
+            size_gb: 16.3,
+            kv_cache_gb: 2.6,
+            min_vram_gb: 16.0,
+            ideal_vram_gb: 22.0,
+            min_ram_gb: 28.0,
+            best_for: vec!["coding".into(), "reasoning".into()],
+            speed_hint: "~30–45 tok/s (24 GB) / ~14 tok/s (16 GB)".into(),
+            highlights: vec!["27B Denso".into(), "Contexto 256K".into(), "Ideal 24 GB+".into()],
+            code_score: 91,
+            agent_score: 90,
+            reasoning_score: 91,
+            tool_score: 90,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 66.0, "66.0%"),
+                bm("Código", "LiveCodeBench v6", 74.5, "74.5%"),
             ],
         },
         ModelSpec {
             id: "qwen3-coder".into(),
             name: "Qwen3-Coder (30B-A3B)".into(),
-            tagline: "Especialista em repositórios e refatoração".into(),
-            reason: "Arquitetura MoE focada 100% em engenharia de software e contexto longo de múltiplos arquivos.".into(),
+            family: "Qwen".into(),
+            architecture: "MoE".into(),
+            params_label: "30B (3B ativos)".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "MoE especialista em repositórios e contexto 256K".into(),
+            reason: "Treinado 100% em engenharia de software multi-arquivo com apenas 3B ativos por token — muito rápido em placas de 24 GB VRAM.".into(),
+            tradeoff: "17.3 GB no Ollama: em GPU de 16 GB faz spill para RAM e cai velocidade; ótimo em 24 GB+.".into(),
             install_method: "ollama".into(),
             source_ref: "qwen3-coder".into(),
-            size_gb: 18.0,
-            min_vram_gb: 15.0,
-            ideal_vram_gb: 20.0,
-            min_ram_gb: 24.0,
+            hf_repo: Some("Qwen/Qwen3-Coder-30B-A3B-Instruct".into()),
+            size_gb: 17.3,
+            kv_cache_gb: 2.4,
+            min_vram_gb: 16.0,
+            ideal_vram_gb: 22.0,
+            min_ram_gb: 28.0,
             best_for: vec!["coding".into()],
-            speed_hint: "~35–55 tok/s".into(),
-            highlights: vec!["Multi-arquivo".into(), "Contexto 256K".into()],
+            speed_hint: "~45–70 tok/s (24 GB) / ~18 tok/s (16 GB)".into(),
+            highlights: vec!["MoE Código".into(), "Contexto 256K".into(), "Ideal 24 GB+".into()],
+            code_score: 87,
+            agent_score: 86,
+            reasoning_score: 80,
+            tool_score: 85,
             benchmarks: vec![
                 bm("Agentes", "SWE-bench Verified", 51.6, "51.6%"),
                 bm("Código", "LiveCodeBench v6", 66.0, "66.0%"),
@@ -176,38 +743,32 @@ pub fn all_models() -> Vec<ModelSpec> {
             ],
         },
         ModelSpec {
-            id: "devstral-small-2".into(),
-            name: "Devstral Small 2 (24B)".into(),
-            tagline: "Especialista SWE-bench para agentes de código".into(),
-            reason: "Criado pela Mistral + All Hands AI especificamente para edição agêntica de repositórios e tool-calling (68% SWE-bench Verified).".into(),
-            install_method: "ollama".into(),
-            source_ref: "devstral-small-2".into(),
-            size_gb: 14.3,
-            min_vram_gb: 14.5,
-            ideal_vram_gb: 16.0,
-            min_ram_gb: 24.0,
-            best_for: vec!["coding".into()],
-            speed_hint: "~30–50 tok/s".into(),
-            highlights: vec!["Mistral SWE 68%".into(), "Agente de Código".into(), "1 clique (Ollama)".into()],
-            benchmarks: vec![
-                bm("Agentes", "SWE-bench Verified", 68.0, "68.0%"),
-                bm("Código", "LiveCodeBench", 41.0, "41.0%"),
-            ],
-        },
-        ModelSpec {
             id: "gemma4:26b".into(),
             name: "Gemma 4 26B (Google MoE)".into(),
-            tagline: "Melhor equilíbrio para uso geral, texto e visão".into(),
-            reason: "Nova geração da Google (MoE 26B-A4B): excelente em português, multimodal (lê imagens) e ótimo em rotinas diárias — menos indicado para agentes SWE.".into(),
+            family: "Google".into(),
+            architecture: "MoE".into(),
+            params_label: "26B (4B ativos)".into(),
+            context_k: 128,
+            license: "Gemma".into(),
+            tier: "mainstream".into(),
+            tagline: "Multimodal Google 26B MoE excelente em português e texto".into(),
+            reason: "MoE de 26B (4B ativos) da Google: 82.6% em MMLU-Pro, visão nativa e português impecável para análises, relatórios e uso geral.".into(),
+            tradeoff: "17.4 GB exige 24 GB VRAM p/ rodar 100% GPU; fraco para agentes SWE (17.4%).".into(),
             install_method: "ollama".into(),
             source_ref: "gemma4:26b".into(),
-            size_gb: 16.0,
-            min_vram_gb: 14.0,
-            ideal_vram_gb: 15.5,
-            min_ram_gb: 24.0,
+            hf_repo: Some("google/gemma-4-26b-a4b-it".into()),
+            size_gb: 17.4,
+            kv_cache_gb: 2.2,
+            min_vram_gb: 16.0,
+            ideal_vram_gb: 22.0,
+            min_ram_gb: 28.0,
             best_for: vec!["balanced".into()],
-            speed_hint: "~40–60 tok/s".into(),
-            highlights: vec!["Google Gemma 4".into(), "Visão + Texto".into(), "Português ótimo".into()],
+            speed_hint: "~45–65 tok/s (24 GB)".into(),
+            highlights: vec!["82.6% MMLU-Pro".into(), "Visão + Português".into(), "Ideal 24 GB+".into()],
+            code_score: 84,
+            agent_score: 48,
+            reasoning_score: 86,
+            tool_score: 76,
             benchmarks: vec![
                 bm("Geral", "MMLU-Pro", 82.6, "82.6%"),
                 bm("Código", "LiveCodeBench v6", 77.1, "77.1%"),
@@ -215,65 +776,222 @@ pub fn all_models() -> Vec<ModelSpec> {
             ],
         },
         ModelSpec {
-            id: "gemma4:12b".into(),
-            name: "Gemma 4 12B (Google)".into(),
-            tagline: "Rápido, versátil e ótimo em GPUs de 8–12 GB".into(),
-            reason: "Equilíbrio ideal entre qualidade, velocidade e pouco uso de placa de vídeo — funciona super bem para rotinas e código leve.".into(),
+            id: "nemotron-3-nano".into(),
+            name: "Nemotron-3 Nano (NVIDIA Mamba-2)".into(),
+            family: "NVIDIA".into(),
+            architecture: "Hybrid Mamba-2".into(),
+            params_label: "30B (3B ativos)".into(),
+            context_k: 256,
+            license: "NVIDIA Open".into(),
+            tier: "hidden_gem".into(),
+            tagline: "Joia NVIDIA híbrida Mamba-2 MoE para agentes de contexto gigante".into(),
+            reason: "Projetado pela NVIDIA combinando Mamba-2 + MoE para alto throughput em fluxos agênticos com contextos enormes sem explodir o KV cache.".into(),
+            tradeoff: "22.6 GB no Ollama exige 24 GB+ VRAM (ou Mac 32–64 GB) para rodar sem spill.".into(),
             install_method: "ollama".into(),
-            source_ref: "gemma4:12b".into(),
-            size_gb: 8.0,
-            min_vram_gb: 7.5,
-            ideal_vram_gb: 10.0,
-            min_ram_gb: 16.0,
-            best_for: vec!["balanced".into(), "fast".into(), "coding".into()],
-            speed_hint: "~55–85 tok/s".into(),
-            highlights: vec!["8–12 GB VRAM".into(), "Multimodal".into(), "Ágil".into()],
+            source_ref: "nemotron-3-nano".into(),
+            hf_repo: Some("nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B".into()),
+            size_gb: 22.6,
+            kv_cache_gb: 0.9,
+            min_vram_gb: 22.0,
+            ideal_vram_gb: 24.0,
+            min_ram_gb: 32.0,
+            best_for: vec!["gems".into(), "coding".into(), "reasoning".into()],
+            speed_hint: "~45–75 tok/s (24 GB+)".into(),
+            highlights: vec!["Joia NVIDIA Mamba-2".into(), "KV Cache -70%".into(), "24 GB+ VRAM".into()],
+            code_score: 85,
+            agent_score: 79,
+            reasoning_score: 84,
+            tool_score: 88,
             benchmarks: vec![
-                bm("Geral", "MMLU-Pro", 77.2, "77.2%"),
-                bm("Código", "LiveCodeBench v6", 72.0, "72.0%"),
-                bm("Conhecimento", "MMLU padrão", 85.9, "85.9%"),
+                bm("Código", "LiveCodeBench", 67.0, "67.0%"),
+                bm("Agentes", "SWE-bench Verified", 38.8, "38.8%"),
+                bm("Memória", "KV Cache Mamba-2", 95.0, "0.9 GB ctx"),
             ],
         },
         ModelSpec {
-            id: "qwen3.5:9b".into(),
-            name: "Qwen 3.5 9B".into(),
-            tagline: "Código rápido deixando a GPU livre".into(),
-            reason: "Ocupa só ~6 GB e surpreende em agentes de código (51.2% SWE) — ideal para GPUs de 8 GB ou para rodar em segundo plano.".into(),
-            install_method: "ollama".into(),
-            source_ref: "qwen3.5:9b".into(),
-            size_gb: 6.0,
-            min_vram_gb: 6.0,
-            ideal_vram_gb: 7.5,
-            min_ram_gb: 12.0,
-            best_for: vec!["fast".into(), "coding".into()],
-            speed_hint: "~70–110 tok/s".into(),
-            highlights: vec!["100% VRAM · 0 GB RAM".into(), "Ideal c/ 3 IAs em paralelo".into()],
+            id: "qwen4-fable5".into(),
+            name: "Qwen4 35B Coding (Fable-5 IQ4_XS)".into(),
+            family: "Qwen".into(),
+            architecture: "MoE + PLE".into(),
+            params_label: "35B (3B ativos)".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "Destilado de código via llama-server (híbrido GPU + RAM)".into(),
+            reason: "Ajustado em trajetórias avançadas de código sobre o Qwen4-35B com tabela PLE separada — roda em modo híbrido GPU+RAM via llama-server CUDA.".into(),
+            tradeoff: "Precisa de ~15 GB de RAM livre além dos 16 GB de VRAM — evite quando estiver com 3 IAs e vários projetos abertos.".into(),
+            install_method: "llama_server_qwen4".into(),
+            source_ref: "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF".into(),
+            hf_repo: Some("banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF".into()),
+            size_gb: 26.0,
+            kv_cache_gb: 2.2,
+            min_vram_gb: 15.0,
+            ideal_vram_gb: 32.0,
+            min_ram_gb: 30.0,
+            best_for: vec!["coding".into()],
+            speed_hint: "~24–42 tok/s (híbrido)".into(),
+            highlights: vec!["Destilado Código".into(), "Híbrido GPU + RAM".into(), "Precisa ~15 GB RAM".into()],
+            code_score: 92,
+            agent_score: 91,
+            reasoning_score: 92,
+            tool_score: 90,
             benchmarks: vec![
-                bm("Agentes", "SWE-bench Verified", 51.2, "51.2%"),
-                bm("Código", "LiveCodeBench v6", 69.8, "69.8%"),
+                bm("Agentes", "DeepSWE + LoRA Fable-5", 64.0, "61.8%+"),
+                bm("Código", "LiveCodeBench v6", 78.0, "76.0%+"),
+                bm("Ferramentas", "BFCL v4", 80.0, "80.0%"),
+                bm("Raciocínio", "GPQA Diamond", 86.9, "86.9%"),
             ],
         },
         ModelSpec {
-            id: "gemma4:e4b".into(),
-            name: "Gemma 4 E4B (Ultra-Leve)".into(),
-            tagline: "Roda bem em qualquer notebook comum".into(),
-            reason: "Apenas ~3.5 GB — funciona até sem placa de vídeo dedicada para resumos, rotinas diárias e perguntas rápidas.".into(),
+            id: "qwen4".into(),
+            name: "Qwen 4 (35B-A3B Full Ollama)".into(),
+            family: "Qwen".into(),
+            architecture: "MoE".into(),
+            params_label: "35B (3B ativos)".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "Flagship Qwen 4 no Ollama (34.4 GB reais — para 48 GB+ / Mac 64 GB)".into(),
+            reason: "Versão oficial completa no Ollama com máxima inteligência em código, ferramentas e raciocínio — mas seu download real é de 34.4 GB.".into(),
+            tradeoff: "Grande demais para GPUs de 16–24 GB sem spill pesado na RAM; brilha em estações de 48 GB VRAM ou Mac Studio 64 GB+.".into(),
             install_method: "ollama".into(),
-            source_ref: "gemma4:e4b".into(),
-            size_gb: 3.5,
-            min_vram_gb: 0.0,
-            ideal_vram_gb: 4.0,
-            min_ram_gb: 8.0,
-            best_for: vec!["fast".into(), "balanced".into()],
-            speed_hint: "~80–130 tok/s".into(),
-            highlights: vec!["Qualquer PC".into(), "3.5 GB".into()],
+            source_ref: "qwen4".into(),
+            hf_repo: Some("unsloth/Qwen4-35B-A3B-GGUF".into()),
+            size_gb: 34.4,
+            kv_cache_gb: 2.4,
+            min_vram_gb: 32.0,
+            ideal_vram_gb: 40.0,
+            min_ram_gb: 48.0,
+            best_for: vec!["coding".into(), "reasoning".into(), "balanced".into()],
+            speed_hint: "~40–65 tok/s (48 GB+)".into(),
+            highlights: vec!["34.4 GB reais".into(), "86.9% GPQA".into(), "48 GB+ / Mac 64 GB".into()],
+            code_score: 93,
+            agent_score: 92,
+            reasoning_score: 94,
+            tool_score: 92,
             benchmarks: vec![
-                bm("Geral", "MMLU-Pro", 69.4, "69.4%"),
-                bm("Código", "LiveCodeBench v6", 52.0, "52.0%"),
-                bm("Conhecimento", "MMLU padrão", 81.0, "81.0%"),
+                bm("Agentes", "DeepSWE", 61.8, "61.8%"),
+                bm("Código", "LiveCodeBench v6", 76.0, "76.0%"),
+                bm("Ferramentas", "BFCL v4", 80.0, "80.0%"),
+                bm("Raciocínio", "GPQA Diamond", 86.9, "86.9%"),
             ],
         },
     ]
+}
+
+/// Honest GPU + KV-Cache + OS VRAM overhead physics math.
+pub fn compute_vram_fit(
+    effective_vram_gb: f32,
+    usable_vram_gb: f32,
+    ram_gb: f32,
+    size_gb: f32,
+    kv_cache_gb: f32,
+    min_vram_gb: f32,
+) -> (String, String, String, f32, f32, f32, i32) {
+    let total_needed = round1(size_gb + kv_cache_gb);
+    let headroom = round1(usable_vram_gb - total_needed);
+    let spill = round1((total_needed - usable_vram_gb).max(0.0));
+
+    // CPU-only / Laptop with no dedicated GPU
+    if effective_vram_gb < 1.0 {
+        if min_vram_gb == 0.0 && ram_gb >= size_gb + 5.0 {
+            return (
+                "ideal".into(),
+                "Ideal p/ notebook".into(),
+                format!("{size_gb:.1} GB em CPU/RAM ({ram_gb:.0} GB disponíveis)"),
+                total_needed,
+                size_gb,
+                0.0,
+                38,
+            );
+        }
+        if ram_gb >= size_gb + 8.0 && size_gb <= 9.0 {
+            return (
+                "tight".into(),
+                "Roda em CPU (lento)".into(),
+                format!("{size_gb:.1} GB só em CPU/RAM — resposta mais lenta sem GPU"),
+                total_needed,
+                size_gb,
+                0.0,
+                14,
+            );
+        }
+        return (
+            "too_heavy".into(),
+            "Exige GPU dedicada".into(),
+            format!("Precisa de ~{total_needed:.1} GB de VRAM para rodar com fluidez"),
+            total_needed,
+            total_needed,
+            0.0,
+            -55,
+        );
+    }
+
+    if spill <= 0.0 && headroom >= 2.8 {
+        (
+            "ideal".into(),
+            "100% GPU · Folga".into(),
+            format!(
+                "{size_gb:.1} GB + {kv_cache_gb:.1} GB ctx = {total_needed:.1} GB → 100% VRAM ({headroom:.1} GB livres)"
+            ),
+            total_needed,
+            0.0,
+            headroom,
+            46,
+        )
+    } else if spill <= 0.0 {
+        (
+            "good".into(),
+            "100% GPU · Justo".into(),
+            format!(
+                "{size_gb:.1} GB + {kv_cache_gb:.1} GB ctx = {total_needed:.1} GB → cabe 100% na GPU ({headroom:.1} GB margem)"
+            ),
+            total_needed,
+            0.0,
+            headroom,
+            34,
+        )
+    } else if spill <= 2.2 && ram_gb >= spill + 10.0 {
+        (
+            "good".into(),
+            "GPU cheia (ctx curto)".into(),
+            format!(
+                "Pesos {size_gb:.1} GB cabem na GPU; contexto longo usa ~{spill:.1} GB da RAM"
+            ),
+            total_needed,
+            spill,
+            0.0,
+            26,
+        )
+    } else if ram_gb >= spill + 12.0 && size_gb <= effective_vram_gb + 12.0 {
+        (
+            "tight".into(),
+            "GPU + RAM (híbrido)".into(),
+            format!(
+                "{size_gb:.1} GB + {kv_cache_gb:.1} GB ctx → ~{spill:.1} GB vão p/ RAM (velocidade cai)"
+            ),
+            total_needed,
+            spill,
+            0.0,
+            8,
+        )
+    } else {
+        (
+            "too_heavy".into(),
+            "Acima da sua GPU".into(),
+            format!(
+                "Exige {total_needed:.1} GB (sua GPU útil tem {usable_vram_gb:.1} GB → faltam {spill:.1} GB)"
+            ),
+            total_needed,
+            spill,
+            0.0,
+            -55,
+        )
+    }
+}
+
+fn round1(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
 }
 
 pub fn recommend_for_hardware(
@@ -284,7 +1002,7 @@ pub fn recommend_for_hardware(
     qwen4_fable_present: bool,
 ) -> CatalogResponse {
     let normalized_use = match use_case {
-        "balanced" | "fast" => use_case,
+        "balanced" | "fast" | "reasoning" | "gems" => use_case,
         _ => "coding",
     };
 
@@ -293,67 +1011,107 @@ pub fn recommend_for_hardware(
     let effective_vram_gb = if let Some(ref g) = hw.gpu {
         (g.vram_total_mb as f32) / 1024.0
     } else if is_apple_silicon {
-        ram_gb * 0.70
+        ram_gb * 0.72
     } else {
         0.0
     };
+    // Honest OS + Desktop compositor overhead (~1.3 GB on Windows/Linux GPU)
+    let usable_vram_gb = if effective_vram_gb >= 4.0 {
+        round1((effective_vram_gb - 1.3).max(0.0))
+    } else {
+        round1(effective_vram_gb)
+    };
+
+    let gpu_name = hw
+        .gpu
+        .as_ref()
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| {
+            if is_apple_silicon {
+                "Apple Silicon Unified".into()
+            } else {
+                "Sem GPU dedicada".into()
+            }
+        });
 
     let tier_label = if effective_vram_gb >= 22.0 {
-        "Estação Avançada (24 GB+ VRAM)".to_string()
+        format!("{gpu_name} · {:.0} GB VRAM · {:.0} GB RAM", effective_vram_gb, ram_gb)
     } else if effective_vram_gb >= 14.5 {
-        format!(
-            "Alto Desempenho ({:.0} GB VRAM · {:.0} GB RAM)",
-            effective_vram_gb, ram_gb
+        format!("{gpu_name} · {:.0} GB VRAM ({usable_vram_gb:.1} GB úteis) · {:.0} GB RAM", effective_vram_gb, ram_gb)
+    } else if effective_vram_gb >= 7.5 {
+        format!("{gpu_name} · {:.0} GB VRAM · {:.0} GB RAM", effective_vram_gb, ram_gb)
+    } else {
+        format!("Notebook / CPU · {:.0} GB RAM", ram_gb)
+    };
+
+    let (advisor_headline_pt, advisor_detail_pt) = if effective_vram_gb >= 22.0 {
+        (
+            "Sua GPU de 24 GB+ aguenta a elite local 100% em VRAM".to_string(),
+            "Você roda Qwen 3.5 27B, GLM-4.7 Flash e Devstral Small 2 sem encostar na RAM. Para máxima economia com 3 IAs em paralelo, Qwen 2.5 Coder 14B ou Cogito 14B deixam >12 GB livres.".to_string(),
+        )
+    } else if effective_vram_gb >= 14.5 {
+        (
+            format!(
+                "Faixa ouro de {:.0} GB VRAM: modelos de 6–10 GB rodam 100% na GPU com 0 spill",
+                effective_vram_gb
+            ),
+            "Com 3 IAs + IDE abertos, Qwen 2.5 Coder 14B (8.4 GB), Cogito 14B (8.4 GB) e Qwen 3.5 9B (6.1 GB) nunca travam sua RAM. Quando quiser máximo poder em agentes SWE, Devstral Small 2 (14.1 GB · 68% SWE) é o teto real da placa.".to_string(),
         )
     } else if effective_vram_gb >= 7.5 {
-        format!(
-            "Intermediário ({:.0} GB VRAM · {:.0} GB RAM)",
-            effective_vram_gb, ram_gb
+        (
+            format!("Faixa de {:.0} GB VRAM: foque em modelos cirúrgicos de 4–6.5 GB", effective_vram_gb),
+            "Qwen 3.5 9B (6.1 GB · 51% SWE) e as joias RNJ-1 (4.8 GB) e Granite 4 Tiny-H Mamba-2 (3.9 GB) cabem inteiros na GPU com velocidade altíssima.".to_string(),
         )
     } else {
-        format!("Compacto / Notebook ({:.0} GB RAM)", ram_gb)
+        (
+            "Modo leve p/ notebook sem GPU dedicada".to_string(),
+            "Granite 4 Tiny-H (3.9 GB Mamba-2), OLMo 3 7B (4.2 GB) e Gemma 4 E4B (6.1 GB) entregam respostas rápidas sem sufocar a memória do sistema.".to_string(),
+        )
     };
 
     let mut scored: Vec<(i32, ModelRecommendation)> = all_models()
         .into_iter()
         .map(|m| {
-            let (fit, fit_label, fit_score) = if effective_vram_gb >= m.ideal_vram_gb
-                && ram_gb >= m.min_ram_gb
-            {
-                ("ideal", "Perfeito pro seu PC", 40)
-            } else if effective_vram_gb >= m.min_vram_gb && ram_gb >= m.min_ram_gb {
-                ("good", "Roda bem no seu PC", 30)
-            } else if effective_vram_gb == 0.0 && m.min_vram_gb == 0.0 && ram_gb >= m.min_ram_gb {
-                ("ideal", "Ideal p/ notebook", 38)
-            } else if ram_gb >= m.size_gb + 6.0 && effective_vram_gb >= m.min_vram_gb * 0.7 {
-                ("tight", "No limite (usa RAM)", 10)
-            } else {
-                ("too_heavy", "Pesado pro seu PC", -50)
-            };
+            let (fit, fit_label, fit_detail_pt, total_needed, spill, headroom, fit_score) =
+                compute_vram_fit(
+                    effective_vram_gb,
+                    usable_vram_gb,
+                    ram_gb,
+                    m.size_gb,
+                    m.kv_cache_gb,
+                    m.min_vram_gb,
+                );
 
             let use_score = if let Some(pos) = m.best_for.iter().position(|u| u == normalized_use) {
-                if pos == 0 { 50 } else { 32 }
+                if pos == 0 { 44 } else { 28 }
             } else {
-                5
+                4
             };
 
-            let capability_bonus = match normalized_use {
-                "fast" => ((22.0 - m.size_gb).max(0.0) * 1.5) as i32,
-                _ => {
-                    if fit == "ideal" || fit == "good" {
-                        (m.size_gb.min(26.0) * 0.9) as i32
-                    } else {
-                        0
-                    }
+            let gem_bonus = if normalized_use == "gems" && m.tier == "hidden_gem" {
+                32
+            } else if m.tier == "hidden_gem" {
+                4
+            } else {
+                0
+            };
+
+            let domain_quality: i32 = match normalized_use {
+                "coding" => ((m.code_score as i32 * 5 + m.agent_score as i32 * 5) / 10) / 2,
+                "reasoning" => ((m.reasoning_score as i32 * 7 + m.code_score as i32 * 3) / 10) / 2,
+                "fast" => {
+                    let lightness = ((20.0 - m.size_gb).max(0.0) * 2.2) as i32;
+                    lightness + (m.tool_score as i32 / 5)
                 }
+                "gems" => ((m.code_score as i32 + m.reasoning_score as i32 + m.tool_score as i32) / 3) / 2,
+                _ => ((m.code_score as i32 + m.reasoning_score as i32 + m.tool_score as i32) / 3) / 2,
             };
 
-            let friction_bonus = if m.install_method == "ollama" { 12 } else { 2 };
+            let friction_bonus = if m.install_method == "ollama" { 8 } else { 0 };
 
             let installed = if m.install_method == "ollama" {
                 installed_ollama.iter().any(|im| {
-                    im == &m.source_ref
-                        || im.starts_with(&format!("{}:", m.source_ref))
+                    im == &m.source_ref || im.starts_with(&format!("{}:", m.source_ref))
                 })
             } else {
                 qwen4_fable_present
@@ -364,22 +1122,102 @@ pub fn recommend_for_hardware(
                 || (m.id == "qwen4-fable5"
                     && active_model.to_ascii_lowercase().contains("fable-5"));
 
-            let total_score = fit_score + use_score + capability_bonus + friction_bonus;
+            // Honest efficiency score on THIS machine (0..100)
+            let eff_raw = if fit == "ideal" {
+                78.0 + ((16.0 - m.size_gb).max(0.0) * 1.4) + (if m.architecture.contains("Mamba") { 6.0 } else { 0.0 })
+            } else if fit == "good" {
+                68.0 + ((18.0 - m.size_gb).max(0.0) * 0.8)
+            } else if fit == "tight" {
+                42.0 - (spill * 2.5)
+            } else {
+                18.0
+            };
+            let efficiency = eff_raw.clamp(12.0, 99.0).round() as u8;
+
+            let overall_raw = match normalized_use {
+                "coding" => {
+                    m.code_score as f32 * 0.34
+                        + m.agent_score as f32 * 0.34
+                        + m.tool_score as f32 * 0.14
+                        + efficiency as f32 * 0.18
+                }
+                "reasoning" => {
+                    m.reasoning_score as f32 * 0.50
+                        + m.code_score as f32 * 0.25
+                        + efficiency as f32 * 0.25
+                }
+                "fast" => {
+                    efficiency as f32 * 0.50
+                        + m.code_score as f32 * 0.25
+                        + m.tool_score as f32 * 0.25
+                }
+                _ => {
+                    m.code_score as f32 * 0.28
+                        + m.reasoning_score as f32 * 0.26
+                        + m.tool_score as f32 * 0.20
+                        + efficiency as f32 * 0.26
+                }
+            };
+            let overall = if fit == "too_heavy" {
+                (overall_raw * 0.55).round().clamp(15.0, 58.0) as u8
+            } else if fit == "tight" {
+                (overall_raw * 0.82).round().clamp(30.0, 82.0) as u8
+            } else {
+                overall_raw.round().clamp(35.0, 99.0) as u8
+            };
+
+            let why_for_you_pt = if fit == "ideal" && m.tier == "hidden_gem" {
+                format!("Joia fora do radar que cabe 100% na sua GPU ({headroom:.1} GB livres) sem pesar na RAM.")
+            } else if fit == "ideal" {
+                format!("Roda 100% em VRAM com {headroom:.1} GB de folga — ideal mesmo com 3 IAs e IDE abertos.")
+            } else if fit == "good" {
+                format!("Aproveita quase 100% da sua placa de vídeo para máxima inteligência local.")
+            } else if fit == "tight" {
+                format!("Excede sua VRAM em ~{spill:.1} GB (modo híbrido com RAM) — use só se priorizar qualidade sobre velocidade.")
+            } else {
+                format!("Requer ~{total_needed:.1} GB de VRAM; indicado para placas de 24–48 GB ou Mac com memória unificada.")
+            };
+
+            let total_score = fit_score + use_score + gem_bonus + domain_quality + friction_bonus;
             (
                 total_score,
                 ModelRecommendation {
                     id: m.id,
                     name: m.name,
+                    family: m.family,
+                    architecture: m.architecture,
+                    params_label: m.params_label,
+                    context_k: m.context_k,
+                    license: m.license,
+                    tier: m.tier,
                     tagline: m.tagline,
                     reason: m.reason,
+                    tradeoff: m.tradeoff,
                     install_method: m.install_method,
                     source_ref: m.source_ref,
+                    hf_repo: m.hf_repo,
                     size_gb: m.size_gb,
+                    kv_cache_gb: m.kv_cache_gb,
+                    total_vram_needed_gb: total_needed,
+                    ram_spill_gb: spill,
+                    vram_headroom_gb: headroom,
                     speed_hint: m.speed_hint,
                     highlights: m.highlights,
+                    best_for: m.best_for,
+                    scores: ModelAxisScores {
+                        code: m.code_score,
+                        agents: m.agent_score,
+                        reasoning: m.reasoning_score,
+                        efficiency,
+                        overall,
+                    },
                     benchmarks: m.benchmarks,
-                    fit: fit.to_string(),
-                    fit_label: fit_label.to_string(),
+                    live_intel: None,
+                    local_perf: None,
+                    fit,
+                    fit_label,
+                    fit_detail_pt,
+                    why_for_you_pt,
                     recommended: false,
                     already_installed: installed,
                     active,
@@ -391,16 +1229,25 @@ pub fn recommend_for_hardware(
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut models: Vec<ModelRecommendation> = scored.into_iter().map(|(_, m)| m).collect();
-    if let Some(best) = models.iter_mut().find(|m| m.fit != "too_heavy") {
+    if let Some(best) = models.iter_mut().find(|m| m.fit == "ideal" || m.fit == "good") {
+        best.recommended = true;
+    } else if let Some(best) = models.iter_mut().find(|m| m.fit != "too_heavy") {
         best.recommended = true;
     }
 
     CatalogResponse {
         use_case: normalized_use.to_string(),
         hardware_tier_label: tier_label,
-        effective_vram_gb: (effective_vram_gb * 10.0).round() / 10.0,
-        ram_gb: (ram_gb * 10.0).round() / 10.0,
+        effective_vram_gb: round1(effective_vram_gb),
+        usable_vram_gb,
+        ram_gb: round1(ram_gb),
+        advisor_headline_pt,
+        advisor_detail_pt,
+        active_sources: vec!["Catálogo Verificado".into()],
+        aa_key_configured: false,
+        intel_updated_at: None,
         models,
+        hf_gems: Vec::new(),
     }
 }
 
@@ -410,7 +1257,7 @@ mod tests {
     use crate::config::GpuInfo;
 
     #[test]
-    fn picks_qwen4_for_16gb_vram_coding_and_gemma_e4b_for_cpu_laptop() {
+    fn picks_100pct_vram_coder_for_16gb_and_lightweight_for_cpu_laptop() {
         let desktop = HardwareProfile {
             os: "windows".into(),
             arch: "x86_64".into(),
@@ -431,8 +1278,17 @@ mod tests {
         };
         let rec = recommend_for_hardware(&desktop, "coding", &[], "", false);
         let top = rec.models.iter().find(|m| m.recommended).unwrap();
-        assert_eq!(top.id, "qwen4");
+        // On honest 16 GB VRAM physics, top coding pick MUST fit cleanly in GPU (never 34.4 GB qwen4!)
+        assert!(top.fit == "ideal" || top.fit == "good");
+        assert!(top.size_gb <= 14.5);
         assert!(!top.benchmarks.is_empty());
+
+        let qwen4 = rec.models.iter().find(|m| m.id == "qwen4").unwrap();
+        assert_eq!(qwen4.fit, "too_heavy");
+
+        let gems = recommend_for_hardware(&desktop, "gems", &[], "", false);
+        let top_gem = gems.models.iter().find(|m| m.recommended).unwrap();
+        assert_eq!(top_gem.tier, "hidden_gem");
 
         let laptop = HardwareProfile {
             gpu: None,
