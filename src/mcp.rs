@@ -885,6 +885,132 @@ async fn dispatch_tool_call(
                 latest_p.percent, latest_p.status_pt
             )))
         }
+        "equinox_profile_recommend" => {
+            let mut active_cfg = cfg.clone();
+            let mut changed = false;
+            if let Some(r) = args.get("role").and_then(|v| v.as_str()) {
+                let norm = r.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
+                ) {
+                    active_cfg.user_profile.role = norm;
+                    changed = true;
+                }
+            }
+            if let Some(p) = args.get("priority").and_then(|v| v.as_str()) {
+                let norm = p.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+                ) {
+                    active_cfg.user_profile.priority = norm;
+                    changed = true;
+                }
+            }
+            if let Some(l) = args.get("language").and_then(|v| v.as_str()) {
+                let norm = l.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "pt" | "en" | "bilingual") {
+                    active_cfg.user_profile.language = norm;
+                    changed = true;
+                }
+            }
+            if let Some(m) = args.get("multitask_load").and_then(|v| v.as_str()) {
+                let norm = m.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "auto" | "light" | "heavy") {
+                    active_cfg.user_profile.multitask_load = norm;
+                    changed = true;
+                }
+            }
+            if let Some(arr) = args.get("stacks").and_then(|v| v.as_array()) {
+                active_cfg.user_profile.stacks = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .collect();
+                changed = true;
+            }
+            if let Some(note) = args.get("focus_note").and_then(|v| v.as_str()) {
+                active_cfg.user_profile.focus_note = note.trim().chars().take(240).collect();
+                changed = true;
+            }
+            if changed {
+                let mut w = cfg_lock.write().await;
+                w.user_profile = active_cfg.user_profile.clone();
+                let _ = w.save();
+                crate::warm_cache::evict_prefix("models:");
+                crate::warm_cache::evict_prefix("profile:");
+                crate::warm_cache::evict_prefix("agora");
+                let _ = tx.send(json!({"type": "profile_updated"}).to_string());
+            }
+
+            let hw = crate::config::detect_hardware();
+            let ollama_models = if crate::config::which_binary("ollama").is_some() {
+                crate::setup::detect_ollama_models().await
+            } else {
+                vec![]
+            };
+            let eng_st = engine.status(&active_cfg.local_engine).await;
+            let mut cat = crate::catalog::recommend_for_hardware(
+                &hw,
+                "for_you",
+                &ollama_models,
+                &eng_st.active_model,
+                crate::setup::has_qwen4_fable_files(),
+            );
+            let prof = crate::profile_advisor::resolve_user_profile_inner(db, &active_cfg, &hw, false);
+            if changed {
+                crate::profile_advisor::sync_profile_to_shared_brain(db, &prof);
+            }
+            crate::profile_advisor::apply_profile_to_models(&mut cat.models, &prof, "for_you");
+            let report = crate::profile_advisor::build_profile_advisor_report(
+                prof,
+                &cat.models,
+                cat.usable_vram_gb,
+            );
+
+            let mut md = format!(
+                "## Perfil Vivo & Recomendações Equinox\n- **Resumo:** {} (confiança {}%)\n- **Hardware:** {}\n- **Headline:** {}\n- **Dica:** {}\n\n### Top 5 Modelos Locais para o seu Perfil\n| # | Modelo | Match | VRAM | Encaixe | Motivo |\n|---|--------|-------|------|---------|--------|\n",
+                report.profile.signals_summary_pt,
+                report.profile.confidence_pct,
+                cat.hardware_tier_label,
+                report.headline_pt,
+                report.next_tip_pt
+            );
+            for (idx, m) in cat.models.iter().take(5).enumerate() {
+                md.push_str(&format!(
+                    "| #{} | `{}` ({}) | **{}%** | {:.1} GB | {} | {} |\n",
+                    idx + 1,
+                    m.id,
+                    m.name,
+                    m.profile_match,
+                    m.size_gb,
+                    m.fit_label,
+                    m.why_for_you_pt
+                ));
+            }
+            if let Some(ref duo) = report.local_duo {
+                md.push_str(&format!(
+                    "\n### Dupla Local Recomendada\n- **Dia a dia (0 spill):** `{}` ({}% match)\n",
+                    duo.daily_driver.id, duo.daily_driver.profile_match
+                ));
+                if let Some(ref hh) = duo.heavy_hitter {
+                    md.push_str(&format!(
+                        "- **Especialista pesado:** `{}` ({}% match)\n",
+                        hh.id, hh.profile_match
+                    ));
+                }
+            }
+            md.push_str("\n### Qual IA usar para quê (Seu Squad)\n| Cenário | Melhor IA | Alternativa | Custo / Quota |\n|---------|-----------|-------------|---------------|\n");
+            for sc in &report.squad {
+                md.push_str(&format!(
+                    "| {} | **{}** | {} | {} |\n",
+                    sc.task_pt, sc.best_label, sc.fallback_label, sc.cost_hint
+                ));
+            }
+            Ok(tool_text_ok(&md))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -1249,6 +1375,21 @@ fn mcp_tool_definitions() -> Value {
                     "task_ids": { "type": "array", "items": { "type": "string" } },
                     "wait": { "type": "boolean", "description": "Wait synchronously for the scorecard (default true)" },
                     "wait_timeout_secs": { "type": "integer", "description": "Bounded wait cap in seconds (default 115, max 180)" }
+                }
+            }
+        },
+        {
+            "name": "equinox_profile_recommend",
+            "description": "Inspect (or update) the user's Live Profile and return personalized Local GPU Model recommendations (ranked by Profile Match % with Arena evidence + 2-model duo) and the custom 'Which AI to use for what' Squad routing matrix across Claude, Codex, Gemini, and Local GPU.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "enum": ["auto", "fullstack", "backend", "gamedev", "data_ai", "mobile", "product_writing"] },
+                    "priority": { "type": "string", "enum": ["balanced", "speed_multitask", "max_quality", "long_context", "privacy_offline"] },
+                    "language": { "type": "string", "enum": ["pt", "en", "bilingual"] },
+                    "multitask_load": { "type": "string", "enum": ["auto", "light", "heavy"] },
+                    "stacks": { "type": "array", "items": { "type": "string" } },
+                    "focus_note": { "type": "string" }
                 }
             }
         }

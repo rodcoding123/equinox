@@ -1,4 +1,7 @@
 use crate::config::HardwareProfile;
+use crate::profile_advisor::{
+    AiSquadScenario, ArenaModelEvidence, LocalDuoRecommendation, ResolvedUserProfile,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +142,15 @@ pub struct ModelRecommendation {
     pub benchmarks: Vec<BenchmarkScore>,
     pub live_intel: Option<LiveModelIntel>,
     pub local_perf: Option<LocalPerfStats>,
+    /// Personalized match score (0..100) fusing user profile, stack, multitask load & Arena runs
+    #[serde(default)]
+    pub profile_match: u8,
+    /// Short 1-3 human pills explaining why this model fits THIS user
+    #[serde(default)]
+    pub profile_reasons_pt: Vec<String>,
+    /// Empirical Arena score/speed/blind-wins measured on THIS user's GPU
+    #[serde(default)]
+    pub arena_perf: Option<ArenaModelEvidence>,
     /// "ideal" | "good" | "tight" | "too_heavy"
     pub fit: String,
     pub fit_label: String,
@@ -161,6 +173,14 @@ pub struct CatalogResponse {
     pub active_sources: Vec<String>,
     pub aa_key_configured: bool,
     pub intel_updated_at: Option<String>,
+    #[serde(default)]
+    pub profile: Option<ResolvedUserProfile>,
+    #[serde(default)]
+    pub local_duo: Option<LocalDuoRecommendation>,
+    #[serde(default)]
+    pub ai_squad: Vec<AiSquadScenario>,
+    #[serde(default)]
+    pub next_tip_pt: Option<String>,
     pub models: Vec<ModelRecommendation>,
     pub hf_gems: Vec<HfDiscoveredGem>,
 }
@@ -1002,8 +1022,8 @@ pub fn recommend_for_hardware(
     qwen4_fable_present: bool,
 ) -> CatalogResponse {
     let normalized_use = match use_case {
-        "balanced" | "fast" | "reasoning" | "gems" => use_case,
-        _ => "coding",
+        "for_you" | "balanced" | "fast" | "reasoning" | "gems" | "coding" => use_case,
+        _ => "for_you",
     };
 
     let ram_gb = (hw.ram_total_mb as f32) / 1024.0;
@@ -1214,6 +1234,9 @@ pub fn recommend_for_hardware(
                     benchmarks: m.benchmarks,
                     live_intel: None,
                     local_perf: None,
+                    profile_match: overall,
+                    profile_reasons_pt: Vec::new(),
+                    arena_perf: None,
                     fit,
                     fit_label,
                     fit_detail_pt,
@@ -1246,6 +1269,10 @@ pub fn recommend_for_hardware(
         active_sources: vec!["Catálogo Verificado".into()],
         aa_key_configured: false,
         intel_updated_at: None,
+        profile: None,
+        local_duo: None,
+        ai_squad: Vec::new(),
+        next_tip_pt: None,
         models,
         hf_gems: Vec::new(),
     }

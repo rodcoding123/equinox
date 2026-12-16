@@ -1,0 +1,1497 @@
+use crate::arena::ArenaRunResult;
+use crate::catalog::{HfDiscoveredGem, ModelRecommendation};
+use crate::config::{self, EquinoxConfig, HardwareProfile, UserProfileConfig};
+use crate::db::{Db, NewMemory};
+use crate::insights;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMixSlice {
+    pub category: String,
+    pub label_pt: String,
+    pub count: usize,
+    pub share_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaModelEvidence {
+    pub model: String,
+    pub best_score: f32,
+    pub avg_tps: f32,
+    pub blind_wins: u32,
+    pub judge_score: Option<f32>,
+    pub runs_count: u32,
+    pub latest_suite: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedUserProfile {
+    pub configured: UserProfileConfig,
+    pub effective_role: String,
+    pub effective_role_label_pt: String,
+    pub effective_priority: String,
+    pub effective_priority_label_pt: String,
+    pub effective_language: String,
+    pub effective_language_label_pt: String,
+    pub effective_multitask: String,
+    pub effective_multitask_label_pt: String,
+    pub detected_stacks: Vec<String>,
+    pub task_mix: Vec<TaskMixSlice>,
+    pub connected_providers: Vec<String>,
+    pub coolest_provider: String,
+    pub active_local_model: String,
+    pub arena_tested_count: usize,
+    pub confidence_pct: u8,
+    pub auto_inferred: bool,
+    pub signals_summary_pt: String,
+    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    pub arena_evidence: HashMap<String, ArenaModelEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalDuoPick {
+    pub id: String,
+    pub name: String,
+    pub role_label_pt: String,
+    pub size_gb: f32,
+    pub fit_label: String,
+    pub profile_match: u8,
+    pub why_pt: String,
+    pub already_installed: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalDuoRecommendation {
+    pub daily_driver: LocalDuoPick,
+    pub heavy_hitter: Option<LocalDuoPick>,
+    pub rationale_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSquadScenario {
+    pub id: String,
+    pub task_pt: String,
+    /// "claude" | "codex" | "gemini" | "local"
+    pub best_ai: String,
+    pub best_label: String,
+    pub fallback_label: String,
+    pub why_pt: String,
+    pub cost_hint: String,
+    pub is_local_free: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileAdvisorReport {
+    pub profile: ResolvedUserProfile,
+    pub local_duo: Option<LocalDuoRecommendation>,
+    pub squad: Vec<AiSquadScenario>,
+    pub headline_pt: String,
+    pub next_tip_pt: String,
+}
+
+fn norm_key(raw: &str) -> String {
+    raw.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+pub fn role_label_pt(role: &str) -> &'static str {
+    match role {
+        "fullstack" => "Full-Stack",
+        "backend" => "Backend / Systems",
+        "gamedev" => "Game Dev / 3D",
+        "data_ai" => "Dados / IA / ML",
+        "mobile" => "Mobile",
+        "product_writing" => "Produto & Escrita",
+        _ => "Full-Stack",
+    }
+}
+
+pub fn priority_label_pt(priority: &str) -> &'static str {
+    match priority {
+        "speed_multitask" => "Velocidade & Multitarefa",
+        "max_quality" => "Máxima Inteligência",
+        "long_context" => "Contexto Longo",
+        "privacy_offline" => "Máximo Offline ($0)",
+        _ => "Equilíbrio Inteligente",
+    }
+}
+
+pub fn language_label_pt(lang: &str) -> &'static str {
+    match lang {
+        "en" => "English",
+        "bilingual" => "Bilíngue (PT+EN)",
+        _ => "Português BR",
+    }
+}
+
+pub fn multitask_label_pt(mt: &str) -> &'static str {
+    match mt {
+        "heavy" => "Pesado (2–3 IAs + IDE)",
+        "light" => "Leve (1 IDE / foco único)",
+        _ => "Equilibrado",
+    }
+}
+
+fn provider_display(p: &str) -> &'static str {
+    match p {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini / Antigravity",
+        "local" => "GPU Local",
+        _ => "Frontier",
+    }
+}
+
+/// Fast (<2ms per repo) top-level manifest fingerprint — zero deep directory walks!
+fn sniff_repo_stacks(repo_path: &str, stacks: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let root = Path::new(repo_path);
+    if !root.is_dir() {
+        return;
+    }
+    let mut add = |name: &str| {
+        let key = name.to_ascii_lowercase();
+        if seen.insert(key) {
+            stacks.push(name.to_string());
+        }
+    };
+
+    if root.join("Cargo.toml").is_file() {
+        add("Rust");
+    }
+    if root.join("go.mod").is_file() {
+        add("Go");
+    }
+    if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() {
+        add("Python");
+    }
+    if root.join("composer.json").is_file() {
+        add("PHP");
+    }
+    if root.join("pubspec.yaml").is_file() {
+        add("Flutter");
+    }
+    if root.join("Package.swift").is_file() {
+        add("Swift");
+    }
+    if root.join("supabase").is_dir() {
+        add("SQL/Supabase");
+    }
+    if root.join("Assets").is_dir() && root.join("ProjectSettings").is_dir() {
+        add("Unity/C#");
+    }
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten().take(40) {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.ends_with(".uproject") {
+                add("Unreal/C++");
+            } else if n.ends_with(".csproj") || n.ends_with(".sln") {
+                add("C#/.NET");
+            } else if n == "pom.xml" || n == "build.gradle" || n == "build.gradle.kts" {
+                add("Java/Kotlin");
+            }
+        }
+    }
+
+    for pkg_path in [root.join("package.json"), root.join("web").join("package.json")] {
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+            let low = raw.to_ascii_lowercase();
+            if low.contains("typescript") {
+                add("TypeScript");
+            } else {
+                add("JavaScript");
+            }
+            if low.contains("\"react\"") || low.contains("\"next\"") {
+                add("React/Next");
+            }
+            if low.contains("\"vue\"") || low.contains("\"nuxt\"") {
+                add("Vue/Nuxt");
+            }
+            if low.contains("\"three\"") || low.contains("babylon") || low.contains("phaser") {
+                add("3D/WebGL");
+            }
+            if low.contains("supabase") || low.contains("prisma") || low.contains("drizzle") {
+                add("SQL/Supabase");
+            }
+        }
+    }
+}
+
+/// Extracts real Arena performance + Blind A/B votes + AI Judge scores from SQLite runs.
+pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
+    let mut map: HashMap<String, ArenaModelEvidence> = HashMap::new();
+    let Ok(rows) = db.list_arena_runs(25) else {
+        return map;
+    };
+    for payload in rows {
+        let Ok(run) = serde_json::from_str::<ArenaRunResult>(&payload) else {
+            continue;
+        };
+        let mut blind_counts: HashMap<String, u32> = HashMap::new();
+        for winner in run.blind_votes.values() {
+            if winner != "tie" && !winner.trim().is_empty() {
+                *blind_counts.entry(norm_key(winner)).or_insert(0) += 1;
+            }
+        }
+        for mr in &run.results {
+            let k = norm_key(&mr.model);
+            if k.is_empty() {
+                continue;
+            }
+            let judge_sc = run
+                .judge_verdict
+                .as_ref()
+                .and_then(|jv| {
+                    jv.model_scores.get(&mr.model).copied().or_else(|| {
+                        jv.model_scores
+                            .iter()
+                            .find(|(jm, _)| norm_key(jm) == k)
+                            .map(|(_, v)| *v)
+                    })
+                });
+            let bwins = blind_counts.get(&k).copied().unwrap_or(0);
+
+            let entry = map.entry(k).or_insert_with(|| ArenaModelEvidence {
+                model: mr.model.clone(),
+                best_score: mr.overall_score,
+                avg_tps: mr.speed_avg_tps,
+                blind_wins: 0,
+                judge_score: judge_sc,
+                runs_count: 0,
+                latest_suite: run.suite_label_pt.clone(),
+            });
+            if mr.overall_score > entry.best_score {
+                entry.best_score = mr.overall_score;
+            }
+            if entry.runs_count == 0 {
+                entry.avg_tps = mr.speed_avg_tps;
+                entry.latest_suite = run.suite_label_pt.clone();
+            } else {
+                entry.avg_tps =
+                    ((entry.avg_tps * entry.runs_count as f32) + mr.speed_avg_tps)
+                        / (entry.runs_count as f32 + 1.0);
+            }
+            entry.blind_wins += bwins;
+            if entry.judge_score.is_none() && judge_sc.is_some() {
+                entry.judge_score = judge_sc;
+            }
+            entry.runs_count += 1;
+        }
+    }
+    for v in map.values_mut() {
+        v.best_score = (v.best_score * 10.0).round() / 10.0;
+        v.avg_tps = (v.avg_tps * 10.0).round() / 10.0;
+    }
+    map
+}
+
+fn find_arena_evidence(
+    map: &HashMap<String, ArenaModelEvidence>,
+    candidates: &[String],
+) -> Option<ArenaModelEvidence> {
+    for c in candidates {
+        let k = norm_key(c);
+        if k.len() < 4 {
+            continue;
+        }
+        if let Some(ev) = map.get(&k) {
+            return Some(ev.clone());
+        }
+        if let Some((_, ev)) = map
+            .iter()
+            .find(|(mk, _)| mk.contains(&k) || (mk.len() >= 6 && k.contains(mk.as_str())))
+        {
+            return Some(ev.clone());
+        }
+    }
+    None
+}
+
+/// Resolves the live hybrid user profile in <12ms combining explicit UserProfileConfig
+/// with real local signals (active repos, work order mix, Shared Brain, Arena & connected AIs).
+pub fn resolve_user_profile(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    hw: &HardwareProfile,
+) -> ResolvedUserProfile {
+    resolve_user_profile_inner(db, cfg, hw, true)
+}
+
+pub fn resolve_user_profile_inner(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    hw: &HardwareProfile,
+    include_live_quota: bool,
+) -> ResolvedUserProfile {
+    let user_cfg = cfg.user_profile.clone();
+
+    // 1. Collect stacks (user picks first, then auto-detected from active repos + Shared Brain)
+    let mut stacks: Vec<String> = Vec::new();
+    let mut seen_stacks: HashSet<String> = HashSet::new();
+    for s in &user_cfg.stacks {
+        let clean = s.trim();
+        if !clean.is_empty() && seen_stacks.insert(clean.to_ascii_lowercase()) {
+            stacks.push(clean.to_string());
+        }
+    }
+
+    let mut seen_repos: HashSet<String> = HashSet::new();
+    let wos = db.list_work_orders(120).unwrap_or_default();
+    let mut cat_counts: HashMap<&'static str, usize> = HashMap::new();
+
+    for wo in &wos {
+        let rp = wo.repo_path.trim();
+        if !rp.is_empty() && seen_repos.insert(rp.to_ascii_lowercase()) {
+            sniff_repo_stacks(rp, &mut stacks, &mut seen_stacks);
+        }
+        let cat = wo.task_category.to_ascii_lowercase();
+        let bucket = if cat.contains("test") {
+            "tests"
+        } else if cat.contains("doc") || cat.contains("review") || cat.contains("summary") {
+            "docs_review"
+        } else if cat.contains("debug") || cat.contains("fix") {
+            "debug"
+        } else if cat.contains("json") || cat.contains("tool") || cat.contains("i18n") {
+            "structured"
+        } else {
+            "coding"
+        };
+        *cat_counts.entry(bucket).or_insert(0) += 1;
+    }
+
+    if let Ok(hfs) = db.list_session_handoffs(None, None, 20) {
+        for h in hfs {
+            let rp = h.repo_path.trim();
+            if !rp.is_empty() && seen_repos.insert(rp.to_ascii_lowercase()) {
+                sniff_repo_stacks(rp, &mut stacks, &mut seen_stacks);
+            }
+        }
+    }
+
+    if let Ok(mems) = db.list_memories(None, None, 40) {
+        let mut blob = String::new();
+        for m in mems {
+            if matches!(m.kind.as_str(), "user_profile" | "preference" | "project") {
+                blob.push(' ');
+                blob.push_str(&m.title);
+                blob.push(' ');
+                blob.push_str(&m.content);
+            }
+        }
+        let low = blob.to_ascii_lowercase();
+        for (needle, label) in [
+            ("typescript", "TypeScript"),
+            ("rust", "Rust"),
+            ("python", "Python"),
+            ("supabase", "SQL/Supabase"),
+            ("postgres", "SQL/Supabase"),
+            ("react", "React/Next"),
+            ("vue", "Vue/Nuxt"),
+            ("laravel", "PHP"),
+            ("flutter", "Flutter"),
+            ("golang", "Go"),
+            ("three.js", "3D/WebGL"),
+            ("webgl", "3D/WebGL"),
+            ("unreal", "Unreal/C++"),
+            ("unity", "Unity/C#"),
+        ] {
+            if low.contains(needle) && seen_stacks.insert(label.to_ascii_lowercase()) {
+                stacks.push(label.to_string());
+            }
+        }
+    }
+    stacks.truncate(8);
+
+    // 2. Task mix breakdown
+    let total_wos: usize = cat_counts.values().sum();
+    let mut task_mix: Vec<TaskMixSlice> = cat_counts
+        .into_iter()
+        .map(|(cat, count)| {
+            let label_pt = match cat {
+                "tests" => "Testes unitários",
+                "docs_review" => "Revisão & Docs",
+                "debug" => "Debug & Correções",
+                "structured" => "JSON / i18n / Agentes",
+                _ => "Código & Refatoração",
+            }
+            .to_string();
+            let share_pct = if total_wos > 0 {
+                (((count as f32 / total_wos as f32) * 100.0).round() as u8).min(100)
+            } else {
+                0
+            };
+            TaskMixSlice {
+                category: cat.to_string(),
+                label_pt,
+                count,
+                share_pct,
+            }
+        })
+        .collect();
+    task_mix.sort_by(|a, b| b.count.cmp(&a.count));
+
+    // 3. Connected paid providers + coolest quota provider right now
+    let mut connected_providers = Vec::new();
+    for (name, bin) in [
+        ("claude", cfg.providers.claude_bin.as_str()),
+        ("codex", cfg.providers.codex_bin.as_str()),
+        ("gemini", cfg.providers.gemini_bin.as_str()),
+    ] {
+        let installed = config::which_binary(bin).is_some()
+            || (name == "gemini"
+                && dirs::home_dir()
+                    .map(|h| h.join(".gemini").join("antigravity").is_dir())
+                    .unwrap_or(false));
+        if installed {
+            connected_providers.push(name.to_string());
+        }
+    }
+
+    let coolest_provider = if include_live_quota {
+        insights::compute_quota_radar(db, cfg).coolest_provider
+    } else {
+        connected_providers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "claude".to_string())
+    };
+
+    // 4. Infer effective role if set to "auto"
+    let auto_inferred = user_cfg.role == "auto" && user_cfg.stacks.is_empty() && user_cfg.focus_note.trim().is_empty();
+    let stack_low: Vec<String> = stacks.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let has_stack = |k: &str| stack_low.iter().any(|s| s.contains(k));
+
+    let effective_role = if user_cfg.role != "auto" && !user_cfg.role.trim().is_empty() {
+        user_cfg.role.trim().to_ascii_lowercase()
+    } else if has_stack("unreal") || has_stack("unity") || (has_stack("3d/webgl") && !has_stack("sql")) {
+        "gamedev".to_string()
+    } else if (has_stack("flutter") || has_stack("swift")) && !has_stack("rust") && !has_stack("go") {
+        "mobile".to_string()
+    } else if has_stack("python") && !has_stack("typescript") && !has_stack("react") && !has_stack("vue") {
+        "data_ai".to_string()
+    } else if (has_stack("rust") || has_stack("go") || has_stack("c#")) && !has_stack("react") && !has_stack("vue") {
+        "backend".to_string()
+    } else if !stacks.is_empty() {
+        "fullstack".to_string()
+    } else {
+        "fullstack".to_string()
+    };
+
+    // 5. Effective multitask load (auto detects "heavy" when user runs 2+ frontier AIs or RAM is tight)
+    let effective_multitask = if user_cfg.multitask_load != "auto" && !user_cfg.multitask_load.trim().is_empty() {
+        user_cfg.multitask_load.trim().to_ascii_lowercase()
+    } else if connected_providers.len() >= 2 || hw.ram_available_mb < 10_000 {
+        "heavy".to_string()
+    } else {
+        "light".to_string()
+    };
+
+    let effective_priority = if matches!(
+        user_cfg.priority.as_str(),
+        "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+    ) {
+        user_cfg.priority.clone()
+    } else {
+        "balanced".to_string()
+    };
+
+    let effective_language = if matches!(user_cfg.language.as_str(), "pt" | "en" | "bilingual") {
+        user_cfg.language.clone()
+    } else {
+        "pt".to_string()
+    };
+
+    // 6. Arena real evidence
+    let arena_evidence = collect_arena_evidence(db);
+    let arena_tested_count = arena_evidence.len();
+
+    // 7. Profile richness confidence (45% Day-0 -> up to 98% with repos + WOs + Arena + explicit prefs)
+    let mut conf: i32 = 45;
+    if !stacks.is_empty() {
+        conf += 15;
+    }
+    if total_wos >= 3 {
+        conf += 12;
+    }
+    if arena_tested_count >= 1 {
+        conf += 14;
+    }
+    if !auto_inferred {
+        conf += 12;
+    }
+    let confidence_pct = conf.clamp(45, 98) as u8;
+
+    let mut summary_parts = vec![format!(
+        "{}{}",
+        role_label_pt(&effective_role),
+        if user_cfg.role == "auto" { " (auto)" } else { "" }
+    )];
+    if !stacks.is_empty() {
+        summary_parts.push(stacks.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+    }
+    if effective_multitask == "heavy" {
+        summary_parts.push(format!(
+            "{} IAs em paralelo",
+            connected_providers.len().max(2)
+        ));
+    }
+    if arena_tested_count > 0 {
+        summary_parts.push(format!("{arena_tested_count} medido(s) na Arena"));
+    } else {
+        summary_parts.push(language_label_pt(&effective_language).to_string());
+    }
+
+    ResolvedUserProfile {
+        configured: user_cfg,
+        effective_role_label_pt: role_label_pt(&effective_role).to_string(),
+        effective_role,
+        effective_priority_label_pt: priority_label_pt(&effective_priority).to_string(),
+        effective_priority,
+        effective_language_label_pt: language_label_pt(&effective_language).to_string(),
+        effective_language,
+        effective_multitask_label_pt: multitask_label_pt(&effective_multitask).to_string(),
+        effective_multitask,
+        detected_stacks: stacks,
+        task_mix,
+        connected_providers,
+        coolest_provider,
+        active_local_model: cfg.local_engine.model.clone(),
+        arena_tested_count,
+        confidence_pct,
+        auto_inferred,
+        signals_summary_pt: summary_parts.join(" · "),
+        arena_evidence,
+    }
+}
+
+/// Computes a truly personalized Profile Match % (0..100), human micro-reasons, and contextual
+/// `why_for_you_pt` for every catalog model, fusing hardware physics, user profile, stack,
+/// language, Work Order telemetry, and REAL Arena runs!
+pub fn apply_profile_to_models(
+    models: &mut [ModelRecommendation],
+    profile: &ResolvedUserProfile,
+    use_case: &str,
+) {
+    let stack_low: Vec<String> = profile
+        .detected_stacks
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let is_coder_role = matches!(
+        profile.effective_role.as_str(),
+        "fullstack" | "backend" | "gamedev" | "mobile"
+    );
+    let is_data_role = profile.effective_role == "data_ai";
+    let is_writing_role = profile.effective_role == "product_writing";
+    let wants_pt = profile.effective_language == "pt" || profile.effective_language == "bilingual";
+    let heavy_multitask = profile.effective_multitask == "heavy"
+        || profile.effective_priority == "speed_multitask";
+    let heavy_tests = profile
+        .task_mix
+        .iter()
+        .any(|t| t.category == "tests" && t.share_pct >= 25);
+
+    for m in models.iter_mut() {
+        let mut cands = vec![m.source_ref.clone(), m.id.clone(), m.name.clone()];
+        if let Some(ref repo) = m.hf_repo {
+            cands.push(repo.clone());
+        }
+        let arena_ev = find_arena_evidence(&profile.arena_evidence, &cands);
+        m.arena_perf = arena_ev.clone();
+
+        // 1. Role & Priority weighted base capability (0..100)
+        let code = m.scores.code as f32;
+        let agents = m.scores.agents as f32;
+        let reasoning = m.scores.reasoning as f32;
+        let eff = m.scores.efficiency as f32;
+
+        let mut base = if is_writing_role {
+            reasoning * 0.38 + eff * 0.32 + agents * 0.18 + code * 0.12
+        } else if is_data_role {
+            reasoning * 0.36 + code * 0.34 + eff * 0.18 + agents * 0.12
+        } else {
+            // Fullstack / Backend / GameDev / Mobile
+            code * 0.34 + agents * 0.30 + eff * 0.22 + reasoning * 0.14
+        };
+
+        // 2. Priority adjustments
+        let mut reasons: Vec<String> = Vec::new();
+        match profile.effective_priority.as_str() {
+            "speed_multitask" => {
+                if m.fit == "ideal" && m.vram_headroom_gb >= 3.5 {
+                    base += 8.0;
+                    reasons.push(format!(
+                        "Folga real de {:.1} GB VRAM",
+                        m.vram_headroom_gb
+                    ));
+                } else if m.fit == "tight" {
+                    base -= 14.0;
+                }
+            }
+            "max_quality" => {
+                base += ((code.max(reasoning) - 75.0).max(0.0)) * 0.35;
+                if m.fit == "good" {
+                    base += 4.5;
+                }
+            }
+            "long_context" => {
+                if m.context_k >= 128 {
+                    base += 6.5;
+                    reasons.push(format!("Contexto longo {}K", m.context_k));
+                }
+                if m.architecture.contains("Mamba") {
+                    base += 6.0;
+                    reasons.push("KV-cache Mamba-2 ultraleve".into());
+                }
+            }
+            "privacy_offline" => {
+                if m.fit == "ideal" || m.fit == "good" {
+                    base += 5.0;
+                }
+                if m.license.contains("Apache") || m.license.contains("MIT") {
+                    base += 3.0;
+                    reasons.push(format!("Licença aberta {}", m.license));
+                }
+            }
+            _ => {}
+        }
+
+        // 3. Heavy multitasking (2-3 frontier AIs + IDE open simultaneously)
+        if heavy_multitask {
+            if m.fit == "ideal" && m.vram_headroom_gb >= 3.0 {
+                base += 6.0;
+                if reasons.len() < 3 {
+                    reasons.push(format!(
+                        "0 spill c/ {} IAs abertas",
+                        profile.connected_providers.len().max(2)
+                    ));
+                }
+            } else if m.fit == "tight" {
+                base -= 12.0;
+            }
+        }
+
+        // 4. Language (PT-BR fluency) bonus for families empirically strong in Portuguese
+        let fam_low = m.family.to_ascii_lowercase();
+        let id_low = m.id.to_ascii_lowercase();
+        if wants_pt
+            && (fam_low.contains("qwen")
+                || fam_low.contains("gemma")
+                || fam_low.contains("glm")
+                || fam_low.contains("cogito")
+                || fam_low.contains("gpt")
+                || fam_low.contains("mistral"))
+        {
+            base += if is_writing_role { 5.5 } else { 2.0 };
+            if is_writing_role && reasons.len() < 3 {
+                reasons.push("Português natural".into());
+            }
+        }
+
+        // 5. Stack & real task-mix affinity
+        if is_coder_role && !stack_low.is_empty() {
+            let coder_specialist = id_low.contains("coder")
+                || id_low.contains("devstral")
+                || id_low.contains("qwen3.5")
+                || id_low.contains("qwen3")
+                || id_low.contains("cogito")
+                || id_low.contains("rnj");
+            if coder_specialist {
+                base += 4.0;
+                let top_stack = profile
+                    .detected_stacks
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                if !top_stack.is_empty() && reasons.len() < 3 {
+                    reasons.push(format!("Forte em {top_stack}"));
+                }
+            }
+            if heavy_tests && (id_low.contains("coder") || id_low.contains("qwen3.5") || id_low.contains("devstral")) {
+                base += 3.0;
+                if reasons.len() < 3 {
+                    reasons.push("Alto acerto em testes".into());
+                }
+            }
+        }
+
+        // 6. REAL Evidence Fusion: User's own Arena Runs + Blind A/B Wins + AI Judge + Work Orders!
+        if let Some(ref ev) = arena_ev {
+            // Pull score decisively toward real empirical result measured on THIS GPU!
+            base = base * 0.62 + ev.best_score * 0.38;
+            if ev.blind_wins > 0 {
+                base += (ev.blind_wins as f32 * 3.0).min(9.0);
+            }
+            if let Some(js) = ev.judge_score {
+                base = base * 0.85 + js * 0.15;
+            }
+            reasons.insert(
+                0,
+                format!(
+                    "Arena real: {:.0}/100 · {:.0} tok/s",
+                    ev.best_score, ev.avg_tps
+                ),
+            );
+        }
+        if let Some(ref lp) = m.local_perf {
+            if lp.tasks_run >= 3 {
+                let delta = ((lp.avg_quality - 70.0) * 0.22).clamp(-8.0, 7.0);
+                base += delta;
+                if arena_ev.is_none() && lp.avg_quality >= 78.0 {
+                    reasons.insert(
+                        0,
+                        format!(
+                            "Na sua GPU: {:.0}/100 ({} tarefas)",
+                            lp.avg_quality, lp.tasks_run
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 7. Hardware physics cap — never recommend an OOM/spill model above a clean GPU fit!
+        let final_match = if m.fit == "too_heavy" {
+            (base * 0.45).round().clamp(14.0, 49.0) as u8
+        } else if m.fit == "tight" {
+            (base * 0.76).round().clamp(28.0, 78.0) as u8
+        } else if m.fit == "good" {
+            base.round().clamp(42.0, 96.0) as u8
+        } else {
+            base.round().clamp(45.0, 99.0) as u8
+        };
+
+        m.profile_match = final_match;
+        reasons.truncate(3);
+        m.profile_reasons_pt = reasons;
+
+        // 8. Rewrite human `why_for_you_pt` tailored directly to THIS user's profile & evidence!
+        let stack_str = if profile.detected_stacks.is_empty() {
+            profile.effective_role_label_pt.clone()
+        } else {
+            profile
+                .detected_stacks
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+
+        m.why_for_you_pt = if let Some(ref ev) = arena_ev {
+            format!(
+                "Comprovado na sua máquina: {:.1}/100 na Arena a {:.0} tok/s{} — {}.",
+                ev.best_score,
+                ev.avg_tps,
+                if ev.blind_wins > 0 {
+                    format!(" (+{} voto(s) no Modo Cego)", ev.blind_wins)
+                } else {
+                    String::new()
+                },
+                if m.fit == "ideal" {
+                    format!("100% VRAM com {:.1} GB livres", m.vram_headroom_gb)
+                } else {
+                    m.fit_label.clone()
+                }
+            )
+        } else if m.fit == "ideal" {
+            format!(
+                "Encaixe {}% para seu perfil {} ({stack_str}): roda 100% em VRAM com {:.1} GB livres{}.",
+                final_match,
+                profile.effective_role_label_pt,
+                m.vram_headroom_gb,
+                if heavy_multitask {
+                    " sem travar suas IAs paralelas"
+                } else {
+                    ""
+                }
+            )
+        } else if m.fit == "good" {
+            format!(
+                "Teto de qualidade para {} ({stack_str}): usa quase toda sua GPU — ideal quando não há processos pesados na VRAM.",
+                profile.effective_role_label_pt
+            )
+        } else if m.fit == "tight" {
+            format!(
+                "Transborda ~{:.1} GB para RAM — para seu perfil {}, modelos 100% GPU entregam mais agilidade no dia a dia.",
+                m.ram_spill_gb, profile.effective_multitask_label_pt
+            )
+        } else {
+            format!(
+                "Exige {:.1} GB de VRAM — acima da sua GPU atual; melhor manter para máquinas de 24–48 GB.",
+                m.total_vram_needed_gb
+            )
+        };
+    }
+
+    // When user is on default "for_you" view, sort directly by Profile Match!
+    if use_case == "for_you" {
+        models.sort_by(|a, b| {
+            let a_fits = a.fit != "too_heavy";
+            let b_fits = b.fit != "too_heavy";
+            b_fits
+                .cmp(&a_fits)
+                .then_with(|| b.profile_match.cmp(&a.profile_match))
+                .then_with(|| b.scores.overall.cmp(&a.scores.overall))
+        });
+        for m in models.iter_mut() {
+            m.recommended = false;
+        }
+        if let Some(best) = models
+            .iter_mut()
+            .find(|m| m.fit == "ideal" || m.fit == "good")
+        {
+            best.recommended = true;
+        }
+    }
+}
+
+/// Also aligns Hugging Face Radar discoveries to the user's real profile & stack!
+pub fn apply_profile_to_hf_gems(gems: &mut [HfDiscoveredGem], profile: &ResolvedUserProfile) {
+    let is_coder = matches!(
+        profile.effective_role.as_str(),
+        "fullstack" | "backend" | "gamedev" | "mobile"
+    );
+    let is_data = profile.effective_role == "data_ai";
+    let wants_long_ctx = profile.effective_priority == "long_context";
+
+    for g in gems.iter_mut() {
+        let id_l = g.repo_id.to_ascii_lowercase();
+        let mut bonus: i32 = 0;
+        if is_coder && (id_l.contains("cod") || id_l.contains("swe") || id_l.contains("devstral") || id_l.contains("fable")) {
+            bonus += 8;
+        }
+        if is_data && (id_l.contains("reason") || id_l.contains("math") || id_l.contains("think") || id_l.contains("r1")) {
+            bonus += 8;
+        }
+        if wants_long_ctx && g.context_k >= 128 {
+            bonus += 6;
+        }
+        if profile.effective_multitask == "heavy" && g.fit == "ideal" {
+            bonus += 5;
+        }
+        g.gem_score = (g.gem_score as i32 + bonus).clamp(15, 99) as u8;
+    }
+
+    gems.sort_by(|a, b| {
+        let a_fits = a.fit != "too_heavy";
+        let b_fits = b.fit != "too_heavy";
+        b_fits
+            .cmp(&a_fits)
+            .then_with(|| b.gem_score.cmp(&a.gem_score))
+            .then_with(|| b.likes.cmp(&a.likes))
+    });
+}
+
+/// Picks the user's ideal 2-model local GPU combo:
+/// 1) Fast 0-spill daily driver for 90% of micro-slices & compression
+/// 2) High-intelligence specialist that still fits VRAM for tougher local tasks
+pub fn build_local_duo(
+    models: &[ModelRecommendation],
+    profile: &ResolvedUserProfile,
+) -> Option<LocalDuoRecommendation> {
+    let daily = models
+        .iter()
+        .filter(|m| m.fit == "ideal" && m.size_gb <= 10.5)
+        .max_by_key(|m| (m.profile_match as i32) * 10 + (m.scores.efficiency as i32))
+        .or_else(|| models.iter().find(|m| m.fit == "ideal" || m.fit == "good"))?;
+
+    let heavy = models
+        .iter()
+        .filter(|m| {
+            m.id != daily.id
+                && (m.fit == "ideal" || m.fit == "good")
+                && (m.scores.code.max(m.scores.agents).max(m.scores.reasoning)
+                    >= daily.scores.code.max(daily.scores.agents)
+                    || m.size_gb > daily.size_gb)
+        })
+        .max_by_key(|m| {
+            let cap = if profile.effective_role == "data_ai" || profile.effective_role == "product_writing" {
+                m.scores.reasoning as i32
+            } else {
+                (m.scores.agents as i32 + m.scores.code as i32) / 2
+            };
+            cap * 10 + m.profile_match as i32
+        });
+
+    let daily_pick = LocalDuoPick {
+        id: daily.id.clone(),
+        name: daily.name.clone(),
+        role_label_pt: "Dia a dia (rápido · 0 spill)".into(),
+        size_gb: daily.size_gb,
+        fit_label: daily.fit_label.clone(),
+        profile_match: daily.profile_match,
+        why_pt: format!(
+            "{} — mantém a GPU folgada ({:.1} GB livres) para testes, resumos e trabalho em paralelo.",
+            daily.speed_hint, daily.vram_headroom_gb
+        ),
+        already_installed: daily.already_installed,
+        active: daily.active,
+    };
+
+    let heavy_pick = heavy.map(|h| LocalDuoPick {
+        id: h.id.clone(),
+        name: h.name.clone(),
+        role_label_pt: if profile.effective_role == "data_ai" || profile.effective_role == "product_writing" {
+            "Especialista em raciocínio".into()
+        } else {
+            "Especialista pesado (código/agentes)".into()
+        },
+        size_gb: h.size_gb,
+        fit_label: h.fit_label.clone(),
+        profile_match: h.profile_match,
+        why_pt: h.tagline.clone(),
+        already_installed: h.already_installed,
+        active: h.active,
+    });
+
+    let rationale_pt = match &heavy_pick {
+        Some(hp) => format!(
+            "Para seu perfil {} ({}), deixe {} ativo no piloto automático e acione {} quando quiser máxima precisão local.",
+            profile.effective_role_label_pt,
+            profile.effective_multitask_label_pt,
+            daily_pick.name,
+            hp.name
+        ),
+        None => format!(
+            "Na sua GPU atual, {} já entrega o melhor equilíbrio para seu perfil {}.",
+            daily_pick.name, profile.effective_role_label_pt
+        ),
+    };
+
+    Some(LocalDuoRecommendation {
+        daily_driver: daily_pick,
+        heavy_hitter: heavy_pick,
+        rationale_pt,
+    })
+}
+
+/// Builds the personalized "Qual IA usar para quê" multi-AI routing squad (Claude / Codex / Gemini + Local GPU).
+pub fn build_ai_squad(
+    profile: &ResolvedUserProfile,
+    best_local: Option<&ModelRecommendation>,
+) -> Vec<AiSquadScenario> {
+    let has = |p: &str| profile.connected_providers.iter().any(|x| x == p);
+    let has_claude = has("claude");
+    let has_codex = has("codex");
+    let has_gemini = has("gemini");
+
+    let local_name = best_local
+        .map(|m| m.source_ref.clone())
+        .or_else(|| {
+            if !profile.active_local_model.trim().is_empty() {
+                Some(profile.active_local_model.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "qwen3.5:9b".to_string());
+
+    let local_arena_note = best_local
+        .and_then(|m| m.arena_perf.as_ref())
+        .map(|ev| format!(" ({:.0}/100 · {:.0} tok/s na sua Arena)", ev.best_score, ev.avg_tps))
+        .unwrap_or_default();
+
+    let stack_label = if profile.detected_stacks.is_empty() {
+        profile.effective_role_label_pt.clone()
+    } else {
+        profile
+            .detected_stacks
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let coolest = profile.coolest_provider.as_str();
+    let quota_hint = |p: &str| -> String {
+        if coolest.eq_ignore_ascii_case(p) {
+            "Assinatura · quota mais folgada agora".into()
+        } else {
+            "Assinatura ativa".into()
+        }
+    };
+
+    let pick_frontier = |prefs: &[&str]| -> (String, String) {
+        let mut found: Vec<&str> = prefs.iter().copied().filter(|p| has(p)).collect();
+        if found.is_empty() {
+            for p in &profile.connected_providers {
+                found.push(p.as_str());
+            }
+        }
+        let primary = found.first().copied().unwrap_or("local").to_string();
+        let fallback = found
+            .get(1)
+            .copied()
+            .map(provider_display)
+            .unwrap_or("GPU Local")
+            .to_string();
+        (primary, fallback)
+    };
+
+    if profile.effective_role == "product_writing" {
+        let (arch_ai, arch_fb) = pick_frontier(&["claude", "gemini", "codex"]);
+        let (res_ai, res_fb) = pick_frontier(&["gemini", "claude", "codex"]);
+        let (rev_ai, _rev_fb) = pick_frontier(&["codex", "claude", "gemini"]);
+        return vec![
+            AiSquadScenario {
+                id: "strategy".into(),
+                task_pt: "PRDs, estratégia e textos longos".into(),
+                best_label: provider_display(&arch_ai).into(),
+                fallback_label: arch_fb,
+                why_pt: format!(
+                    "Melhor nuance e estrutura argumentativa em {} para decisões de produto.",
+                    profile.effective_language_label_pt
+                ),
+                cost_hint: if arch_ai == "local" { "$0 Local".into() } else { quota_hint(&arch_ai) },
+                is_local_free: arch_ai == "local",
+                best_ai: arch_ai,
+            },
+            AiSquadScenario {
+                id: "local_drafts".into(),
+                task_pt: "Resumos, e-mails, revisão rápida e notas".into(),
+                best_ai: "local".into(),
+                best_label: format!("GPU Local ({local_name})"),
+                fallback_label: if has_gemini { "Gemini".into() } else { "Claude".into() },
+                why_pt: format!(
+                    "Roda offline a custo zero{local_arena_note} sem gastar limite das suas assinaturas."
+                ),
+                cost_hint: "$0 Local · instantâneo".into(),
+                is_local_free: true,
+            },
+            AiSquadScenario {
+                id: "research".into(),
+                task_pt: "Pesquisa profunda e documentos gigantes".into(),
+                best_label: provider_display(&res_ai).into(),
+                fallback_label: res_fb,
+                why_pt: "Janela de contexto massiva para cruzar dezenas de páginas, PDFs e planilhas.".into(),
+                cost_hint: if res_ai == "local" { "$0 Local".into() } else { quota_hint(&res_ai) },
+                is_local_free: res_ai == "local",
+                best_ai: res_ai,
+            },
+            AiSquadScenario {
+                id: "structured".into(),
+                task_pt: "Extrair JSON, checklists e tabelas limpas".into(),
+                best_ai: "local".into(),
+                best_label: format!("GPU Local ({local_name})"),
+                fallback_label: provider_display(&rev_ai).into(),
+                why_pt: "Tarefas determinísticas e repetitivas rendem maior economia no modelo local.".into(),
+                cost_hint: "$0 Local · alta fidelidade".into(),
+                is_local_free: true,
+            },
+        ];
+    }
+
+    if profile.effective_role == "data_ai" {
+        let (model_ai, model_fb) = pick_frontier(&["claude", "gemini", "codex"]);
+        let (code_ai, code_fb) = pick_frontier(&["codex", "claude", "gemini"]);
+        let (ctx_ai, ctx_fb) = pick_frontier(&["gemini", "claude", "codex"]);
+        return vec![
+            AiSquadScenario {
+                id: "architecture".into(),
+                task_pt: "Modelagem de dados, SQL complexo e arquitetura".into(),
+                best_label: provider_display(&model_ai).into(),
+                fallback_label: model_fb,
+                why_pt: format!("Mais preciso para desenhar schemas, métricas e trade-offs em {stack_label}."),
+                cost_hint: if model_ai == "local" { "$0 Local".into() } else { quota_hint(&model_ai) },
+                is_local_free: model_ai == "local",
+                best_ai: model_ai,
+            },
+            AiSquadScenario {
+                id: "notebooks".into(),
+                task_pt: "Pipelines Python, scripts ETL e refatoração".into(),
+                best_label: provider_display(&code_ai).into(),
+                fallback_label: code_fb,
+                why_pt: "Execução cirúrgica de múltiplos módulos com verificação automática.".into(),
+                cost_hint: if code_ai == "local" { "$0 Local".into() } else { quota_hint(&code_ai) },
+                is_local_free: code_ai == "local",
+                best_ai: code_ai.clone(),
+            },
+            AiSquadScenario {
+                id: "local_etl".into(),
+                task_pt: "Testes unitários, compressão de logs e mocks".into(),
+                best_ai: "local".into(),
+                best_label: format!("GPU Local ({local_name})"),
+                fallback_label: provider_display(&code_ai).into(),
+                why_pt: format!("Enxuga logs gigantes e cria testes a $0{local_arena_note} antes de enviar pro frontier."),
+                cost_hint: "$0 Local · poupa 60–90% tokens".into(),
+                is_local_free: true,
+            },
+            AiSquadScenario {
+                id: "papers".into(),
+                task_pt: "Leitura de papers, datasets grandes e síntese".into(),
+                best_label: provider_display(&ctx_ai).into(),
+                fallback_label: ctx_fb,
+                why_pt: "Ideal para contexto longo sem estourar a janela de trabalho.".into(),
+                cost_hint: if ctx_ai == "local" { "$0 Local".into() } else { quota_hint(&ctx_ai) },
+                is_local_free: ctx_ai == "local",
+                best_ai: ctx_ai,
+            },
+        ];
+    }
+
+    // Software Engineering roles: fullstack / backend / gamedev / mobile
+    let (arch_ai, arch_fb) = if coolest == "gemini" && has_gemini && !has_claude {
+        pick_frontier(&["gemini", "codex"])
+    } else {
+        pick_frontier(&["claude", "gemini", "codex"])
+    };
+
+    // For heavy multi-file coding, prefer whichever of Codex/Claude has cooler quota right now!
+    let heavy_prefs: [&str; 3] = if coolest == "codex" && has_codex {
+        ["codex", "claude", "gemini"]
+    } else if coolest == "claude" && has_claude {
+        ["claude", "codex", "gemini"]
+    } else if coolest == "gemini" && has_gemini {
+        ["gemini", "codex", "claude"]
+    } else {
+        ["codex", "claude", "gemini"]
+    };
+    let (heavy_ai, heavy_fb) = pick_frontier(&heavy_prefs);
+
+    // Second-opinion reviewer: intentionally pick a DIFFERENT provider from heavy_ai when available!
+    let rev_prefs: Vec<&str> = ["codex", "claude", "gemini"]
+        .into_iter()
+        .filter(|p| *p != heavy_ai.as_str())
+        .collect();
+    let (rev_ai, rev_fb) = if rev_prefs.is_empty() {
+        ("local".to_string(), "GPU Local".to_string())
+    } else {
+        pick_frontier(&rev_prefs)
+    };
+
+    let (long_ai, long_fb) = pick_frontier(&["gemini", "claude", "codex"]);
+
+    vec![
+        AiSquadScenario {
+            id: "architecture".into(),
+            task_pt: "Arquitetura, planos e debug difícil".into(),
+            best_label: provider_display(&arch_ai).into(),
+            fallback_label: arch_fb,
+            why_pt: format!(
+                "Mais forte para estruturar decisões difíceis e invariantes em {stack_label}."
+            ),
+            cost_hint: if arch_ai == "local" { "$0 Local".into() } else { quota_hint(&arch_ai) },
+            is_local_free: arch_ai == "local",
+            best_ai: arch_ai,
+        },
+        AiSquadScenario {
+            id: "heavy_code".into(),
+            task_pt: "Features grandes e edições multi-arquivo (>450 linhas)".into(),
+            best_label: provider_display(&heavy_ai).into(),
+            fallback_label: heavy_fb,
+            why_pt: format!(
+                "Priorizado agora pela folga de quota em tempo real — evita travar a GPU local em arquivos grandes."
+            ),
+            cost_hint: if heavy_ai == "local" { "$0 Local".into() } else { quota_hint(&heavy_ai) },
+            is_local_free: heavy_ai == "local",
+            best_ai: heavy_ai,
+        },
+        AiSquadScenario {
+            id: "local_offload".into(),
+            task_pt: "Testes unitários, i18n, mocks e comprimir logs".into(),
+            best_ai: "local".into(),
+            best_label: format!("GPU Local ({local_name})"),
+            fallback_label: if has_codex { "Codex".into() } else { "Claude".into() },
+            why_pt: format!(
+                "Fatias atômicas de 1–2 arquivos rodam em 10–30s a custo zero{local_arena_note}."
+            ),
+            cost_hint: "$0 Local · maior ROI".into(),
+            is_local_free: true,
+        },
+        AiSquadScenario {
+            id: "second_opinion".into(),
+            task_pt: "Segundo par de olhos e revisão de diff".into(),
+            best_label: provider_display(&rev_ai).into(),
+            fallback_label: if rev_ai == "local" { rev_fb } else { format!("GPU Local ({local_name})") },
+            why_pt: "Usar uma IA diferente de quem escreveu o código pega regressões que o mesmo modelo deixa passar.".into(),
+            cost_hint: if rev_ai == "local" { "$0 Local".into() } else { quota_hint(&rev_ai) },
+            is_local_free: rev_ai == "local",
+            best_ai: rev_ai,
+        },
+        AiSquadScenario {
+            id: "long_ctx".into(),
+            task_pt: "Explorar repos gigantes, docs e pesquisa web".into(),
+            best_label: provider_display(&long_ai).into(),
+            fallback_label: long_fb,
+            why_pt: "Janela longa + leitura ampla de codebase preservam o limite curto dos outros providers.".into(),
+            cost_hint: if long_ai == "local" { "$0 Local".into() } else { quota_hint(&long_ai) },
+            is_local_free: long_ai == "local",
+            best_ai: long_ai,
+        },
+    ]
+}
+
+/// Generates a personalized executive headline + next actionable tip for the Profile Advisor & Catalog.
+pub fn build_advisor_copy(
+    profile: &ResolvedUserProfile,
+    models: &[ModelRecommendation],
+    usable_vram_gb: f32,
+) -> (String, String, String) {
+    let top = models
+        .iter()
+        .find(|m| m.recommended)
+        .or_else(|| models.iter().find(|m| m.fit == "ideal" || m.fit == "good"));
+
+    let stack_str = if profile.detected_stacks.is_empty() {
+        profile.effective_role_label_pt.clone()
+    } else {
+        profile
+            .detected_stacks
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let headline = match top {
+        Some(best) => format!(
+            "Para seu perfil {} ({stack_str}): {} lidera com {}% de match",
+            profile.effective_role_label_pt, best.name, best.profile_match
+        ),
+        None => format!(
+            "Perfil {} ({stack_str}) · {:.1} GB VRAM úteis",
+            profile.effective_role_label_pt, usable_vram_gb
+        ),
+    };
+
+    let detail = match top {
+        Some(best) => format!(
+            "{} · Prioridade: {} ({}).",
+            best.why_for_you_pt,
+            profile.effective_priority_label_pt,
+            profile.effective_multitask_label_pt
+        ),
+        None => "Ajuste seu perfil para refinar as recomendações de IA e modelos locais.".into(),
+    };
+
+    let installed_count = models.iter().filter(|m| m.already_installed).count();
+    let next_tip = if profile.arena_tested_count == 0 {
+        "Rode 1 duelo na Arena com seu stack real para calibrar o ranking com números reais da sua GPU.".into()
+    } else if installed_count <= 1 {
+        "Instale 1 modelo rival (0 spill) para comparar lado a lado no Modo Cego da Arena.".into()
+    } else if profile.auto_inferred {
+        "Perfil auto-detectado com base nos seus repos — clique em \"Editar perfil\" se quiser priorizar contexto longo ou máxima qualidade.".into()
+    } else {
+        format!(
+            "Tudo calibrado ({}% de confiança): mantenha {} nas micro-fatias ($0) e {} mais folgado agora para tarefas pesadas.",
+            profile.confidence_pct,
+            top.map(|m| m.source_ref.as_str()).unwrap_or("GPU Local"),
+            provider_display(&profile.coolest_provider)
+        )
+    };
+
+    (headline, detail, next_tip)
+}
+
+/// Persists a crisp `user_profile` summary into Shared Brain so Claude, Codex, and Gemini
+/// automatically inherit the user's explicit role/stack/priority on Turn 1!
+pub fn sync_profile_to_shared_brain(db: &Db, profile: &ResolvedUserProfile) {
+    let title = "Perfil Vivo do Usuário (Equinox)".to_string();
+    let stacks = if profile.detected_stacks.is_empty() {
+        "auto".to_string()
+    } else {
+        profile.detected_stacks.join(", ")
+    };
+    let focus = if profile.configured.focus_note.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n- Foco declarado: {}", profile.configured.focus_note.trim())
+    };
+    let content = format!(
+        "- Papel: {}\n- Stack principal: {}\n- Prioridade: {}\n- Carga multitarefa: {}\n- Idioma preferido: {}\n- Provedores conectados: {}{}",
+        profile.effective_role_label_pt,
+        stacks,
+        profile.effective_priority_label_pt,
+        profile.effective_multitask_label_pt,
+        profile.effective_language_label_pt,
+        if profile.connected_providers.is_empty() {
+            "Local".to_string()
+        } else {
+            profile.connected_providers.join(", ")
+        },
+        focus
+    );
+
+    if let Ok(existing) = db.list_memories(Some("global"), Some("user_profile"), 20) {
+        for m in existing {
+            if m.title == title {
+                let _ = db.delete_memory(&m.id);
+            }
+        }
+    }
+
+    let _ = db.insert_memory(NewMemory {
+        kind: "user_profile".into(),
+        scope: "global".into(),
+        title,
+        content,
+        source_provider: "equinox".into(),
+        tags: vec!["profile".into(), "advisor".into()],
+        pinned: true,
+    });
+}
+
+/// Builds a complete `ProfileAdvisorReport` from an already-scored catalog + profile.
+pub fn build_profile_advisor_report(
+    profile: ResolvedUserProfile,
+    models: &[ModelRecommendation],
+    usable_vram_gb: f32,
+) -> ProfileAdvisorReport {
+    let best_local = models
+        .iter()
+        .find(|m| m.recommended)
+        .or_else(|| models.iter().find(|m| m.fit == "ideal" || m.fit == "good"));
+    let local_duo = build_local_duo(models, &profile);
+    let squad = build_ai_squad(&profile, best_local);
+    let (headline_pt, _detail, next_tip_pt) = build_advisor_copy(&profile, models, usable_vram_gb);
+    ProfileAdvisorReport {
+        profile,
+        local_duo,
+        squad,
+        headline_pt,
+        next_tip_pt,
+    }
+}
+
+/// Ultra-fast 1-line recommendation string for the `Agora` dashboard hero banner.
+pub fn build_agora_profile_hint(db: &Db, cfg: &EquinoxConfig, coolest_provider: &str) -> String {
+    let hw = config::detect_hardware();
+    let prof = resolve_user_profile_inner(db, cfg, &hw, false);
+    let local_label = if !cfg.local_engine.model.trim().is_empty() {
+        cfg.local_engine.model.trim().to_string()
+    } else {
+        "GPU local".to_string()
+    };
+    let arena_tag = find_arena_evidence(&prof.arena_evidence, &[local_label.clone()])
+        .map(|ev| format!(" ({:.0}/100 na Arena)", ev.best_score))
+        .unwrap_or_default();
+    format!(
+        "Perfil {}: {} mais folgado · {}{} pronto ($0)",
+        prof.effective_role_label_pt, coolest_provider, local_label, arena_tag
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::{ArenaModelResult, ArenaRunResult};
+    use crate::catalog::recommend_for_hardware;
+    use crate::config::GpuInfo;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    fn sample_desktop_hw() -> HardwareProfile {
+        HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "Ryzen 7".into(),
+            cpu_cores: 16,
+            ram_total_mb: 32768,
+            ram_available_mb: 20000,
+            equinox_rss_mb: 20.0,
+            gpu: Some(GpuInfo {
+                name: "RTX 4080 SUPER".into(),
+                vram_total_mb: 16376,
+                vram_used_mb: 1600,
+                vram_free_mb: 14776,
+                utilization_pct: 5,
+            }),
+            recommended_quant: String::new(),
+            recommended_note: String::new(),
+        }
+    }
+
+    #[test]
+    fn profile_advisor_fuses_arena_evidence_and_builds_duo_and_squad() {
+        let dir = std::env::temp_dir().join(format!("equinox_prof_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+
+        // Persist a real Arena run where qwen3.5:9b scored 96.0 + 2 blind wins!
+        let mut blind_votes = HashMap::new();
+        blind_votes.insert("t1".into(), "qwen3.5:9b".into());
+        blind_votes.insert("t2".into(), "qwen3.5:9b".into());
+        let run = ArenaRunResult {
+            id: "arn_test1".into(),
+            suite: "personal".into(),
+            suite_label_pt: "Meu Stack Real".into(),
+            models_tested: vec!["qwen3.5:9b".into()],
+            tasks_count: 2,
+            winner_model: Some("qwen3.5:9b".into()),
+            summary_pt: "qwen3.5:9b venceu.".into(),
+            duration_secs: 12.0,
+            cancelled: false,
+            results: vec![ArenaModelResult {
+                model: "qwen3.5:9b".into(),
+                rank: 1,
+                overall_score: 96.0,
+                quality_avg: 95.0,
+                speed_avg_tps: 80.0,
+                avg_latency_secs: 0.7,
+                checks_passed: 8,
+                checks_total: 8,
+                pass_rate_pct: 100.0,
+                tasks: vec![],
+            }],
+            blind_votes,
+            judge_verdict: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run.id,
+            &run.suite,
+            run.winner_model.as_deref(),
+            &run.summary_pt,
+            &serde_json::to_string(&run).unwrap(),
+            &run.created_at,
+        )
+        .unwrap();
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.user_profile = UserProfileConfig {
+            role: "fullstack".into(),
+            priority: "speed_multitask".into(),
+            language: "pt".into(),
+            multitask_load: "heavy".into(),
+            stacks: vec!["TypeScript".into(), "Rust".into()],
+            focus_note: "SaaS + micro-fatias rápidas".into(),
+        };
+        cfg.local_engine.model = "qwen3.5:9b".into();
+
+        let hw = sample_desktop_hw();
+        let profile = resolve_user_profile_inner(&db, &cfg, &hw, false);
+        assert_eq!(profile.effective_role, "fullstack");
+        assert_eq!(profile.effective_multitask, "heavy");
+        assert!(profile.detected_stacks.contains(&"TypeScript".to_string()));
+        assert_eq!(profile.arena_tested_count, 1);
+
+        let mut cat = recommend_for_hardware(&hw, "for_you", &["qwen3.5:9b".into()], "qwen3.5:9b", false);
+        apply_profile_to_models(&mut cat.models, &profile, "for_you");
+
+        let qwen = cat.models.iter().find(|m| m.id == "qwen3.5:9b").unwrap();
+        assert!(qwen.profile_match >= 90, "expected >=90 match with 96 Arena score, got {}", qwen.profile_match);
+        assert!(qwen.arena_perf.is_some());
+        assert!(qwen.why_for_you_pt.contains("Arena"));
+
+        let report = build_profile_advisor_report(profile, &cat.models, cat.usable_vram_gb);
+        assert!(report.local_duo.is_some());
+        assert_eq!(report.squad.len(), 5);
+        assert!(report.squad.iter().any(|s| s.is_local_free));
+
+        // Product/Writing role should adapt squad scenarios cleanly
+        cfg.user_profile.role = "product_writing".into();
+        let w_prof = resolve_user_profile_inner(&db, &cfg, &hw, false);
+        let w_squad = build_ai_squad(&w_prof, Some(qwen));
+        assert!(w_squad.iter().any(|s| s.id == "strategy"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

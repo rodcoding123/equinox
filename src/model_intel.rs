@@ -764,8 +764,13 @@ pub async fn enrich_catalog_response(
 
     let bundle = get_or_refresh_intel_bundle(aa_key, force_refresh).await;
     let local_perf_map = compute_local_perf_by_model(db);
+    let hw = crate::config::detect_hardware();
+    let profile = crate::profile_advisor::resolve_user_profile(db, cfg, &hw);
 
     let mut sources = bundle.sources.clone();
+    if profile.arena_tested_count > 0 {
+        sources.push("Sua Arena".into());
+    }
     if !local_perf_map.is_empty() {
         sources.push("Sua GPU Real".into());
     }
@@ -874,7 +879,26 @@ pub async fn enrich_catalog_response(
             .then_with(|| b.likes.cmp(&a.likes))
     });
     gems.truncate(12);
+    crate::profile_advisor::apply_profile_to_models(&mut resp.models, &profile, &resp.use_case);
+    crate::profile_advisor::apply_profile_to_hf_gems(&mut gems, &profile);
     resp.hf_gems = gems;
+
+    let best_local = resp
+        .models
+        .iter()
+        .find(|m| m.recommended)
+        .or_else(|| resp.models.iter().find(|m| m.fit == "ideal" || m.fit == "good"));
+    let local_duo = crate::profile_advisor::build_local_duo(&resp.models, &profile);
+    let ai_squad = crate::profile_advisor::build_ai_squad(&profile, best_local);
+    let (headline_pt, detail_pt, next_tip_pt) =
+        crate::profile_advisor::build_advisor_copy(&profile, &resp.models, resp.usable_vram_gb);
+
+    resp.advisor_headline_pt = headline_pt;
+    resp.advisor_detail_pt = detail_pt;
+    resp.next_tip_pt = Some(next_tip_pt);
+    resp.local_duo = local_duo;
+    resp.ai_squad = ai_squad;
+    resp.profile = Some(profile);
 
     resp
 }

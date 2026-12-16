@@ -122,9 +122,15 @@ export default function App() {
           return;
         }
         if (msg.type === 'economics_updated') invalidateCachedPrefix('economics:');
-        if (msg.type === 'setup_updated' || msg.type === 'models_intel_updated') {
+        if (
+          msg.type === 'setup_updated' ||
+          msg.type === 'models_intel_updated' ||
+          msg.type === 'profile_updated'
+        ) {
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');
+          invalidateCachedPrefix('profile:');
+          invalidateCachedPrefix('agora');
         }
         if (msg.type === 'work_order_step') {
           // High-frequency step ticks shouldn't re-fetch heavy analytics pages

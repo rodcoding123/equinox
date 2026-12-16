@@ -27,6 +27,7 @@ import {
   ArenaRunResult,
   ArenaTask,
   ArenaTaskOutcome,
+  CatalogResponse,
   fmtTime,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
@@ -135,9 +136,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
   // Day-0 Profile / Repo DNA / Prompt Replay Modal (hidden at rest)
   const [profileOpen, setProfileOpen] = useState(false);
-  const [pRole, setPRole] = useState('fullstack');
+  const [pRole, setPRole] = useState(() => {
+    const r = getCached<CatalogResponse>('models:for_you')?.profile?.effective_role;
+    return r === 'data_ai' ? 'data' : r && r !== 'gamedev' ? r : 'fullstack';
+  });
   const [pStack, setPStack] = useState('typescript');
-  const [pLang, setPLang] = useState('pt');
+  const [pLang, setPLang] = useState(() => {
+    const l = getCached<CatalogResponse>('models:for_you')?.profile?.effective_language;
+    return l === 'en' ? 'en' : 'pt';
+  });
   const [pRepoPath, setPRepoPath] = useState('');
   const [pIncludeReplay, setPIncludeReplay] = useState(true);
 

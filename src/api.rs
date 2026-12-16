@@ -201,6 +201,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/recommend", get(recommend_models))
         .route("/api/models/hf-search", get(search_hf_models_api))
         .route("/api/models/intel/config", post(update_model_intel_config))
+        // Equinox v5.5: Live User Profile & Personalized AI/Model Advisor
+        .route("/api/profile/advisor", get(get_profile_advisor_api))
+        .route("/api/profile", post(update_user_profile_api))
         .route("/api/providers", get(get_providers))
         .route("/api/providers/peer-ask", post(peer_ask))
         .route("/api/local-engine/start", post(start_local_engine))
@@ -1003,7 +1006,7 @@ async fn recommend_models(
     State(state): State<AppState>,
     Query(q): Query<RecommendQuery>,
 ) -> impl IntoResponse {
-    let uc = q.use_case.as_deref().unwrap_or("coding").to_string();
+    let uc = q.use_case.as_deref().unwrap_or("for_you").to_string();
     let refresh = q.refresh.unwrap_or(false);
     let cache_key = format!("models:{uc}");
     if !refresh {
@@ -2558,6 +2561,8 @@ async fn judge_arena_run_api(
     let cfg = state.cfg.read().await.clone();
     match arena::judge_arena_run(&state.db, &cfg, &state.engine, &id, &req.judge_provider).await {
         Ok(run) => {
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("profile:");
             let _ = state.tx.send(json!({"type": "arena_updated", "data": {"run_id": id}}).to_string());
             (StatusCode::OK, Json(run)).into_response()
         }
@@ -2581,6 +2586,8 @@ async fn vote_arena_blind_api(
     }
     match arena::record_blind_vote(&state.db, &id, &req.task_id, &req.winner_model) {
         Ok(run) => {
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("profile:");
             let _ = state.tx.send(json!({"type": "arena_updated", "data": {"run_id": id}}).to_string());
             (StatusCode::OK, Json(run)).into_response()
         }
@@ -2601,4 +2608,132 @@ async fn start_arena_run_api(
 async fn cancel_arena_run_api() -> impl IntoResponse {
     let cancelled = arena::request_cancel();
     Json(json!({ "ok": true, "cancelled": cancelled }))
+}
+
+async fn get_profile_advisor_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cache_key = "profile:advisor";
+    if let Some(hit) = warm_cache::get(cache_key) {
+        if hit.stale && warm_cache::try_begin_refresh(cache_key) {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let cfg = st.cfg.read().await.clone();
+                let cat = setup::recommend_catalog(&st.db, &cfg, &st.engine, "for_you", false).await;
+                let hw = config::detect_hardware();
+                let prof = cat
+                    .profile
+                    .unwrap_or_else(|| crate::profile_advisor::resolve_user_profile(&st.db, &cfg, &hw));
+                let rep = crate::profile_advisor::build_profile_advisor_report(
+                    prof,
+                    &cat.models,
+                    cat.usable_vram_gb,
+                );
+                if let Ok(v) = serde_json::to_value(&rep) {
+                    warm_cache::put("profile:advisor", v, 90);
+                } else {
+                    warm_cache::end_refresh("profile:advisor");
+                }
+            });
+        }
+        return Json(hit.value);
+    }
+    warm_cache::record_miss();
+    let cfg = state.cfg.read().await.clone();
+    let cat = setup::recommend_catalog(&state.db, &cfg, &state.engine, "for_you", false).await;
+    let hw = config::detect_hardware();
+    let prof = cat
+        .profile
+        .unwrap_or_else(|| crate::profile_advisor::resolve_user_profile(&state.db, &cfg, &hw));
+    let rep = crate::profile_advisor::build_profile_advisor_report(
+        prof,
+        &cat.models,
+        cat.usable_vram_gb,
+    );
+    let val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+    warm_cache::put(cache_key, val.clone(), 90);
+    Json(val)
+}
+
+#[derive(Deserialize)]
+struct UpdateUserProfileReq {
+    role: Option<String>,
+    priority: Option<String>,
+    language: Option<String>,
+    multitask_load: Option<String>,
+    stacks: Option<Vec<String>>,
+    focus_note: Option<String>,
+}
+
+async fn update_user_profile_api(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateUserProfileReq>,
+) -> impl IntoResponse {
+    let updated_cfg = {
+        let mut cfg = state.cfg.write().await;
+        if let Some(r) = req.role {
+            let norm = r.trim().to_ascii_lowercase();
+            if matches!(
+                norm.as_str(),
+                "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
+            ) {
+                cfg.user_profile.role = norm;
+            }
+        }
+        if let Some(p) = req.priority {
+            let norm = p.trim().to_ascii_lowercase();
+            if matches!(
+                norm.as_str(),
+                "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+            ) {
+                cfg.user_profile.priority = norm;
+            }
+        }
+        if let Some(l) = req.language {
+            let norm = l.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "pt" | "en" | "bilingual") {
+                cfg.user_profile.language = norm;
+            }
+        }
+        if let Some(m) = req.multitask_load {
+            let norm = m.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "auto" | "light" | "heavy") {
+                cfg.user_profile.multitask_load = norm;
+            }
+        }
+        if let Some(stacks) = req.stacks {
+            cfg.user_profile.stacks = stacks
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .collect();
+        }
+        if let Some(note) = req.focus_note {
+            cfg.user_profile.focus_note = note.trim().chars().take(240).collect();
+        }
+        if let Err(e) = cfg.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        cfg.clone()
+    };
+
+    warm_cache::evict_prefix("models:");
+    warm_cache::evict_prefix("profile:");
+    warm_cache::evict_prefix("agora");
+
+    let cat = setup::recommend_catalog(&state.db, &updated_cfg, &state.engine, "for_you", false).await;
+    let hw = config::detect_hardware();
+    let prof = cat.profile.unwrap_or_else(|| {
+        crate::profile_advisor::resolve_user_profile(&state.db, &updated_cfg, &hw)
+    });
+    crate::profile_advisor::sync_profile_to_shared_brain(&state.db, &prof);
+    let rep = crate::profile_advisor::build_profile_advisor_report(
+        prof,
+        &cat.models,
+        cat.usable_vram_gb,
+    );
+    if let Ok(v) = serde_json::to_value(&rep) {
+        warm_cache::put("profile:advisor", v, 90);
+    }
+    let _ = state.tx.send(json!({"type": "profile_updated"}).to_string());
+    (StatusCode::OK, Json(rep)).into_response()
 }

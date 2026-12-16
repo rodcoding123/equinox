@@ -87,7 +87,7 @@ export function prefetchAllViews(): void {
     warm('filter_stats', () => api.filterStats());
     warm('kaizen', () => api.kaizenDashboard());
     warm('insights', () => api.insightsOverview());
-    warm('models:coding', () => api.modelsRecommend('coding'));
+    warm('models:for_you', () => api.modelsRecommend('for_you'));
     warm('arena', () => api.arenaOverview());
     warm('sys_perf', () => api.systemPerf());
   }, 220);

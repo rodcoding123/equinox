@@ -18,6 +18,59 @@ pub struct EquinoxConfig {
     pub economics: EconomicsConfig,
     #[serde(default)]
     pub model_intel: ModelIntelConfig,
+    #[serde(default)]
+    pub user_profile: UserProfileConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfileConfig {
+    /// "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
+    #[serde(default = "default_profile_role")]
+    pub role: String,
+    /// "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+    #[serde(default = "default_profile_priority")]
+    pub priority: String,
+    /// "pt" | "en" | "bilingual"
+    #[serde(default = "default_profile_language")]
+    pub language: String,
+    /// "auto" | "light" | "heavy"
+    #[serde(default = "default_profile_multitask")]
+    pub multitask_load: String,
+    /// Favorite stacks chosen by user (merged with auto-detected stacks)
+    #[serde(default)]
+    pub stacks: Vec<String>,
+    /// Optional free-text focus note (e.g. "SaaS TypeScript + Supabase + jogos 3D")
+    #[serde(default)]
+    pub focus_note: String,
+}
+
+fn default_profile_role() -> String {
+    "auto".to_string()
+}
+
+fn default_profile_priority() -> String {
+    "balanced".to_string()
+}
+
+fn default_profile_language() -> String {
+    "pt".to_string()
+}
+
+fn default_profile_multitask() -> String {
+    "auto".to_string()
+}
+
+impl Default for UserProfileConfig {
+    fn default() -> Self {
+        Self {
+            role: default_profile_role(),
+            priority: default_profile_priority(),
+            language: default_profile_language(),
+            multitask_load: default_profile_multitask(),
+            stacks: Vec::new(),
+            focus_note: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -305,6 +358,7 @@ impl Default for EquinoxConfig {
             remote: RemoteConfig::default(),
             economics: EconomicsConfig::default(),
             model_intel: ModelIntelConfig::default(),
+            user_profile: UserProfileConfig::default(),
         }
     }
 }

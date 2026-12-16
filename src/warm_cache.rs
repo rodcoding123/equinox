@@ -264,10 +264,20 @@ pub fn spawn_background_prewarmer(
                 })
                 .await;
 
-                // 5. Warm Local Model Catalog (default coding view — uses 6h HF/Aider/EvalPlus cache!)
-                let cat = setup::recommend_catalog(&db, &cfg, &engine, "coding", false).await;
+                // 5. Warm Local Model Catalog (default "Para você" profile view — uses 6h HF/Aider/EvalPlus cache!)
+                let cat = setup::recommend_catalog(&db, &cfg, &engine, "for_you", false).await;
                 if let Ok(v) = serde_json::to_value(&cat) {
-                    put("models:coding", v, 120);
+                    put("models:for_you", v, 120);
+                }
+                if let Some(prof) = cat.profile.clone() {
+                    let rep = crate::profile_advisor::build_profile_advisor_report(
+                        prof,
+                        &cat.models,
+                        cat.usable_vram_gb,
+                    );
+                    if let Ok(v) = serde_json::to_value(&rep) {
+                        put("profile:advisor", v, 90);
+                    }
                 }
 
                 let elapsed = t0.elapsed().as_millis() as u64;

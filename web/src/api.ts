@@ -844,6 +844,90 @@ export interface HfDiscoveredGem {
   active: boolean;
 }
 
+export interface UserProfileConfig {
+  role: string;
+  priority: string;
+  language: string;
+  multitask_load: string;
+  stacks: string[];
+  focus_note: string;
+}
+
+export interface TaskMixSlice {
+  category: string;
+  label_pt: string;
+  count: number;
+  share_pct: number;
+}
+
+export interface ArenaModelEvidence {
+  model: string;
+  best_score: number;
+  avg_tps: number;
+  blind_wins: number;
+  judge_score: number | null;
+  runs_count: number;
+  latest_suite: string;
+}
+
+export interface ResolvedUserProfile {
+  configured: UserProfileConfig;
+  effective_role: string;
+  effective_role_label_pt: string;
+  effective_priority: string;
+  effective_priority_label_pt: string;
+  effective_language: string;
+  effective_language_label_pt: string;
+  effective_multitask: string;
+  effective_multitask_label_pt: string;
+  detected_stacks: string[];
+  task_mix: TaskMixSlice[];
+  connected_providers: string[];
+  coolest_provider: string;
+  active_local_model: string;
+  arena_tested_count: number;
+  confidence_pct: number;
+  auto_inferred: boolean;
+  signals_summary_pt: string;
+}
+
+export interface LocalDuoPick {
+  id: string;
+  name: string;
+  role_label_pt: string;
+  size_gb: number;
+  fit_label: string;
+  profile_match: number;
+  why_pt: string;
+  already_installed: boolean;
+  active: boolean;
+}
+
+export interface LocalDuoRecommendation {
+  daily_driver: LocalDuoPick;
+  heavy_hitter: LocalDuoPick | null;
+  rationale_pt: string;
+}
+
+export interface AiSquadScenario {
+  id: string;
+  task_pt: string;
+  best_ai: 'claude' | 'codex' | 'gemini' | 'local' | string;
+  best_label: string;
+  fallback_label: string;
+  why_pt: string;
+  cost_hint: string;
+  is_local_free: boolean;
+}
+
+export interface ProfileAdvisorReport {
+  profile: ResolvedUserProfile;
+  local_duo: LocalDuoRecommendation | null;
+  squad: AiSquadScenario[];
+  headline_pt: string;
+  next_tip_pt: string;
+}
+
 export interface ModelRecommendation {
   id: string;
   name: string;
@@ -871,6 +955,9 @@ export interface ModelRecommendation {
   benchmarks: BenchmarkScore[];
   live_intel: LiveModelIntel | null;
   local_perf: LocalPerfStats | null;
+  profile_match: number;
+  profile_reasons_pt: string[];
+  arena_perf: ArenaModelEvidence | null;
   fit: 'ideal' | 'good' | 'tight' | 'too_heavy' | string;
   fit_label: string;
   fit_detail_pt: string;
@@ -891,6 +978,10 @@ export interface CatalogResponse {
   active_sources: string[];
   aa_key_configured: boolean;
   intel_updated_at: string | null;
+  profile: ResolvedUserProfile | null;
+  local_duo: LocalDuoRecommendation | null;
+  ai_squad: AiSquadScenario[];
+  next_tip_pt: string | null;
   models: ModelRecommendation[];
   hf_gems: HfDiscoveredGem[];
 }
@@ -1630,12 +1721,18 @@ export const api = {
       body: JSON.stringify({ model_id }),
     }),
   modelsRecommend: (
-    use_case: 'coding' | 'balanced' | 'fast' | 'reasoning' | 'gems' = 'coding',
+    use_case: 'for_you' | 'coding' | 'balanced' | 'fast' | 'reasoning' | 'gems' = 'for_you',
     refresh = false
   ) =>
     req<CatalogResponse>(
       `/api/models/recommend?use_case=${use_case}${refresh ? '&refresh=true' : ''}`
     ),
+  profileAdvisor: () => req<ProfileAdvisorReport>('/api/profile/advisor'),
+  updateUserProfile: (body: Partial<UserProfileConfig>) =>
+    req<ProfileAdvisorReport>('/api/profile', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   modelsHfSearch: (q: string) =>
     req<{ gems: HfDiscoveredGem[] }>(`/api/models/hf-search?q=${encodeURIComponent(q)}`),
   modelsIntelConfig: (artificial_analysis_api_key: string) =>

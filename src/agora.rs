@@ -365,10 +365,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         "Tudo calmo · pronto para começar".to_string()
     };
 
-    let recommended_ai_pt = format!(
-        "Mais folgado agora: {} · GPU local pronta ($0)",
-        quota.coolest_provider
-    );
+    let recommended_ai_pt =
+        crate::profile_advisor::build_agora_profile_hint(db, cfg, &quota.coolest_provider);
 
     AgoraSnapshot {
         generated_at: Utc::now().to_rfc3339(),

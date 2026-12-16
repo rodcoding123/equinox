@@ -21,6 +21,7 @@ mod model_intel;
 mod notify;
 mod ombro;
 mod orchestrator;
+mod profile_advisor;
 mod providers;
 mod remote;
 mod review;
