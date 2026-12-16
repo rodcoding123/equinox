@@ -358,6 +358,7 @@ pub struct DispatchWorkOrderReq {
 /// Instant synchronous pre-flight gate (<2ms) called BEFORE spawning a local Work Order
 /// so MCP callers NEVER receive a misleading "Queued asynchronously" response for jobs
 /// that violate local scope limits or would pile up behind an already-busy local GPU.
+#[allow(dead_code)]
 pub fn preflight_local_dispatch(
     cfg: &EquinoxConfig,
     repo_path: &str,
@@ -365,9 +366,55 @@ pub fn preflight_local_dispatch(
     files_hint: &[String],
     allow_queue_slot: bool,
 ) -> Option<String> {
-    if let Some(scope_reason) = assess_local_scope(repo_path, spec, files_hint) {
+    preflight_local_dispatch_with_spec(cfg, repo_path, spec, files_hint, allow_queue_slot, None)
+}
+
+/// Provider-aware pre-flight gate that consults the live Adaptive Offload Frontier (`L0..L4`)
+/// and User Resource Budget Envelope for `(provider, active_local_model)`.
+pub fn preflight_local_dispatch_for_provider(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    provider: &str,
+    repo_path: &str,
+    spec: &str,
+    files_hint: &[String],
+    allow_queue_slot: bool,
+) -> Option<String> {
+    let allow = crate::adaptive::effective_allowance_for(db, cfg, provider);
+    preflight_local_dispatch_with_spec(
+        cfg,
+        repo_path,
+        spec,
+        files_hint,
+        allow_queue_slot,
+        Some(&allow),
+    )
+}
+
+fn preflight_local_dispatch_with_spec(
+    cfg: &EquinoxConfig,
+    repo_path: &str,
+    spec: &str,
+    files_hint: &[String],
+    allow_queue_slot: bool,
+    allowance: Option<&crate::adaptive::EffectiveAllowance>,
+) -> Option<String> {
+    let scope_reason = if let Some(al) = allowance {
+        assess_local_scope_with_limits(
+            repo_path,
+            spec,
+            files_hint,
+            al.spec.max_files,
+            al.spec.max_file_lines,
+            al.spec.max_spec_chars,
+            &al.spec.code,
+        )
+    } else {
+        assess_local_scope(repo_path, spec, files_hint)
+    };
+    if let Some(scope_reason) = scope_reason {
         return Some(format!(
-            "Gate de Escopo (1ms): {scope_reason}. NÃO reenvie nem agende timers — (1) edite direto no frontier, (2) reduza para 1 arquivo com spec concisa, ou (3) use `target_engine=\"codex\"` / `\"gemini\"`."
+            "Gate de Escopo (1ms): {scope_reason}. NÃO reenvie nem agende timers — (1) edite direto no frontier, (2) reduza para o nível atual, ou (3) use `target_engine=\"codex\"` / `\"gemini\"`."
         ));
     }
     let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
@@ -390,18 +437,35 @@ pub fn preflight_local_dispatch(
 }
 
 /// Instant Scope Gate (<5ms): stops oversized multi-file or large-file mega-specs from
-/// burning 4-12 minutes on a 9B-24B local GPU worker where empirical accuracy is <25%.
+/// burning 4-12 minutes on a local GPU worker beyond its empirically calibrated level.
 pub fn assess_local_scope(repo_path: &str, spec: &str, files_hint: &[String]) -> Option<String> {
-    if files_hint.len() > 3 {
+    assess_local_scope_with_limits(repo_path, spec, files_hint, 3, 600, 2800, "L1")
+}
+
+pub fn assess_local_scope_with_limits(
+    repo_path: &str,
+    spec: &str,
+    files_hint: &[String],
+    max_files: usize,
+    max_file_lines: usize,
+    max_spec_chars_base: usize,
+    level_code: &str,
+) -> Option<String> {
+    let eff_max_files = max_files.max(1);
+    if files_hint.len() > eff_max_files {
         return Some(format!(
-            "{} arquivos em files_hint (máx. recomendado p/ GPU local: 1–3 arquivos)",
+            "{} arquivos em files_hint (limite atual {level_code}: até {eff_max_files} arq.)",
             files_hint.len()
         ));
     }
-    let max_spec_chars = if files_hint.len() <= 1 { 3600 } else { 2800 };
+    let max_spec_chars = if files_hint.len() <= 1 {
+        max_spec_chars_base.saturating_add(800)
+    } else {
+        max_spec_chars_base
+    };
     if spec.len() > max_spec_chars {
         return Some(format!(
-            "spec muito extensa ({} chars — máx. {max_spec_chars} chars p/ worker local; specs de 6+ passos têm <25% de acerto)",
+            "spec muito extensa ({} chars — máx. {max_spec_chars} chars no nível {level_code})",
             spec.len()
         ));
     }
@@ -420,9 +484,9 @@ pub fn assess_local_scope(repo_path: &str, spec: &str, files_hint: &[String]) ->
         if full.is_file() {
             if let Ok(text) = std::fs::read_to_string(&full) {
                 let lines = text.lines().count();
-                if lines > 600 && spec.len() > 1100 {
+                if lines > max_file_lines && spec.len() > 1100 {
                     return Some(format!(
-                        "arquivo alvo `{hint}` tem {lines} linhas com spec complexa ({} chars) — zona onde modelos locais perdem passos",
+                        "arquivo alvo `{hint}` tem {lines} linhas (teto atual {level_code}: {max_file_lines} linhas) com spec de {} chars",
                         spec.len()
                     ));
                 }
@@ -723,9 +787,17 @@ pub async fn execute_work_order(
         return execute_peer_work_order(db, cfg, tx, wo).await;
     }
 
-    // Instant Scope Gate (<5ms): fail fast on oversized multi-file / large-file mega-specs
-    // instead of tying up the local GPU queue for 4-12 minutes with <25% odds of success.
-    if let Some(scope_reason) = assess_local_scope(&wo.repo_path, &wo.spec, &wo.files_hint) {
+    // Instant Scope Gate (<5ms) — calibrated dynamically per (provider, local_model) via Adaptive Frontier
+    let allowance = crate::adaptive::effective_allowance_for(&db, &cfg, &wo.requested_by);
+    if let Some(scope_reason) = assess_local_scope_with_limits(
+        &wo.repo_path,
+        &wo.spec,
+        &wo.files_hint,
+        allowance.spec.max_files,
+        allowance.spec.max_file_lines,
+        allowance.spec.max_spec_chars,
+        &allowance.spec.code,
+    ) {
         wo.status = "failed".to_string();
         wo.error = Some(format!(
             "Gate de Escopo (5ms): {scope_reason}. Para evitar falhas parciais e espera longa: (1) edite direto no frontier, (2) quebre em micro-fatia de 1–2 arquivos, ou (3) reenvie com `target_engine=\"codex\"` ou `\"gemini\"` para delegar a outra assinatura paga."
@@ -1290,6 +1362,7 @@ Rules:
 
     wo.finished_at = Some(Utc::now().to_rfc3339());
     db.update_work_order(&wo)?;
+    crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
 
     // Auto-escalate if configured and local execution failed
     if wo.status == "failed" && cfg.routing.auto_escalate_on_fail {
@@ -1461,6 +1534,7 @@ async fn execute_peer_work_order(
 
     wo.finished_at = Some(Utc::now().to_rfc3339());
     db.update_work_order(&wo)?;
+    crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
     let _ = db.log_event(
         "offload",
         &provider,
@@ -1590,6 +1664,9 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     wo.worktree_path = None;
     wo.status = "applied".to_string();
     db.update_work_order(&wo)?;
+    if let Ok(cfg_live) = EquinoxConfig::load_or_init() {
+        crate::adaptive::record_work_order_applied(db, &cfg_live, &wo);
+    }
     let _ = db.log_event(
         "offload",
         "equinox",

@@ -1,0 +1,2265 @@
+use crate::config::{self, EquinoxConfig, ResourceBudgetConfig, WeeklyQuotaConfig};
+use crate::db::{AdaptiveProfileRow, AdaptiveTrajectoryRow, Db, WorkOrder};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+const MAX_TELEMETRY_SAMPLES: usize = 60;
+const REWORK_WINDOW_SECS: i64 = 8 * 60;
+const PROBE_COOLDOWN_SECS: i64 = 90 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelSpec {
+    pub level: u8,
+    pub code: String,
+    pub name_pt: String,
+    pub max_files: usize,
+    pub max_file_lines: usize,
+    pub max_spec_chars: usize,
+    pub sla_secs: u64,
+    pub verify_required: bool,
+    pub examples_pt: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderEconomics {
+    pub label: &'static str,
+    /// Blended value per 1M frontier tokens saved by offloading
+    pub saved_usd_per_1m: f64,
+    /// Blended cost per 1M frontier tokens spent writing specs, reviewing diffs, or fixing rework
+    pub review_usd_per_1m: f64,
+    /// Minimum first-pass accuracy required before Equinox promotes to a harder level
+    pub min_win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceTelemetrySample {
+    pub captured_at: String,
+    pub gpu_util_pct: Option<u8>,
+    pub vram_used_pct: Option<u8>,
+    pub vram_free_gb: Option<f32>,
+    pub ram_free_gb: f32,
+    pub ram_used_pct: u8,
+    pub cpu_load_pct: u8,
+    pub active_ai_sessions: usize,
+    pub local_queue_busy: bool,
+    pub within_budget: bool,
+    pub headroom_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetEnvelopeStatus {
+    pub captured_at: String,
+    pub adaptive_enabled: bool,
+    pub preset: String,
+    pub within_budget: bool,
+    pub headroom_pct: u8,
+    pub gpu_idle_opportunity_pct: u8,
+    pub blocking_reason_pt: Option<String>,
+    pub ram_free_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_used_pct: u8,
+    pub vram_used_pct: Option<u8>,
+    pub vram_used_gb: Option<f32>,
+    pub vram_total_gb: Option<f32>,
+    pub gpu_util_pct: Option<u8>,
+    pub cpu_load_pct: u8,
+    pub active_ai_sessions: usize,
+    pub local_queue_busy: bool,
+    pub load_level: String,
+    pub summary_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectiveAllowance {
+    pub provider: String,
+    pub local_model: String,
+    pub current_level: u8,
+    pub probe_level: Option<u8>,
+    pub manual_override_level: Option<u8>,
+    pub sweet_spot_level: Option<u8>,
+    pub effective_level: u8,
+    pub spec: LevelSpec,
+    pub within_budget: bool,
+    pub headroom_pct: u8,
+    pub gpu_idle_opportunity_pct: u8,
+    pub blocking_reason_pt: Option<String>,
+    pub avg_net_roi_usd: f64,
+    pub first_pass_rate_pct: u8,
+    pub total_runs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveProfileView {
+    pub provider: String,
+    pub provider_label: String,
+    pub local_model: String,
+    pub is_active_model: bool,
+    pub current_level: u8,
+    pub effective_level: u8,
+    pub sweet_spot_level: Option<u8>,
+    pub probe_level: Option<u8>,
+    pub manual_override_level: Option<u8>,
+    pub level_spec: LevelSpec,
+    pub consecutive_wins: i64,
+    pub consecutive_losses: i64,
+    pub probe_wins: i64,
+    pub total_runs: i64,
+    pub first_pass_rate_pct: u8,
+    pub rework_rate_pct: u8,
+    pub avg_quality_score: u8,
+    pub gross_saved_usd: f64,
+    pub review_and_rework_usd: f64,
+    pub total_net_roi_usd: f64,
+    pub avg_net_roi_usd: f64,
+    pub status_badge: String,
+    pub last_transition_reason: String,
+    pub directive_preview: String,
+    pub cooldown_until: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrontierCurvePoint {
+    pub provider: String,
+    pub local_model: String,
+    pub level: u8,
+    pub level_code: String,
+    pub runs: usize,
+    pub first_pass_pct: u8,
+    pub rework_pct: u8,
+    pub avg_duration_s: f64,
+    pub avg_quality: u8,
+    pub avg_gross_usd: f64,
+    pub avg_review_usd: f64,
+    pub avg_net_roi_usd: f64,
+    pub total_net_roi_usd: f64,
+    /// "otimo" | "lucrativo" | "equilibrio" | "saturado"
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRealWorldRoi {
+    pub model: String,
+    pub total_runs: usize,
+    pub first_pass_pct: u8,
+    pub rework_pct: u8,
+    pub avg_net_roi_usd: f64,
+    pub total_net_roi_usd: f64,
+    pub highest_profitable_level: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderWeeklyQuota {
+    pub provider: String,
+    pub label: String,
+    pub monthly_plan_usd: f64,
+    /// 0=Mon .. 6=Sun
+    pub reset_weekday: u8,
+    pub reset_day_label_pt: String,
+    pub last_reset_at: String,
+    pub next_reset_at: String,
+    pub hours_until_reset: i64,
+    pub reset_countdown_pt: String,
+    pub week_elapsed_pct: u8,
+    pub weekly_tokens_used: u64,
+    pub weekly_cap_tokens: u64,
+    pub weekly_used_pct: u8,
+    /// Positive = burning faster than week elapsed; negative = surplus remaining
+    pub pacing_delta_pct: i16,
+    /// "use_or_lose" | "surplus" | "on_pace" | "hot" | "critical"
+    pub status: String,
+    pub status_label_pt: String,
+    pub recommended_action_pt: String,
+    pub recommended_peer_fallback: Option<String>,
+    pub strength_hint_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeeklyCoordinatorSummary {
+    pub plan_bundle: String,
+    pub total_monthly_usd: f64,
+    pub providers: Vec<ProviderWeeklyQuota>,
+    pub priority_provider: String,
+    pub priority_label: String,
+    pub conserve_providers: Vec<String>,
+    pub distinct_reset_days: usize,
+    pub coordinator_headline_pt: String,
+    pub trio_economics_note_pt: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateWeeklyQuotaReq {
+    pub plan_bundle: Option<String>,
+    pub claude_reset_weekday: Option<u8>,
+    pub codex_reset_weekday: Option<u8>,
+    pub gemini_reset_weekday: Option<u8>,
+    pub claude_weekly_cap: Option<u64>,
+    pub codex_weekly_cap: Option<u64>,
+    pub gemini_weekly_cap: Option<u64>,
+    pub claude_monthly_usd: Option<f64>,
+    pub codex_monthly_usd: Option<f64>,
+    pub gemini_monthly_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveDashboard {
+    pub generated_at: String,
+    pub active_local_model: String,
+    pub currency: String,
+    pub usd_to_brl: f64,
+    pub budget: ResourceBudgetConfig,
+    pub weekly_quota: WeeklyQuotaConfig,
+    pub weekly_coordinator: WeeklyCoordinatorSummary,
+    pub envelope: BudgetEnvelopeStatus,
+    pub levels: Vec<LevelSpec>,
+    pub profiles: Vec<AdaptiveProfileView>,
+    pub curve: Vec<FrontierCurvePoint>,
+    pub trajectory: Vec<AdaptiveTrajectoryRow>,
+    pub telemetry_history: Vec<ResourceTelemetrySample>,
+    pub insights_pt: Vec<String>,
+    pub summary_totals: AdaptiveSummaryTotals,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveSummaryTotals {
+    pub total_trajectories: usize,
+    pub total_gross_usd: f64,
+    pub total_review_rework_usd: f64,
+    pub total_energy_usd: f64,
+    pub total_net_roi_usd: f64,
+    pub overall_first_pass_pct: u8,
+    pub overall_rework_pct: u8,
+    pub rework_events_caught: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateBudgetReq {
+    pub preset: Option<String>,
+    pub adaptive_enabled: Option<bool>,
+    pub min_free_ram_gb: Option<f32>,
+    pub max_vram_pct: Option<u8>,
+    pub max_cpu_pct: Option<u8>,
+    pub max_gpu_util_pct: Option<u8>,
+    pub max_level_cap: Option<u8>,
+    pub allow_probe_when_idle: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProfileReq {
+    pub provider: String,
+    pub local_model: Option<String>,
+    /// "set_level" | "probe_next" | "reset_auto"
+    pub action: String,
+    pub level: Option<u8>,
+}
+
+fn telemetry_ring() -> &'static Mutex<VecDeque<ResourceTelemetrySample>> {
+    static RING: OnceLock<Mutex<VecDeque<ResourceTelemetrySample>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_TELEMETRY_SAMPLES + 2)))
+}
+
+pub fn normalize_provider(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("claude") || low.contains("anthropic") {
+        "claude"
+    } else if low.contains("codex") || low.contains("openai") || low.contains("gpt") {
+        "codex"
+    } else {
+        "gemini"
+    }
+}
+
+pub fn provider_economics(provider: &str) -> ProviderEconomics {
+    match normalize_provider(provider) {
+        "claude" => ProviderEconomics {
+            label: "Claude Code",
+            saved_usd_per_1m: 11.50,
+            review_usd_per_1m: 13.00,
+            min_win_rate: 0.82,
+        },
+        "codex" => ProviderEconomics {
+            label: "Codex",
+            saved_usd_per_1m: 4.50,
+            review_usd_per_1m: 5.00,
+            min_win_rate: 0.74,
+        },
+        _ => ProviderEconomics {
+            label: "Antigravity / Gemini",
+            saved_usd_per_1m: 5.20,
+            review_usd_per_1m: 5.60,
+            min_win_rate: 0.78,
+        },
+    }
+}
+
+pub fn all_level_specs() -> Vec<LevelSpec> {
+    (0..=4).map(level_spec).collect()
+}
+
+pub fn level_spec(level: u8) -> LevelSpec {
+    match level.min(4) {
+        0 => LevelSpec {
+            level: 0,
+            code: "L0".into(),
+            name_pt: "Micro-cirúrgico".into(),
+            max_files: 1,
+            max_file_lines: 250,
+            max_spec_chars: 2000,
+            sla_secs: 90,
+            verify_required: false,
+            examples_pt: "mocks, JSON i18n, helpers curtos".into(),
+        },
+        1 => LevelSpec {
+            level: 1,
+            code: "L1".into(),
+            name_pt: "Padrão Seguro".into(),
+            max_files: 2,
+            max_file_lines: 450,
+            max_spec_chars: 2800,
+            sla_secs: 135,
+            verify_required: false,
+            examples_pt: "testes unitários, tipos, ajustes focados".into(),
+        },
+        2 => LevelSpec {
+            level: 2,
+            code: "L2".into(),
+            name_pt: "Fatia Média".into(),
+            max_files: 3,
+            max_file_lines: 700,
+            max_spec_chars: 4000,
+            sla_secs: 165,
+            verify_required: false,
+            examples_pt: "componente UI + hook + teste, refactor localizado".into(),
+        },
+        3 => LevelSpec {
+            level: 3,
+            code: "L3".into(),
+            name_pt: "Multi-arquivo Guiado".into(),
+            max_files: 4,
+            max_file_lines: 1000,
+            max_spec_chars: 5600,
+            sla_secs: 195,
+            verify_required: true,
+            examples_pt: "endpoint + schema + testes + UI (com verify_cmd)".into(),
+        },
+        _ => LevelSpec {
+            level: 4,
+            code: "L4".into(),
+            name_pt: "Execução Pesada".into(),
+            max_files: 5,
+            max_file_lines: 1400,
+            max_spec_chars: 7500,
+            sla_secs: 225,
+            verify_required: true,
+            examples_pt: "feature multi-módulo completa (verify_cmd obrigatório)".into(),
+        },
+    }
+}
+
+/// Infers which autonomy level (0..=4) a Work Order actually exercised based on its real size.
+pub fn infer_task_level(files_count: usize, max_file_lines: usize, spec_chars: usize) -> u8 {
+    let mut lvl = 0u8;
+    if files_count >= 5 || max_file_lines > 1000 || spec_chars > 5600 {
+        lvl = 4;
+    } else if files_count >= 4 || max_file_lines > 700 || spec_chars > 4000 {
+        lvl = 3;
+    } else if files_count >= 3 || max_file_lines > 450 || spec_chars > 2800 {
+        lvl = 2;
+    } else if files_count >= 2 || max_file_lines > 250 || spec_chars > 1400 {
+        lvl = 1;
+    }
+    lvl
+}
+
+fn active_ai_sessions_fast() -> usize {
+    crate::warm_cache::get("agora")
+        .and_then(|hit| serde_json::from_value::<crate::agora::AgoraSnapshot>(hit.value).ok())
+        .map(|ag| {
+            ag.projects
+                .iter()
+                .flat_map(|p| p.sessions.iter())
+                .filter(|s| s.state == "working" || s.state == "needs_attention")
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Samples current hardware vs User Resource Budget Envelope (0ms after one-time CPU baseline)
+/// and appends to the rolling ring buffer for GPU Idle Opportunity tracking.
+pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelopeStatus {
+    let hw = config::detect_hardware();
+    let cpu_load_pct = config::sample_cpu_load_pct(false);
+    let ram_total_gb = ((hw.ram_total_mb as f32 / 1024.0) * 10.0).round() / 10.0;
+    let ram_free_gb = ((hw.ram_available_mb as f32 / 1024.0) * 10.0).round() / 10.0;
+    let ram_used_mb = hw.ram_total_mb.saturating_sub(hw.ram_available_mb);
+    let ram_used_pct = if hw.ram_total_mb > 0 {
+        (((ram_used_mb as f32 / hw.ram_total_mb as f32) * 100.0).round() as u8).min(100)
+    } else {
+        0
+    };
+
+    let (gpu_util_pct, vram_used_pct, vram_used_gb, vram_total_gb, vram_free_gb) =
+        if let Some(ref g) = hw.gpu {
+            let vpct = if g.vram_total_mb > 0 {
+                (((g.vram_used_mb as f32 / g.vram_total_mb as f32) * 100.0).round() as u8).min(100)
+            } else {
+                0
+            };
+            (
+                Some(g.utilization_pct.min(100) as u8),
+                Some(vpct),
+                Some(((g.vram_used_mb as f32 / 1024.0) * 10.0).round() / 10.0),
+                Some(((g.vram_total_mb as f32 / 1024.0) * 10.0).round() / 10.0),
+                Some(((g.vram_free_mb as f32 / 1024.0) * 10.0).round() / 10.0),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+
+    let active_ai_sessions = active_ai_sessions_fast();
+    let local_queue_busy = !crate::worker::queue_is_empty();
+    let b = &cfg.resource_budget;
+
+    let mut blocking_reasons: Vec<String> = Vec::new();
+    if ram_free_gb < b.min_free_ram_gb {
+        blocking_reasons.push(format!(
+            "RAM livre ({ram_free_gb:.1} GB) abaixo do piso ({:.1} GB)",
+            b.min_free_ram_gb
+        ));
+    }
+    if let Some(vp) = vram_used_pct {
+        if vp > b.max_vram_pct {
+            blocking_reasons.push(format!("VRAM em {vp}% (teto {}%)", b.max_vram_pct));
+        }
+    }
+    if cpu_load_pct > b.max_cpu_pct {
+        blocking_reasons.push(format!("CPU em {cpu_load_pct}% (teto {}%)", b.max_cpu_pct));
+    }
+    if !local_queue_busy {
+        if let Some(gu) = gpu_util_pct {
+            if gu > b.max_gpu_util_pct {
+                blocking_reasons.push(format!(
+                    "GPU ocupada externamente em {gu}% (teto {}%)",
+                    b.max_gpu_util_pct
+                ));
+            }
+        }
+    }
+
+    let within_budget = blocking_reasons.is_empty();
+    let blocking_reason_pt = if blocking_reasons.is_empty() {
+        None
+    } else {
+        Some(blocking_reasons.join(" · "))
+    };
+
+    // Headroom score 0..=100 representing how comfortably we sit inside the user's resource limits
+    let ram_margin = if ram_total_gb > b.min_free_ram_gb {
+        ((ram_free_gb - b.min_free_ram_gb) / (ram_total_gb - b.min_free_ram_gb).max(1.0))
+            .clamp(0.0, 1.0)
+    } else if ram_free_gb >= b.min_free_ram_gb {
+        1.0
+    } else {
+        0.0
+    };
+    let cpu_margin = if b.max_cpu_pct > 0 {
+        (1.0 - (cpu_load_pct as f32 / b.max_cpu_pct as f32)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vram_margin = match vram_used_pct {
+        Some(vp) if b.max_vram_pct > 0 => {
+            (1.0 - (vp as f32 / b.max_vram_pct as f32)).clamp(0.0, 1.0)
+        }
+        _ => 0.8,
+    };
+    let gpu_margin = match gpu_util_pct {
+        Some(gu) if b.max_gpu_util_pct > 0 && !local_queue_busy => {
+            (1.0 - (gu as f32 / b.max_gpu_util_pct as f32)).clamp(0.0, 1.0)
+        }
+        _ => 0.85,
+    };
+    let headroom_pct = if within_budget {
+        (((ram_margin * 0.30 + vram_margin * 0.30 + cpu_margin * 0.25 + gpu_margin * 0.15) * 100.0)
+            .round() as u8)
+            .clamp(5, 100)
+    } else {
+        0
+    };
+
+    let now = Utc::now().to_rfc3339();
+    if push_to_ring {
+        if let Ok(mut ring) = telemetry_ring().lock() {
+            ring.push_back(ResourceTelemetrySample {
+                captured_at: now.clone(),
+                gpu_util_pct,
+                vram_used_pct,
+                vram_free_gb,
+                ram_free_gb,
+                ram_used_pct,
+                cpu_load_pct,
+                active_ai_sessions,
+                local_queue_busy,
+                within_budget,
+                headroom_pct,
+            });
+            while ring.len() > MAX_TELEMETRY_SAMPLES {
+                ring.pop_front();
+            }
+        }
+    }
+
+    let gpu_idle_opportunity_pct = compute_idle_opportunity_pct(
+        active_ai_sessions,
+        local_queue_busy,
+        within_budget,
+        headroom_pct,
+    );
+
+    let gpu_u = gpu_util_pct.unwrap_or(0);
+    let load_level = if !within_budget || gpu_u >= 65 || ram_used_pct >= 85 || cpu_load_pct >= 75 {
+        "heavy"
+    } else if gpu_u >= 25 || ram_used_pct >= 70 || cpu_load_pct >= 42 || active_ai_sessions >= 2 {
+        "moderate"
+    } else {
+        "calm"
+    }
+    .to_string();
+
+    let summary_pt = if let Some(ref reason) = blocking_reason_pt {
+        format!("Escalada pausada — {reason}.")
+    } else if gpu_idle_opportunity_pct >= 50 && active_ai_sessions > 0 {
+        format!(
+            "Dentro do limite ({headroom_pct}% folga) · GPU livre em {gpu_idle_opportunity_pct}% do tempo com {active_ai_sessions} IA(s) ativa(s) — espaço pronto para absorver mais complexidade."
+        )
+    } else {
+        format!(
+            "Dentro do envelope ({headroom_pct}% folga · {ram_free_gb:.1} GB RAM livre · CPU {cpu_load_pct}%)."
+        )
+    };
+
+    BudgetEnvelopeStatus {
+        captured_at: now,
+        adaptive_enabled: b.adaptive_enabled,
+        preset: b.preset.clone(),
+        within_budget,
+        headroom_pct,
+        gpu_idle_opportunity_pct,
+        blocking_reason_pt,
+        ram_free_gb,
+        ram_total_gb,
+        ram_used_pct,
+        vram_used_pct,
+        vram_used_gb,
+        vram_total_gb,
+        gpu_util_pct,
+        cpu_load_pct,
+        active_ai_sessions,
+        local_queue_busy,
+        load_level,
+        summary_pt,
+    }
+}
+
+fn compute_idle_opportunity_pct(
+    cur_ai_sessions: usize,
+    cur_queue_busy: bool,
+    cur_within_budget: bool,
+    cur_headroom: u8,
+) -> u8 {
+    if let Ok(ring) = telemetry_ring().lock() {
+        if ring.len() >= 3 {
+            let active_samples: Vec<&ResourceTelemetrySample> =
+                ring.iter().filter(|s| s.active_ai_sessions > 0).collect();
+            let base: Vec<&ResourceTelemetrySample> = if !active_samples.is_empty() {
+                active_samples
+            } else {
+                ring.iter().collect()
+            };
+            let opp = base
+                .iter()
+                .filter(|s| !s.local_queue_busy && s.within_budget)
+                .count();
+            return (((opp as f64 / base.len() as f64) * 100.0).round() as u8).min(100);
+        }
+    }
+    if cur_within_budget && !cur_queue_busy {
+        if cur_ai_sessions > 0 {
+            cur_headroom.max(60)
+        } else {
+            cur_headroom
+        }
+    } else {
+        0
+    }
+}
+
+pub fn telemetry_history() -> Vec<ResourceTelemetrySample> {
+    telemetry_ring()
+        .lock()
+        .map(|r| r.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Computes gross savings, spec+review overhead, rework penalty, energy cost, and honest Net ROI.
+pub fn compute_trajectory_economics(
+    provider: &str,
+    frontier_tokens_saved: i64,
+    spec_chars: usize,
+    diff_lines: i64,
+    duration_ms: i64,
+    succeeded: bool,
+    rework_detected: bool,
+    rework_lines_est: usize,
+    kwh_usd: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let pe = provider_economics(provider);
+    let gross_saved_usd = if succeeded && frontier_tokens_saved > 0 {
+        (frontier_tokens_saved as f64 / 1_000_000.0) * pe.saved_usd_per_1m
+    } else {
+        0.0
+    };
+
+    // Frontier ALWAYS spends tokens formulating the spec + reviewing the returned diff/verification output
+    let spec_tokens = ((spec_chars as f64) / 3.8).max(180.0);
+    let review_tokens = ((diff_lines.max(0) as f64) * 14.0 + 380.0).min(8000.0);
+    let spec_review_cost_usd = ((spec_tokens + review_tokens) / 1_000_000.0) * pe.review_usd_per_1m;
+
+    // Rework penalty: either local worker failed (frontier must redo it) or frontier edited same file right after
+    let rework_cost_usd = if !succeeded {
+        let redo_tokens = (spec_tokens * 1.4 + 2400.0).max(2800.0);
+        (redo_tokens / 1_000_000.0) * pe.review_usd_per_1m
+    } else if rework_detected {
+        let fix_tokens = ((rework_lines_est.max(20) as f64) * 24.0 + 1600.0).min(14_000.0);
+        (fix_tokens / 1_000_000.0) * pe.review_usd_per_1m
+    } else {
+        0.0
+    };
+
+    // ~220W average GPU draw during inference
+    let hours = (duration_ms.max(1000) as f64) / 3_600_000.0;
+    let energy_cost_usd = hours * 0.22 * kwh_usd.max(0.0);
+
+    let net_roi_usd = gross_saved_usd - spec_review_cost_usd - rework_cost_usd - energy_cost_usd;
+    (
+        round4(gross_saved_usd),
+        round4(spec_review_cost_usd),
+        round4(rework_cost_usd),
+        round4(energy_cost_usd),
+        round4(net_roi_usd),
+    )
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn default_profile(provider: &str, local_model: &str) -> AdaptiveProfileRow {
+    AdaptiveProfileRow {
+        provider: normalize_provider(provider).to_string(),
+        local_model: local_model.to_string(),
+        current_level: 1,
+        sweet_spot_level: None,
+        probe_level: None,
+        manual_override_level: None,
+        consecutive_wins: 0,
+        consecutive_losses: 0,
+        probe_wins: 0,
+        total_runs: 0,
+        total_net_roi_usd: 0.0,
+        last_transition_reason: "Baseline L1 (padrão seguro) pronto para calibrar com uso real."
+            .to_string(),
+        cooldown_until: None,
+        updated_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn max_hint_file_lines(repo_path: &str, files_hint: &[String]) -> usize {
+    let repo = Path::new(repo_path);
+    let mut max_lines = 0usize;
+    for hint in files_hint {
+        let p = Path::new(hint);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.join(hint)
+        };
+        if full.is_file() {
+            if let Ok(txt) = std::fs::read_to_string(&full) {
+                max_lines = max_lines.max(txt.lines().count());
+            }
+        }
+    }
+    max_lines
+}
+
+/// Records a completed local Work Order into the real-world trajectory log AND updates
+/// the `(provider, local_model)` AIMD Auto-Dialer state machine.
+pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
+    if wo.assigned_engine != "local" {
+        return;
+    }
+    if !matches!(wo.status.as_str(), "succeeded" | "applied" | "failed") {
+        return;
+    }
+
+    let provider = normalize_provider(&wo.requested_by);
+    let model = if wo.local_model.trim().is_empty() {
+        cfg.local_engine.model.as_str()
+    } else {
+        wo.local_model.as_str()
+    };
+    if model.trim().is_empty() {
+        return;
+    }
+
+    let env = sample_envelope(cfg, false);
+    let max_lines = max_hint_file_lines(&wo.repo_path, &wo.files_hint);
+    let files_count = wo.files_hint.len().max(1);
+    let inferred_lvl = infer_task_level(files_count, max_lines, wo.spec.len());
+
+    // Respect active profile level if the task fell within it, or credit higher level if task actually exercised it
+    let mut profile = db
+        .get_adaptive_profile(provider, model)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| default_profile(provider, model));
+    let task_level = inferred_lvl.max(profile.current_level.min(inferred_lvl + 1));
+
+    let succeeded = matches!(wo.status.as_str(), "succeeded" | "applied");
+    let applied = wo.status == "applied" || (wo.status == "succeeded" && !wo.use_worktree);
+    let first_pass_ok = succeeded
+        && wo.verify_passed != Some(false)
+        && (wo.quality_score == 0 || wo.quality_score >= 70);
+
+    let existing = db.get_adaptive_trajectory_by_wo(&wo.id).ok().flatten();
+    let already_rework = existing.as_ref().map(|e| e.rework_detected).unwrap_or(false);
+    let rework_reason = existing.as_ref().and_then(|e| e.rework_reason.clone());
+
+    let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+    let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
+        provider,
+        wo.frontier_tokens_saved,
+        wo.spec.len(),
+        diff_lines,
+        wo.duration_ms,
+        succeeded,
+        already_rework,
+        diff_lines as usize,
+        cfg.economics.electricity_kwh_usd,
+    );
+
+    let row = AdaptiveTrajectoryRow {
+        id: existing
+            .as_ref()
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| format!("trj_{}", &Uuid::new_v4().simple().to_string()[..10])),
+        work_order_id: wo.id.clone(),
+        provider: provider.to_string(),
+        local_model: model.to_string(),
+        level: task_level,
+        task_category: wo.task_category.clone(),
+        repo_path: wo.repo_path.clone(),
+        files: wo.files_hint.clone(),
+        files_count,
+        spec_chars: wo.spec.len(),
+        duration_ms: wo.duration_ms,
+        quality_score: wo.quality_score,
+        verify_passed: wo.verify_passed,
+        applied,
+        first_pass_ok: first_pass_ok && !already_rework,
+        rework_detected: already_rework,
+        rework_reason,
+        gross_saved_usd: gross,
+        spec_review_cost_usd: review,
+        rework_cost_usd: rework,
+        energy_cost_usd: energy,
+        net_roi_usd: net_roi,
+        system_load_level: env.load_level.clone(),
+        gpu_util_pct: env.gpu_util_pct,
+        ram_used_pct: env.ram_used_pct,
+        cpu_load_pct: env.cpu_load_pct,
+        created_at: wo
+            .finished_at
+            .clone()
+            .unwrap_or_else(|| wo.created_at.clone()),
+    };
+
+    let _ = db.upsert_adaptive_trajectory(&row);
+    recompute_profile_after_event(db, cfg, &mut profile, &row, &env, existing.is_some());
+    let _ = db.upsert_adaptive_profile(&profile);
+    crate::warm_cache::mark_stale_prefix("adaptive");
+}
+
+/// Called right after `equinox_apply_work_order` succeeds cleanly — marks `applied = true`
+/// and refreshes the `(provider, local_model)` trajectory confirmation.
+pub fn record_work_order_applied(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
+    record_work_order_outcome(db, cfg, wo);
+}
+
+/// Automatic Rework Detector called in <1ms from `hooks::handle_pre_tool` whenever a frontier AI
+/// directly edits a file. If a local Work Order touched the same file within `REWORK_WINDOW_SECS`
+/// for the same provider, we record the honest review/rework cost and feed it back into the Auto-Dialer!
+pub fn record_possible_rework(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    provider_raw: &str,
+    target_paths: &[String],
+    changed_lines: usize,
+) -> usize {
+    if target_paths.is_empty() || changed_lines < 4 {
+        return 0;
+    }
+    let provider = normalize_provider(provider_raw);
+    let recent = match db.list_adaptive_trajectory(25) {
+        Ok(r) => r,
+        Err(_) => return 0,
+    };
+    let now = Utc::now();
+    let targets_norm: Vec<String> = target_paths
+        .iter()
+        .map(|p| normalize_path_tail(p))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets_norm.is_empty() {
+        return 0;
+    }
+
+    let mut caught = 0usize;
+    for mut trj in recent {
+        if trj.provider != provider || trj.rework_detected || !trj.first_pass_ok {
+            continue;
+        }
+        let age_secs = chrono::DateTime::parse_from_rfc3339(&trj.created_at)
+            .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+            .unwrap_or(i64::MAX);
+        if age_secs < 0 || age_secs > REWORK_WINDOW_SECS {
+            continue;
+        }
+        let overlaps = trj.files.iter().any(|f| {
+            let fn_norm = normalize_path_tail(f);
+            targets_norm.iter().any(|t| {
+                !fn_norm.is_empty()
+                    && (fn_norm == *t || fn_norm.ends_with(t) || t.ends_with(&fn_norm))
+            })
+        });
+        if !overlaps {
+            continue;
+        }
+
+        // Recompute honest economics with rework penalty!
+        let pe = provider_economics(provider);
+        let fix_tokens = ((changed_lines.max(12) as f64) * 26.0 + 1600.0).min(14_000.0);
+        let rework_cost = round4((fix_tokens / 1_000_000.0) * pe.review_usd_per_1m);
+        trj.rework_detected = true;
+        trj.first_pass_ok = false;
+        trj.rework_cost_usd = rework_cost;
+        trj.net_roi_usd = round4(
+            trj.gross_saved_usd - trj.spec_review_cost_usd - trj.rework_cost_usd - trj.energy_cost_usd,
+        );
+        trj.rework_reason = Some(format!(
+            "{} reeditou o mesmo arquivo ({changed_lines} linhas) {}s após o worker local.",
+            pe.label, age_secs
+        ));
+
+        let _ = db.upsert_adaptive_trajectory(&trj);
+
+        let mut profile = db
+            .get_adaptive_profile(&trj.provider, &trj.local_model)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default_profile(&trj.provider, &trj.local_model));
+        let env = sample_envelope(cfg, false);
+        recompute_profile_after_event(db, cfg, &mut profile, &trj, &env, false);
+        let _ = db.upsert_adaptive_profile(&profile);
+
+        let _ = db.log_event(
+            "adaptive_rework",
+            provider,
+            &format!(
+                "Retrabalho detectado em L{} ({})",
+                trj.level, trj.local_model
+            ),
+            trj.rework_reason.as_deref().unwrap_or(""),
+            0,
+            0,
+        );
+        caught += 1;
+        break;
+    }
+    if caught > 0 {
+        crate::warm_cache::mark_stale_prefix("adaptive");
+    }
+    caught
+}
+
+fn normalize_path_tail(p: &str) -> String {
+    let s = p.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = s.trim().trim_start_matches("./");
+    let parts: Vec<&str> = trimmed.split('/').filter(|x| !x.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        parts.last().copied().unwrap_or("").to_string()
+    }
+}
+
+/// Core AIMD / Economic Hill-Climbing state machine per `(provider, local_model)`.
+fn recompute_profile_after_event(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    profile: &mut AdaptiveProfileRow,
+    event: &AdaptiveTrajectoryRow,
+    env: &BudgetEnvelopeStatus,
+    was_update_only: bool,
+) {
+    let hist = db
+        .list_adaptive_trajectory_for_pair(&profile.provider, &profile.local_model, 40)
+        .unwrap_or_default();
+    profile.total_runs = hist.len() as i64;
+    profile.total_net_roi_usd = round4(hist.iter().map(|h| h.net_roi_usd).sum());
+    profile.updated_at = Utc::now().to_rfc3339();
+
+    if was_update_only {
+        return;
+    }
+
+    let pe = provider_economics(&profile.provider);
+    let cap = cfg.resource_budget.max_level_cap.min(4);
+    let win = event.first_pass_ok && !event.rework_detected && event.net_roi_usd > 0.0;
+
+    if win {
+        profile.consecutive_wins += 1;
+        profile.consecutive_losses = 0;
+    } else {
+        profile.consecutive_losses += 1;
+        profile.consecutive_wins = 0;
+    }
+
+    // Manual lock respects user override while still tracking stats
+    if profile.manual_override_level.is_some() || !cfg.resource_budget.adaptive_enabled {
+        return;
+    }
+
+    let now = Utc::now();
+    let in_cooldown = profile
+        .cooldown_until
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&Utc) > now)
+        .unwrap_or(false);
+
+    // 1. Check if this event was testing an active Probe level (current_level + 1)
+    if let Some(pl) = profile.probe_level {
+        if event.level >= pl {
+            if win {
+                profile.probe_wins += 1;
+                if profile.probe_wins >= 2 {
+                    profile.current_level = pl.min(cap);
+                    profile.probe_level = None;
+                    profile.probe_wins = 0;
+                    profile.sweet_spot_level = Some(profile.current_level);
+                    profile.last_transition_reason = format!(
+                        "Promovido para L{}: 2 sondas seguidas em L{pl} com ROI líquido positivo (+US$ {:.3}).",
+                        profile.current_level, event.net_roi_usd
+                    );
+                    return;
+                } else {
+                    profile.last_transition_reason = format!(
+                        "Sonda L{pl}: 1/2 aprovada (+US$ {:.3} líquidos) — falta 1 validação para consolidar.",
+                        event.net_roi_usd
+                    );
+                    return;
+                }
+            } else {
+                // Probe failed or cost more to review than it saved -> Lock current_level as Sweet Spot!
+                profile.probe_level = None;
+                profile.probe_wins = 0;
+                profile.sweet_spot_level = Some(profile.current_level);
+                profile.cooldown_until = Some((now + ChronoDuration::seconds(PROBE_COOLDOWN_SECS)).to_rfc3339());
+                profile.last_transition_reason = format!(
+                    "Sonda L{pl} bateu no teto econômico (ROI US$ {:.3}{}) — ponto ótimo travado em L{}.",
+                    event.net_roi_usd,
+                    if event.rework_detected { ", retrabalho detectado" } else { "" },
+                    profile.current_level
+                );
+                return;
+            }
+        }
+    }
+
+    // 2. Multiplicative Decrease (protect user & ROI immediately on 2 consecutive losses or negative rolling ROI)
+    let recent_at_cur: Vec<&AdaptiveTrajectoryRow> = hist
+        .iter()
+        .filter(|h| h.level == profile.current_level)
+        .take(4)
+        .collect();
+    let rolling_roi: f64 = if recent_at_cur.len() >= 3 {
+        recent_at_cur.iter().map(|h| h.net_roi_usd).sum()
+    } else {
+        1.0
+    };
+
+    if profile.current_level > 0 && (profile.consecutive_losses >= 2 || rolling_roi < 0.0) {
+        let prev = profile.current_level;
+        profile.current_level = prev.saturating_sub(1);
+        profile.probe_level = None;
+        profile.probe_wins = 0;
+        profile.consecutive_losses = 0;
+        profile.sweet_spot_level = Some(profile.current_level);
+        profile.cooldown_until = Some((now + ChronoDuration::seconds(PROBE_COOLDOWN_SECS)).to_rfc3339());
+        profile.last_transition_reason = format!(
+            "Recuou L{prev} → L{} (custo de revisão/falhas reduziu ROI líquido) — ponto ótimo ajustado.",
+            profile.current_level
+        );
+        return;
+    }
+
+    // 3. Additive Increase (Open gradual +1 Probe when GPU has headroom + strong positive ROI)
+    if profile.probe_level.is_none()
+        && !in_cooldown
+        && cfg.resource_budget.allow_probe_when_idle
+        && env.within_budget
+        && profile.current_level < cap
+    {
+        let needed_wins = if env.gpu_idle_opportunity_pct >= 55 {
+            2
+        } else {
+            3
+        };
+        if profile.consecutive_wins >= needed_wins && recent_at_cur.len() >= needed_wins as usize {
+            let win_rate = recent_at_cur.iter().filter(|h| h.first_pass_ok).count() as f64
+                / recent_at_cur.len() as f64;
+            let avg_roi = recent_at_cur.iter().map(|h| h.net_roi_usd).sum::<f64>()
+                / recent_at_cur.len() as f64;
+            if win_rate >= pe.min_win_rate && avg_roi > 0.0 {
+                let next_lvl = (profile.current_level + 1).min(cap);
+                profile.probe_level = Some(next_lvl);
+                profile.probe_wins = 0;
+                profile.last_transition_reason = format!(
+                    "Sonda L{next_lvl} aberta: {:.0}% acerto em L{} (+US$ {:.3}/task) e {}% folga no PC.",
+                    win_rate * 100.0,
+                    profile.current_level,
+                    avg_roi,
+                    env.headroom_pct
+                );
+            }
+        }
+    }
+}
+
+/// Idempotently seeds `adaptive_trajectory` and `adaptive_profiles` from existing completed local
+/// `work_orders` so users immediately get their real applied benchmark curve on Day 0!
+pub fn ensure_bootstrapped(db: &Db, cfg: &EquinoxConfig) {
+    let existing_count = db.list_adaptive_trajectory(1).map(|v| v.len()).unwrap_or(0);
+    if existing_count > 0 {
+        return;
+    }
+    let Ok(mut wos) = db.list_work_orders(120) else {
+        return;
+    };
+    // Replay oldest -> newest so AIMD progression mirrors real chronological trajectory!
+    wos.reverse();
+    for wo in wos {
+        if wo.assigned_engine == "local"
+            && matches!(wo.status.as_str(), "succeeded" | "applied" | "failed")
+        {
+            record_work_order_outcome(db, cfg, &wo);
+        }
+    }
+}
+
+/// Computes the exact live allowed complexity level for a `(provider, active_local_model)` pair.
+/// Used by `worker::assess_local_scope_for_provider`, `hooks::evaluate_pre_tool`, and `mcp::equinox_get_context`.
+pub fn effective_allowance_for(db: &Db, cfg: &EquinoxConfig, provider_raw: &str) -> EffectiveAllowance {
+    ensure_bootstrapped(db, cfg);
+    let provider = normalize_provider(provider_raw);
+    let model = cfg.local_engine.model.trim();
+    let model_key = if model.is_empty() { "local" } else { model };
+    let env = sample_envelope(cfg, false);
+    let profile = db
+        .get_adaptive_profile(provider, model_key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| default_profile(provider, model_key));
+
+    let cap = cfg.resource_budget.max_level_cap.min(4);
+    let effective_level = if let Some(manual) = profile.manual_override_level {
+        manual.min(4)
+    } else if !cfg.resource_budget.adaptive_enabled {
+        1
+    } else if !env.within_budget {
+        // Under resource pressure, never probe higher and cap conservatively at L1
+        profile.current_level.min(1)
+    } else if let Some(pl) = profile.probe_level {
+        pl.min(cap)
+    } else {
+        profile.current_level.min(cap)
+    };
+
+    let hist = db
+        .list_adaptive_trajectory_for_pair(provider, model_key, 25)
+        .unwrap_or_default();
+    let first_pass_rate_pct = if hist.is_empty() {
+        100
+    } else {
+        let ok = hist.iter().filter(|h| h.first_pass_ok).count();
+        (((ok as f64 / hist.len() as f64) * 100.0).round() as u8).min(100)
+    };
+    let avg_net_roi_usd = if hist.is_empty() {
+        0.0
+    } else {
+        round4(hist.iter().map(|h| h.net_roi_usd).sum::<f64>() / hist.len() as f64)
+    };
+
+    EffectiveAllowance {
+        provider: provider.to_string(),
+        local_model: model_key.to_string(),
+        current_level: profile.current_level,
+        probe_level: profile.probe_level,
+        manual_override_level: profile.manual_override_level,
+        sweet_spot_level: profile.sweet_spot_level,
+        effective_level,
+        spec: level_spec(effective_level),
+        within_budget: env.within_budget,
+        headroom_pct: env.headroom_pct,
+        gpu_idle_opportunity_pct: env.gpu_idle_opportunity_pct,
+        blocking_reason_pt: env.blocking_reason_pt,
+        avg_net_roi_usd,
+        first_pass_rate_pct,
+        total_runs: profile.total_runs,
+    }
+}
+
+fn weekday_label_pt(wd: u8) -> &'static str {
+    match wd % 7 {
+        0 => "Seg",
+        1 => "Ter",
+        2 => "Qua",
+        3 => "Qui",
+        4 => "Sex",
+        5 => "Sáb",
+        _ => "Dom",
+    }
+}
+
+fn provider_strength_pt(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "Arquitetura, revisão fina e decisões críticas",
+        "codex" => "Edições cirúrgicas, testes rápidos e refactors",
+        _ => "Contexto gigante, planejamento multi-arquivo e UI",
+    }
+}
+
+/// Computes the exact last-reset and next-reset UTC timestamps for a provider whose weekly
+/// quota resets at 00:00 local time on `reset_weekday` (0=Mon .. 6=Sun).
+pub fn weekly_reset_window(
+    now_local: chrono::DateTime<Local>,
+    reset_weekday: u8,
+) -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>, i64, u8) {
+    let target = (reset_weekday % 7) as i64;
+    let cur = now_local.weekday().num_days_from_monday() as i64;
+    let days_since = (cur - target).rem_euclid(7);
+    let reset_date = now_local.date_naive() - ChronoDuration::days(days_since);
+    let last_naive = reset_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    let last_local = Local
+        .from_local_datetime(&last_naive)
+        .earliest()
+        .unwrap_or(now_local - ChronoDuration::days(days_since));
+    let next_local = last_local + ChronoDuration::days(7);
+    let now_utc = now_local.with_timezone(&Utc);
+    let last_utc = last_local.with_timezone(&Utc);
+    let next_utc = next_local.with_timezone(&Utc);
+    let hours_left = (next_utc - now_utc).num_hours().max(0);
+    let elapsed_secs = (now_utc - last_utc).num_seconds().clamp(0, 7 * 86_400);
+    let elapsed_pct = (((elapsed_secs as f64 / (7.0 * 86_400.0)) * 100.0).round() as u8).min(100);
+    (last_utc, next_utc, hours_left, elapsed_pct)
+}
+
+fn format_countdown_pt(hours_left: i64) -> String {
+    let days = hours_left / 24;
+    let rem_h = hours_left % 24;
+    if days > 0 {
+        format!("{days}d {rem_h}h")
+    } else if rem_h > 0 {
+        format!("{rem_h}h")
+    } else {
+        "< 1h".to_string()
+    }
+}
+
+/// Evaluates staggered weekly quotas across Claude, Codex, and Antigravity/Gemini from real
+/// billable tokens since each provider's own weekly reset day.
+pub fn compute_weekly_coordinator(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordinatorSummary {
+    compute_weekly_coordinator_inner(db, cfg, !cfg!(test))
+}
+
+/// Fast non-blocking weekly coordinator for hooks / MCP Turn-1 directives (<1ms, zero 400MB disk scan):
+/// reads warm RAM cache first, then tiny `~/.equinox/weekly_cache.json` written by `equinox serve`.
+pub fn compute_weekly_coordinator_fast(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordinatorSummary {
+    if let Some(hit) = crate::warm_cache::get("weekly_coordinator") {
+        if let Ok(parsed) = serde_json::from_value::<WeeklyCoordinatorSummary>(hit.value) {
+            return parsed;
+        }
+    }
+    if !cfg!(test) {
+        let cache_path = EquinoxConfig::home_dir().join("weekly_cache.json");
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(parsed) = serde_json::from_str::<WeeklyCoordinatorSummary>(&raw) {
+                return parsed;
+            }
+        }
+    }
+    compute_weekly_coordinator_inner(db, cfg, false)
+}
+
+fn compute_weekly_coordinator_inner(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    allow_disk_scan: bool,
+) -> WeeklyCoordinatorSummary {
+    let now_local = Local::now();
+    let now_utc = Utc::now();
+    let facets = if allow_disk_scan {
+        crate::insights::collect_session_facets(
+            db,
+            now_utc - ChronoDuration::days(8),
+            now_utc - ChronoDuration::hours(5),
+        )
+    } else {
+        Vec::new()
+    };
+
+    let wq = &cfg.weekly_quota;
+    let econ = &cfg.economics;
+    let defs = [
+        (
+            "claude",
+            "Claude",
+            wq.claude_reset_weekday % 7,
+            wq.claude_weekly_cap.max(100_000),
+            econ.claude_monthly_usd,
+        ),
+        (
+            "codex",
+            "Codex",
+            wq.codex_reset_weekday % 7,
+            wq.codex_weekly_cap.max(100_000),
+            econ.codex_monthly_usd,
+        ),
+        (
+            "gemini",
+            "Antigravity / Gemini",
+            wq.gemini_reset_weekday % 7,
+            wq.gemini_weekly_cap.max(100_000),
+            econ.gemini_monthly_usd,
+        ),
+    ];
+
+    let mut rows: Vec<ProviderWeeklyQuota> = defs
+        .iter()
+        .map(|(prov, label, reset_wd, cap, monthly_usd)| {
+            let (last_utc, next_utc, hours_left, elapsed_pct) =
+                weekly_reset_window(now_local, *reset_wd);
+            let mut tokens_used = 0u64;
+            for f in &facets {
+                if normalize_provider(&f.provider) != *prov {
+                    continue;
+                }
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&f.last_active_at) {
+                    if dt.with_timezone(&Utc) >= last_utc {
+                        tokens_used = tokens_used.saturating_add(f.billable_tokens);
+                    }
+                }
+            }
+            let used_pct = (((tokens_used as f64 / *cap as f64) * 100.0).round() as u8).min(100);
+            let pacing_delta = used_pct as i16 - elapsed_pct as i16;
+
+            let (status, status_label_pt) = if used_pct >= 88 {
+                ("critical", "Cota crítica")
+            } else if used_pct >= 72 || (pacing_delta >= 22 && hours_left >= 36) {
+                ("hot", "Poupe cota")
+            } else if hours_left <= 38 && used_pct <= 72 {
+                ("use_or_lose", "Use ou perca")
+            } else if pacing_delta <= -22 {
+                ("surplus", "Com folga")
+            } else {
+                ("on_pace", "No ritmo")
+            };
+
+            ProviderWeeklyQuota {
+                provider: (*prov).to_string(),
+                label: (*label).to_string(),
+                monthly_plan_usd: *monthly_usd,
+                reset_weekday: *reset_wd,
+                reset_day_label_pt: weekday_label_pt(*reset_wd).to_string(),
+                last_reset_at: last_utc.to_rfc3339(),
+                next_reset_at: next_utc.to_rfc3339(),
+                hours_until_reset: hours_left,
+                reset_countdown_pt: format_countdown_pt(hours_left),
+                week_elapsed_pct: elapsed_pct,
+                weekly_tokens_used: tokens_used,
+                weekly_cap_tokens: *cap,
+                weekly_used_pct: used_pct,
+                pacing_delta_pct: pacing_delta,
+                status: status.to_string(),
+                status_label_pt: status_label_pt.to_string(),
+                recommended_action_pt: String::new(),
+                recommended_peer_fallback: None,
+                strength_hint_pt: provider_strength_pt(prov).to_string(),
+            }
+        })
+        .collect();
+
+    // Rank best provider to prioritize RIGHT NOW:
+    // Highest urgency = "use_or_lose" (expiring soon with lots left), then biggest unused surplus
+    let priority_idx = rows
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let score = |r: &ProviderWeeklyQuota| -> i64 {
+                let free_pct = 100i64 - r.weekly_used_pct as i64;
+                let urgency_bonus = if r.status == "use_or_lose" {
+                    200 + (48 - r.hours_until_reset.min(48)) * 3
+                } else if r.status == "surplus" {
+                    80
+                } else if r.status == "critical" {
+                    -200
+                } else if r.status == "hot" {
+                    -100
+                } else {
+                    0
+                };
+                free_pct + urgency_bonus
+            };
+            score(a).cmp(&score(b))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let priority_provider = rows[priority_idx].provider.clone();
+    let priority_label = rows[priority_idx].label.clone();
+
+    let mut conserve_providers = Vec::new();
+    for i in 0..rows.len() {
+        let is_hot = matches!(rows[i].status.as_str(), "hot" | "critical");
+        if is_hot {
+            conserve_providers.push(rows[i].provider.clone());
+        }
+        // Best fallback peer for this provider (different provider with lowest used_pct / use_or_lose)
+        let best_peer = rows
+            .iter()
+            .filter(|other| other.provider != rows[i].provider && other.status != "critical")
+            .max_by_key(|other| {
+                let free = 100i64 - other.weekly_used_pct as i64;
+                let bonus = if other.status == "use_or_lose" { 120 } else { 0 };
+                free + bonus
+            })
+            .map(|o| (o.provider.clone(), o.label.clone(), 100u8.saturating_sub(o.weekly_used_pct)));
+
+        rows[i].recommended_peer_fallback = best_peer.as_ref().map(|(p, _, _)| p.clone());
+        rows[i].recommended_action_pt = match rows[i].status.as_str() {
+            "critical" => {
+                if let Some((ref pid, ref plbl, pfree)) = best_peer {
+                    format!(
+                        "Limite semanal próximo ({}%) faltando {} p/ reset — delegue à GPU local ou passe bastão para {} (`target_engine=\"{pid}\"`, {pfree}% livre).",
+                        rows[i].weekly_used_pct, rows[i].reset_countdown_pt, plbl
+                    )
+                } else {
+                    format!(
+                        "Limite semanal em {}% (reset em {}) — maximize offload na GPU local até virar a semana.",
+                        rows[i].weekly_used_pct, rows[i].reset_countdown_pt
+                    )
+                }
+            }
+            "hot" => {
+                if let Some((ref pid, ref plbl, pfree)) = best_peer {
+                    format!(
+                        "Queimando +{} pts acima do ritmo da semana — suba offload local e desvie tarefas pesadas para {} (`target_engine=\"{pid}\"`, {pfree}% livre).",
+                        rows[i].pacing_delta_pct, plbl
+                    )
+                } else {
+                    format!(
+                        "Ritmo acelerado ({}% usado com {} até reset) — delegue micro e médias fatias para a GPU local.",
+                        rows[i].weekly_used_pct, rows[i].reset_countdown_pt
+                    )
+                }
+            }
+            "use_or_lose" => {
+                let free = 100u8.saturating_sub(rows[i].weekly_used_pct);
+                format!(
+                    "Reseta em {} ({}) com {free}% da cota semanal livre — PRIORIZE agora para não desperdiçar cota paga!",
+                    rows[i].reset_countdown_pt, rows[i].reset_day_label_pt
+                )
+            }
+            "surplus" => {
+                let free = 100u8.saturating_sub(rows[i].weekly_used_pct);
+                format!(
+                    "{free}% de folga na semana (reset {}) — ótimo destino para receber tarefas de outros provedores quentes.",
+                    rows[i].reset_day_label_pt
+                )
+            }
+            _ => format!(
+                "Consumo alinhado ao calendário ({}% usado · {}% da semana · reset {}).",
+                rows[i].weekly_used_pct, rows[i].week_elapsed_pct, rows[i].reset_day_label_pt
+            ),
+        };
+    }
+
+    let mut distinct_days = rows.iter().map(|r| r.reset_weekday).collect::<Vec<_>>();
+    distinct_days.sort_unstable();
+    distinct_days.dedup();
+    let distinct_reset_days = distinct_days.len();
+    let total_monthly_usd: f64 = rows.iter().map(|r| r.monthly_plan_usd).sum();
+
+    let prio = &rows[priority_idx];
+    let prio_free = 100u8.saturating_sub(prio.weekly_used_pct);
+    let coordinator_headline_pt = if !conserve_providers.is_empty() {
+        let hot_names = rows
+            .iter()
+            .filter(|r| matches!(r.status.as_str(), "hot" | "critical"))
+            .map(|r| format!("{} ({}%)", r.label, r.weekly_used_pct))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Priorize {} ({prio_free}% livre, reset em {}) · Poupe {hot_names} com GPU local + passagem de bastão.",
+            prio.label, prio.reset_countdown_pt
+        )
+    } else if prio.status == "use_or_lose" {
+        format!(
+            "Janela Use-ou-Perca: {} reseta em {} ({}) com {prio_free}% livre — concentre o trabalho pesado nele antes de virar!",
+            prio.label, prio.reset_countdown_pt, prio.reset_day_label_pt
+        )
+    } else {
+        format!(
+            "Semana equilibrada nos 3 provedores ({distinct_reset_days} dias de reset escalonados) · Maior folga agora: {} ({prio_free}% livre).",
+            prio.label
+        )
+    };
+
+    let trio_economics_note_pt = if wq.plan_bundle == "trio_20" || total_monthly_usd <= 80.0 {
+        format!(
+            "Estratégia Trio Smart (US$ {:.0}/mês vs US$ 100+ em 1 provedor): 3 cotas semanais com resets escalonados ({} dias diferentes) + GPU local eliminam dias travados e aproveitam o ponto forte de cada IA.",
+            total_monthly_usd, distinct_reset_days
+        )
+    } else {
+        format!(
+            "Trio Ultra (US$ {:.0}/mês · {} dias de reset escalonados): coordenando o relay semanal entre {}, {} e {} + GPU local, você evita bater no teto de um provedor enquanto outro expira com cota sobrando.",
+            total_monthly_usd,
+            distinct_reset_days,
+            rows[0].reset_day_label_pt,
+            rows[1].reset_day_label_pt,
+            rows[2].reset_day_label_pt,
+        )
+    };
+
+    let summary = WeeklyCoordinatorSummary {
+        plan_bundle: wq.plan_bundle.clone(),
+        total_monthly_usd,
+        providers: rows,
+        priority_provider,
+        priority_label,
+        conserve_providers,
+        distinct_reset_days,
+        coordinator_headline_pt,
+        trio_economics_note_pt,
+    };
+    if allow_disk_scan {
+        if let Ok(v) = serde_json::to_value(&summary) {
+            crate::warm_cache::put("weekly_coordinator", v, 35);
+        }
+        if let Ok(json_txt) = serde_json::to_string(&summary) {
+            let _ = std::fs::write(EquinoxConfig::home_dir().join("weekly_cache.json"), json_txt);
+        }
+    }
+    summary
+}
+
+pub fn update_weekly_quota_config(
+    cfg: &mut EquinoxConfig,
+    req: UpdateWeeklyQuotaReq,
+) -> WeeklyQuotaConfig {
+    if let Some(ref bundle) = req.plan_bundle {
+        cfg.weekly_quota.apply_bundle(bundle, &mut cfg.economics);
+    }
+    let mut custom_caps = false;
+    if let Some(d) = req.claude_reset_weekday {
+        cfg.weekly_quota.claude_reset_weekday = d % 7;
+    }
+    if let Some(d) = req.codex_reset_weekday {
+        cfg.weekly_quota.codex_reset_weekday = d % 7;
+    }
+    if let Some(d) = req.gemini_reset_weekday {
+        cfg.weekly_quota.gemini_reset_weekday = d % 7;
+    }
+    if let Some(c) = req.claude_weekly_cap {
+        cfg.weekly_quota.claude_weekly_cap = c.clamp(100_000, 200_000_000);
+        custom_caps = true;
+    }
+    if let Some(c) = req.codex_weekly_cap {
+        cfg.weekly_quota.codex_weekly_cap = c.clamp(100_000, 200_000_000);
+        custom_caps = true;
+    }
+    if let Some(c) = req.gemini_weekly_cap {
+        cfg.weekly_quota.gemini_weekly_cap = c.clamp(100_000, 200_000_000);
+        custom_caps = true;
+    }
+    if let Some(m) = req.claude_monthly_usd {
+        cfg.economics.claude_monthly_usd = m.max(0.0);
+        custom_caps = true;
+    }
+    if let Some(m) = req.codex_monthly_usd {
+        cfg.economics.codex_monthly_usd = m.max(0.0);
+        custom_caps = true;
+    }
+    if let Some(m) = req.gemini_monthly_usd {
+        cfg.economics.gemini_monthly_usd = m.max(0.0);
+        custom_caps = true;
+    }
+    if custom_caps && req.plan_bundle.is_none() {
+        cfg.weekly_quota.plan_bundle = "custom".to_string();
+    }
+    let _ = cfg.save();
+    crate::warm_cache::evict_prefix("adaptive");
+    crate::warm_cache::evict_prefix("economics:");
+    cfg.weekly_quota.clone()
+}
+
+/// Builds a razor-short 2-line provider-specific adaptive directive injected into
+/// `equinox_get_context` and provider hooks (`SessionStart` / `UserPromptSubmit`).
+pub fn build_provider_directive(db: &Db, cfg: &EquinoxConfig, provider_raw: &str) -> String {
+    let a = effective_allowance_for(db, cfg, provider_raw);
+    let pe = provider_economics(&a.provider);
+    let verify_note = if a.spec.verify_required {
+        ", `verify_cmd` obrigatório"
+    } else {
+        ""
+    };
+    let probe_hint = if let Some(pl) = a.probe_level {
+        if a.within_budget && a.manual_override_level.is_none() {
+            format!(
+                " | SONDA L{pl} ATIVA: PC com {}% folga e GPU ociosa ({}%) — pode testar 1 tarefa de complexidade L{pl} ({}) para calibrar seu ponto ótimo!",
+                a.headroom_pct, a.gpu_idle_opportunity_pct, level_spec(pl).examples_pt
+            )
+        } else {
+            String::new()
+        }
+    } else if let Some(ref reason) = a.blocking_reason_pt {
+        format!(" | Envelope de recursos: {reason} (mantendo fatias seguras).")
+    } else if let Some(ss) = a.sweet_spot_level {
+        format!(" | Ponto ótimo calibrado: L{ss} ({}% 1ª passagem, ROI médio US$ {:.3}/task).", a.first_pass_rate_pct, a.avg_net_roi_usd)
+    } else {
+        format!(" | Calibrando ({} tarefas, {}% 1ª passagem, GPU {}% ociosa).", a.total_runs, a.first_pass_rate_pct, a.gpu_idle_opportunity_pct)
+    };
+
+    // Weekly staggered quota relay coaching (<1ms, zero cold disk scan in hooks/MCP!)
+    let wq = compute_weekly_coordinator_fast(db, cfg);
+    let weekly_hint = wq
+        .providers
+        .iter()
+        .find(|p| p.provider == a.provider)
+        .map(|me| {
+            if matches!(me.status.as_str(), "hot" | "critical") {
+                if let Some(ref peer) = me.recommended_peer_fallback {
+                    format!(
+                        "\n- **Relay Semanal:** sua cota semanal está em {}% (reset em {}) — priorize offload na GPU local ou delegue via `target_engine=\"{peer}\"`!",
+                        me.weekly_used_pct, me.reset_countdown_pt
+                    )
+                } else {
+                    format!(
+                        "\n- **Relay Semanal:** sua cota semanal está em {}% (reset em {}) — priorize offload na GPU local!",
+                        me.weekly_used_pct, me.reset_countdown_pt
+                    )
+                }
+            } else if let Some(uol) = wq
+                .providers
+                .iter()
+                .find(|p| p.provider != a.provider && p.status == "use_or_lose")
+            {
+                let free = 100u8.saturating_sub(uol.weekly_used_pct);
+                format!(
+                    "\n- **Relay Semanal:** {} reseta em {} com {free}% livre (use ou perca) — ótimo momento para delegar tarefas pesadas via `target_engine=\"{}\"`.",
+                    uol.label, uol.reset_countdown_pt, uol.provider
+                )
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+
+    format!(
+        "Perfil Adaptativo [{} × {}]: **{} ({})** — até {} arq, <={} linhas, spec <={} chars{verify_note} ({}).{probe_hint}{weekly_hint}",
+        pe.label,
+        a.local_model,
+        a.spec.code,
+        a.spec.name_pt,
+        a.spec.max_files,
+        a.spec.max_file_lines,
+        a.spec.max_spec_chars,
+        a.spec.examples_pt
+    )
+}
+
+/// Updates user's Resource Budget Envelope config safely and persists to `config.toml`.
+pub fn update_budget_config(cfg: &mut EquinoxConfig, req: UpdateBudgetReq) -> ResourceBudgetConfig {
+    if let Some(ref p) = req.preset {
+        cfg.resource_budget.apply_preset(p);
+    }
+    let mut customized = false;
+    if let Some(en) = req.adaptive_enabled {
+        cfg.resource_budget.adaptive_enabled = en;
+    }
+    if let Some(ram) = req.min_free_ram_gb {
+        cfg.resource_budget.min_free_ram_gb = ram.clamp(1.5, 24.0);
+        customized = true;
+    }
+    if let Some(vram) = req.max_vram_pct {
+        cfg.resource_budget.max_vram_pct = vram.clamp(35, 96);
+        customized = true;
+    }
+    if let Some(cpu) = req.max_cpu_pct {
+        cfg.resource_budget.max_cpu_pct = cpu.clamp(30, 95);
+        customized = true;
+    }
+    if let Some(gpu) = req.max_gpu_util_pct {
+        cfg.resource_budget.max_gpu_util_pct = gpu.clamp(25, 95);
+        customized = true;
+    }
+    if let Some(cap) = req.max_level_cap {
+        cfg.resource_budget.max_level_cap = cap.min(4);
+        customized = true;
+    }
+    if let Some(probe) = req.allow_probe_when_idle {
+        cfg.resource_budget.allow_probe_when_idle = probe;
+    }
+    if customized && req.preset.is_none() {
+        cfg.resource_budget.preset = "custom".to_string();
+    }
+    // Keep legacy min_free_ram_mb floor consistent (at least 1024MB, never higher than user's free RAM budget)
+    let _ = cfg.save();
+    crate::warm_cache::evict_prefix("adaptive");
+    cfg.resource_budget.clone()
+}
+
+/// Manual user action on a `(provider, local_model)` adaptive profile:
+/// `"set_level"` | `"probe_next"` | `"reset_auto"`.
+pub fn update_profile_action(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    req: UpdateProfileReq,
+) -> anyhow::Result<AdaptiveProfileRow> {
+    let provider = normalize_provider(&req.provider);
+    let model = req
+        .local_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.local_engine.model.as_str());
+    let model = if model.is_empty() { "local" } else { model };
+
+    let mut row = db
+        .get_adaptive_profile(provider, model)?
+        .unwrap_or_else(|| default_profile(provider, model));
+    row.updated_at = Utc::now().to_rfc3339();
+
+    match req.action.trim().to_ascii_lowercase().as_str() {
+        "set_level" => {
+            let lvl = req.level.unwrap_or(1).min(4);
+            row.manual_override_level = Some(lvl);
+            row.current_level = lvl;
+            row.probe_level = None;
+            row.cooldown_until = None;
+            row.last_transition_reason =
+                format!("Nível travado manualmente em L{lvl} pelo usuário.");
+        }
+        "probe_next" => {
+            let cap = cfg.resource_budget.max_level_cap.min(4);
+            let next = (row.current_level + 1).min(cap);
+            row.manual_override_level = None;
+            row.probe_level = Some(next);
+            row.probe_wins = 0;
+            row.cooldown_until = None;
+            row.last_transition_reason = format!(
+                "Sonda manual em L{next} iniciada — próxima tarefa do {} pode testar esse degrau.",
+                provider_economics(provider).label
+            );
+        }
+        _ => {
+            row.manual_override_level = None;
+            row.cooldown_until = None;
+            row.last_transition_reason =
+                "Modo automático reativado — Equinox calibra a fronteira conforme o ROI real."
+                    .to_string();
+        }
+    }
+
+    db.upsert_adaptive_profile(&row)?;
+    crate::warm_cache::evict_prefix("adaptive");
+    Ok(row)
+}
+
+/// Real-world per-model Net ROI summary consumed by `profile_advisor.rs` to blend actual
+/// daily profitability into local model recommendations!
+pub fn collect_model_real_world_roi(db: &Db) -> HashMap<String, ModelRealWorldRoi> {
+    let Ok(rows) = db.list_adaptive_trajectory(300) else {
+        return HashMap::new();
+    };
+    let mut grouped: HashMap<String, Vec<AdaptiveTrajectoryRow>> = HashMap::new();
+    for r in rows {
+        let key = r.local_model.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            grouped.entry(key).or_default().push(r);
+        }
+    }
+    let mut out = HashMap::new();
+    for (k, list) in grouped {
+        let n = list.len();
+        if n == 0 {
+            continue;
+        }
+        let ok = list.iter().filter(|r| r.first_pass_ok).count();
+        let rw = list.iter().filter(|r| r.rework_detected).count();
+        let total_net: f64 = list.iter().map(|r| r.net_roi_usd).sum();
+        let highest_prof = list
+            .iter()
+            .filter(|r| r.net_roi_usd > 0.0 && r.first_pass_ok)
+            .map(|r| r.level)
+            .max()
+            .unwrap_or(0);
+        out.insert(
+            k,
+            ModelRealWorldRoi {
+                model: list[0].local_model.clone(),
+                total_runs: n,
+                first_pass_pct: (((ok as f64 / n as f64) * 100.0).round() as u8).min(100),
+                rework_pct: (((rw as f64 / n as f64) * 100.0).round() as u8).min(100),
+                avg_net_roi_usd: round4(total_net / n as f64),
+                total_net_roi_usd: round4(total_net),
+                highest_profitable_level: highest_prof,
+            },
+        );
+    }
+    out
+}
+
+/// Builds the full `/api/adaptive` dashboard payload (envelope + per-provider profiles +
+/// applied Complexity × Net ROI frontier curve + trajectory log + Portuguese insights).
+pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboard {
+    ensure_bootstrapped(db, cfg);
+    let envelope = sample_envelope(cfg, true);
+    let active_model = if cfg.local_engine.model.trim().is_empty() {
+        "local".to_string()
+    } else {
+        cfg.local_engine.model.clone()
+    };
+
+    let all_traj = db.list_adaptive_trajectory(250).unwrap_or_default();
+    let stored_profiles = db.list_adaptive_profiles().unwrap_or_default();
+
+    // Ensure the 3 core frontier providers always have a visible card on the active local model
+    let mut pair_map: HashMap<(String, String), AdaptiveProfileRow> = HashMap::new();
+    for p in ["claude", "codex", "gemini"] {
+        pair_map.insert(
+            (p.to_string(), active_model.clone()),
+            default_profile(p, &active_model),
+        );
+    }
+    for sp in stored_profiles {
+        pair_map.insert((sp.provider.clone(), sp.local_model.clone()), sp);
+    }
+
+    let mut profiles: Vec<AdaptiveProfileView> = pair_map
+        .into_values()
+        .map(|row| {
+            let pe = provider_economics(&row.provider);
+            let is_active_model = row.local_model.eq_ignore_ascii_case(&active_model);
+            let hist: Vec<&AdaptiveTrajectoryRow> = all_traj
+                .iter()
+                .filter(|t| t.provider == row.provider && t.local_model == row.local_model)
+                .collect();
+            let n = hist.len();
+            let first_pass_rate_pct = if n == 0 {
+                100
+            } else {
+                (((hist.iter().filter(|h| h.first_pass_ok).count() as f64 / n as f64) * 100.0)
+                    .round() as u8)
+                    .min(100)
+            };
+            let rework_rate_pct = if n == 0 {
+                0
+            } else {
+                (((hist.iter().filter(|h| h.rework_detected).count() as f64 / n as f64) * 100.0)
+                    .round() as u8)
+                    .min(100)
+            };
+            let avg_quality_score = if n == 0 {
+                0
+            } else {
+                ((hist.iter().map(|h| h.quality_score as f64).sum::<f64>() / n as f64).round()
+                    as u8)
+                    .min(100)
+            };
+            let gross_saved_usd = round4(hist.iter().map(|h| h.gross_saved_usd).sum());
+            let review_and_rework_usd = round4(
+                hist.iter()
+                    .map(|h| h.spec_review_cost_usd + h.rework_cost_usd)
+                    .sum(),
+            );
+            let total_net_roi_usd = round4(hist.iter().map(|h| h.net_roi_usd).sum());
+            let avg_net_roi_usd = if n == 0 {
+                0.0
+            } else {
+                round4(total_net_roi_usd / n as f64)
+            };
+
+            let cap = cfg.resource_budget.max_level_cap.min(4);
+            let effective_level = if let Some(m) = row.manual_override_level {
+                m.min(4)
+            } else if !cfg.resource_budget.adaptive_enabled {
+                1
+            } else if !envelope.within_budget {
+                row.current_level.min(1)
+            } else if let Some(pl) = row.probe_level {
+                pl.min(cap)
+            } else {
+                row.current_level.min(cap)
+            };
+
+            let status_badge = if row.manual_override_level.is_some() {
+                format!("Manual · L{effective_level}")
+            } else if !cfg.resource_budget.adaptive_enabled {
+                "Estático · L1".into()
+            } else if !envelope.within_budget {
+                "Envelope pausou".into()
+            } else if let Some(pl) = row.probe_level {
+                format!("Sondando L{pl}")
+            } else if let Some(ss) = row.sweet_spot_level {
+                format!("Ponto ótimo · L{ss}")
+            } else if n == 0 {
+                "Pronto p/ calibrar".into()
+            } else {
+                format!("Calibrando · L{}", row.current_level)
+            };
+
+            let directive_preview = if is_active_model {
+                build_provider_directive(db, cfg, &row.provider)
+            } else {
+                format!(
+                    "Histórico em {} · L{} ({n} tarefas, ROI líquido US$ {:.3}).",
+                    row.local_model, row.current_level, total_net_roi_usd
+                )
+            };
+
+            AdaptiveProfileView {
+                provider: row.provider,
+                provider_label: pe.label.to_string(),
+                local_model: row.local_model,
+                is_active_model,
+                current_level: row.current_level,
+                effective_level,
+                sweet_spot_level: row.sweet_spot_level,
+                probe_level: row.probe_level,
+                manual_override_level: row.manual_override_level,
+                level_spec: level_spec(effective_level),
+                consecutive_wins: row.consecutive_wins,
+                consecutive_losses: row.consecutive_losses,
+                probe_wins: row.probe_wins,
+                total_runs: n as i64,
+                first_pass_rate_pct,
+                rework_rate_pct,
+                avg_quality_score,
+                gross_saved_usd,
+                review_and_rework_usd,
+                total_net_roi_usd,
+                avg_net_roi_usd,
+                status_badge,
+                last_transition_reason: row.last_transition_reason,
+                directive_preview,
+                cooldown_until: row.cooldown_until,
+                updated_at: row.updated_at,
+            }
+        })
+        .collect();
+
+    // Active model cards first (Claude, Codex, Antigravity), then historical models sorted by runs
+    profiles.sort_by(|a, b| {
+        b.is_active_model
+            .cmp(&a.is_active_model)
+            .then_with(|| {
+                if a.is_active_model && b.is_active_model {
+                    provider_sort_rank(&a.provider).cmp(&provider_sort_rank(&b.provider))
+                } else {
+                    b.total_runs.cmp(&a.total_runs)
+                }
+            })
+    });
+
+    // Build real-world Complexity Frontier Curve: (provider, local_model, level)
+    let mut buckets: HashMap<(String, String, u8), Vec<&AdaptiveTrajectoryRow>> = HashMap::new();
+    for t in &all_traj {
+        buckets
+            .entry((t.provider.clone(), t.local_model.clone(), t.level))
+            .or_default()
+            .push(t);
+    }
+
+    // Determine best positive-ROI level per (provider, local_model) to tag "otimo"
+    let mut best_lvl_by_pair: HashMap<(String, String), (u8, f64)> = HashMap::new();
+    for ((prov, mdl, lvl), items) in &buckets {
+        let avg_net = items.iter().map(|x| x.net_roi_usd).sum::<f64>() / items.len() as f64;
+        if avg_net > 0.0 {
+            let entry = best_lvl_by_pair
+                .entry((prov.clone(), mdl.clone()))
+                .or_insert((*lvl, avg_net));
+            if avg_net > entry.1 {
+                *entry = (*lvl, avg_net);
+            }
+        }
+    }
+
+    let mut curve: Vec<FrontierCurvePoint> = buckets
+        .into_iter()
+        .map(|((prov, mdl, lvl), items)| {
+            let n = items.len();
+            let ok = items.iter().filter(|x| x.first_pass_ok).count();
+            let rw = items.iter().filter(|x| x.rework_detected).count();
+            let avg_dur =
+                (items.iter().map(|x| x.duration_ms as f64).sum::<f64>() / n as f64) / 1000.0;
+            let avg_q =
+                (items.iter().map(|x| x.quality_score as f64).sum::<f64>() / n as f64).round() as u8;
+            let avg_gross =
+                round4(items.iter().map(|x| x.gross_saved_usd).sum::<f64>() / n as f64);
+            let avg_review = round4(
+                items
+                    .iter()
+                    .map(|x| x.spec_review_cost_usd + x.rework_cost_usd)
+                    .sum::<f64>()
+                    / n as f64,
+            );
+            let total_net = round4(items.iter().map(|x| x.net_roi_usd).sum::<f64>());
+            let avg_net = round4(total_net / n as f64);
+            let is_best = best_lvl_by_pair
+                .get(&(prov.clone(), mdl.clone()))
+                .map(|(bl, _)| *bl == lvl)
+                .unwrap_or(false);
+            let verdict = if avg_net < 0.0 {
+                "saturado"
+            } else if is_best {
+                "otimo"
+            } else if avg_net >= 0.005 {
+                "lucrativo"
+            } else {
+                "equilibrio"
+            }
+            .to_string();
+
+            FrontierCurvePoint {
+                provider: prov,
+                local_model: mdl,
+                level: lvl,
+                level_code: format!("L{lvl}"),
+                runs: n,
+                first_pass_pct: (((ok as f64 / n as f64) * 100.0).round() as u8).min(100),
+                rework_pct: (((rw as f64 / n as f64) * 100.0).round() as u8).min(100),
+                avg_duration_s: (avg_dur * 10.0).round() / 10.0,
+                avg_quality: avg_q.min(100),
+                avg_gross_usd: avg_gross,
+                avg_review_usd: avg_review,
+                avg_net_roi_usd: avg_net,
+                total_net_roi_usd: total_net,
+                verdict,
+            }
+        })
+        .collect();
+    curve.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| a.local_model.cmp(&b.local_model))
+            .then_with(|| a.level.cmp(&b.level))
+    });
+
+    let total_trajectories = all_traj.len();
+    let total_gross_usd = round4(all_traj.iter().map(|t| t.gross_saved_usd).sum());
+    let total_review_rework_usd = round4(
+        all_traj
+            .iter()
+            .map(|t| t.spec_review_cost_usd + t.rework_cost_usd)
+            .sum(),
+    );
+    let total_energy_usd = round4(all_traj.iter().map(|t| t.energy_cost_usd).sum());
+    let total_net_roi_usd = round4(all_traj.iter().map(|t| t.net_roi_usd).sum());
+    let rework_events_caught = all_traj.iter().filter(|t| t.rework_detected).count();
+    let overall_first_pass_pct = if total_trajectories == 0 {
+        100
+    } else {
+        (((all_traj.iter().filter(|t| t.first_pass_ok).count() as f64
+            / total_trajectories as f64)
+            * 100.0)
+            .round() as u8)
+            .min(100)
+    };
+    let overall_rework_pct = if total_trajectories == 0 {
+        0
+    } else {
+        (((rework_events_caught as f64 / total_trajectories as f64) * 100.0).round() as u8).min(100)
+    };
+
+    let weekly_coordinator = compute_weekly_coordinator(db, cfg);
+    let mut insights_pt = build_adaptive_insights(&envelope, &profiles, &curve, rework_events_caught);
+    insights_pt.insert(0, weekly_coordinator.coordinator_headline_pt.clone());
+
+    AdaptiveDashboard {
+        generated_at: Utc::now().to_rfc3339(),
+        active_local_model: active_model,
+        currency: cfg.economics.currency.clone(),
+        usd_to_brl: cfg.economics.usd_to_brl,
+        budget: cfg.resource_budget.clone(),
+        weekly_quota: cfg.weekly_quota.clone(),
+        weekly_coordinator,
+        envelope,
+        levels: all_level_specs(),
+        profiles,
+        curve,
+        trajectory: all_traj.into_iter().take(45).collect(),
+        telemetry_history: telemetry_history(),
+        insights_pt,
+        summary_totals: AdaptiveSummaryTotals {
+            total_trajectories,
+            total_gross_usd,
+            total_review_rework_usd,
+            total_energy_usd,
+            total_net_roi_usd,
+            overall_first_pass_pct,
+            overall_rework_pct,
+            rework_events_caught,
+        },
+    }
+}
+
+fn provider_sort_rank(p: &str) -> u8 {
+    match p {
+        "claude" => 0,
+        "codex" => 1,
+        "gemini" => 2,
+        _ => 3,
+    }
+}
+
+fn build_adaptive_insights(
+    env: &BudgetEnvelopeStatus,
+    profiles: &[AdaptiveProfileView],
+    curve: &[FrontierCurvePoint],
+    rework_caught: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if env.within_budget && env.gpu_idle_opportunity_pct >= 55 && env.active_ai_sessions > 0 {
+        out.push(format!(
+            "Sua GPU local ficou livre {}% do tempo enquanto {} IA(s) trabalhava(m) em paralelo — o Auto-Dialer está liberando sondas graduais (+1 degrau) dentro do seu teto.",
+            env.gpu_idle_opportunity_pct, env.active_ai_sessions
+        ));
+    } else if let Some(ref block) = env.blocking_reason_pt {
+        out.push(format!(
+            "Envelope de recursos ativo protegeu seu PC: {block}. Escalada de complexidade pausada automaticamente até liberar folga."
+        ));
+    }
+
+    if let Some(best) = curve
+        .iter()
+        .filter(|c| c.runs >= 2 && c.avg_net_roi_usd > 0.0)
+        .max_by(|a, b| {
+            a.avg_net_roi_usd
+                .partial_cmp(&b.avg_net_roi_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        out.push(format!(
+            "Melhor ponto econômico comprovado até agora: {} × {} em {} (+US$ {:.3} líquidos/task · {}% 1ª passagem em {} jobs).",
+            provider_economics(&best.provider).label,
+            best.local_model,
+            best.level_code,
+            best.avg_net_roi_usd,
+            best.first_pass_pct,
+            best.runs
+        ));
+    }
+
+    if let Some(sat) = curve.iter().find(|c| c.verdict == "saturado") {
+        out.push(format!(
+            "Fronteira atingida em {} × {} ({}): custo de revisão/falhas superou a economia (ROI US$ {:.3}/task) — mantenha este par um degrau abaixo.",
+            provider_economics(&sat.provider).label,
+            sat.local_model,
+            sat.level_code,
+            sat.avg_net_roi_usd
+        ));
+    }
+
+    if rework_caught > 0 {
+        out.push(format!(
+            "Detector automático de retrabalho interceptou {rework_caught} correção(ões) direta(s) pós-worker e descontou o custo real de revisão do ROI líquido."
+        ));
+    }
+
+    if out.is_empty() {
+        let active_probing = profiles.iter().filter(|p| p.is_active_model && p.probe_level.is_some()).count();
+        if active_probing > 0 {
+            out.push(format!(
+                "{active_probing} provedor(es) com sonda de complexidade aberta — próximos jobs calibrarão automaticamente a fronteira real."
+            ));
+        } else {
+            out.push(
+                "Conforme Claude, Codex e Antigravity delegam tarefas locais, o Equinox traça a curva real Complexidade × ROI Líquido e calibra cada provedor individualmente."
+                    .to_string(),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::WorkOrder;
+
+    fn sample_wo(id: &str, by: &str, model: &str, status: &str, saved: i64, spec_len: usize, files: Vec<&str>) -> WorkOrder {
+        let now = Utc::now().to_rfc3339();
+        WorkOrder {
+            id: id.into(),
+            title: format!("Task {id}"),
+            spec: "x".repeat(spec_len),
+            repo_path: "D:/repo".into(),
+            files_hint: files.into_iter().map(String::from).collect(),
+            verify_cmd: Some("npm test".into()),
+            use_worktree: false,
+            worktree_path: None,
+            branch_name: None,
+            requested_by: by.into(),
+            assigned_engine: "local".into(),
+            escalate_to: None,
+            status: status.into(),
+            max_steps: 12,
+            steps_taken: 4,
+            local_tokens_in: 1200,
+            local_tokens_out: 600,
+            frontier_tokens_saved: saved,
+            verify_passed: Some(status != "failed"),
+            verify_output: None,
+            git_diff: Some("+line\n".repeat(40)),
+            summary: Some("done".into()),
+            error: if status == "failed" { Some("boom".into()) } else { None },
+            local_model: model.into(),
+            task_category: "tests".into(),
+            duration_ms: 18_000,
+            diff_lines_added: 40,
+            diff_lines_removed: 4,
+            tool_errors: 0,
+            quality_score: if status == "failed" { 20 } else { 94 },
+            audit_report: None,
+            created_at: now.clone(),
+            started_at: Some(now.clone()),
+            finished_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn adaptive_aimd_promotes_probes_detects_rework_and_locks_sweet_spot() {
+        let dir = std::env::temp_dir().join(format!("equinox_adaptive_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.model = "granite4:tiny-h".into();
+        // Relax envelope limits so CI/dev machines always pass budget check deterministically
+        cfg.resource_budget.min_free_ram_gb = 0.0;
+        cfg.resource_budget.max_vram_pct = 100;
+        cfg.resource_budget.max_cpu_pct = 100;
+        cfg.resource_budget.max_gpu_util_pct = 100;
+
+        // 1. Three clean L1 wins for codex -> opens L2 probe
+        for i in 1..=3 {
+            let wo = sample_wo(
+                &format!("wo_win_{i}"),
+                "codex",
+                "granite4:tiny-h",
+                "applied",
+                28_000,
+                1600,
+                vec!["src/a.test.ts", "src/b.test.ts"],
+            );
+            record_work_order_outcome(&db, &cfg, &wo);
+        }
+        let p = db.get_adaptive_profile("codex", "granite4:tiny-h").unwrap().unwrap();
+        assert_eq!(p.current_level, 1);
+        assert_eq!(p.probe_level, Some(2));
+
+        // 2. Two clean L2 probe wins -> promotes to L2 and records sweet spot
+        for i in 1..=2 {
+            let wo = sample_wo(
+                &format!("wo_l2_{i}"),
+                "codex",
+                "granite4:tiny-h",
+                "applied",
+                45_000,
+                3100,
+                vec!["src/c.ts", "src/d.ts", "src/c.test.ts"],
+            );
+            record_work_order_outcome(&db, &cfg, &wo);
+        }
+        let p2 = db.get_adaptive_profile("codex", "granite4:tiny-h").unwrap().unwrap();
+        assert_eq!(p2.current_level, 2);
+        assert_eq!(p2.probe_level, None);
+
+        // 3. Rework detector intercepts immediate direct frontier edit to src/c.ts
+        let caught = record_possible_rework(&db, &cfg, "codex", &["D:/repo/src/c.ts".into()], 35);
+        assert_eq!(caught, 1);
+        let trj = db.get_adaptive_trajectory_by_wo("wo_l2_2").unwrap().unwrap();
+        assert!(trj.rework_detected);
+        assert!(trj.rework_cost_usd > 0.0);
+
+        // 4. Two L2 failures -> demotes back to L1 & locks sweet spot
+        for i in 1..=2 {
+            let wo = sample_wo(
+                &format!("wo_fail_{i}"),
+                "codex",
+                "granite4:tiny-h",
+                "failed",
+                0,
+                3200,
+                vec!["src/x.ts", "src/y.ts", "src/z.ts"],
+            );
+            record_work_order_outcome(&db, &cfg, &wo);
+        }
+        let p3 = db.get_adaptive_profile("codex", "granite4:tiny-h").unwrap().unwrap();
+        assert_eq!(p3.current_level, 1);
+        assert_eq!(p3.sweet_spot_level, Some(1));
+
+        // 5. Dashboard & real-world ROI summary populate cleanly
+        let dash = build_adaptive_dashboard(&db, &cfg);
+        assert!(dash.summary_totals.total_trajectories >= 7);
+        assert!(dash.summary_totals.rework_events_caught >= 1);
+        assert!(!dash.curve.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weekly_quota_staggered_resets_and_trio_bundles_work() {
+        let dir = std::env::temp_dir().join(format!("equinox_weekly_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.weekly_quota.apply_bundle("trio_20", &mut cfg.economics);
+        assert_eq!(cfg.weekly_quota.plan_bundle, "trio_20");
+        assert!((cfg.economics.claude_monthly_usd - 20.0).abs() < 0.01);
+        assert!((cfg.economics.codex_monthly_usd - 20.0).abs() < 0.01);
+        assert!((cfg.economics.gemini_monthly_usd - 20.0).abs() < 0.01);
+
+        let wq = compute_weekly_coordinator(&db, &cfg);
+        assert_eq!(wq.providers.len(), 3);
+        assert_eq!(wq.distinct_reset_days, 3);
+        assert!((wq.total_monthly_usd - 60.0).abs() < 0.01);
+        assert!(wq.trio_economics_note_pt.contains("Trio Smart"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

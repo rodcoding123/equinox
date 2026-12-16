@@ -17,6 +17,7 @@ import {
 import {
   api,
   fmtCronHuman,
+  fmtMoney,
   fmtTime,
   fmtTokens,
   LiveTopologySnapshot,
@@ -630,21 +631,21 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   const gpuQueued = gpu?.queued_jobs ?? [];
                   const gpuLast = gpu?.recent_jobs?.[0] ?? null;
 
-                  const leftTops = [14, 126, 238];
-                  const leftCenterYs = [60, 172, 284];
-                  const hubCenterY = 172;
-                  const gpuCenterY = 112;
-                  const notesCenterY = 278;
+                  const leftTops = [12, 138, 264];
+                  const leftCenterYs = [69, 195, 321];
+                  const hubCenterY = 195;
+                  const gpuCenterY = 118;
+                  const notesCenterY = 304;
 
                   const vramFreeGb =
                     gpu?.vram_free_mb != null ? (gpu.vram_free_mb / 1024).toFixed(1) : null;
                   const ramFreeGb = gpu ? (gpu.ram_free_mb / 1024).toFixed(1) : null;
 
                   return (
-                    <div style={{ position: 'relative', width: 868, height: 348, margin: '0 auto' }}>
+                    <div style={{ position: 'relative', width: 868, height: 392, margin: '0 auto' }}>
                       <svg
                         width={868}
-                        height={348}
+                        height={392}
                         style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
                       >
                         {/* Cables: Frontier Providers -> Equinox Hub */}
@@ -723,6 +724,20 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               ? 'Atenção'
                               : 'Livre';
 
+                        const cur = (pn.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
+                        const fx = pn.usd_to_brl || 5.8;
+                        const planUsd = pn.monthly_plan_usd ?? 0;
+                        const tok30 = pn.tokens_30d ?? 0;
+                        const roiMult = pn.roi_multiplier ?? 0;
+                        const roiColor =
+                          planUsd <= 0
+                            ? 'var(--eq-ink-3)'
+                            : roiMult >= 2.0
+                              ? '#15803d'
+                              : roiMult >= 0.85
+                                ? 'var(--eq-ink-2)'
+                                : '#b45309';
+
                         return (
                           <div
                             key={pn.provider}
@@ -732,8 +747,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               left: 14,
                               top: leftTops[i],
                               width: 248,
-                              height: 94,
-                              padding: '10px 13px',
+                              height: 114,
+                              padding: '9px 12px',
                               display: 'flex',
                               flexDirection: 'column',
                               justifyContent: 'space-between',
@@ -745,7 +760,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                     : undefined,
                             }}
                             onClick={() => setInspectedProvider(pn.provider)}
-                            title="Clique para inspecionar sessões ativas desta IA"
+                            title="Clique para inspecionar sessões, plano, tokens e ROI desta IA"
                           >
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
@@ -764,29 +779,72 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               </div>
                             </div>
 
-                            <div
-                              style={{
-                                fontSize: 12,
-                                fontWeight: pn.current_project ? 600 : 500,
-                                color: pn.current_project ? 'var(--eq-ink)' : 'var(--eq-ink-2)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {pn.current_project ? pn.current_project : pn.meta_pt}
+                            <div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: pn.current_project ? 600 : 500,
+                                  color: pn.current_project ? 'var(--eq-ink)' : 'var(--eq-ink-2)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {pn.current_project ? pn.current_project : pn.meta_pt}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10.5,
+                                  color: 'var(--eq-ink-3)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  marginTop: 1,
+                                }}
+                              >
+                                {pn.current_activity_pt}
+                              </div>
                             </div>
 
+                            {/* Live Economics & Weekly Pacing Strip */}
                             <div
                               style={{
-                                fontSize: 11,
-                                color: 'var(--eq-ink-3)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 4,
+                                paddingTop: 5,
+                                borderTop: '1px solid var(--eq-line)',
+                                fontSize: 10,
+                                fontVariantNumeric: 'tabular-nums',
                               }}
                             >
-                              {pn.current_activity_pt}
+                              <span style={{ color: 'var(--eq-ink-2)', fontWeight: 600 }}>
+                                {planUsd > 0 ? fmtMoney(planUsd, cur, fx, { decimals: 0 }) : 'Grátis'}
+                                <span style={{ color: 'var(--eq-ink-3)', fontWeight: 400 }}>
+                                  {tok30 > 0 ? ` · ${fmtTokens(tok30)}` : ''}
+                                </span>
+                              </span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                <span style={{ fontWeight: 700, color: roiColor }}>
+                                  {planUsd > 0 ? `${roiMult.toFixed(1)}×` : '—'}
+                                </span>
+                                {pn.adaptive_level != null && (
+                                  <span
+                                    className="mono"
+                                    style={{
+                                      fontSize: 9.5,
+                                      padding: '0 4px',
+                                      borderRadius: 4,
+                                      background: 'var(--eq-canvas)',
+                                      border: '1px solid var(--eq-line)',
+                                      color: 'var(--eq-ink-2)',
+                                    }}
+                                  >
+                                    L{pn.adaptive_level}
+                                  </span>
+                                )}
+                              </span>
                             </div>
                           </div>
                         );
@@ -798,7 +856,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         style={{
                           position: 'absolute',
                           left: 338,
-                          top: 108,
+                          top: 131,
                           width: 176,
                           height: 128,
                           background: '#111111',
@@ -969,7 +1027,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         style={{
                           position: 'absolute',
                           left: 584,
-                          top: 226,
+                          top: 252,
                           width: 270,
                           height: 104,
                           padding: '11px 13px',
@@ -1516,6 +1574,54 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               </button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Live Plan, Tokens, Cost-Benefit & Weekly Quota Card */}
+              {(() => {
+                const cur = (inspectedProviderObj.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
+                const fx = inspectedProviderObj.usd_to_brl || 5.8;
+                const planUsd = inspectedProviderObj.monthly_plan_usd ?? 0;
+                const roi = inspectedProviderObj.roi_multiplier ?? 0;
+                return (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(2, 1fr)',
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: 12,
+                      background: 'var(--eq-canvas)',
+                      border: '1px solid var(--eq-line)',
+                      fontSize: 12,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Plano mensal</div>
+                      <div style={{ fontWeight: 600 }}>
+                        {planUsd > 0 ? `${fmtMoney(planUsd, cur, fx, { decimals: 0 })}/mês` : 'Grátis'}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Tokens usados (30d)</div>
+                      <div style={{ fontWeight: 600 }}>
+                        {fmtTokens(inspectedProviderObj.tokens_30d ?? 0)} tok
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Custo-benefício</div>
+                      <div style={{ fontWeight: 600, color: roi >= 2 ? '#15803d' : roi >= 0.85 ? 'var(--eq-ink)' : '#b45309' }}>
+                        {planUsd > 0 ? `${roi.toFixed(1)}× (${inspectedProviderObj.value_verdict_pt || 'ROI'})` : 'Grátis'}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Semana &amp; Autonomia</div>
+                      <div style={{ fontWeight: 600 }}>
+                        {inspectedProviderObj.weekly_used_pct ?? 0}% sem. · Reset {inspectedProviderObj.reset_day_label_pt || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button
                   className="eq-btn soft sm"

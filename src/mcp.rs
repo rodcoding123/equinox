@@ -112,24 +112,26 @@ async fn dispatch_tool_call(
                         cfg.local_engine.model.clone()
                     };
                     let is_maximum = cfg.routing.offload_mode == "maximum";
+                    let adaptive_directive = crate::adaptive::build_provider_directive(db, &cfg, caller);
                     let directive = if is_maximum {
                         format!(
-                            "\n\n## Local GPU Offload Engine (HYBRID ECONOMICS MODE — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (single-flight 1 job at a time, 150s hard SLA).\n\
+                            "\n\n## Local GPU Offload Engine (ADAPTIVE HYBRID ECONOMICS — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (single-flight 1 job at a time).\n\
+                            - **{adaptive_directive}**\n\
                             - **Smart Offload Policy (High-ROI only):**\n\
-                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic micro-slice at a time** (1–2 files, <=450 lines, concise spec <=2.800 chars): unit tests, i18n JSON, mocks, helpers.\n\
-                              2. **NEVER stack 2+ parallel `wait=false` local jobs and NEVER schedule timers/sleeps to poll.** Wait synchronously (`wait=true`) so you get the diff in ONE call; if busy/failed, finish directly in frontier immediately.\n\
-                              3. **Heavy / Complex / >450-line files:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
-                              4. **Free token compression:** Use `equinox_compress_context` before reading 600+ line logs/files and `equinox_run_filtered` for noisy test/git output.\n\
+                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic slice at a time** within your current Adaptive level above (never stack 2+ parallel `wait=false` local jobs and NEVER schedule timers/sleeps to poll).\n\
+                              2. **Above your current Adaptive level or GPU busy:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"` (following Weekly Relay advice above).\n\
+                              3. **Free token compression:** Use `equinox_compress_context` before reading 600+ line logs/files and `equinox_run_filtered` for noisy test/git output.\n\
                             - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
                         )
                     } else {
                         format!(
-                            "\n\n## Local GPU Offload Engine (BALANCED — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (single-flight 1 job at a time, 150s hard SLA).\n\
+                            "\n\n## Local GPU Offload Engine (ADAPTIVE BALANCED — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (single-flight 1 job at a time).\n\
+                            - **{adaptive_directive}**\n\
                             - **Smart Offload Split:**\n\
-                              1. **Free Local GPU (`wait=true`):** Send **ONE atomic micro-slice at a time** (unit tests, i18n, mocks, helpers <=450 lines). NEVER stack 2+ local jobs or use timers/polling loops.\n\
-                              2. **Complex / >450-line edits:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
+                              1. **Free Local GPU (`wait=true`):** Send **ONE slice at a time** within your Adaptive level above. NEVER stack 2+ local jobs or use timers/polling loops.\n\
+                              2. **Heavier edits:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
                               3. **Free token compression:** Use `equinox_compress_context` for large logs/files and `equinox_run_filtered` for verbose CLI output.\n\
                             - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
                         )
@@ -276,8 +278,10 @@ async fn dispatch_tool_call(
                 .map(|s| s.trim().eq_ignore_ascii_case("local") || s.trim().is_empty())
                 .unwrap_or(true);
             if is_local_target {
-                if let Some(reject_reason) = worker::preflight_local_dispatch(
+                if let Some(reject_reason) = worker::preflight_local_dispatch_for_provider(
+                    db,
                     &cfg,
+                    &req.requested_by,
                     &req.repo_path,
                     &req.spec,
                     &req.files_hint,
@@ -1016,6 +1020,50 @@ async fn dispatch_tool_call(
             }
             Ok(tool_text_ok(&md))
         }
+        "equinox_adaptive_status" => {
+            let caller = args
+                .get("caller_provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gemini");
+            let dash = crate::adaptive::build_adaptive_dashboard(db, &cfg);
+            let directive = crate::adaptive::build_provider_directive(db, &cfg, caller);
+            let mut md = format!(
+                "## Equinox Economia Adaptativa & Relay Semanal\n- **Diretiva para `{caller}`:** {directive}\n- **Envelope de Recursos:** {} (RAM livre {:.1} GB / piso {:.1} GB · CPU {}% / teto {}% · GPU ociosa disponível: {}%)\n- **Coordenação Semanal:** {}\n\n### Cotas Semanais (Resets Escalonados)\n| Provedor | Plano | Reset | Usado Semanal | Status | Ação |\n|----------|-------|-------|---------------|--------|------|\n",
+                dash.envelope.summary_pt,
+                dash.envelope.ram_free_gb,
+                dash.budget.min_free_ram_gb,
+                dash.envelope.cpu_load_pct,
+                dash.budget.max_cpu_pct,
+                dash.envelope.gpu_idle_opportunity_pct,
+                dash.weekly_coordinator.coordinator_headline_pt
+            );
+            for wp in &dash.weekly_coordinator.providers {
+                md.push_str(&format!(
+                    "| {} | US${:.0}/mês | {} ({}) | {}% | **{}** | {} |\n",
+                    wp.label,
+                    wp.monthly_plan_usd,
+                    wp.reset_day_label_pt,
+                    wp.reset_countdown_pt,
+                    wp.weekly_used_pct,
+                    wp.status_label_pt,
+                    wp.recommended_action_pt
+                ));
+            }
+            md.push_str("\n### Autonomia Atual por Provedor (Modelo Ativo)\n| Provedor | Nível | Status | 1ª Passagem | Retrabalho | ROI Líquido Médio |\n|----------|-------|--------|-------------|------------|-------------------|\n");
+            for p in dash.profiles.iter().filter(|x| x.is_active_model) {
+                md.push_str(&format!(
+                    "| {} | **L{}** ({}) | {} | {}% | {}% | US${:.3}/task |\n",
+                    p.provider_label,
+                    p.effective_level,
+                    p.level_spec.name_pt,
+                    p.status_badge,
+                    p.first_pass_rate_pct,
+                    p.rework_rate_pct,
+                    p.avg_net_roi_usd
+                ));
+            }
+            Ok(tool_text_ok(&md))
+        }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
 }
@@ -1396,6 +1444,16 @@ fn mcp_tool_definitions() -> Value {
                     "multitask_load": { "type": "string", "enum": ["auto", "light", "heavy"] },
                     "stacks": { "type": "array", "items": { "type": "string" } },
                     "focus_note": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "equinox_adaptive_status",
+            "description": "Return your provider-specific Adaptive Offload Frontier level (L0-L4), live PC Resource Budget headroom (RAM/VRAM/CPU/GPU idle opportunity), staggered Weekly Quota Relay status across Claude/Codex/Gemini (including Use-or-Lose windows), and real-world Net ROI curve.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "caller_provider": { "type": "string", "enum": ["claude", "codex", "gemini"], "description": "Your provider name so Equinox returns your individualized L0-L4 directive and weekly relay advice." }
                 }
             }
         }

@@ -35,8 +35,9 @@ import {
   SessionWaterfallChart,
 } from '../components/InsightCharts';
 import { EconomicsPanel } from '../components/EconomicsPanel';
+import { AdaptivePanel } from '../components/AdaptivePanel';
 
-export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics' | null;
+export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics' | 'adaptive' | null;
 
 interface Props {
   refreshTick: number;
@@ -52,7 +53,7 @@ export function HealthView({
   onToast,
 }: Props) {
   const [days, setDays] = useState<7 | 30>(30);
-  const [healthMode, setHealthMode] = useState<'efficiency' | 'economics'>('efficiency');
+  const [healthMode, setHealthMode] = useState<'efficiency' | 'economics' | 'adaptive'>('efficiency');
   const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
   const [drawer, setDrawer] = useState<HealthDrawer>(null);
 
@@ -83,6 +84,9 @@ export function HealthView({
     if (requestedDrawer) {
       if (requestedDrawer === 'economics') {
         setHealthMode('economics');
+        setDrawer(null);
+      } else if (requestedDrawer === 'adaptive') {
+        setHealthMode('adaptive');
         setDrawer(null);
       } else {
         setHealthMode('efficiency');
@@ -231,8 +235,10 @@ export function HealthView({
           <h1 className="st-h1">Saúde</h1>
           <p className="st-sub">
             {healthMode === 'economics'
-              ? 'Valor equivalente em API, ROI das suas assinaturas e custo real por projeto.'
-              : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
+              ? 'Planos, tokens consumidos, custo-benefício real (ROI) e economia por projeto.'
+              : healthMode === 'adaptive'
+                ? 'Envelope de recursos, Auto-Dialer L0–L4 por provedor, curva de ROI líquido e relay semanal.'
+                : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
             {sysPerf && (
               <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11.5 }}>
                 · Equinox: {sysPerf.equinox_rss_mb.toFixed(0)} MB RAM · {sysPerf.hit_rate_pct.toFixed(0)}% cache quente
@@ -254,23 +260,34 @@ export function HealthView({
             >
               Custos ($)
             </button>
-          </div>
-          <div className="eq-seg">
-            <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
-              7 dias
-            </button>
-            <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
-              30 dias
+            <button
+              className={`eq-seg-btn ${healthMode === 'adaptive' ? 'active' : ''}`}
+              onClick={() => setHealthMode('adaptive')}
+            >
+              Adaptativo
             </button>
           </div>
+          {healthMode !== 'adaptive' && (
+            <div className="eq-seg">
+              <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
+                7 dias
+              </button>
+              <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
+                30 dias
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
-      {healthMode === 'economics' ? (
+      {healthMode === 'adaptive' ? (
+        <AdaptivePanel refreshTick={refreshTick} onToast={onToast} />
+      ) : healthMode === 'economics' ? (
         <EconomicsPanel
           days={days}
           refreshTick={refreshTick}
           onOpenGateway={() => setDrawer('gateway')}
+          onOpenAdaptive={() => setHealthMode('adaptive')}
           onToast={onToast}
         />
       ) : (

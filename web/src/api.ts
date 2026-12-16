@@ -678,6 +678,22 @@ export interface TopologyProviderNode {
   meta_pt: string;
   owns_local_job: boolean;
   sessions: TopologySessionBrief[];
+  // v5.8.0 Live Economics + Weekly Quota + Adaptive Level
+  currency?: string;
+  usd_to_brl?: number;
+  monthly_plan_usd?: number;
+  tokens_30d?: number;
+  api_value_30d_usd?: number;
+  roi_multiplier?: number;
+  cost_per_1m_usd?: number;
+  value_verdict_pt?: string;
+  weekly_used_pct?: number;
+  reset_day_label_pt?: string;
+  reset_countdown_pt?: string;
+  weekly_status?: string;
+  weekly_status_label_pt?: string;
+  adaptive_level?: number;
+  adaptive_probe_level?: number | null;
 }
 
 export interface LocalQueueItem {
@@ -1362,10 +1378,206 @@ export interface ProviderEconomics {
   cache_savings_usd: number;
   tasks_count: number;
   sessions_count: number;
+  billable_tokens?: number;
+  cost_per_1m_usd?: number;
   cost_per_task_usd: number;
   top_model: string | null;
   verdict: 'great_value' | 'balanced' | 'underused' | 'free' | string;
   advice_pt: string;
+}
+
+// v5.8.0 Adaptive Economics, Resource Budget Envelope & Staggered Weekly Quota Coordinator
+export interface ResourceBudgetConfig {
+  preset: 'gentle' | 'balanced' | 'turbo' | 'custom' | string;
+  adaptive_enabled: boolean;
+  min_free_ram_gb: number;
+  max_vram_pct: number;
+  max_cpu_pct: number;
+  max_gpu_util_pct: number;
+  max_level_cap: number;
+  allow_probe_when_idle: boolean;
+}
+
+export interface WeeklyQuotaConfig {
+  plan_bundle: 'trio_200' | 'trio_20' | 'custom' | string;
+  claude_reset_weekday: number;
+  codex_reset_weekday: number;
+  gemini_reset_weekday: number;
+  claude_weekly_cap: number;
+  codex_weekly_cap: number;
+  gemini_weekly_cap: number;
+}
+
+export interface ProviderWeeklyQuota {
+  provider: string;
+  label: string;
+  monthly_plan_usd: number;
+  reset_weekday: number;
+  reset_day_label_pt: string;
+  last_reset_at: string;
+  next_reset_at: string;
+  hours_until_reset: number;
+  reset_countdown_pt: string;
+  week_elapsed_pct: number;
+  weekly_tokens_used: number;
+  weekly_cap_tokens: number;
+  weekly_used_pct: number;
+  pacing_delta_pct: number;
+  status: 'use_or_lose' | 'surplus' | 'on_pace' | 'hot' | 'critical' | string;
+  status_label_pt: string;
+  recommended_action_pt: string;
+  recommended_peer_fallback: string | null;
+  strength_hint_pt: string;
+}
+
+export interface WeeklyCoordinatorSummary {
+  plan_bundle: string;
+  total_monthly_usd: number;
+  providers: ProviderWeeklyQuota[];
+  priority_provider: string;
+  priority_label: string;
+  conserve_providers: string[];
+  distinct_reset_days: number;
+  coordinator_headline_pt: string;
+  trio_economics_note_pt: string;
+}
+
+export interface AdaptiveLevelSpec {
+  level: number;
+  code: string;
+  name_pt: string;
+  max_files: number;
+  max_file_lines: number;
+  max_spec_chars: number;
+  sla_secs: number;
+  verify_required: boolean;
+  examples_pt: string;
+}
+
+export interface BudgetEnvelopeStatus {
+  captured_at: string;
+  adaptive_enabled: boolean;
+  preset: string;
+  within_budget: boolean;
+  headroom_pct: number;
+  gpu_idle_opportunity_pct: number;
+  blocking_reason_pt: string | null;
+  ram_free_gb: number;
+  ram_total_gb: number;
+  ram_used_pct: number;
+  vram_used_pct: number | null;
+  vram_used_gb: number | null;
+  vram_total_gb: number | null;
+  gpu_util_pct: number | null;
+  cpu_load_pct: number;
+  active_ai_sessions: number;
+  local_queue_busy: boolean;
+  load_level: 'calm' | 'moderate' | 'heavy' | string;
+  summary_pt: string;
+}
+
+export interface AdaptiveProfileView {
+  provider: string;
+  provider_label: string;
+  local_model: string;
+  is_active_model: boolean;
+  current_level: number;
+  effective_level: number;
+  sweet_spot_level: number | null;
+  probe_level: number | null;
+  manual_override_level: number | null;
+  level_spec: AdaptiveLevelSpec;
+  consecutive_wins: number;
+  consecutive_losses: number;
+  probe_wins: number;
+  total_runs: number;
+  first_pass_rate_pct: number;
+  rework_rate_pct: number;
+  avg_quality_score: number;
+  gross_saved_usd: number;
+  review_and_rework_usd: number;
+  total_net_roi_usd: number;
+  avg_net_roi_usd: number;
+  status_badge: string;
+  last_transition_reason: string;
+  directive_preview: string;
+  cooldown_until: string | null;
+  updated_at: string;
+}
+
+export interface FrontierCurvePoint {
+  provider: string;
+  local_model: string;
+  level: number;
+  level_code: string;
+  runs: number;
+  first_pass_pct: number;
+  rework_pct: number;
+  avg_duration_s: number;
+  avg_quality: number;
+  avg_gross_usd: number;
+  avg_review_usd: number;
+  avg_net_roi_usd: number;
+  total_net_roi_usd: number;
+  verdict: 'otimo' | 'lucrativo' | 'equilibrio' | 'saturado' | string;
+}
+
+export interface AdaptiveTrajectoryRow {
+  id: string;
+  work_order_id: string;
+  provider: string;
+  local_model: string;
+  level: number;
+  task_category: string;
+  repo_path: string;
+  files: string[];
+  files_count: number;
+  spec_chars: number;
+  duration_ms: number;
+  quality_score: number;
+  verify_passed: boolean | null;
+  applied: boolean;
+  first_pass_ok: boolean;
+  rework_detected: boolean;
+  rework_reason: string | null;
+  gross_saved_usd: number;
+  spec_review_cost_usd: number;
+  rework_cost_usd: number;
+  energy_cost_usd: number;
+  net_roi_usd: number;
+  system_load_level: string;
+  gpu_util_pct: number | null;
+  ram_used_pct: number;
+  cpu_load_pct: number;
+  created_at: string;
+}
+
+export interface AdaptiveSummaryTotals {
+  total_trajectories: number;
+  total_gross_usd: number;
+  total_review_rework_usd: number;
+  total_energy_usd: number;
+  total_net_roi_usd: number;
+  overall_first_pass_pct: number;
+  overall_rework_pct: number;
+  rework_events_caught: number;
+}
+
+export interface AdaptiveDashboard {
+  generated_at: string;
+  active_local_model: string;
+  currency: 'USD' | 'BRL' | string;
+  usd_to_brl: number;
+  budget: ResourceBudgetConfig;
+  weekly_quota: WeeklyQuotaConfig;
+  weekly_coordinator: WeeklyCoordinatorSummary;
+  envelope: BudgetEnvelopeStatus;
+  levels: AdaptiveLevelSpec[];
+  profiles: AdaptiveProfileView[];
+  curve: FrontierCurvePoint[];
+  trajectory: AdaptiveTrajectoryRow[];
+  insights_pt: string[];
+  summary_totals: AdaptiveSummaryTotals;
 }
 
 export interface ProjectEconomics {
@@ -2171,6 +2383,39 @@ export const api = {
     electricity_kwh_usd?: number;
   }) =>
     req<{ ok: boolean; economics: Record<string, unknown> }>('/api/economics/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  // v5.8.0: Adaptive Economics, Resource Budget Envelope & Staggered Weekly Quota Coordinator
+  adaptiveDashboard: () => req<AdaptiveDashboard>('/api/adaptive'),
+  adaptiveUpdateBudget: (body: Partial<ResourceBudgetConfig>) =>
+    req<ResourceBudgetConfig>('/api/adaptive/budget', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  adaptiveUpdateProfile: (body: {
+    provider: string;
+    local_model?: string;
+    action: 'set_level' | 'probe_next' | 'reset_auto';
+    level?: number;
+  }) =>
+    req<Record<string, unknown>>('/api/adaptive/profile', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  adaptiveUpdateWeekly: (body: {
+    plan_bundle?: 'trio_20' | 'trio_200' | 'custom';
+    claude_reset_weekday?: number;
+    codex_reset_weekday?: number;
+    gemini_reset_weekday?: number;
+    claude_weekly_cap?: number;
+    codex_weekly_cap?: number;
+    gemini_weekly_cap?: number;
+    claude_monthly_usd?: number;
+    codex_monthly_usd?: number;
+    gemini_monthly_usd?: number;
+  }) =>
+    req<WeeklyQuotaConfig>('/api/adaptive/weekly', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

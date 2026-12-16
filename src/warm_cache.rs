@@ -261,6 +261,10 @@ pub fn spawn_background_prewarmer(
                     if let Ok(v) = serde_json::to_value(&kz) {
                         put("kaizen", v, 55);
                     }
+                    let ad = crate::adaptive::build_adaptive_dashboard(&db_h, &cfg_h);
+                    if let Ok(v) = serde_json::to_value(&ad) {
+                        put("adaptive", v, 25);
+                    }
                 })
                 .await;
 

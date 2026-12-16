@@ -576,9 +576,16 @@ export function NowView({
               id: 'local',
               name: 'GPU Local',
               connected: localReady,
-              pct: localReady ? 12 : 0,
+              pct: localReady ? Math.min(100, Math.max(12, Math.round((overview.stats?.local_offload_ratio ?? 0.25) * 100))) : 0,
               color: 'var(--eq-local)',
-              meta: 'Custo $0',
+              topRight:
+                (overview.stats?.frontier_tokens_saved ?? 0) > 0
+                  ? `~${fmtTokens(overview.stats!.frontier_tokens_saved)} tok`
+                  : 'Pronta',
+              meta:
+                (overview.stats?.frontier_tokens_saved ?? 0) > 0
+                  ? 'poupados · $0'
+                  : 'Grátis ($0)',
               foot: fmtModelName(overview.engine.active_model || setup.active_local_model),
             },
           ].map((eng) => (
@@ -593,7 +600,9 @@ export function NowView({
                   <span className={`eq-dot ${eng.connected ? 'green' : 'gray'}`} />
                   {eng.name}
                 </span>
-                <span className="st-cell-meta">{eng.id === 'local' ? eng.meta : `${Math.round(eng.pct)}%`}</span>
+                <span className="st-cell-meta">
+                  {'topRight' in eng && eng.topRight ? eng.topRight : `${Math.round(eng.pct)}%`}
+                </span>
               </div>
               <div className="st-track" style={{ marginBottom: 5 }}>
                 <div

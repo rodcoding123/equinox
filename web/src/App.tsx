@@ -123,7 +123,11 @@ export default function App() {
           }
           return;
         }
-        if (msg.type === 'economics_updated') invalidateCachedPrefix('economics:');
+        if (msg.type === 'economics_updated' || msg.type === 'adaptive_updated') {
+          invalidateCachedPrefix('economics:');
+          invalidateCachedPrefix('adaptive');
+          invalidateCachedPrefix('topology');
+        }
         if (msg.type === 'setup_updated') {
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {

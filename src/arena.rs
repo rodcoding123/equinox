@@ -1807,17 +1807,7 @@ pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
         (None, None, None)
     };
 
-    let cpu_load_pct = if include_cpu_sample {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_cpu_usage();
-        std::thread::sleep(Duration::from_millis(120));
-        sys.refresh_cpu_usage();
-        sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8
-    } else {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_cpu_usage();
-        sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8
-    };
+    let cpu_load_pct = config::sample_cpu_load_pct(include_cpu_sample);
 
     // Fast 0ms active AI session count from warm Agora cache
     let active_ai_sessions = crate::warm_cache::get("agora")

@@ -48,6 +48,8 @@ pub struct ResolvedUserProfile {
     pub signals_summary_pt: String,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub arena_evidence: HashMap<String, ArenaModelEvidence>,
+    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    pub real_world_roi: HashMap<String, crate::adaptive::ModelRealWorldRoi>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,9 +507,10 @@ pub fn resolve_user_profile_inner(
         "pt".to_string()
     };
 
-    // 6. Arena real evidence
+    // 6. Arena real evidence + Applied Adaptive Trajectory Net ROI
     let arena_evidence = collect_arena_evidence(db);
     let arena_tested_count = arena_evidence.len();
+    let real_world_roi = crate::adaptive::collect_model_real_world_roi(db);
 
     // 7. Profile richness confidence (45% Day-0 -> up to 98% with repos + WOs + Arena + explicit prefs)
     let mut conf: i32 = 45;
@@ -565,6 +568,7 @@ pub fn resolve_user_profile_inner(
         auto_inferred,
         signals_summary_pt: summary_parts.join(" · "),
         arena_evidence,
+        real_world_roi,
     }
 }
 
@@ -751,6 +755,29 @@ pub fn apply_profile_to_models(
                             lp.avg_quality, lp.tasks_run
                         ),
                     );
+                }
+            }
+        }
+        // Applied Trajectory Real-World Net ROI evidence from Adaptive Economics
+        let rw_roi = profile
+            .real_world_roi
+            .get(&m.source_ref.to_ascii_lowercase())
+            .or_else(|| profile.real_world_roi.get(&m.id.to_ascii_lowercase()));
+        if let Some(rw) = rw_roi {
+            if rw.total_runs >= 2 {
+                if rw.avg_net_roi_usd > 0.0 && rw.first_pass_pct >= 75 {
+                    base += (rw.highest_profitable_level as f32 * 1.6 + 2.0).min(7.5);
+                    if reasons.len() < 3 {
+                        reasons.push(format!(
+                            "ROI real: +US${:.2}/task (L{} · {}% 1ª pass.)",
+                            rw.avg_net_roi_usd, rw.highest_profitable_level, rw.first_pass_pct
+                        ));
+                    }
+                } else if rw.avg_net_roi_usd < 0.0 {
+                    base -= 5.0;
+                    if reasons.len() < 3 {
+                        reasons.push(format!("Retrabalho alto ({}%)", rw.rework_pct));
+                    }
                 }
             }
         }

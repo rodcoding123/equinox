@@ -73,10 +73,18 @@ pub struct HookEnvSnapshot {
     pub available_ram_mb: u64,
     pub required_free_ram_mb: u64,
     pub recent_failed_wo: bool,
-    /// True when editing an existing non-test file with >450 lines (frontier excels here; local models fail ~80%)
+    /// True when editing an existing non-test file beyond this provider's current Adaptive level line cap
     pub any_large_existing_file: bool,
     /// Number of currently running/queued local GPU Work Orders in SQLite (prevents queue pile-up!)
     pub active_local_jobs: usize,
+    /// Dynamic max files allowed for this (provider, local_model) from Adaptive Frontier (default 2)
+    pub adaptive_max_files: usize,
+    /// Dynamic max lines allowed for this (provider, local_model) from Adaptive Frontier (default 450)
+    pub adaptive_max_lines: usize,
+    /// Dynamic active level label (e.g. "L1", "L2")
+    pub adaptive_level_code: String,
+    /// False when user's Resource Budget Envelope paused local escalation
+    pub within_resource_budget: bool,
 }
 
 /// Top-level CLI entrypoint for `equinox hook <event> --provider <gemini|claude|codex>`.
@@ -157,11 +165,24 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
     }
 
     let db = Db::open(&EquinoxConfig::db_path()).ok();
-    let env = probe_hook_env(cfg, db.as_ref(), &inspection);
+    let env = probe_hook_env(cfg, provider, db.as_ref(), &inspection);
     let decision = evaluate_pre_tool(cfg, provider, &inspection, &env);
 
     match decision {
-        PreToolDecision::Allow => emit_allow(provider, "pre-tool"),
+        PreToolDecision::Allow => {
+            // Automatic Rework Detector (<1ms): if frontier directly edits a file touched by a
+            // recent local worker for this same provider, charge the honest rework cost into Adaptive ROI!
+            if let Some(db) = db.as_ref() {
+                let _ = crate::adaptive::record_possible_rework(
+                    db,
+                    cfg,
+                    provider.id(),
+                    &inspection.target_paths,
+                    inspection.changed_lines,
+                );
+            }
+            emit_allow(provider, "pre-tool")
+        }
         PreToolDecision::Deny {
             reason,
             primary_file,
@@ -203,12 +224,20 @@ fn handle_session_start(cfg: &EquinoxConfig, provider: &HookProvider) -> i32 {
     if !cfg.routing.enforce_hooks {
         return 0;
     }
-    let ready_handoffs = Db::open(&EquinoxConfig::db_path())
-        .ok()
-        .and_then(|db| db.count_ready_handoffs().ok())
+    let db = Db::open(&EquinoxConfig::db_path()).ok();
+    let ready_handoffs = db
+        .as_ref()
+        .and_then(|d| d.count_ready_handoffs().ok())
         .unwrap_or(0);
+    let adaptive_line = db
+        .as_ref()
+        .map(|d| format!(" {}", crate::adaptive::build_provider_directive(d, cfg, provider.id())))
+        .unwrap_or_default();
 
-    let msg = build_session_start_message(cfg, ready_handoffs);
+    let msg = format!(
+        "{}{adaptive_line}",
+        build_session_start_message(cfg, ready_handoffs)
+    );
     match provider {
         HookProvider::Gemini => {
             println!(
@@ -248,7 +277,15 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
     if prompt_text.trim().len() < 20 {
         return 0;
     }
-    let msg = "[Equinox Hub — Modo Híbrido ativo] Para micro-fatias (1–2 arquivos <=450 linhas, testes/i18n/helpers), delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`). NUNCA empilhe workers nem agende timers — para arquivos >450 linhas ou GPU ocupada, edite direto no frontier.";
+    let adaptive_line = Db::open(&EquinoxConfig::db_path())
+        .ok()
+        .map(|d| crate::adaptive::build_provider_directive(&d, cfg, provider.id()))
+        .unwrap_or_else(|| {
+            "Para micro-fatias (1–2 arquivos <=450 linhas, testes/i18n/helpers), delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`).".to_string()
+        });
+    let msg = format!(
+        "[Equinox Hub — Economia Adaptativa] {adaptive_line} Delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`); NUNCA empilhe workers nem agende timers."
+    );
     match provider {
         HookProvider::Gemini => {
             // Antigravity uses SessionStart + PreToolUse; keep noop here
@@ -598,12 +635,18 @@ pub fn evaluate_pre_tool(
         return PreToolDecision::Allow;
     }
 
-    // Hybrid Architecture Guard 4: NEVER bully frontier into offloading large-file surgery (>450 lines)
-    // or 4+ multi-file coordinated refactors to a local GPU worker (empirical success <25% -> negative ROI).
+    // Resource Budget Envelope Guard: when user's RAM/VRAM/CPU ceiling is hit, let frontier edit directly
+    if !env.within_resource_budget && !any_test_file {
+        return PreToolDecision::Allow;
+    }
+
+    // Hybrid Architecture Guard 4 (Dynamic Adaptive Frontier per Provider × Model):
+    // Scales automatically from L0 (1 arq/250L) up to L4 (5 arq/1400L) as real Net ROI proves out!
+    let max_files_gate = env.adaptive_max_files.max(1);
     if env.any_large_existing_file && !any_test_file {
         return PreToolDecision::Allow;
     }
-    if code_targets.len() > 2 && !any_test_file {
+    if code_targets.len() > max_files_gate && !any_test_file {
         return PreToolDecision::Allow;
     }
 
@@ -631,16 +674,19 @@ pub fn evaluate_pre_tool(
     let files_hint_json = serde_json::to_string(&code_targets).unwrap_or_else(|_| "[]".into());
 
     let reason = format!(
-        "[Equinox Hook — {mode_title}] Micro-fatia em `{basename}` (~{} linhas via {}) ideal para offload gratuito.\n\
+        "[Equinox Hook — {mode_title} · Perfil {} (até {} arq / ≤{} linhas)] Fatia em `{basename}` (~{} linhas via {}) ideal para offload gratuito.\n\
          AÇÃO RECOMENDADA: delegue 1 fatia por vez via `equinox_offload_task` com:\n\
          - `repo_path`: \"{repo_hint}\"\n\
          - `files_hint`: {files_hint_json}\n\
          - `wait`: true (retorna pronto em 1 chamada — NUNCA empilhe workers nem agende timers de polling)\n\
-         - `spec`: instruções objetivas e concisas (<=2.600 chars, âncoras exatas e `verify_cmd`)\n\
-         - para lógica complexa, use `target_engine: \"codex\"` ou `\"gemini\"`; para micro-fatias (testes/i18n/helpers), deixe `target_engine: \"local\"` (GPU grátis `{}`).\n\
-         Se a GPU estiver ocupada ou `equinox_offload_task` falhar, edição direta libera automaticamente.",
+         - `spec`: instruções objetivas e concisas com âncoras exatas e `verify_cmd`\n\
+         - acima do seu nível {} ou GPU ocupada, edite direto no frontier ou delegue via `target_engine: \"codex\"`/`\"gemini\"`; abaixo, deixe `target_engine: \"local\"` (GPU grátis `{}`).",
+        env.adaptive_level_code,
+        env.adaptive_max_files,
+        env.adaptive_max_lines,
         inspection.changed_lines,
         provider.label(),
+        env.adaptive_level_code,
         cfg.local_engine.model
     );
 
@@ -653,9 +699,18 @@ pub fn evaluate_pre_tool(
 
 fn probe_hook_env(
     cfg: &EquinoxConfig,
+    provider: &HookProvider,
     db: Option<&Db>,
     inspection: &ToolInspection,
 ) -> HookEnvSnapshot {
+    let allowance = db.map(|d| crate::adaptive::effective_allowance_for(d, cfg, provider.id()));
+    let adaptive_max_files = allowance.as_ref().map(|a| a.spec.max_files).unwrap_or(2);
+    let adaptive_max_lines = allowance.as_ref().map(|a| a.spec.max_file_lines).unwrap_or(450);
+    let adaptive_level_code = allowance
+        .as_ref()
+        .map(|a| a.spec.code.clone())
+        .unwrap_or_else(|| "L1".to_string());
+    let within_resource_budget = allowance.as_ref().map(|a| a.within_budget).unwrap_or(true);
     let local_endpoint_online = if cfg.local_engine.mode == "managed_llama_server" {
         is_endpoint_reachable(&cfg.local_engine.endpoint)
     } else {
@@ -709,13 +764,13 @@ fn probe_hook_env(
         };
         if resolved.is_file() {
             if let Ok(meta) = std::fs::metadata(&resolved) {
-                // Fast check: > 24KB (~500 lines) or exact line count > 450
-                if meta.len() > 24_000 {
+                let fast_bytes = (adaptive_max_lines as u64).saturating_mul(65).max(24_000);
+                if meta.len() > fast_bytes {
                     return true;
                 }
             }
             if let Ok(text) = std::fs::read_to_string(&resolved) {
-                return text.lines().count() > 450;
+                return text.lines().count() > adaptive_max_lines;
             }
         }
         false
@@ -733,6 +788,10 @@ fn probe_hook_env(
         recent_failed_wo,
         any_large_existing_file,
         active_local_jobs,
+        adaptive_max_files,
+        adaptive_max_lines,
+        adaptive_level_code,
+        within_resource_budget,
     }
 }
 
@@ -947,6 +1006,10 @@ mod tests {
             recent_failed_wo: false,
             any_large_existing_file: false,
             active_local_jobs: 0,
+            adaptive_max_files: 2,
+            adaptive_max_lines: 450,
+            adaptive_level_code: "L1".to_string(),
+            within_resource_budget: true,
         }
     }
 
@@ -1167,6 +1230,10 @@ mod tests {
             recent_failed_wo: false,
             any_large_existing_file: false,
             active_local_jobs: 0,
+            adaptive_max_files: 2,
+            adaptive_max_lines: 450,
+            adaptive_level_code: "L1".to_string(),
+            within_resource_budget: true,
         };
         assert_eq!(
             evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &no_local),
@@ -1201,6 +1268,10 @@ mod tests {
             recent_failed_wo: false,
             any_large_existing_file: false,
             active_local_jobs: 0,
+            adaptive_max_files: 2,
+            adaptive_max_lines: 450,
+            adaptive_level_code: "L1".to_string(),
+            within_resource_budget: true,
         };
         assert_eq!(
             evaluate_pre_tool(&managed_cfg, &HookProvider::Claude, &insp, &low_ram),

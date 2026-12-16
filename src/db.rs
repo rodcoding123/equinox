@@ -850,6 +850,54 @@ impl Db {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS adaptive_profiles (
+                provider TEXT NOT NULL,
+                local_model TEXT NOT NULL,
+                current_level INTEGER NOT NULL DEFAULT 1,
+                sweet_spot_level INTEGER,
+                probe_level INTEGER,
+                manual_override_level INTEGER,
+                consecutive_wins INTEGER NOT NULL DEFAULT 0,
+                consecutive_losses INTEGER NOT NULL DEFAULT 0,
+                probe_wins INTEGER NOT NULL DEFAULT 0,
+                total_runs INTEGER NOT NULL DEFAULT 0,
+                total_net_roi_usd REAL NOT NULL DEFAULT 0.0,
+                last_transition_reason TEXT NOT NULL DEFAULT '',
+                cooldown_until TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider, local_model)
+            );
+
+            CREATE TABLE IF NOT EXISTS adaptive_trajectory (
+                id TEXT PRIMARY KEY,
+                work_order_id TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL,
+                local_model TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                task_category TEXT NOT NULL,
+                repo_path TEXT NOT NULL DEFAULT '',
+                files_json TEXT NOT NULL DEFAULT '[]',
+                files_count INTEGER NOT NULL DEFAULT 0,
+                spec_chars INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                quality_score INTEGER NOT NULL DEFAULT 0,
+                verify_passed INTEGER,
+                applied INTEGER NOT NULL DEFAULT 0,
+                first_pass_ok INTEGER NOT NULL DEFAULT 0,
+                rework_detected INTEGER NOT NULL DEFAULT 0,
+                rework_reason TEXT,
+                gross_saved_usd REAL NOT NULL DEFAULT 0.0,
+                spec_review_cost_usd REAL NOT NULL DEFAULT 0.0,
+                rework_cost_usd REAL NOT NULL DEFAULT 0.0,
+                energy_cost_usd REAL NOT NULL DEFAULT 0.0,
+                net_roi_usd REAL NOT NULL DEFAULT 0.0,
+                system_load_level TEXT NOT NULL DEFAULT 'calm',
+                gpu_util_pct INTEGER,
+                ram_used_pct INTEGER NOT NULL DEFAULT 0,
+                cpu_load_pct INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
             CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
@@ -859,6 +907,8 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_leases_expires ON agent_file_leases(expires_at);
             CREATE INDEX IF NOT EXISTS idx_agent_msgs_to ON agent_messages(to_provider, status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_mission_nodes_mid ON mission_nodes(mission_id, position_idx);
+            CREATE INDEX IF NOT EXISTS idx_adaptive_traj_pm ON adaptive_trajectory(provider, local_model, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_adaptive_traj_created ON adaptive_trajectory(created_at DESC);
             "#,
         )?;
 
@@ -3284,6 +3334,298 @@ impl Db {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    // ---------- ADAPTIVE ECONOMICS (v5.8.0) ----------
+
+    pub fn get_adaptive_profile(
+        &self,
+        provider: &str,
+        local_model: &str,
+    ) -> Result<Option<AdaptiveProfileRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT provider, local_model, current_level, sweet_spot_level, probe_level,
+                    manual_override_level, consecutive_wins, consecutive_losses, probe_wins,
+                    total_runs, total_net_roi_usd, last_transition_reason, cooldown_until, updated_at
+             FROM adaptive_profiles WHERE provider = ?1 AND local_model = ?2",
+            params![provider, local_model],
+            map_adaptive_profile_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_adaptive_profile(&self, row: &AdaptiveProfileRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO adaptive_profiles (
+                provider, local_model, current_level, sweet_spot_level, probe_level,
+                manual_override_level, consecutive_wins, consecutive_losses, probe_wins,
+                total_runs, total_net_roi_usd, last_transition_reason, cooldown_until, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(provider, local_model) DO UPDATE SET
+                current_level = excluded.current_level,
+                sweet_spot_level = excluded.sweet_spot_level,
+                probe_level = excluded.probe_level,
+                manual_override_level = excluded.manual_override_level,
+                consecutive_wins = excluded.consecutive_wins,
+                consecutive_losses = excluded.consecutive_losses,
+                probe_wins = excluded.probe_wins,
+                total_runs = excluded.total_runs,
+                total_net_roi_usd = excluded.total_net_roi_usd,
+                last_transition_reason = excluded.last_transition_reason,
+                cooldown_until = excluded.cooldown_until,
+                updated_at = excluded.updated_at",
+            params![
+                row.provider,
+                row.local_model,
+                row.current_level as i64,
+                row.sweet_spot_level.map(|v| v as i64),
+                row.probe_level.map(|v| v as i64),
+                row.manual_override_level.map(|v| v as i64),
+                row.consecutive_wins,
+                row.consecutive_losses,
+                row.probe_wins,
+                row.total_runs,
+                row.total_net_roi_usd,
+                row.last_transition_reason,
+                row.cooldown_until,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_adaptive_profiles(&self) -> Result<Vec<AdaptiveProfileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT provider, local_model, current_level, sweet_spot_level, probe_level,
+                    manual_override_level, consecutive_wins, consecutive_losses, probe_wins,
+                    total_runs, total_net_roi_usd, last_transition_reason, cooldown_until, updated_at
+             FROM adaptive_profiles ORDER BY total_runs DESC, provider ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_adaptive_profile_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_adaptive_trajectory(&self, row: &AdaptiveTrajectoryRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let files_json = serde_json::to_string(&row.files).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO adaptive_trajectory (
+                id, work_order_id, provider, local_model, level, task_category, repo_path,
+                files_json, files_count, spec_chars, duration_ms, quality_score, verify_passed,
+                applied, first_pass_ok, rework_detected, rework_reason,
+                gross_saved_usd, spec_review_cost_usd, rework_cost_usd, energy_cost_usd,
+                net_roi_usd, system_load_level, gpu_util_pct, ram_used_pct, cpu_load_pct, created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+             ON CONFLICT(work_order_id) DO UPDATE SET
+                level = excluded.level,
+                quality_score = excluded.quality_score,
+                verify_passed = excluded.verify_passed,
+                applied = excluded.applied,
+                first_pass_ok = excluded.first_pass_ok,
+                rework_detected = excluded.rework_detected,
+                rework_reason = excluded.rework_reason,
+                gross_saved_usd = excluded.gross_saved_usd,
+                spec_review_cost_usd = excluded.spec_review_cost_usd,
+                rework_cost_usd = excluded.rework_cost_usd,
+                energy_cost_usd = excluded.energy_cost_usd,
+                net_roi_usd = excluded.net_roi_usd",
+            params![
+                row.id,
+                row.work_order_id,
+                row.provider,
+                row.local_model,
+                row.level as i64,
+                row.task_category,
+                row.repo_path,
+                files_json,
+                row.files_count as i64,
+                row.spec_chars as i64,
+                row.duration_ms,
+                row.quality_score,
+                row.verify_passed.map(|b| if b { 1i64 } else { 0i64 }),
+                if row.applied { 1i64 } else { 0i64 },
+                if row.first_pass_ok { 1i64 } else { 0i64 },
+                if row.rework_detected { 1i64 } else { 0i64 },
+                row.rework_reason,
+                row.gross_saved_usd,
+                row.spec_review_cost_usd,
+                row.rework_cost_usd,
+                row.energy_cost_usd,
+                row.net_roi_usd,
+                row.system_load_level,
+                row.gpu_util_pct.map(|v| v as i64),
+                row.ram_used_pct as i64,
+                row.cpu_load_pct as i64,
+                row.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_adaptive_trajectory_by_wo(
+        &self,
+        work_order_id: &str,
+    ) -> Result<Option<AdaptiveTrajectoryRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, work_order_id, provider, local_model, level, task_category, repo_path,
+                    files_json, files_count, spec_chars, duration_ms, quality_score, verify_passed,
+                    applied, first_pass_ok, rework_detected, rework_reason,
+                    gross_saved_usd, spec_review_cost_usd, rework_cost_usd, energy_cost_usd,
+                    net_roi_usd, system_load_level, gpu_util_pct, ram_used_pct, cpu_load_pct, created_at
+             FROM adaptive_trajectory WHERE work_order_id = ?1",
+            [work_order_id],
+            map_adaptive_trajectory_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_adaptive_trajectory(&self, limit: usize) -> Result<Vec<AdaptiveTrajectoryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, work_order_id, provider, local_model, level, task_category, repo_path,
+                    files_json, files_count, spec_chars, duration_ms, quality_score, verify_passed,
+                    applied, first_pass_ok, rework_detected, rework_reason,
+                    gross_saved_usd, spec_review_cost_usd, rework_cost_usd, energy_cost_usd,
+                    net_roi_usd, system_load_level, gpu_util_pct, ram_used_pct, cpu_load_pct, created_at
+             FROM adaptive_trajectory ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], map_adaptive_trajectory_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_adaptive_trajectory_for_pair(
+        &self,
+        provider: &str,
+        local_model: &str,
+        limit: usize,
+    ) -> Result<Vec<AdaptiveTrajectoryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, work_order_id, provider, local_model, level, task_category, repo_path,
+                    files_json, files_count, spec_chars, duration_ms, quality_score, verify_passed,
+                    applied, first_pass_ok, rework_detected, rework_reason,
+                    gross_saved_usd, spec_review_cost_usd, rework_cost_usd, energy_cost_usd,
+                    net_roi_usd, system_load_level, gpu_util_pct, ram_used_pct, cpu_load_pct, created_at
+             FROM adaptive_trajectory
+             WHERE provider = ?1 AND local_model = ?2
+             ORDER BY created_at DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![provider, local_model, limit as i64], map_adaptive_trajectory_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveProfileRow {
+    pub provider: String,
+    pub local_model: String,
+    pub current_level: u8,
+    pub sweet_spot_level: Option<u8>,
+    pub probe_level: Option<u8>,
+    pub manual_override_level: Option<u8>,
+    pub consecutive_wins: i64,
+    pub consecutive_losses: i64,
+    pub probe_wins: i64,
+    pub total_runs: i64,
+    pub total_net_roi_usd: f64,
+    pub last_transition_reason: String,
+    pub cooldown_until: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveTrajectoryRow {
+    pub id: String,
+    pub work_order_id: String,
+    pub provider: String,
+    pub local_model: String,
+    pub level: u8,
+    pub task_category: String,
+    pub repo_path: String,
+    pub files: Vec<String>,
+    pub files_count: usize,
+    pub spec_chars: usize,
+    pub duration_ms: i64,
+    pub quality_score: i64,
+    pub verify_passed: Option<bool>,
+    pub applied: bool,
+    pub first_pass_ok: bool,
+    pub rework_detected: bool,
+    pub rework_reason: Option<String>,
+    pub gross_saved_usd: f64,
+    pub spec_review_cost_usd: f64,
+    pub rework_cost_usd: f64,
+    pub energy_cost_usd: f64,
+    pub net_roi_usd: f64,
+    pub system_load_level: String,
+    pub gpu_util_pct: Option<u8>,
+    pub ram_used_pct: u8,
+    pub cpu_load_pct: u8,
+    pub created_at: String,
+}
+
+fn map_adaptive_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdaptiveProfileRow> {
+    Ok(AdaptiveProfileRow {
+        provider: r.get(0)?,
+        local_model: r.get(1)?,
+        current_level: r.get::<_, i64>(2)?.clamp(0, 4) as u8,
+        sweet_spot_level: r.get::<_, Option<i64>>(3)?.map(|v| v.clamp(0, 4) as u8),
+        probe_level: r.get::<_, Option<i64>>(4)?.map(|v| v.clamp(0, 4) as u8),
+        manual_override_level: r.get::<_, Option<i64>>(5)?.map(|v| v.clamp(0, 4) as u8),
+        consecutive_wins: r.get(6)?,
+        consecutive_losses: r.get(7)?,
+        probe_wins: r.get(8)?,
+        total_runs: r.get(9)?,
+        total_net_roi_usd: r.get(10)?,
+        last_transition_reason: r.get(11)?,
+        cooldown_until: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+fn map_adaptive_trajectory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdaptiveTrajectoryRow> {
+    let files_raw: String = r.get(7)?;
+    let files: Vec<String> = serde_json::from_str(&files_raw).unwrap_or_default();
+    Ok(AdaptiveTrajectoryRow {
+        id: r.get(0)?,
+        work_order_id: r.get(1)?,
+        provider: r.get(2)?,
+        local_model: r.get(3)?,
+        level: r.get::<_, i64>(4)?.clamp(0, 4) as u8,
+        task_category: r.get(5)?,
+        repo_path: r.get(6)?,
+        files,
+        files_count: r.get::<_, i64>(8)?.max(0) as usize,
+        spec_chars: r.get::<_, i64>(9)?.max(0) as usize,
+        duration_ms: r.get(10)?,
+        quality_score: r.get(11)?,
+        verify_passed: r.get::<_, Option<i64>>(12)?.map(|v| v != 0),
+        applied: r.get::<_, i64>(13)? != 0,
+        first_pass_ok: r.get::<_, i64>(14)? != 0,
+        rework_detected: r.get::<_, i64>(15)? != 0,
+        rework_reason: r.get(16)?,
+        gross_saved_usd: r.get(17)?,
+        spec_review_cost_usd: r.get(18)?,
+        rework_cost_usd: r.get(19)?,
+        energy_cost_usd: r.get(20)?,
+        net_roi_usd: r.get(21)?,
+        system_load_level: r.get(22)?,
+        gpu_util_pct: r.get::<_, Option<i64>>(23)?.map(|v| v.clamp(0, 100) as u8),
+        ram_used_pct: r.get::<_, i64>(24)?.clamp(0, 100) as u8,
+        cpu_load_pct: r.get::<_, i64>(25)?.clamp(0, 100) as u8,
+        created_at: r.get(26)?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

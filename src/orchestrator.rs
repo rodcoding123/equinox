@@ -1054,6 +1054,37 @@ pub struct TopologyProviderNode {
     pub meta_pt: String,
     pub owns_local_job: bool,
     pub sessions: Vec<TopologySessionBrief>,
+    // v5.8.0 Live Economics + Weekly Quota + Adaptive Level per Provider Node
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub usd_to_brl: f64,
+    #[serde(default)]
+    pub monthly_plan_usd: f64,
+    #[serde(default)]
+    pub tokens_30d: u64,
+    #[serde(default)]
+    pub api_value_30d_usd: f64,
+    #[serde(default)]
+    pub roi_multiplier: f64,
+    #[serde(default)]
+    pub cost_per_1m_usd: f64,
+    #[serde(default)]
+    pub value_verdict_pt: String,
+    #[serde(default)]
+    pub weekly_used_pct: u8,
+    #[serde(default)]
+    pub reset_day_label_pt: String,
+    #[serde(default)]
+    pub reset_countdown_pt: String,
+    #[serde(default)]
+    pub weekly_status: String,
+    #[serde(default)]
+    pub weekly_status_label_pt: String,
+    #[serde(default)]
+    pub adaptive_level: u8,
+    #[serde(default)]
+    pub adaptive_probe_level: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1363,6 +1394,13 @@ pub async fn build_live_topology_snapshot(
     let mut providers = Vec::new();
     let mut active_ais = 0usize;
 
+    // Warm 30d economics + weekly staggered quota coordinator (0ms on warm cache)
+    let econ_30d: Option<crate::economics::EconomicsReport> =
+        crate::warm_cache::get("economics:30")
+            .and_then(|hit| serde_json::from_value(hit.value).ok())
+            .or_else(|| Some(crate::economics::compute_economics_report_cached(db, cfg, 30)));
+    let weekly_coord = crate::adaptive::compute_weekly_coordinator(db, cfg);
+
     for (pkey, label, idle_fallback) in [
         ("claude", "Claude", "Livre · pronto p/ arquitetura & revisão"),
         ("codex", "Codex", "Livre · pronto p/ edições pesadas"),
@@ -1425,6 +1463,44 @@ pub async fn build_live_topology_snapshot(
             "Sem sessão ativa".into()
         };
 
+        let ep = econ_30d
+            .as_ref()
+            .and_then(|r| r.providers.iter().find(|p| p.provider == pkey));
+        let monthly_plan_usd = ep.map(|p| p.monthly_plan_usd).unwrap_or(match pkey {
+            "claude" => cfg.economics.claude_monthly_usd,
+            "codex" => cfg.economics.codex_monthly_usd,
+            _ => cfg.economics.gemini_monthly_usd,
+        });
+        let tokens_30d = ep.map(|p| p.billable_tokens).unwrap_or(0);
+        let api_value_30d_usd = ep.map(|p| p.api_equivalent_usd).unwrap_or(0.0);
+        let roi_multiplier = ep
+            .map(|p| p.roi_multiplier)
+            .unwrap_or_else(|| {
+                if monthly_plan_usd > 0.0 {
+                    ((api_value_30d_usd / monthly_plan_usd) * 10.0).round() / 10.0
+                } else {
+                    0.0
+                }
+            });
+        let cost_per_1m_usd = if tokens_30d > 0 && monthly_plan_usd > 0.0 {
+            ((monthly_plan_usd / (tokens_30d as f64 / 1_000_000.0)) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let value_verdict_pt = if monthly_plan_usd <= 0.0 {
+            "Grátis".to_string()
+        } else if roi_multiplier >= 2.0 {
+            "Excelente ROI".to_string()
+        } else if roi_multiplier >= 1.0 {
+            "Se paga".to_string()
+        } else if tokens_30d == 0 {
+            "Sem uso 30d".to_string()
+        } else {
+            "Subutilizado".to_string()
+        };
+        let wp = weekly_coord.providers.iter().find(|w| w.provider == pkey);
+        let allow = crate::adaptive::effective_allowance_for(db, cfg, pkey);
+
         providers.push(TopologyProviderNode {
             provider: pkey.to_string(),
             label: label.to_string(),
@@ -1436,6 +1512,21 @@ pub async fn build_live_topology_snapshot(
             meta_pt,
             owns_local_job: local_requesters.contains(pkey),
             sessions: list,
+            currency: cfg.economics.currency.clone(),
+            usd_to_brl: cfg.economics.usd_to_brl,
+            monthly_plan_usd,
+            tokens_30d,
+            api_value_30d_usd,
+            roi_multiplier,
+            cost_per_1m_usd,
+            value_verdict_pt,
+            weekly_used_pct: wp.map(|w| w.weekly_used_pct).unwrap_or(0),
+            reset_day_label_pt: wp.map(|w| w.reset_day_label_pt.clone()).unwrap_or_default(),
+            reset_countdown_pt: wp.map(|w| w.reset_countdown_pt.clone()).unwrap_or_default(),
+            weekly_status: wp.map(|w| w.status.clone()).unwrap_or_else(|| "on_pace".into()),
+            weekly_status_label_pt: wp.map(|w| w.status_label_pt.clone()).unwrap_or_default(),
+            adaptive_level: allow.effective_level,
+            adaptive_probe_level: allow.probe_level,
         });
     }
 

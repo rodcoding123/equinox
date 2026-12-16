@@ -159,6 +159,10 @@ pub fn build_router(state: AppState) -> Router {
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
         .route("/api/economics/config", post(update_economics_config))
+        .route("/api/adaptive", get(get_adaptive_dashboard_api))
+        .route("/api/adaptive/budget", post(update_adaptive_budget_api))
+        .route("/api/adaptive/profile", post(update_adaptive_profile_api))
+        .route("/api/adaptive/weekly", post(update_adaptive_weekly_api))
         // Equinox v5.3–v5.4: Background Warm-Cache Telemetry & Custom Local Benchmark Arena v2
         .route("/api/system/perf", get(get_system_perf))
         .route("/api/arena", get(get_arena_overview_api))
@@ -2410,8 +2414,87 @@ async fn update_economics_config(
     };
     economics::invalidate_economics_cache();
     warm_cache::evict_prefix("economics:");
+    warm_cache::evict_prefix("adaptive");
     let _ = state.tx.send(json!({"type": "economics_updated"}).to_string());
     (StatusCode::OK, Json(json!({ "ok": true, "economics": updated }))).into_response()
+}
+
+async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("adaptive") {
+        if hit.stale && warm_cache::try_begin_refresh("adaptive") {
+            let db_c = state.db.clone();
+            let cfg_lock = state.cfg.clone();
+            tokio::spawn(async move {
+                let cfg = cfg_lock.read().await.clone();
+                if let Ok(dash) = tokio::task::spawn_blocking(move || {
+                    crate::adaptive::build_adaptive_dashboard(&db_c, &cfg)
+                })
+                .await
+                {
+                    if let Ok(v) = serde_json::to_value(&dash) {
+                        warm_cache::put("adaptive", v, 20);
+                    }
+                }
+                warm_cache::end_refresh("adaptive");
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
+    let db = state.db.clone();
+    let cfg = state.cfg.read().await.clone();
+    match tokio::task::spawn_blocking(move || crate::adaptive::build_adaptive_dashboard(&db, &cfg))
+        .await
+    {
+        Ok(dash) => {
+            if let Ok(v) = serde_json::to_value(&dash) {
+                warm_cache::put("adaptive", v.clone(), 20);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(dash)).into_response()
+            }
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn update_adaptive_budget_api(
+    State(state): State<AppState>,
+    Json(req): Json<crate::adaptive::UpdateBudgetReq>,
+) -> impl IntoResponse {
+    let budget = {
+        let mut cfg = state.cfg.write().await;
+        crate::adaptive::update_budget_config(&mut cfg, req)
+    };
+    let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
+    (StatusCode::OK, Json(budget)).into_response()
+}
+
+async fn update_adaptive_profile_api(
+    State(state): State<AppState>,
+    Json(req): Json<crate::adaptive::UpdateProfileReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match crate::adaptive::update_profile_action(&state.db, &cfg, req) {
+        Ok(row) => {
+            let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
+            (StatusCode::OK, Json(row)).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn update_adaptive_weekly_api(
+    State(state): State<AppState>,
+    Json(req): Json<crate::adaptive::UpdateWeeklyQuotaReq>,
+) -> impl IntoResponse {
+    let wq = {
+        let mut cfg = state.cfg.write().await;
+        crate::adaptive::update_weekly_quota_config(&mut cfg, req)
+    };
+    economics::invalidate_economics_cache();
+    let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
+    (StatusCode::OK, Json(wq)).into_response()
 }
 
 async fn get_system_perf() -> impl IntoResponse {

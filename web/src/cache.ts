@@ -77,6 +77,7 @@ export function prefetchAllViews(): void {
   setTimeout(() => {
     warm('agora', () => api.agoraGet());
     warm('economics:30', () => api.economics(30));
+    warm('adaptive', () => api.adaptiveDashboard());
     warm('orch', () => api.orchestratorOverview());
     warm('topology', () => api.orchestratorTopology());
     warm('templates', () => api.templatesList());

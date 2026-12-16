@@ -20,6 +20,194 @@ pub struct EquinoxConfig {
     pub model_intel: ModelIntelConfig,
     #[serde(default)]
     pub user_profile: UserProfileConfig,
+    #[serde(default)]
+    pub resource_budget: ResourceBudgetConfig,
+    #[serde(default)]
+    pub weekly_quota: WeeklyQuotaConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeeklyQuotaConfig {
+    /// "trio_200" | "trio_20" | "custom"
+    #[serde(default = "default_weekly_bundle")]
+    pub plan_bundle: String,
+    /// Weekly reset weekday: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
+    #[serde(default = "default_claude_reset_day")]
+    pub claude_reset_weekday: u8,
+    #[serde(default = "default_codex_reset_day")]
+    pub codex_reset_weekday: u8,
+    #[serde(default = "default_gemini_reset_day")]
+    pub gemini_reset_weekday: u8,
+    /// Estimated weekly billable token budget per provider (auto-scaled by plan_bundle or editable)
+    #[serde(default = "default_claude_weekly_cap")]
+    pub claude_weekly_cap: u64,
+    #[serde(default = "default_codex_weekly_cap")]
+    pub codex_weekly_cap: u64,
+    #[serde(default = "default_gemini_weekly_cap")]
+    pub gemini_weekly_cap: u64,
+}
+
+fn default_weekly_bundle() -> String {
+    "trio_200".to_string()
+}
+fn default_claude_reset_day() -> u8 {
+    0 // Monday
+}
+fn default_codex_reset_day() -> u8 {
+    2 // Wednesday
+}
+fn default_gemini_reset_day() -> u8 {
+    4 // Friday
+}
+fn default_claude_weekly_cap() -> u64 {
+    12_000_000
+}
+fn default_codex_weekly_cap() -> u64 {
+    20_000_000
+}
+fn default_gemini_weekly_cap() -> u64 {
+    16_000_000
+}
+
+impl Default for WeeklyQuotaConfig {
+    fn default() -> Self {
+        Self {
+            plan_bundle: default_weekly_bundle(),
+            claude_reset_weekday: default_claude_reset_day(),
+            codex_reset_weekday: default_codex_reset_day(),
+            gemini_reset_weekday: default_gemini_reset_day(),
+            claude_weekly_cap: default_claude_weekly_cap(),
+            codex_weekly_cap: default_codex_weekly_cap(),
+            gemini_weekly_cap: default_gemini_weekly_cap(),
+        }
+    }
+}
+
+impl WeeklyQuotaConfig {
+    pub fn apply_bundle(&mut self, bundle: &str, econ: &mut EconomicsConfig) {
+        match bundle.trim().to_ascii_lowercase().as_str() {
+            "trio_20" | "smart_20" | "entry" => {
+                self.plan_bundle = "trio_20".to_string();
+                self.claude_weekly_cap = 1_600_000;
+                self.codex_weekly_cap = 2_400_000;
+                self.gemini_weekly_cap = 2_200_000;
+                econ.claude_monthly_usd = 20.0;
+                econ.codex_monthly_usd = 20.0;
+                econ.gemini_monthly_usd = 20.0;
+            }
+            "trio_200" | "ultra" | "max" => {
+                self.plan_bundle = "trio_200".to_string();
+                self.claude_weekly_cap = 12_000_000;
+                self.codex_weekly_cap = 20_000_000;
+                self.gemini_weekly_cap = 16_000_000;
+                econ.claude_monthly_usd = 200.0;
+                econ.codex_monthly_usd = 200.0;
+                econ.gemini_monthly_usd = 200.0;
+            }
+            _ => {
+                self.plan_bundle = "custom".to_string();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceBudgetConfig {
+    /// "gentle" | "balanced" | "turbo" | "custom"
+    #[serde(default = "default_budget_preset")]
+    pub preset: String,
+    /// Master switch for Adaptive Offload Frontier (gradual per-provider L0..L4 escalation)
+    #[serde(default = "default_budget_true")]
+    pub adaptive_enabled: bool,
+    /// Minimum free system RAM (GB) reserved for OS/IDEs/browsers before escalating local work
+    #[serde(default = "default_budget_min_free_ram_gb")]
+    pub min_free_ram_gb: f32,
+    /// Maximum GPU VRAM utilization % allowed before pausing escalation
+    #[serde(default = "default_budget_max_vram_pct")]
+    pub max_vram_pct: u8,
+    /// Maximum CPU load % allowed before pausing escalation
+    #[serde(default = "default_budget_max_cpu_pct")]
+    pub max_cpu_pct: u8,
+    /// Maximum external GPU compute utilization % allowed before pausing escalation
+    #[serde(default = "default_budget_max_gpu_util_pct")]
+    pub max_gpu_util_pct: u8,
+    /// Hard upper autonomy level cap (0..=4) across all providers
+    #[serde(default = "default_budget_max_level_cap")]
+    pub max_level_cap: u8,
+    /// Allow Equinox to suggest +1 level probes when GPU queue is idle and ROI is positive
+    #[serde(default = "default_budget_true")]
+    pub allow_probe_when_idle: bool,
+}
+
+fn default_budget_preset() -> String {
+    "balanced".to_string()
+}
+fn default_budget_true() -> bool {
+    true
+}
+fn default_budget_min_free_ram_gb() -> f32 {
+    6.0
+}
+fn default_budget_max_vram_pct() -> u8 {
+    80
+}
+fn default_budget_max_cpu_pct() -> u8 {
+    75
+}
+fn default_budget_max_gpu_util_pct() -> u8 {
+    70
+}
+fn default_budget_max_level_cap() -> u8 {
+    4
+}
+
+impl Default for ResourceBudgetConfig {
+    fn default() -> Self {
+        Self {
+            preset: default_budget_preset(),
+            adaptive_enabled: true,
+            min_free_ram_gb: default_budget_min_free_ram_gb(),
+            max_vram_pct: default_budget_max_vram_pct(),
+            max_cpu_pct: default_budget_max_cpu_pct(),
+            max_gpu_util_pct: default_budget_max_gpu_util_pct(),
+            max_level_cap: default_budget_max_level_cap(),
+            allow_probe_when_idle: true,
+        }
+    }
+}
+
+impl ResourceBudgetConfig {
+    pub fn apply_preset(&mut self, preset: &str) {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "gentle" | "suave" => {
+                self.preset = "gentle".to_string();
+                self.min_free_ram_gb = 8.0;
+                self.max_vram_pct = 65;
+                self.max_cpu_pct = 60;
+                self.max_gpu_util_pct = 50;
+                self.max_level_cap = 2;
+            }
+            "turbo" | "max" => {
+                self.preset = "turbo".to_string();
+                self.min_free_ram_gb = 4.0;
+                self.max_vram_pct = 92;
+                self.max_cpu_pct = 88;
+                self.max_gpu_util_pct = 85;
+                self.max_level_cap = 4;
+            }
+            "balanced" | "equilibrado" => {
+                self.preset = "balanced".to_string();
+                self.min_free_ram_gb = 6.0;
+                self.max_vram_pct = 80;
+                self.max_cpu_pct = 75;
+                self.max_gpu_util_pct = 70;
+                self.max_level_cap = 4;
+            }
+            _ => {
+                self.preset = "custom".to_string();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +547,8 @@ impl Default for EquinoxConfig {
             economics: EconomicsConfig::default(),
             model_intel: ModelIntelConfig::default(),
             user_profile: UserProfileConfig::default(),
+            resource_budget: ResourceBudgetConfig::default(),
+            weekly_quota: WeeklyQuotaConfig::default(),
         }
     }
 }
@@ -614,4 +804,37 @@ pub fn which_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Persistent cross-platform CPU load sampler (0..=100%).
+/// Avoids the Windows `sysinfo` single-sample 100% spike by keeping a persistent `System`
+/// delta baseline (one-time 220ms seed per process, then 0ms accurate refreshes whenever >=250ms elapsed).
+pub fn sample_cpu_load_pct(force_fresh: bool) -> u8 {
+    static CPU_SAMPLER: OnceLock<Mutex<(System, Instant, u8)>> = OnceLock::new();
+    let lock = CPU_SAMPLER.get_or_init(|| {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        std::thread::sleep(Duration::from_millis(220));
+        sys.refresh_cpu_usage();
+        let pct = sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
+        Mutex::new((sys, Instant::now(), pct))
+    });
+    let Ok(mut guard) = lock.lock() else {
+        return 0;
+    };
+    let min_gap = Duration::from_millis(250);
+    if guard.1.elapsed() >= min_gap {
+        guard.0.refresh_cpu_usage();
+        guard.2 = guard.0.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
+        guard.1 = Instant::now();
+    } else if force_fresh {
+        let rem = min_gap.saturating_sub(guard.1.elapsed());
+        if rem > Duration::ZERO {
+            std::thread::sleep(rem);
+        }
+        guard.0.refresh_cpu_usage();
+        guard.2 = guard.0.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
+        guard.1 = Instant::now();
+    }
+    guard.2
 }

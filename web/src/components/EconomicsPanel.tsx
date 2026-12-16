@@ -22,6 +22,7 @@ interface Props {
   days: 7 | 30;
   refreshTick: number;
   onOpenGateway: () => void;
+  onOpenAdaptive?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -31,6 +32,7 @@ export function EconomicsPanel({
   days,
   refreshTick,
   onOpenGateway,
+  onOpenAdaptive,
   onToast,
 }: Props) {
   const [report, setReport] = useState<EconomicsReport | null>(() => getCached(`economics:${days}`));
@@ -341,13 +343,20 @@ export function EconomicsPanel({
         </div>
       </section>
 
-      {/* Subscription ROI Advisor (3 calm hairline rows) */}
+      {/* Subscription ROI Advisor (Plan + Tokens Used + Cost-Benefit per Provider) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label">Retorno das suas assinaturas</span>
-          <button className="eq-btn ghost sm" onClick={() => setPlanModalOpen(true)}>
-            Editar preços
-          </button>
+          <span className="st-section-label">Planos, tokens usados &amp; custo-benefício por provedor</span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {onOpenAdaptive && (
+              <button className="eq-btn soft sm" onClick={onOpenAdaptive}>
+                Relay Semanal &amp; Adaptativo →
+              </button>
+            )}
+            <button className="eq-btn ghost sm" onClick={() => setPlanModalOpen(true)}>
+              Editar planos
+            </button>
+          </div>
         </div>
 
         <div className="st-panel">
@@ -358,6 +367,8 @@ export function EconomicsPanel({
                 : p.verdict === 'underused'
                   ? 'amber'
                   : 'neutral';
+            const tokCount = p.billable_tokens ?? 0;
+            const cost1m = p.cost_per_1m_usd ?? 0;
             return (
               <div
                 key={p.provider}
@@ -381,27 +392,38 @@ export function EconomicsPanel({
                   <div style={{ minWidth: 0 }}>
                     <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span>{p.label}</span>
+                      <span className="eq-pill gray" style={{ fontSize: 10.5, fontWeight: 600 }}>
+                        Plano {money(p.monthly_plan_usd, 0)}/mês
+                      </span>
+                      {tokCount > 0 && (
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', fontWeight: 500 }}>
+                          {fmtTokens(tokCount)} tok ({days}d)
+                        </span>
+                      )}
                       {p.top_model && (
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontWeight: 400 }}>
-                          {p.top_model}
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', fontWeight: 400 }}>
+                          · {p.top_model}
                         </span>
                       )}
                     </div>
-                    <div className="st-row-sub">{p.advice_pt}</div>
+                    <div className="st-row-sub">
+                      {p.advice_pt}
+                      {cost1m > 0 ? ` · Custo efetivo: ${money(cost1m, 2)}/1M tok` : ''}
+                    </div>
                   </div>
                 </div>
                 <div className="st-row-right" style={{ gap: 12 }}>
                   <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
                     <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                       {money(p.projected_30d_api_usd)}
-                      <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}> / 30d</span>
+                      <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}> equiv./30d</span>
                     </div>
                     <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                      Plano {money(p.monthly_plan_usd, 0)}/mês · {p.tasks_count} tarefas
+                      {p.tasks_count} tarefas · {p.sessions_count} sessões
                     </div>
                   </div>
-                  <span className={`eq-pill ${pillTone}`}>
-                    {p.monthly_plan_usd > 0 ? `${p.roi_multiplier.toFixed(1)}×` : 'Grátis'}
+                  <span className={`eq-pill ${pillTone}`} title="Custo-benefício: valor equivalente entregue dividido pela mensalidade">
+                    {p.monthly_plan_usd > 0 ? `${p.roi_multiplier.toFixed(1)}× ROI` : 'Grátis'}
                   </span>
                 </div>
               </div>
@@ -594,10 +616,35 @@ export function EconomicsPanel({
               onSubmit={handleSavePlans}
               style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
             >
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingBottom: 10, borderBottom: '1px solid var(--eq-line)' }}>
+                <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', alignSelf: 'center', marginRight: 4 }}>Presets rápidos:</span>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    setClaudeUsd(20);
+                    setCodexUsd(20);
+                    setGeminiUsd(20);
+                  }}
+                >
+                  Trio Smart (3×$20)
+                </button>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    setClaudeUsd(200);
+                    setCodexUsd(200);
+                    setGeminiUsd(200);
+                  }}
+                >
+                  Trio Ultra (3×$200)
+                </button>
+              </div>
               {[
                 { label: 'Claude (Pro $20 · Max $100 / $200)', value: claudeUsd, set: setClaudeUsd },
                 { label: 'Codex / ChatGPT (Plus $20 · Pro $200)', value: codexUsd, set: setCodexUsd },
-                { label: 'Antigravity / Google AI (Pro $20 · Ultra $250)', value: geminiUsd, set: setGeminiUsd },
+                { label: 'Antigravity / Google AI (Pro $20 · Ultra $200)', value: geminiUsd, set: setGeminiUsd },
               ].map((item) => (
                 <div key={item.label}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>

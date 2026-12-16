@@ -59,6 +59,10 @@ pub struct ProviderEconomics {
     pub cache_savings_usd: f64,
     pub tasks_count: u64,
     pub sessions_count: u64,
+    #[serde(default)]
+    pub billable_tokens: u64,
+    #[serde(default)]
+    pub cost_per_1m_usd: f64,
     pub cost_per_task_usd: f64,
     pub top_model: Option<String>,
     /// "great_value" | "balanced" | "underused" | "free"
@@ -381,6 +385,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         let mut p_out = 0.0;
         let mut p_cs = 0.0;
         let mut p_tasks = 0u64;
+        let mut p_tokens = 0u64;
         let mut mcounts: HashMap<String, u64> = HashMap::new();
         for f in &pf {
             let (i, c, o, cs) = facet_cost_breakdown(f);
@@ -389,6 +394,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             p_out += o;
             p_cs += cs;
             p_tasks += f.real_tasks;
+            p_tokens = p_tokens.saturating_add(f.billable_tokens);
             if let Some(ref m) = f.model {
                 *mcounts.entry(m.clone()).or_default() += 1;
             }
@@ -460,6 +466,12 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             cache_savings_usd: round2(p_cs),
             tasks_count: p_tasks,
             sessions_count: pf.len() as u64,
+            billable_tokens: p_tokens,
+            cost_per_1m_usd: if p_tokens > 0 && window_plan > 0.01 {
+                round2(window_plan / (p_tokens as f64 / 1_000_000.0))
+            } else {
+                0.0
+            },
             cost_per_task_usd: if p_tasks > 0 {
                 round2(api_eq / p_tasks as f64)
             } else {

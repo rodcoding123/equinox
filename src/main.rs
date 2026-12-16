@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod adaptive;
 mod agora;
 mod api;
 mod arena;
