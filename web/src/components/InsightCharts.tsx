@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
+  DailyCostPoint,
   DailyTrendPoint,
   KaizenWeekPoint,
   ProviderContextDiet,
   QuadrantPoint,
   QuotaRadarItem,
   WaterfallTurn,
+  fmtMoney,
   fmtTokens,
 } from '../api';
 
@@ -719,5 +721,194 @@ export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
         );
       })}
     </svg>
+  );
+}
+
+export function DailyCostChart({
+  series,
+  currency,
+  usdToBrl,
+}: {
+  series: DailyCostPoint[];
+  currency: string;
+  usdToBrl: number;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const w = 520;
+  const h = 216;
+  const padL = 54;
+  const padR = 16;
+  const padT = 18;
+  const padB = 30;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  if (!series.length) {
+    return <div className="eq-empty">Sem custos registrados neste período.</div>;
+  }
+
+  const maxDay = Math.max(
+    1,
+    ...series.map((d) => Math.max(d.total_usd, d.saved_usd))
+  );
+  const barStep = plotW / Math.max(series.length, 1);
+  const barW = Math.min(26, Math.max(7, barStep * 0.56));
+  const yScale = (v: number) => (v / maxDay) * plotH;
+
+  const hovered = hoverIdx !== null ? series[hoverIdx] : null;
+  const hoverPctX =
+    hoverIdx !== null ? ((padL + hoverIdx * barStep + barStep / 2) / w) * 100 : 50;
+
+  const savedPoints = series
+    .map((d, i) => {
+      const cx = padL + i * barStep + barStep / 2;
+      const cy = padT + plotH - yScale(d.saved_usd);
+      return `${cx.toFixed(1)},${cy.toFixed(1)}`;
+    })
+    .join(' ');
+
+  const labelStep = series.length > 14 ? Math.ceil(series.length / 7) : series.length > 8 ? 2 : 1;
+
+  return (
+    <div className="eq-chart-wrap">
+      {hovered && (
+        <div
+          className="eq-chart-tooltip"
+          style={{ left: `${Math.min(80, Math.max(20, hoverPctX))}%`, top: '12%' }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>{hovered.label}</div>
+          <div>
+            Valor API: <b>{fmtMoney(hovered.total_usd, currency, usdToBrl, { decimals: 2 })}</b>
+          </div>
+          <div style={{ opacity: 0.82 }}>
+            Claude {fmtMoney(hovered.claude_usd, currency, usdToBrl, { decimals: 2 })} · Codex{' '}
+            {fmtMoney(hovered.codex_usd, currency, usdToBrl, { decimals: 2 })} · Gemini{' '}
+            {fmtMoney(hovered.gemini_usd, currency, usdToBrl, { decimals: 2 })}
+          </div>
+          {hovered.saved_usd > 0.005 && (
+            <div style={{ color: '#6ee7b7', marginTop: 2 }}>
+              Poupado (Equinox): {fmtMoney(hovered.saved_usd, currency, usdToBrl, { decimals: 2 })}
+            </div>
+          )}
+        </div>
+      )}
+
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        style={{ width: '100%', height: 'auto', display: 'block' }}
+        role="img"
+        aria-label="Custo diário equivalente em API por assinatura versus economia Equinox"
+      >
+        {[0, 0.5, 1].map((frac) => {
+          const y = padT + (1 - frac) * plotH;
+          return (
+            <g key={frac}>
+              <line
+                x1={padL}
+                y1={y}
+                x2={w - padR}
+                y2={y}
+                stroke="rgba(0,0,0,0.06)"
+                strokeDasharray={frac === 0 ? undefined : '3 3'}
+              />
+              <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+                {fmtMoney(maxDay * frac, currency, usdToBrl, { compact: true, decimals: frac === 0 ? 0 : 1 })}
+              </text>
+            </g>
+          );
+        })}
+
+        {series.map((d, i) => {
+          const cx = padL + i * barStep + barStep / 2;
+          const x = cx - barW / 2;
+          const hClaude = yScale(d.claude_usd);
+          const hCodex = yScale(d.codex_usd);
+          const hGemini = yScale(d.gemini_usd);
+          const base = padT + plotH;
+          const yClaude = base - hClaude;
+          const yCodex = yClaude - hCodex;
+          const yGemini = yCodex - hGemini;
+          const isHov = hoverIdx === i;
+
+          return (
+            <g
+              key={d.day}
+              style={{ cursor: 'pointer' }}
+              onMouseEnter={() => setHoverIdx(i)}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              {isHov && (
+                <rect
+                  x={x - 3}
+                  y={padT}
+                  width={barW + 6}
+                  height={plotH}
+                  rx={4}
+                  fill="rgba(0, 102, 255, 0.05)"
+                />
+              )}
+              {hClaude > 0.4 && (
+                <rect x={x} y={yClaude} width={barW} height={hClaude} rx={2} fill="#c25e2c" fillOpacity={0.88} />
+              )}
+              {hCodex > 0.4 && (
+                <rect x={x} y={yCodex} width={barW} height={hCodex} rx={2} fill="#1d1d1f" fillOpacity={0.86} />
+              )}
+              {hGemini > 0.4 && (
+                <rect x={x} y={yGemini} width={barW} height={hGemini} rx={2} fill="#0066ff" fillOpacity={0.85} />
+              )}
+              {i % labelStep === 0 && (
+                <text x={cx} y={h - 9} textAnchor="middle" fontSize={9.5} fill="#71717a">
+                  {d.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+
+        {series.some((d) => d.saved_usd > 0.01) && (
+          <>
+            <polyline
+              fill="none"
+              stroke="#15803d"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              points={savedPoints}
+            />
+            {series.map((d, i) => {
+              if (d.saved_usd <= 0.01) return null;
+              const cx = padL + i * barStep + barStep / 2;
+              const cy = padT + plotH - yScale(d.saved_usd);
+              return (
+                <circle
+                  key={`sv-${d.day}`}
+                  cx={cx}
+                  cy={cy}
+                  r={hoverIdx === i ? 4 : 2.6}
+                  fill="#15803d"
+                  stroke="#ffffff"
+                  strokeWidth={1.3}
+                />
+              );
+            })}
+          </>
+        )}
+      </svg>
+
+      <div className="eq-legend-row">
+        <span className="eq-legend-item">
+          <span className="eq-legend-swatch" style={{ background: '#c25e2c' }} /> Claude
+        </span>
+        <span className="eq-legend-item">
+          <span className="eq-legend-swatch" style={{ background: '#1d1d1f' }} /> Codex
+        </span>
+        <span className="eq-legend-item">
+          <span className="eq-legend-swatch" style={{ background: '#0066ff' }} /> Antigravity
+        </span>
+        <span className="eq-legend-item">
+          <span className="eq-legend-swatch" style={{ background: '#15803d' }} /> Economia Equinox (linha)
+        </span>
+      </div>
+    </div>
   );
 }

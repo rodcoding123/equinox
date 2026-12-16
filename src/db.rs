@@ -2011,6 +2011,22 @@ impl Db {
         Ok(false)
     }
 
+    /// Counts currently active (`queued` or `running`) local GPU Work Orders created within
+    /// the last 4 minutes, used by PreToolUse hooks to avoid stacking jobs onto a busy GPU.
+    pub fn count_active_local_work_orders(&self) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(240)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM work_orders
+             WHERE assigned_engine = 'local'
+               AND status IN ('queued', 'running')
+               AND created_at >= ?1",
+            [cutoff],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     // ---------- SESSION FACETS CACHE ----------
 
     pub fn get_cached_session_facet(

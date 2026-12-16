@@ -778,7 +778,7 @@ pub fn compute_benchmark_report(
     }
 }
 
-fn collect_session_facets(
+pub(crate) fn collect_session_facets(
     db: &Db,
     cutoff: DateTime<Utc>,
     five_hours_ago: DateTime<Utc>,

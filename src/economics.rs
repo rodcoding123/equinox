@@ -1,0 +1,669 @@
+use crate::config::EquinoxConfig;
+use crate::db::Db;
+use crate::insights::{self, SessionFacet};
+use crate::mcp_gateway;
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
+
+fn economics_cache() -> &'static Mutex<HashMap<u32, (Instant, EconomicsReport)>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, EconomicsReport)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_economics_cache() {
+    if let Ok(mut g) = economics_cache().lock() {
+        g.clear();
+    }
+}
+
+/// Cached entrypoint for HTTP dashboard requests (60s TTL) so SSE ticks and tab switches
+/// respond in <1ms without repeating full JSONL session scans.
+pub fn compute_economics_report_cached(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    window_days: u32,
+) -> EconomicsReport {
+    let days = window_days.clamp(1, 90);
+    if let Ok(g) = economics_cache().lock() {
+        if let Some((ts, rep)) = g.get(&days) {
+            if ts.elapsed() < StdDuration::from_secs(60)
+                && rep.currency == cfg.economics.currency
+                && (rep.usd_to_brl - cfg.economics.usd_to_brl).abs() < 0.001
+            {
+                return rep.clone();
+            }
+        }
+    }
+    let fresh = compute_economics_report(db, cfg, days);
+    if let Ok(mut g) = economics_cache().lock() {
+        g.insert(days, (Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEconomics {
+    pub provider: String,
+    pub label: String,
+    pub monthly_plan_usd: f64,
+    pub window_plan_usd: f64,
+    pub api_equivalent_usd: f64,
+    pub projected_30d_api_usd: f64,
+    pub roi_multiplier: f64,
+    pub input_usd: f64,
+    pub cache_read_usd: f64,
+    pub output_usd: f64,
+    pub cache_savings_usd: f64,
+    pub tasks_count: u64,
+    pub sessions_count: u64,
+    pub cost_per_task_usd: f64,
+    pub top_model: Option<String>,
+    /// "great_value" | "balanced" | "underused" | "free"
+    pub verdict: String,
+    pub advice_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectEconomics {
+    pub project: String,
+    pub api_equivalent_usd: f64,
+    pub share_pct: f64,
+    pub tasks_count: u64,
+    pub sessions_count: u64,
+    pub cost_per_task_usd: f64,
+    pub top_provider: String,
+    pub local_savings_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelEconomics {
+    pub model: String,
+    pub provider: String,
+    pub sessions: u64,
+    pub tasks: u64,
+    pub billable_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub api_equivalent_usd: f64,
+    pub cost_per_task_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyCostPoint {
+    pub day: String,
+    pub label: String,
+    pub claude_usd: f64,
+    pub codex_usd: f64,
+    pub gemini_usd: f64,
+    pub total_usd: f64,
+    pub saved_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostMix {
+    pub input_usd: f64,
+    pub cache_read_usd: f64,
+    pub output_usd: f64,
+    pub input_pct: f64,
+    pub cache_read_pct: f64,
+    pub output_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavingsBreakdown {
+    pub local_gpu_savings_usd: f64,
+    pub local_gpu_power_usd: f64,
+    pub cli_and_context_savings_usd: f64,
+    pub cache_savings_usd: f64,
+    pub direct_equinox_saved_usd: f64,
+    pub total_value_protected_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavingsOpportunity {
+    pub id: String,
+    pub title_pt: String,
+    pub detail_pt: String,
+    pub est_monthly_usd: f64,
+    /// "gateway" | "plan" | "terse" | "local"
+    pub action_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EconomicsReport {
+    pub window_days: u32,
+    pub updated_at: String,
+    pub currency: String,
+    pub usd_to_brl: f64,
+    pub api_equivalent_usd: f64,
+    pub projected_30d_api_usd: f64,
+    pub monthly_subscriptions_usd: f64,
+    pub window_subscriptions_usd: f64,
+    pub roi_multiplier: f64,
+    pub net_value_usd: f64,
+    pub total_tasks: u64,
+    pub cost_per_task_usd: f64,
+    pub savings: SavingsBreakdown,
+    pub potential_monthly_savings_usd: f64,
+    pub cost_mix: CostMix,
+    pub providers: Vec<ProviderEconomics>,
+    pub projects: Vec<ProjectEconomics>,
+    pub models: Vec<ModelEconomics>,
+    pub daily: Vec<DailyCostPoint>,
+    pub opportunities: Vec<SavingsOpportunity>,
+}
+
+/// Published 2026 API per-million-token pricing: `(input_usd, cache_read_usd, output_usd)`.
+pub fn model_pricing_per_m(provider: &str, model: Option<&str>) -> (f64, f64, f64) {
+    let m = model.unwrap_or("").to_ascii_lowercase();
+    match provider {
+        "claude" => {
+            if m.contains("opus-4-6") || m.contains("opus-4.6") || m.contains("opus-4-5") || m.contains("opus-4.5") {
+                (5.00, 0.50, 25.00)
+            } else if m.contains("opus") {
+                (15.00, 1.50, 75.00)
+            } else if m.contains("haiku") {
+                (0.80, 0.08, 4.00)
+            } else {
+                // Claude Sonnet 4.x default
+                (3.00, 0.30, 15.00)
+            }
+        }
+        "codex" => {
+            if m.contains("pro") || m.contains("o3") {
+                (10.00, 2.50, 40.00)
+            } else if m.contains("mini") || m.contains("nano") {
+                (0.40, 0.10, 1.60)
+            } else {
+                // GPT-5 / Codex standard
+                (2.50, 0.25, 10.00)
+            }
+        }
+        _ => {
+            // Antigravity / Gemini family
+            if m.contains("flash_lite") || m.contains("flash-lite") {
+                (0.10, 0.01, 0.40)
+            } else if m.contains("flash") {
+                (0.30, 0.03, 2.50)
+            } else {
+                // Gemini Pro / Neon / Hydrogen
+                (2.50, 0.25, 10.00)
+            }
+        }
+    }
+}
+
+fn facet_cost_breakdown(f: &SessionFacet) -> (f64, f64, f64, f64) {
+    let (in_rate, cr_rate, out_rate) = model_pricing_per_m(&f.provider, f.model.as_deref());
+    let output_tok = f.output_tokens.min(f.billable_tokens);
+    let input_tok = f.billable_tokens.saturating_sub(output_tok);
+    let input_usd = (input_tok as f64 / 1_000_000.0) * in_rate;
+    let cache_read_usd = (f.cache_read_tokens as f64 / 1_000_000.0) * cr_rate;
+    let output_usd = (output_tok as f64 / 1_000_000.0) * out_rate;
+    // Savings from prompt cache hit (paying cache_read rate instead of raw input rate)
+    let cache_savings_usd =
+        (f.cache_read_tokens as f64 / 1_000_000.0) * (in_rate - cr_rate).max(0.0);
+    (input_usd, cache_read_usd, output_usd, cache_savings_usd)
+}
+
+pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) -> EconomicsReport {
+    let days = window_days.clamp(1, 90);
+    let now = Utc::now();
+    let cutoff = now - Duration::days(days as i64);
+    let cutoff_iso = cutoff.to_rfc3339();
+    let five_hours_ago = now - Duration::hours(5);
+
+    let facets = insights::collect_session_facets(db, cutoff, five_hours_ago);
+    let wos = db.list_work_orders_since(&cutoff_iso, 600).unwrap_or_default();
+    let (_, filter_tok_saved) = db.filter_savings_stats(days).unwrap_or((0, 0));
+    let (_, ctx_tok_saved) = db.context_blob_stats().unwrap_or((0, 0));
+    let gw = mcp_gateway::get_gateway_overview(db).ok();
+
+    let mut total_input_usd = 0.0;
+    let mut total_cache_read_usd = 0.0;
+    let mut total_output_usd = 0.0;
+    let mut total_cache_savings_usd = 0.0;
+    let mut total_tasks = 0u64;
+
+    // Daily buckets initialized across the window
+    let mut daily_map: BTreeMap<String, DailyCostPoint> = BTreeMap::new();
+    for offset in (0..days).rev() {
+        let d = (now - Duration::days(offset as i64)).format("%Y-%m-%d").to_string();
+        let lbl = d.get(5..10).unwrap_or(&d).to_string();
+        daily_map.insert(
+            d.clone(),
+            DailyCostPoint {
+                day: d,
+                label: lbl,
+                claude_usd: 0.0,
+                codex_usd: 0.0,
+                gemini_usd: 0.0,
+                total_usd: 0.0,
+                saved_usd: 0.0,
+            },
+        );
+    }
+
+    // Project & Model accumulators
+    struct ProjAcc {
+        api_usd: f64,
+        tasks: u64,
+        sessions: u64,
+        by_provider: HashMap<String, f64>,
+        local_saved_usd: f64,
+    }
+    let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
+
+    struct ModelAcc {
+        provider: String,
+        sessions: u64,
+        tasks: u64,
+        billable: u64,
+        cache_read: u64,
+        api_usd: f64,
+    }
+    let mut model_map: HashMap<String, ModelAcc> = HashMap::new();
+
+    for f in &facets {
+        let (in_u, cr_u, out_u, cs_u) = facet_cost_breakdown(f);
+        let row_usd = in_u + cr_u + out_u;
+        total_input_usd += in_u;
+        total_cache_read_usd += cr_u;
+        total_output_usd += out_u;
+        total_cache_savings_usd += cs_u;
+        total_tasks += f.real_tasks;
+
+        if let Some(dp) = daily_map.get_mut(&f.last_active_day) {
+            match f.provider.as_str() {
+                "claude" => dp.claude_usd += row_usd,
+                "codex" => dp.codex_usd += row_usd,
+                _ => dp.gemini_usd += row_usd,
+            }
+            dp.total_usd += row_usd;
+        }
+
+        let proj_name = if f.project.trim().is_empty() {
+            "Geral".to_string()
+        } else {
+            f.project.clone()
+        };
+        let pe = proj_map.entry(proj_name).or_insert(ProjAcc {
+            api_usd: 0.0,
+            tasks: 0,
+            sessions: 0,
+            by_provider: HashMap::new(),
+            local_saved_usd: 0.0,
+        });
+        pe.api_usd += row_usd;
+        pe.tasks += f.real_tasks;
+        pe.sessions += 1;
+        *pe.by_provider.entry(f.provider.clone()).or_default() += row_usd;
+
+        let mdl_name = f
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{} (padrão)", f.provider));
+        let me = model_map.entry(mdl_name).or_insert(ModelAcc {
+            provider: f.provider.clone(),
+            sessions: 0,
+            tasks: 0,
+            billable: 0,
+            cache_read: 0,
+            api_usd: 0.0,
+        });
+        me.sessions += 1;
+        me.tasks += f.real_tasks;
+        me.billable += f.billable_tokens;
+        me.cache_read += f.cache_read_tokens;
+        me.api_usd += row_usd;
+    }
+
+    // Local GPU offload savings & honest electricity cost
+    let mut local_gpu_savings_usd = 0.0;
+    let mut local_gpu_duration_ms = 0i64;
+    for w in &wos {
+        if w.assigned_engine == "local" {
+            local_gpu_duration_ms += w.duration_ms.max(0);
+        }
+        if w.frontier_tokens_saved > 0 {
+            let blended_rate = match w.requested_by.to_ascii_lowercase().as_str() {
+                "claude" => 7.50,
+                "codex" => 5.50,
+                _ => 4.50,
+            };
+            let saved_u = (w.frontier_tokens_saved as f64 / 1_000_000.0) * blended_rate;
+            local_gpu_savings_usd += saved_u;
+            let day = w.created_at.get(0..10).unwrap_or("");
+            if let Some(dp) = daily_map.get_mut(day) {
+                dp.saved_usd += saved_u;
+            }
+            let proj = std::path::Path::new(&w.repo_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Geral")
+                .to_string();
+            if let Some(pe) = proj_map.get_mut(&proj) {
+                pe.local_saved_usd += saved_u;
+            }
+        }
+    }
+    // ~220W average GPU load during active local inference
+    let gpu_hours = (local_gpu_duration_ms as f64) / 3_600_000.0;
+    let local_gpu_power_usd = round2(gpu_hours * 0.22 * cfg.economics.electricity_kwh_usd);
+
+    let cli_and_context_savings_usd =
+        round2(((filter_tok_saved + ctx_tok_saved).max(0) as f64 / 1_000_000.0) * 5.0);
+    let direct_equinox_saved_usd = round2(local_gpu_savings_usd + cli_and_context_savings_usd);
+
+    // Per-Provider ROI & Plan Advisor
+    let scale_to_30d = 30.0 / (days as f64);
+    let mut providers = Vec::new();
+    let mut opportunities = Vec::new();
+
+    for (pid, label, monthly_plan) in [
+        ("claude", "Claude", cfg.economics.claude_monthly_usd),
+        ("codex", "Codex", cfg.economics.codex_monthly_usd),
+        ("gemini", "Antigravity / Gemini", cfg.economics.gemini_monthly_usd),
+    ] {
+        let pf: Vec<&SessionFacet> = facets.iter().filter(|f| f.provider == pid).collect();
+        let mut p_in = 0.0;
+        let mut p_cr = 0.0;
+        let mut p_out = 0.0;
+        let mut p_cs = 0.0;
+        let mut p_tasks = 0u64;
+        let mut mcounts: HashMap<String, u64> = HashMap::new();
+        for f in &pf {
+            let (i, c, o, cs) = facet_cost_breakdown(f);
+            p_in += i;
+            p_cr += c;
+            p_out += o;
+            p_cs += cs;
+            p_tasks += f.real_tasks;
+            if let Some(ref m) = f.model {
+                *mcounts.entry(m.clone()).or_default() += 1;
+            }
+        }
+        let api_eq = p_in + p_cr + p_out;
+        let projected_30d = api_eq * scale_to_30d;
+        let window_plan = monthly_plan * (days as f64 / 30.0);
+        let roi = if window_plan > 0.01 {
+            round1(api_eq / window_plan)
+        } else {
+            0.0
+        };
+        let top_model = mcounts
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(m, _)| m);
+
+        let (verdict, advice_pt) = if monthly_plan <= 0.01 {
+            ("free", "Sem custo fixo configurado.".to_string())
+        } else if roi >= 2.0 {
+            (
+                "great_value",
+                format!("Excelente retorno ({roi:.1}×) — valor em API muito acima do plano."),
+            )
+        } else if roi >= 0.85 {
+            (
+                "balanced",
+                format!("Equilibrado ({roi:.1}×) — plano adequado ao seu volume atual."),
+            )
+        } else {
+            let suggested = if monthly_plan >= 150.0 && projected_30d < 60.0 {
+                20.0
+            } else {
+                0.0
+            };
+            let potential_save = (monthly_plan - suggested).max(0.0);
+            if potential_save >= 20.0 {
+                opportunities.push(SavingsOpportunity {
+                    id: format!("plan_{pid}"),
+                    title_pt: format!("Reavaliar plano de {label}"),
+                    detail_pt: format!(
+                        "Uso projetado de ~US$ {:.0}/mês em API num plano de US$ {:.0}/mês — um tier menor já cobriria seu ritmo.",
+                        projected_30d, monthly_plan
+                    ),
+                    est_monthly_usd: round2(potential_save),
+                    action_kind: "plan".to_string(),
+                });
+            }
+            (
+                "underused",
+                format!(
+                    "Subutilizado ({roi:.1}× · proj. US$ {:.0}/mês em API vs plano de US$ {:.0}).",
+                    projected_30d, monthly_plan
+                ),
+            )
+        };
+
+        providers.push(ProviderEconomics {
+            provider: pid.to_string(),
+            label: label.to_string(),
+            monthly_plan_usd: round2(monthly_plan),
+            window_plan_usd: round2(window_plan),
+            api_equivalent_usd: round2(api_eq),
+            projected_30d_api_usd: round2(projected_30d),
+            roi_multiplier: roi,
+            input_usd: round2(p_in),
+            cache_read_usd: round2(p_cr),
+            output_usd: round2(p_out),
+            cache_savings_usd: round2(p_cs),
+            tasks_count: p_tasks,
+            sessions_count: pf.len() as u64,
+            cost_per_task_usd: if p_tasks > 0 {
+                round2(api_eq / p_tasks as f64)
+            } else {
+                0.0
+            },
+            top_model,
+            verdict: verdict.to_string(),
+            advice_pt,
+        });
+    }
+
+    // Add Gateway & Terse Mode financial opportunities
+    if let Some(ref g) = gw {
+        if g.potential_additional_savings >= 4000 {
+            // Estimate ~250 turns/month paying Turn-0 MCP schema overhead across sessions
+            let monthly_turn0_tokens = (g.potential_additional_savings as f64) * 250.0;
+            let est_usd = round2((monthly_turn0_tokens / 1_000_000.0) * 3.0);
+            if est_usd >= 3.0 {
+                opportunities.push(SavingsOpportunity {
+                    id: "gateway_turn0".to_string(),
+                    title_pt: format!("Modo leve nas {} ferramentas do Turno 0", g.total_servers),
+                    detail_pt: format!(
+                        "Remove ~{}k tokens fixos do início de cada sessão carregando ferramentas só sob demanda.",
+                        g.potential_additional_savings / 1000
+                    ),
+                    est_monthly_usd: est_usd,
+                    action_kind: "gateway".to_string(),
+                });
+            }
+        }
+    }
+
+    if cfg.routing.terse_mode == "off" && total_output_usd > 10.0 {
+        let est_save = round2(total_output_usd * scale_to_30d * 0.40);
+        if est_save >= 5.0 {
+            opportunities.push(SavingsOpportunity {
+                id: "terse_mode".to_string(),
+                title_pt: "Ativar Modo Direto nas respostas".to_string(),
+                detail_pt: "Tokens de saída custam 4×–5× mais que entrada; respostas diretas economizam ~40% dessa fatia.".to_string(),
+                est_monthly_usd: est_save,
+                action_kind: "terse".to_string(),
+            });
+        }
+    }
+
+    opportunities.sort_by(|a, b| b.est_monthly_usd.total_cmp(&a.est_monthly_usd));
+    let potential_monthly_savings_usd =
+        round2(opportunities.iter().map(|o| o.est_monthly_usd).sum());
+
+    let api_equivalent_usd = total_input_usd + total_cache_read_usd + total_output_usd;
+    let projected_30d_api_usd = api_equivalent_usd * scale_to_30d;
+    let monthly_subscriptions_usd = cfg.economics.claude_monthly_usd
+        + cfg.economics.codex_monthly_usd
+        + cfg.economics.gemini_monthly_usd;
+    let window_subscriptions_usd = monthly_subscriptions_usd * (days as f64 / 30.0);
+    let roi_multiplier = if window_subscriptions_usd > 0.01 {
+        round1(api_equivalent_usd / window_subscriptions_usd)
+    } else {
+        0.0
+    };
+    let net_value_usd = round2(api_equivalent_usd - window_subscriptions_usd);
+
+    let safe_total = api_equivalent_usd.max(0.0001);
+    let cost_mix = CostMix {
+        input_usd: round2(total_input_usd),
+        cache_read_usd: round2(total_cache_read_usd),
+        output_usd: round2(total_output_usd),
+        input_pct: round1((total_input_usd / safe_total) * 100.0),
+        cache_read_pct: round1((total_cache_read_usd / safe_total) * 100.0),
+        output_pct: round1((total_output_usd / safe_total) * 100.0),
+    };
+
+    let mut projects: Vec<ProjectEconomics> = proj_map
+        .into_iter()
+        .map(|(project, acc)| {
+            let top_provider = acc
+                .by_provider
+                .into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| "claude".into());
+            ProjectEconomics {
+                project,
+                api_equivalent_usd: round2(acc.api_usd),
+                share_pct: round1((acc.api_usd / safe_total) * 100.0),
+                tasks_count: acc.tasks,
+                sessions_count: acc.sessions,
+                cost_per_task_usd: if acc.tasks > 0 {
+                    round2(acc.api_usd / acc.tasks as f64)
+                } else {
+                    0.0
+                },
+                top_provider,
+                local_savings_usd: round2(acc.local_saved_usd),
+            }
+        })
+        .collect();
+    projects.sort_by(|a, b| b.api_equivalent_usd.total_cmp(&a.api_equivalent_usd));
+    projects.truncate(12);
+
+    let mut models: Vec<ModelEconomics> = model_map
+        .into_iter()
+        .map(|(model, acc)| ModelEconomics {
+            model,
+            provider: acc.provider,
+            sessions: acc.sessions,
+            tasks: acc.tasks,
+            billable_tokens: acc.billable,
+            cache_read_tokens: acc.cache_read,
+            api_equivalent_usd: round2(acc.api_usd),
+            cost_per_task_usd: if acc.tasks > 0 {
+                round2(acc.api_usd / acc.tasks as f64)
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    models.sort_by(|a, b| b.api_equivalent_usd.total_cmp(&a.api_equivalent_usd));
+    models.truncate(10);
+
+    let daily: Vec<DailyCostPoint> = daily_map
+        .into_values()
+        .map(|mut d| {
+            d.claude_usd = round2(d.claude_usd);
+            d.codex_usd = round2(d.codex_usd);
+            d.gemini_usd = round2(d.gemini_usd);
+            d.total_usd = round2(d.total_usd);
+            d.saved_usd = round2(d.saved_usd);
+            d
+        })
+        .collect();
+
+    EconomicsReport {
+        window_days: days,
+        updated_at: now.to_rfc3339(),
+        currency: cfg.economics.currency.clone(),
+        usd_to_brl: cfg.economics.usd_to_brl,
+        api_equivalent_usd: round2(api_equivalent_usd),
+        projected_30d_api_usd: round2(projected_30d_api_usd),
+        monthly_subscriptions_usd: round2(monthly_subscriptions_usd),
+        window_subscriptions_usd: round2(window_subscriptions_usd),
+        roi_multiplier,
+        net_value_usd,
+        total_tasks,
+        cost_per_task_usd: if total_tasks > 0 {
+            round2(api_equivalent_usd / total_tasks as f64)
+        } else {
+            0.0
+        },
+        savings: SavingsBreakdown {
+            local_gpu_savings_usd: round2(local_gpu_savings_usd),
+            local_gpu_power_usd,
+            cli_and_context_savings_usd,
+            cache_savings_usd: round2(total_cache_savings_usd),
+            direct_equinox_saved_usd,
+            total_value_protected_usd: round2(direct_equinox_saved_usd + total_cache_savings_usd),
+        },
+        potential_monthly_savings_usd,
+        cost_mix,
+        providers,
+        projects,
+        models,
+        daily,
+        opportunities,
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pricing_and_cost_breakdown_compute_realistic_usd_and_cache_savings() {
+        let (in_r, cr_r, out_r) = model_pricing_per_m("claude", Some("claude-sonnet-4-6"));
+        assert_eq!((in_r, cr_r, out_r), (3.0, 0.30, 15.0));
+
+        let f = SessionFacet {
+            provider: "claude".into(),
+            session_id: "s1".into(),
+            project: "Equinox".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            category: "feature".into(),
+            last_active_at: Utc::now().to_rfc3339(),
+            last_active_day: Utc::now().format("%Y-%m-%d").to_string(),
+            real_tasks: 2,
+            billable_tokens: 1_200_000, // 1M input + 200k output
+            cache_read_tokens: 2_000_000,
+            output_tokens: 200_000,
+            peak_context_tokens: 80_000,
+            five_hour_tokens: 1_200_000,
+            tool_calls: 10,
+            tool_errors: 0,
+            friction_loops: 0,
+            hook_redirects: 0,
+            quality_score: 95,
+            obese: false,
+        };
+        let (in_u, cr_u, out_u, cs_u) = facet_cost_breakdown(&f);
+        // 1M * $3 = $3, 2M * $0.30 = $0.60, 200k * $15 = $3.00 => total $6.60
+        assert!((in_u - 3.0).abs() < 0.01);
+        assert!((cr_u - 0.60).abs() < 0.01);
+        assert!((out_u - 3.0).abs() < 0.01);
+        // Cache saved 2M * ($3 - $0.30) = $5.40
+        assert!((cs_u - 5.40).abs() < 0.01);
+    }
+}

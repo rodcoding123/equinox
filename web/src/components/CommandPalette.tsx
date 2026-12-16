@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   Brain,
+  Coins,
   Cpu,
   Layers,
   Search,
@@ -58,6 +59,16 @@ export function CommandPalette({
       hint: 'Insights',
       icon: Activity,
       run: () => onNavigate('health'),
+    },
+    {
+      id: 'economics',
+      label: 'Abrir Custos, ROI & Assinaturas ($)',
+      hint: 'Financeiro',
+      icon: Coins,
+      run: () => {
+        onNavigate('health');
+        onOpenHealthDrawer('economics');
+      },
     },
     {
       id: 'gateway',

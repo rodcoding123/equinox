@@ -1093,6 +1093,107 @@ export interface CodeMapSummary {
   duration_ms: number;
 }
 
+export interface ProviderEconomics {
+  provider: string;
+  label: string;
+  monthly_plan_usd: number;
+  window_plan_usd: number;
+  api_equivalent_usd: number;
+  projected_30d_api_usd: number;
+  roi_multiplier: number;
+  input_usd: number;
+  cache_read_usd: number;
+  output_usd: number;
+  cache_savings_usd: number;
+  tasks_count: number;
+  sessions_count: number;
+  cost_per_task_usd: number;
+  top_model: string | null;
+  verdict: 'great_value' | 'balanced' | 'underused' | 'free' | string;
+  advice_pt: string;
+}
+
+export interface ProjectEconomics {
+  project: string;
+  api_equivalent_usd: number;
+  share_pct: number;
+  tasks_count: number;
+  sessions_count: number;
+  cost_per_task_usd: number;
+  top_provider: string;
+  local_savings_usd: number;
+}
+
+export interface ModelEconomics {
+  model: string;
+  provider: string;
+  sessions: number;
+  tasks: number;
+  billable_tokens: number;
+  cache_read_tokens: number;
+  api_equivalent_usd: number;
+  cost_per_task_usd: number;
+}
+
+export interface DailyCostPoint {
+  day: string;
+  label: string;
+  claude_usd: number;
+  codex_usd: number;
+  gemini_usd: number;
+  total_usd: number;
+  saved_usd: number;
+}
+
+export interface CostMix {
+  input_usd: number;
+  cache_read_usd: number;
+  output_usd: number;
+  input_pct: number;
+  cache_read_pct: number;
+  output_pct: number;
+}
+
+export interface SavingsBreakdown {
+  local_gpu_savings_usd: number;
+  local_gpu_power_usd: number;
+  cli_and_context_savings_usd: number;
+  cache_savings_usd: number;
+  direct_equinox_saved_usd: number;
+  total_value_protected_usd: number;
+}
+
+export interface SavingsOpportunity {
+  id: string;
+  title_pt: string;
+  detail_pt: string;
+  est_monthly_usd: number;
+  action_kind: 'gateway' | 'plan' | 'terse' | 'local' | string;
+}
+
+export interface EconomicsReport {
+  window_days: number;
+  updated_at: string;
+  currency: 'USD' | 'BRL' | string;
+  usd_to_brl: number;
+  api_equivalent_usd: number;
+  projected_30d_api_usd: number;
+  monthly_subscriptions_usd: number;
+  window_subscriptions_usd: number;
+  roi_multiplier: number;
+  net_value_usd: number;
+  total_tasks: number;
+  cost_per_task_usd: number;
+  savings: SavingsBreakdown;
+  potential_monthly_savings_usd: number;
+  cost_mix: CostMix;
+  providers: ProviderEconomics[];
+  projects: ProjectEconomics[];
+  models: ModelEconomics[];
+  daily: DailyCostPoint[];
+  opportunities: SavingsOpportunity[];
+}
+
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
 
 export function getRemoteToken(): string | null {
@@ -1627,7 +1728,42 @@ export const api = {
     }),
   reviewApprove: (id: string) =>
     req<{ ok: boolean }>(`/api/reviews/${id}/approve`, { method: 'POST', body: '{}' }),
+  // v5.1: AI Economics & ROI Ledger ($)
+  economics: (days = 30) => req<EconomicsReport>(`/api/economics?days=${days}`),
+  economicsConfig: (body: {
+    currency?: 'USD' | 'BRL';
+    usd_to_brl?: number;
+    claude_monthly_usd?: number;
+    codex_monthly_usd?: number;
+    gemini_monthly_usd?: number;
+    electricity_kwh_usd?: number;
+  }) =>
+    req<{ ok: boolean; economics: Record<string, unknown> }>('/api/economics/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
+
+export function fmtMoney(
+  usd: number,
+  currency: string = 'USD',
+  usdToBrl: number = 5.8,
+  opts?: { compact?: boolean; decimals?: number }
+): string {
+  const isBrl = currency.toUpperCase() === 'BRL';
+  const val = (Number.isFinite(usd) ? usd : 0) * (isBrl ? usdToBrl : 1);
+  const sym = isBrl ? 'R$' : 'US$';
+  const abs = Math.abs(val);
+  const sign = val < 0 ? '-' : '';
+  if (opts?.compact && abs >= 1000) {
+    return `${sign}${sym} ${(abs / 1000).toFixed(1)}k`;
+  }
+  const decimals = opts?.decimals ?? (abs >= 100 ? 0 : 2);
+  return `${sign}${sym} ${abs.toLocaleString('pt-BR', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`;
+}
 
 export function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;

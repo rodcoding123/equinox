@@ -75,6 +75,8 @@ pub struct HookEnvSnapshot {
     pub recent_failed_wo: bool,
     /// True when editing an existing non-test file with >450 lines (frontier excels here; local models fail ~80%)
     pub any_large_existing_file: bool,
+    /// Number of currently running/queued local GPU Work Orders in SQLite (prevents queue pile-up!)
+    pub active_local_jobs: usize,
 }
 
 /// Top-level CLI entrypoint for `equinox hook <event> --provider <gemini|claude|codex>`.
@@ -246,7 +248,7 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
     if prompt_text.trim().len() < 20 {
         return 0;
     }
-    let msg = "[Equinox Hook — Economia Máxima ativo] Para criar ou editar código/testes (>=12 linhas), delegue para a GPU local gratuita via `equinox_offload_task` (omita `use_worktree`).";
+    let msg = "[Equinox Hub — Modo Híbrido ativo] Para micro-fatias (1–2 arquivos <=450 linhas, testes/i18n/helpers), delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`). NUNCA empilhe workers nem agende timers — para arquivos >450 linhas ou GPU ocupada, edite direto no frontier.";
     match provider {
         HookProvider::Gemini => {
             // Antigravity uses SessionStart + PreToolUse; keep noop here
@@ -605,6 +607,13 @@ pub fn evaluate_pre_tool(
         return PreToolDecision::Allow;
     }
 
+    // Safety Guard 5 (Anti-Queue-Pileup): if the local GPU is ALREADY busy with an active job,
+    // let frontier edit directly immediately — NEVER force multiple agents to stack behind 1 GPU!
+    let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
+    if env.active_local_jobs >= max_conc {
+        return PreToolDecision::Allow;
+    }
+
     let primary_file = code_targets[0].clone();
     let basename = Path::new(&primary_file)
         .file_name()
@@ -623,13 +632,13 @@ pub fn evaluate_pre_tool(
 
     let reason = format!(
         "[Equinox Hook — {mode_title}] Micro-fatia em `{basename}` (~{} linhas via {}) ideal para offload gratuito.\n\
-         AÇÃO RECOMENDADA: delegue via `equinox_offload_task` com:\n\
+         AÇÃO RECOMENDADA: delegue 1 fatia por vez via `equinox_offload_task` com:\n\
          - `repo_path`: \"{repo_hint}\"\n\
          - `files_hint`: {files_hint_json}\n\
-         - `spec`: instruções objetivas (1–2 arquivos, âncoras exatas e `verify_cmd`)\n\
-         - para lógica complexa, use `target_engine: \"codex\"` ou `\"gemini\"` (outra assinatura paga); para micro-fatias (testes/i18n/helpers), deixe `target_engine: \"local\"` (GPU grátis `{}`).\n\
-         - para ler logs/arquivos grandes sem gastar contexto pago, use `equinox_compress_context`.\n\
-         Se `equinox_offload_task` falhar nesta fatia, edição direta libera automaticamente por 10 min. Arquivos grandes (>450 linhas) e ajustes (< {SMALL_EDIT_MAX_LINES_MAXIMUM} linhas) já passam direto.",
+         - `wait`: true (retorna pronto em 1 chamada — NUNCA empilhe workers nem agende timers de polling)\n\
+         - `spec`: instruções objetivas e concisas (<=2.600 chars, âncoras exatas e `verify_cmd`)\n\
+         - para lógica complexa, use `target_engine: \"codex\"` ou `\"gemini\"`; para micro-fatias (testes/i18n/helpers), deixe `target_engine: \"local\"` (GPU grátis `{}`).\n\
+         Se a GPU estiver ocupada ou `equinox_offload_task` falhar, edição direta libera automaticamente.",
         inspection.changed_lines,
         provider.label(),
         cfg.local_engine.model
@@ -712,6 +721,10 @@ fn probe_hook_env(
         false
     });
 
+    let active_local_jobs = db
+        .and_then(|d| d.count_active_local_work_orders().ok())
+        .unwrap_or(0);
+
     HookEnvSnapshot {
         local_endpoint_online,
         local_model_on_disk,
@@ -719,6 +732,7 @@ fn probe_hook_env(
         required_free_ram_mb,
         recent_failed_wo,
         any_large_existing_file,
+        active_local_jobs,
     }
 }
 
@@ -932,6 +946,7 @@ mod tests {
             required_free_ram_mb: 3072,
             recent_failed_wo: false,
             any_large_existing_file: false,
+            active_local_jobs: 0,
         }
     }
 
@@ -1151,6 +1166,7 @@ mod tests {
             required_free_ram_mb: 3072,
             recent_failed_wo: false,
             any_large_existing_file: false,
+            active_local_jobs: 0,
         };
         assert_eq!(
             evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &no_local),
@@ -1165,6 +1181,14 @@ mod tests {
             PreToolDecision::Allow
         );
 
+        // 2c. Anti-Queue-Pileup Guard: when local GPU is already running 1 job, allow direct frontier edits!
+        let mut busy_gpu_env = ready_env();
+        busy_gpu_env.active_local_jobs = 1;
+        assert_eq!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Claude, &insp, &busy_gpu_env),
+            PreToolDecision::Allow
+        );
+
         // 3. Low RAM on cold hybrid model (e.g. Qwen4-35B needing ~15 GB free RAM while PC has 6 GB free) -> automatic unblock!
         let mut managed_cfg = test_cfg("maximum");
         managed_cfg.local_engine.mode = "managed_llama_server".to_string();
@@ -1176,6 +1200,7 @@ mod tests {
             required_free_ram_mb: 15000,
             recent_failed_wo: false,
             any_large_existing_file: false,
+            active_local_jobs: 0,
         };
         assert_eq!(
             evaluate_pre_tool(&managed_cfg, &HookProvider::Claude, &insp, &low_ram),

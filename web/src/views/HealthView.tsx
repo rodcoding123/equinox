@@ -32,8 +32,9 @@ import {
   QuadrantScatterChart,
   SessionWaterfallChart,
 } from '../components/InsightCharts';
+import { EconomicsPanel } from '../components/EconomicsPanel';
 
-export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | null;
+export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics' | null;
 
 interface Props {
   refreshTick: number;
@@ -48,7 +49,8 @@ export function HealthView({
   onClearRequestedDrawer,
   onToast,
 }: Props) {
-  const [days, setDays] = useState<7 | 30>(7);
+  const [days, setDays] = useState<7 | 30>(30);
+  const [healthMode, setHealthMode] = useState<'efficiency' | 'economics'>('efficiency');
   const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
   const [drawer, setDrawer] = useState<HealthDrawer>(null);
 
@@ -76,7 +78,13 @@ export function HealthView({
 
   useEffect(() => {
     if (requestedDrawer) {
-      setDrawer(requestedDrawer);
+      if (requestedDrawer === 'economics') {
+        setHealthMode('economics');
+        setDrawer(null);
+      } else {
+        setHealthMode('efficiency');
+        setDrawer(requestedDrawer);
+      }
       onClearRequestedDrawer();
     }
   }, [requestedDrawer, onClearRequestedDrawer]);
@@ -215,21 +223,48 @@ export function HealthView({
         <div>
           <h1 className="st-h1">Saúde</h1>
           <p className="st-sub">
-            {kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
+            {healthMode === 'economics'
+              ? 'Valor equivalente em API, ROI das suas assinaturas e custo real por projeto.'
+              : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
           </p>
         </div>
-        <div className="eq-seg">
-          <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
-            7 dias
-          </button>
-          <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
-            30 dias
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="eq-seg">
+            <button
+              className={`eq-seg-btn ${healthMode === 'efficiency' ? 'active' : ''}`}
+              onClick={() => setHealthMode('efficiency')}
+            >
+              Eficiência
+            </button>
+            <button
+              className={`eq-seg-btn ${healthMode === 'economics' ? 'active' : ''}`}
+              onClick={() => setHealthMode('economics')}
+            >
+              Custos ($)
+            </button>
+          </div>
+          <div className="eq-seg">
+            <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
+              7 dias
+            </button>
+            <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
+              30 dias
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Unified 3-KPI Hairline Strip */}
-      <div className="st-strip">
+      {healthMode === 'economics' ? (
+        <EconomicsPanel
+          days={days}
+          refreshTick={refreshTick}
+          onOpenGateway={() => setDrawer('gateway')}
+          onToast={onToast}
+        />
+      ) : (
+        <>
+          {/* Unified 3-KPI Hairline Strip */}
+          <div className="st-strip">
         <div className="st-strip-cell">
           <div className="st-cell-top">
             <span className="st-cell-name">Qualidade média</span>
@@ -400,6 +435,8 @@ export function HealthView({
           </div>
         </div>
       </section>
+        </>
+      )}
 
       {/* =========================================================
           SLIDE-OVER DRAWERS (Progressive Disclosure — 1 at a time!)

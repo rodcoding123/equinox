@@ -1,0 +1,670 @@
+import { useEffect, useState } from 'react';
+import {
+  ArrowUpRight,
+  Coins,
+  Cpu,
+  FolderGit2,
+  SlidersHorizontal,
+  Sparkles,
+  TrendingUp,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  EconomicsReport,
+  fmtMoney,
+  fmtTokens,
+} from '../api';
+import { DailyCostChart, providerColor } from './InsightCharts';
+
+interface Props {
+  days: 7 | 30;
+  refreshTick: number;
+  onOpenGateway: () => void;
+  onToast: (msg: string) => void;
+}
+
+const PLAN_PRESETS = [0, 20, 100, 200, 250];
+
+export function EconomicsPanel({
+  days,
+  refreshTick,
+  onOpenGateway,
+  onToast,
+}: Props) {
+  const [report, setReport] = useState<EconomicsReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [ledgerTab, setLedgerTab] = useState<'projects' | 'models'>('projects');
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  // Plan editor state (only rendered inside modal when user clicks "Planos")
+  const [claudeUsd, setClaudeUsd] = useState(200);
+  const [codexUsd, setCodexUsd] = useState(200);
+  const [geminiUsd, setGeminiUsd] = useState(20);
+  const [usdToBrl, setUsdToBrl] = useState(5.8);
+  const [kwhUsd, setKwhUsd] = useState(0.16);
+
+  async function load() {
+    try {
+      const rep = await api.economics(days);
+      setReport(rep);
+      const findPlan = (p: string, fallback: number) =>
+        rep.providers.find((x) => x.provider === p)?.monthly_plan_usd ?? fallback;
+      setClaudeUsd(findPlan('claude', 200));
+      setCodexUsd(findPlan('codex', 200));
+      setGeminiUsd(findPlan('gemini', 20));
+      setUsdToBrl(rep.usd_to_brl || 5.8);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao carregar camada financeira.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, [days, refreshTick]);
+
+  async function switchCurrency(next: 'USD' | 'BRL') {
+    if (!report || report.currency === next) return;
+    setReport({ ...report, currency: next });
+    try {
+      await api.economicsConfig({ currency: next });
+    } catch {
+      // keep optimistic currency
+    }
+  }
+
+  async function handleSavePlans(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.economicsConfig({
+        claude_monthly_usd: Math.max(0, Number(claudeUsd) || 0),
+        codex_monthly_usd: Math.max(0, Number(codexUsd) || 0),
+        gemini_monthly_usd: Math.max(0, Number(geminiUsd) || 0),
+        usd_to_brl: Math.max(1, Number(usdToBrl) || 5.8),
+        electricity_kwh_usd: Math.max(0, Number(kwhUsd) || 0.16),
+      });
+      setPlanModalOpen(false);
+      onToast('Valores das assinaturas atualizados.');
+      await load();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao salvar planos.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleOpportunityAction(kind: string) {
+    if (kind === 'gateway') {
+      onOpenGateway();
+      return;
+    }
+    if (kind === 'plan') {
+      setPlanModalOpen(true);
+      return;
+    }
+    if (kind === 'terse') {
+      try {
+        const res = await api.setupTerseMode('direct');
+        onToast(res.message || 'Modo Direto ativado (-35% saída).');
+        await load();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Erro ao ativar Modo Direto.');
+      }
+      return;
+    }
+    onToast('GPU local já economiza em cada micro-fatia enviada.');
+  }
+
+  if (loading && !report) {
+    return <div className="eq-empty">Calculando valor equivalente de API e ROI das assinaturas…</div>;
+  }
+
+  if (!report) {
+    return <div className="eq-empty">Sem dados de custos disponíveis ainda.</div>;
+  }
+
+  const cur = report.currency || 'USD';
+  const fx = report.usd_to_brl || 5.8;
+  const money = (usd: number, decimals?: number) =>
+    fmtMoney(usd, cur, fx, { decimals });
+
+  const roiBadgeClass =
+    report.roi_multiplier >= 1.5
+      ? 'green'
+      : report.roi_multiplier >= 0.85
+        ? 'neutral'
+        : 'amber';
+
+  const maxProjectUsd = Math.max(0.01, ...report.projects.map((p) => p.api_equivalent_usd));
+  const maxModelUsd = Math.max(0.01, ...report.models.map((m) => m.api_equivalent_usd));
+
+  return (
+    <div>
+      {/* Quiet Control Strip: Currency + Plan Editor trigger (Zero exposed forms!) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          marginBottom: 14,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ fontSize: 12.5, color: 'var(--eq-ink-3)' }}>
+          {cur === 'BRL'
+            ? `Câmbio R$ ${fx.toFixed(2)}/USD · Tabela API 2026 (entrada, cache e saída)`
+            : 'Valor equivalente em API pública 2026 (entrada, cache e saída)'}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="eq-seg">
+            <button
+              className={`eq-seg-btn ${cur === 'USD' ? 'active' : ''}`}
+              onClick={() => switchCurrency('USD')}
+            >
+              USD
+            </button>
+            <button
+              className={`eq-seg-btn ${cur === 'BRL' ? 'active' : ''}`}
+              onClick={() => switchCurrency('BRL')}
+            >
+              BRL
+            </button>
+          </div>
+          <button
+            className="eq-btn soft sm"
+            onClick={() => setPlanModalOpen(true)}
+          >
+            <SlidersHorizontal size={12} /> Planos
+          </button>
+        </div>
+      </div>
+
+      {/* Unified 4-KPI Hairline Strip */}
+      <div className="st-strip">
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Valor API ({days}d)</span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 23 }}>
+            {money(report.api_equivalent_usd)}
+          </div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>Projeção 30d: {money(report.projected_30d_api_usd)}</span>
+          </div>
+        </div>
+
+        <div className="st-strip-cell" onClick={() => setPlanModalOpen(true)}>
+          <div className="st-cell-top">
+            <span className="st-cell-name">Assinaturas & ROI</span>
+            <span className={`eq-pill ${roiBadgeClass}`}>
+              {report.roi_multiplier.toFixed(1)}×
+            </span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 23 }}>
+            {money(report.monthly_subscriptions_usd, 0)}
+            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--eq-ink-3)' }}>/mês</span>
+          </div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>
+              {report.net_value_usd >= 0
+                ? `+${money(report.net_value_usd)} de saldo positivo`
+                : `${money(report.net_value_usd)} abaixo do plano`}
+            </span>
+          </div>
+        </div>
+
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Economia Equinox</span>
+            {report.savings.direct_equinox_saved_usd > 0.05 && (
+              <span className="eq-pill green">grátis</span>
+            )}
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 23 }}>
+            {money(report.savings.direct_equinox_saved_usd)}
+          </div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>
+              GPU + filtro · Cache {fmtMoney(report.savings.cache_savings_usd, cur, fx, { compact: true })}
+            </span>
+          </div>
+        </div>
+
+        <div className="st-strip-cell">
+          <div className="st-cell-top">
+            <span className="st-cell-name">Média por tarefa</span>
+          </div>
+          <div className="st-hero-num" style={{ fontSize: 23 }}>
+            {money(report.cost_per_task_usd, 2)}
+          </div>
+          <div className="st-cell-foot" style={{ marginTop: 4 }}>
+            <span>{report.total_tasks} tarefas no período</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Single Calm Daily Spend vs Savings Chart + Token Cost Mix */}
+      <section className="st-section">
+        <div className="st-panel-pad">
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginBottom: 14,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}>
+              Valor consumido por dia vs. economia Equinox
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Cpu size={12} />
+              Luz GPU estimada: {money(report.savings.local_gpu_power_usd, 2)} (já descontada)
+            </div>
+          </div>
+
+          <DailyCostChart series={report.daily} currency={cur} usdToBrl={fx} />
+
+          {/* Compact 3-segment Cost Mix Bar */}
+          <div
+            style={{
+              marginTop: 18,
+              paddingTop: 14,
+              borderTop: '1px solid var(--eq-line)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                fontSize: 12,
+                color: 'var(--eq-ink-2)',
+                marginBottom: 7,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontWeight: 600 }}>Composição do custo equivalente</span>
+              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontVariantNumeric: 'tabular-nums' }}>
+                <span>
+                  <b style={{ color: '#0066ff' }}>●</b> Entrada {report.cost_mix.input_pct.toFixed(0)}% ({money(report.cost_mix.input_usd)})
+                </span>
+                <span>
+                  <b style={{ color: '#15803d' }}>●</b> Cache {report.cost_mix.cache_read_pct.toFixed(0)}% ({money(report.cost_mix.cache_read_usd)})
+                </span>
+                <span>
+                  <b style={{ color: '#111111' }}>●</b> Saída {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
+                </span>
+              </div>
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                height: 7,
+                borderRadius: 99,
+                overflow: 'hidden',
+                background: 'var(--eq-line)',
+                gap: 2,
+              }}
+            >
+              {report.cost_mix.input_pct > 0 && (
+                <div style={{ width: `${report.cost_mix.input_pct}%`, background: '#0066ff' }} />
+              )}
+              {report.cost_mix.cache_read_pct > 0 && (
+                <div style={{ width: `${report.cost_mix.cache_read_pct}%`, background: '#15803d' }} />
+              )}
+              {report.cost_mix.output_pct > 0 && (
+                <div style={{ width: `${report.cost_mix.output_pct}%`, background: '#111111' }} />
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Subscription ROI Advisor (3 calm hairline rows) */}
+      <section className="st-section">
+        <div className="st-section-head">
+          <span className="st-section-label">Retorno das suas assinaturas</span>
+          <button className="eq-btn ghost sm" onClick={() => setPlanModalOpen(true)}>
+            Editar preços
+          </button>
+        </div>
+
+        <div className="st-panel">
+          {report.providers.map((p) => {
+            const pillTone =
+              p.verdict === 'great_value'
+                ? 'green'
+                : p.verdict === 'underused'
+                  ? 'amber'
+                  : 'neutral';
+            return (
+              <div
+                key={p.provider}
+                className="st-row clickable"
+                onClick={() => setPlanModalOpen(true)}
+              >
+                <div className="st-row-left">
+                  <div
+                    className="st-row-icon"
+                    style={{ background: '#ffffff', border: '1px solid var(--eq-line)' }}
+                  >
+                    <span
+                      style={{
+                        width: 9,
+                        height: 9,
+                        borderRadius: '50%',
+                        background: providerColor(p.provider),
+                      }}
+                    />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span>{p.label}</span>
+                      {p.top_model && (
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontWeight: 400 }}>
+                          {p.top_model}
+                        </span>
+                      )}
+                    </div>
+                    <div className="st-row-sub">{p.advice_pt}</div>
+                  </div>
+                </div>
+                <div className="st-row-right" style={{ gap: 12 }}>
+                  <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      {money(p.projected_30d_api_usd)}
+                      <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}> / 30d</span>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                      Plano {money(p.monthly_plan_usd, 0)}/mês · {p.tasks_count} tarefas
+                    </div>
+                  </div>
+                  <span className={`eq-pill ${pillTone}`}>
+                    {p.monthly_plan_usd > 0 ? `${p.roi_multiplier.toFixed(1)}×` : 'Grátis'}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Quantified Money-on-the-Table Opportunities (only shown if genuine savings exist) */}
+      {report.opportunities.length > 0 && (
+        <section className="st-section">
+          <div className="st-section-head">
+            <span className="st-section-label">
+              Onde economizar mais · até {money(report.potential_monthly_savings_usd)}/mês
+            </span>
+          </div>
+
+          <div className="st-panel">
+            {report.opportunities.map((opp) => (
+              <div key={opp.id} className="st-row">
+                <div className="st-row-left">
+                  <div className="st-row-icon" style={{ background: 'var(--eq-green-bg)', color: 'var(--eq-green)' }}>
+                    <Sparkles size={14} />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="st-row-title">{opp.title_pt}</div>
+                    <div className="st-row-sub">{opp.detail_pt}</div>
+                  </div>
+                </div>
+                <div className="st-row-right">
+                  <span className="eq-pill green">+{money(opp.est_monthly_usd)}/mês</span>
+                  <button
+                    className="eq-btn soft sm"
+                    onClick={() => handleOpportunityAction(opp.action_kind)}
+                  >
+                    {opp.action_kind === 'gateway'
+                      ? 'Abrir Modo leve'
+                      : opp.action_kind === 'terse'
+                        ? 'Ativar'
+                        : 'Revisar'}
+                    <ArrowUpRight size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Per-Project / Per-Model Cost Ledger */}
+      <section className="st-section">
+        <div className="st-section-head">
+          <span className="st-section-label">
+            {ledgerTab === 'projects' ? 'Custo equivalente por projeto' : 'Custo equivalente por modelo'}
+          </span>
+          <div className="eq-seg">
+            <button
+              className={`eq-seg-btn ${ledgerTab === 'projects' ? 'active' : ''}`}
+              onClick={() => setLedgerTab('projects')}
+            >
+              Por projeto
+            </button>
+            <button
+              className={`eq-seg-btn ${ledgerTab === 'models' ? 'active' : ''}`}
+              onClick={() => setLedgerTab('models')}
+            >
+              Por modelo
+            </button>
+          </div>
+        </div>
+
+        <div className="st-panel">
+          {ledgerTab === 'projects' ? (
+            report.projects.length === 0 ? (
+              <div className="eq-empty" style={{ padding: 24 }}>
+                Nenhum projeto com sessões faturadas neste período.
+              </div>
+            ) : (
+              report.projects.slice(0, 10).map((pr) => {
+                const widthPct = Math.max(4, (pr.api_equivalent_usd / maxProjectUsd) * 100);
+                return (
+                  <div key={pr.project} className="st-row" style={{ alignItems: 'center' }}>
+                    <div className="st-row-left" style={{ flex: 1, minWidth: 0 }}>
+                      <div className="st-row-icon">
+                        <FolderGit2 size={14} />
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="st-row-title">{pr.project}</span>
+                          <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                            {pr.tasks_count} tarefas · {money(pr.cost_per_task_usd, 2)}/tarefa
+                          </span>
+                          {pr.local_savings_usd > 0.05 && (
+                            <span className="eq-pill green">
+                              GPU poupou {money(pr.local_savings_usd, 2)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="st-track" style={{ marginTop: 6, maxWidth: 340 }}>
+                          <div
+                            className="st-track-fill"
+                            style={{
+                              width: `${widthPct}%`,
+                              background: providerColor(pr.top_provider),
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="st-row-right" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                          {money(pr.api_equivalent_usd)}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {pr.share_pct.toFixed(0)}% · {pr.top_provider}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )
+          ) : report.models.length === 0 ? (
+            <div className="eq-empty" style={{ padding: 24 }}>
+              Nenhum modelo medido neste período.
+            </div>
+          ) : (
+            report.models.slice(0, 10).map((m) => {
+              const widthPct = Math.max(4, (m.api_equivalent_usd / maxModelUsd) * 100);
+              return (
+                <div key={`${m.provider}-${m.model}`} className="st-row" style={{ alignItems: 'center' }}>
+                  <div className="st-row-left" style={{ flex: 1, minWidth: 0 }}>
+                    <div className="st-row-icon">
+                      <TrendingUp size={14} />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className="st-row-title mono" style={{ fontSize: 13 }}>{m.model}</span>
+                        <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {m.tasks} tarefas · {fmtTokens(m.billable_tokens)} tok · cache {fmtTokens(m.cache_read_tokens)}
+                        </span>
+                      </div>
+                      <div className="st-track" style={{ marginTop: 6, maxWidth: 340 }}>
+                        <div
+                          className="st-track-fill"
+                          style={{
+                            width: `${widthPct}%`,
+                            background: providerColor(m.provider),
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="st-row-right" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                        {money(m.api_equivalent_usd)}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {money(m.cost_per_task_usd, 2)}/tarefa
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Clean Plan & FX Settings Modal (on-demand only!) */}
+      {planModalOpen && (
+        <div className="st-backdrop center" onClick={() => setPlanModalOpen(false)}>
+          <div className="st-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="st-drawer-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Coins size={15} />
+                <h3 className="st-drawer-title">Suas assinaturas mensais (USD)</h3>
+              </div>
+              <button
+                className="st-icon-btn"
+                aria-label="Fechar"
+                onClick={() => setPlanModalOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <form
+              onSubmit={handleSavePlans}
+              style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              {[
+                { label: 'Claude (Pro $20 · Max $100 / $200)', value: claudeUsd, set: setClaudeUsd },
+                { label: 'Codex / ChatGPT (Plus $20 · Pro $200)', value: codexUsd, set: setCodexUsd },
+                { label: 'Antigravity / Google AI (Pro $20 · Ultra $250)', value: geminiUsd, set: setGeminiUsd },
+              ].map((item) => (
+                <div key={item.label}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <label style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--eq-ink)' }}>
+                      {item.label}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5000}
+                      step={1}
+                      className="eq-input mono"
+                      style={{ width: 88, textAlign: 'right', padding: '5px 8px' }}
+                      value={item.value}
+                      onChange={(e) => item.set(Number(e.target.value))}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {PLAN_PRESETS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className={`eq-btn sm ${item.value === p ? 'primary' : 'soft'}`}
+                        onClick={() => item.set(p)}
+                      >
+                        ${p}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingTop: 6, borderTop: '1px solid var(--eq-line)' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                    Câmbio USD → BRL
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={0.05}
+                    className="eq-input mono"
+                    value={usdToBrl}
+                    onChange={(e) => setUsdToBrl(Number(e.target.value))}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                    Energia GPU (USD/kWh)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={2}
+                    step={0.01}
+                    className="eq-input mono"
+                    value={kwhUsd}
+                    onChange={(e) => setKwhUsd(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="eq-btn soft"
+                  onClick={() => setPlanModalOpen(false)}
+                >
+                  Cancelar
+                </button>
+                <button type="submit" className="eq-btn primary" disabled={saving}>
+                  {saving ? 'Salvando…' : 'Salvar planos'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

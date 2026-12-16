@@ -6,6 +6,7 @@ mod catalog;
 mod codemap;
 mod config;
 mod db;
+mod economics;
 mod filter;
 mod hooks;
 mod insights;
@@ -177,6 +178,11 @@ enum Commands {
         repo: String,
         #[arg(long, default_value = "local")]
         engine: String,
+    },
+    /// AI Economics & ROI ledger ($): API-equivalent cost vs. subscriptions, savings, and per-project spend
+    Cost {
+        #[arg(long, default_value_t = 30)]
+        days: u32,
     },
 }
 
@@ -568,6 +574,77 @@ async fn main() -> Result<()> {
             }
             for r in &card.risks_pt {
                 println!("  ! RISCO: {r}");
+            }
+        }
+        Commands::Cost { days } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let rep = economics::compute_economics_report(&db, &cfg, days);
+            let mult = if rep.currency == "BRL" { rep.usd_to_brl } else { 1.0 };
+            let sym = if rep.currency == "BRL" { "R$" } else { "US$" };
+            println!(
+                "=== EQUINOX ECONOMICS ({}d · {}) ===",
+                rep.window_days, rep.currency
+            );
+            println!(
+                "Valor API equivalente : {sym} {:.2}  (projeção 30d: {sym} {:.2})",
+                rep.api_equivalent_usd * mult,
+                rep.projected_30d_api_usd * mult
+            );
+            println!(
+                "Assinaturas ({}d)      : {sym} {:.2}  ({sym} {:.2}/mês) · ROI: {:.1}x",
+                rep.window_days,
+                rep.window_subscriptions_usd * mult,
+                rep.monthly_subscriptions_usd * mult,
+                rep.roi_multiplier
+            );
+            println!(
+                "Economizado           : {sym} {:.2} direto Equinox ({sym} {:.2} GPU local - {sym} {:.2} luz + {sym} {:.2} RTK/ctx) | Cache: {sym} {:.2}",
+                rep.savings.direct_equinox_saved_usd * mult,
+                rep.savings.local_gpu_savings_usd * mult,
+                rep.savings.local_gpu_power_usd * mult,
+                rep.savings.cli_and_context_savings_usd * mult,
+                rep.savings.cache_savings_usd * mult
+            );
+            println!(
+                "Custo médio / tarefa  : {sym} {:.2} ({} tarefas)",
+                rep.cost_per_task_usd * mult,
+                rep.total_tasks
+            );
+            println!("\n--- Assinaturas (ROI) ---");
+            for p in &rep.providers {
+                println!(
+                    "  {:11} | plano {sym} {:6.0}/mês | API 30d {sym} {:7.2} | {:4.1}x | {}",
+                    p.label,
+                    p.monthly_plan_usd * mult,
+                    p.projected_30d_api_usd * mult,
+                    p.roi_multiplier,
+                    p.advice_pt
+                );
+            }
+            if !rep.projects.is_empty() {
+                println!("\n--- Top Projetos ---");
+                for pr in rep.projects.iter().take(8) {
+                    println!(
+                        "  {:20} | {sym} {:7.2} ({:4.1}%) | {} tarefas ({sym} {:.2}/tarefa) | {}",
+                        pr.project,
+                        pr.api_equivalent_usd * mult,
+                        pr.share_pct,
+                        pr.tasks_count,
+                        pr.cost_per_task_usd * mult,
+                        pr.top_provider
+                    );
+                }
+            }
+            if !rep.opportunities.is_empty() {
+                println!("\n--- Dinheiro na Mesa ---");
+                for opp in &rep.opportunities {
+                    println!(
+                        "  • {} (~{sym} {:.2}/mês): {}",
+                        opp.title_pt,
+                        opp.est_monthly_usd * mult,
+                        opp.detail_pt
+                    );
+                }
             }
         }
         Commands::ImportTasks => {

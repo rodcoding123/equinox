@@ -12,6 +12,62 @@ pub struct EquinoxConfig {
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub remote: RemoteConfig,
+    #[serde(default)]
+    pub economics: EconomicsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EconomicsConfig {
+    /// Display currency: "USD" | "BRL"
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default = "default_usd_to_brl")]
+    pub usd_to_brl: f64,
+    #[serde(default = "default_claude_monthly_usd")]
+    pub claude_monthly_usd: f64,
+    #[serde(default = "default_codex_monthly_usd")]
+    pub codex_monthly_usd: f64,
+    #[serde(default = "default_gemini_monthly_usd")]
+    pub gemini_monthly_usd: f64,
+    #[serde(default = "default_electricity_kwh_usd")]
+    pub electricity_kwh_usd: f64,
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+
+fn default_usd_to_brl() -> f64 {
+    5.80
+}
+
+fn default_claude_monthly_usd() -> f64 {
+    200.0
+}
+
+fn default_codex_monthly_usd() -> f64 {
+    200.0
+}
+
+fn default_gemini_monthly_usd() -> f64 {
+    20.0
+}
+
+fn default_electricity_kwh_usd() -> f64 {
+    0.16
+}
+
+impl Default for EconomicsConfig {
+    fn default() -> Self {
+        Self {
+            currency: default_currency(),
+            usd_to_brl: default_usd_to_brl(),
+            claude_monthly_usd: default_claude_monthly_usd(),
+            codex_monthly_usd: default_codex_monthly_usd(),
+            gemini_monthly_usd: default_gemini_monthly_usd(),
+            electricity_kwh_usd: default_electricity_kwh_usd(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +292,7 @@ impl Default for EquinoxConfig {
                 gemini_bin: "gemini".to_string(),
             },
             remote: RemoteConfig::default(),
+            economics: EconomicsConfig::default(),
         }
     }
 }

@@ -4,6 +4,7 @@ use crate::brain;
 use crate::codemap;
 use crate::config::{self, EquinoxConfig, LocalEngineConfig};
 use crate::db::{Db, NewMemory};
+use crate::economics;
 use crate::filter;
 use crate::insights;
 use crate::kaizen;
@@ -152,6 +153,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/reviews", get(list_reviews_api))
         .route("/api/reviews/generate", post(generate_review_api))
         .route("/api/reviews/{id}/approve", post(approve_review_api))
+        // Equinox v5.1: AI Economics & ROI Ledger ($)
+        .route("/api/economics", get(get_economics_report))
+        .route("/api/economics/config", post(update_economics_config))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -2058,4 +2062,81 @@ async fn approve_review_api(
         Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct EconomicsQuery {
+    days: Option<u32>,
+}
+
+async fn get_economics_report(
+    State(state): State<AppState>,
+    Query(q): Query<EconomicsQuery>,
+) -> impl IntoResponse {
+    let days = q.days.unwrap_or(30).clamp(1, 90);
+    let db = state.db.clone();
+    let cfg = state.cfg.read().await.clone();
+    match tokio::task::spawn_blocking(move || economics::compute_economics_report_cached(&db, &cfg, days))
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateEconomicsConfigReq {
+    currency: Option<String>,
+    usd_to_brl: Option<f64>,
+    claude_monthly_usd: Option<f64>,
+    codex_monthly_usd: Option<f64>,
+    gemini_monthly_usd: Option<f64>,
+    electricity_kwh_usd: Option<f64>,
+}
+
+async fn update_economics_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateEconomicsConfigReq>,
+) -> impl IntoResponse {
+    let updated = {
+        let mut cfg = state.cfg.write().await;
+        if let Some(cur) = req.currency {
+            let norm = cur.trim().to_ascii_uppercase();
+            if norm == "USD" || norm == "BRL" {
+                cfg.economics.currency = norm;
+            }
+        }
+        if let Some(fx) = req.usd_to_brl {
+            if fx.is_finite() && (1.0..=20.0).contains(&fx) {
+                cfg.economics.usd_to_brl = fx;
+            }
+        }
+        if let Some(v) = req.claude_monthly_usd {
+            if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                cfg.economics.claude_monthly_usd = v;
+            }
+        }
+        if let Some(v) = req.codex_monthly_usd {
+            if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                cfg.economics.codex_monthly_usd = v;
+            }
+        }
+        if let Some(v) = req.gemini_monthly_usd {
+            if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                cfg.economics.gemini_monthly_usd = v;
+            }
+        }
+        if let Some(v) = req.electricity_kwh_usd {
+            if v.is_finite() && (0.0..=5.0).contains(&v) {
+                cfg.economics.electricity_kwh_usd = v;
+            }
+        }
+        if let Err(e) = cfg.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        cfg.economics.clone()
+    };
+    economics::invalidate_economics_cache();
+    let _ = state.tx.send(json!({"type": "economics_updated"}).to_string());
+    (StatusCode::OK, Json(json!({ "ok": true, "economics": updated }))).into_response()
 }

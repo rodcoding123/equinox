@@ -355,6 +355,40 @@ pub struct DispatchWorkOrderReq {
     pub target_engine: Option<String>,
 }
 
+/// Instant synchronous pre-flight gate (<2ms) called BEFORE spawning a local Work Order
+/// so MCP callers NEVER receive a misleading "Queued asynchronously" response for jobs
+/// that violate local scope limits or would pile up behind an already-busy local GPU.
+pub fn preflight_local_dispatch(
+    cfg: &EquinoxConfig,
+    repo_path: &str,
+    spec: &str,
+    files_hint: &[String],
+    allow_queue_slot: bool,
+) -> Option<String> {
+    if let Some(scope_reason) = assess_local_scope(repo_path, spec, files_hint) {
+        return Some(format!(
+            "Gate de Escopo (1ms): {scope_reason}. NÃO reenvie nem agende timers — (1) edite direto no frontier, (2) reduza para 1 arquivo com spec concisa, ou (3) use `target_engine=\"codex\"` / `\"gemini\"`."
+        ));
+    }
+    let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
+    let cap = if allow_queue_slot {
+        (max_conc + 1).max(2)
+    } else {
+        max_conc
+    };
+    if let Ok(g) = queue_state().inner.lock() {
+        let total = g.running_ids.len() + g.queued_ids.len();
+        if total >= cap {
+            return Some(format!(
+                "GPU local já está ocupada ({} rodando, {} na fila; limite {max_conc} por vez). NÃO empilhe workers nem crie timers de espera — conclua esta fatia direto no frontier OU delegue via `target_engine=\"codex\"` / `\"gemini\"`.",
+                g.running_ids.len(),
+                g.queued_ids.len()
+            ));
+        }
+    }
+    None
+}
+
 /// Instant Scope Gate (<5ms): stops oversized multi-file or large-file mega-specs from
 /// burning 4-12 minutes on a 9B-24B local GPU worker where empirical accuracy is <25%.
 pub fn assess_local_scope(repo_path: &str, spec: &str, files_hint: &[String]) -> Option<String> {
@@ -364,9 +398,10 @@ pub fn assess_local_scope(repo_path: &str, spec: &str, files_hint: &[String]) ->
             files_hint.len()
         ));
     }
-    if spec.len() > 2800 {
+    let max_spec_chars = if files_hint.len() <= 1 { 3600 } else { 2800 };
+    if spec.len() > max_spec_chars {
         return Some(format!(
-            "spec muito extensa ({} chars — máx. 2.800 chars p/ worker local; specs de 6+ passos têm <25% de acerto)",
+            "spec muito extensa ({} chars — máx. {max_spec_chars} chars p/ worker local; specs de 6+ passos têm <25% de acerto)",
             spec.len()
         ));
     }

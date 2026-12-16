@@ -38,7 +38,7 @@ pub async fn handle_rpc(
                 "name": "equinox",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Equinox is the user's shared cross-provider AI hub, Session Relay (Passagem de Bastão), and queued local GPU Harness² worker. 1) Call equinox_get_context first to inherit shared context, pending handoffs, and active parallel sessions across Claude/Codex/Gemini. 2) Offload tests (*.test.*/*.spec.*), 3+ file batches, i18n/mocks/wiring, and parallel slices via equinox_offload_task (omit use_worktree for smart auto-mode; FIFO queue handles bursts safely without thrashing GPU/RAM; call equinox_apply_work_order to apply isolated diffs in 1 step). 3) Use equinox_handoff_session / equinox_resume_handoff to pass or pick up work seamlessly across providers."
+            "instructions": "Equinox is the user's shared cross-provider AI hub, Session Relay (Passagem de Bastão), and single-flight local GPU Harness² worker. 1) Call equinox_get_context first to inherit shared context, pending handoffs, and active parallel sessions across Claude/Codex/Gemini. 2) Use equinox_compress_context (local GPU) for large logs/files and equinox_run_filtered for noisy git/test CLI output. 3) Use equinox_offload_task(wait=true) for ONE atomic micro-slice at a time (1-2 files, <=450 lines: unit tests, i18n, mocks, helpers). NEVER stack 2+ local jobs or create sleep/timer polling loops — if local GPU is busy or fails, finish directly in frontier or delegate via target_engine='codex'/'gemini'."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -114,24 +114,24 @@ async fn dispatch_tool_call(
                     let is_maximum = cfg.routing.offload_mode == "maximum";
                     let directive = if is_maximum {
                         format!(
-                            "\n\n## Local GPU Offload Engine (MAXIMUM SAVINGS MODE — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
-                            - **STRICT MAXIMUM OFFLOAD POLICY:** The user enabled **Maximum Savings Mode**. You MUST act strictly as Architect, Planner, and Diff Reviewer:\n\
-                              1. Delegate **ALL** code implementation, file creation/edits, tests (`*.test.*`/`*.spec.*`/`*_test.*`), i18n, mocks, refactors, and scripts to `equinox_offload_task` (split into 1–3 file Work Orders with exact paths, line ranges, and `verify_cmd`).\n\
-                              2. Dispatch 2–3 independent `equinox_offload_task(..., wait=false)` calls in parallel on the free local GPU instead of spawning frontier subagents.\n\
-                              3. Do **NOT** call `write_file`/`edit_file` directly unless the local worker failed twice on the same slice or for tiny <10-line one-off fixes.\n\
-                            - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-edits in-place with scoped diffs inside linked feature worktrees, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
+                            "\n\n## Local GPU Offload Engine (HYBRID ECONOMICS MODE — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (single-flight 1 job at a time, 150s hard SLA).\n\
+                            - **Smart Offload Policy (High-ROI only):**\n\
+                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic micro-slice at a time** (1–2 files, <=450 lines, concise spec <=2.800 chars): unit tests, i18n JSON, mocks, helpers.\n\
+                              2. **NEVER stack 2+ parallel `wait=false` local jobs and NEVER schedule timers/sleeps to poll.** Wait synchronously (`wait=true`) so you get the diff in ONE call; if busy/failed, finish directly in frontier immediately.\n\
+                              3. **Heavy / Complex / >450-line files:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
+                              4. **Free token compression:** Use `equinox_compress_context` before reading 600+ line logs/files and `equinox_run_filtered` for noisy test/git output.\n\
+                            - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
                         )
                     } else {
                         format!(
-                            "\n\n## Local GPU Offload Engine (ACTIVE — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (auto-loads on demand; supports parallel Work Orders).\n\
-                            - **MANDATORY Offload Split:** You are the architect & reviewer. MUST delegate via `equinox_offload_task`:\n\
-                              1. Writing or updating tests (`*.test.*`, `*.spec.*`, `*_test.*`, unit/integration suites).\n\
-                              2. Multi-file edits (3+ files), i18n, mocks, CRUD/UI wiring, audit scripts, or mechanical refactors.\n\
-                              3. Parallel independent slices — dispatch 2–3 `equinox_offload_task(..., wait=false)` in parallel on the free local GPU instead of burning quota on frontier subagents.\n\
-                            - **Direct frontier edits only for:** initial architecture/SQL DDL, tiny 1-file tweaks (< 30 lines), or reviewing/polishing worker diffs.\n\
-                            - **Zero worktree friction:** Omit `use_worktree` (Equinox auto-detects linked feature worktrees and edits directly in-place with scoped diffs, or isolates safely on main repos where `equinox_apply_work_order` applies the diff in 1 call)."
+                            "\n\n## Local GPU Offload Engine (BALANCED — $0 Frontier Cost)\n\
+                            - **Engine:** `{model_label}` (single-flight 1 job at a time, 150s hard SLA).\n\
+                            - **Smart Offload Split:**\n\
+                              1. **Free Local GPU (`wait=true`):** Send **ONE atomic micro-slice at a time** (unit tests, i18n, mocks, helpers <=450 lines). NEVER stack 2+ local jobs or use timers/polling loops.\n\
+                              2. **Complex / >450-line edits:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
+                              3. **Free token compression:** Use `equinox_compress_context` for large logs/files and `equinox_run_filtered` for verbose CLI output.\n\
+                            - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
                         )
                     };
                     markdown.push_str(&directive);
@@ -270,6 +270,24 @@ async fn dispatch_tool_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(85)
                 .clamp(5, 160);
+            let is_local_target = req
+                .target_engine
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case("local") || s.trim().is_empty())
+                .unwrap_or(true);
+            if is_local_target {
+                if let Some(reject_reason) = worker::preflight_local_dispatch(
+                    &cfg,
+                    &req.repo_path,
+                    &req.spec,
+                    &req.files_hint,
+                    wait,
+                ) {
+                    return Ok(tool_text_ok(&format!(
+                        "Work Order NOT queued (instant pre-flight reject).\n- Reason: {reject_reason}\n- Action: Edit directly in frontier right now OR re-dispatch with `target_engine=\"codex\"`/`\"gemini\"`. Do NOT poll or schedule timers."
+                    )));
+                }
+            }
             let wo = worker::create_work_order(db, &cfg, req)
                 .map_err(|e| (-32000, e.to_string()))?;
 
@@ -339,11 +357,11 @@ async fn dispatch_tool_call(
                 }
             } else {
                 let qpos = worker::queue_position(&wo.id)
-                    .map(|p| format!(" (position #{p} in local FIFO queue)"))
+                    .map(|p| format!(" (position #{p} in local queue)"))
                     .unwrap_or_default();
                 Ok(tool_text_ok(&format!(
-                    "Queued Work Order `{}` asynchronously{qpos}. Poll via equinox_work_order_status.",
-                    wo.id
+                    "Started Work Order `{}` on local GPU{qpos} (150s hard SLA). Do NOT stack another local job and NEVER create timers/sleeps to poll — call `equinox_work_order_status(work_order_id=\"{}\", wait_secs=45)` AT MOST ONCE when ready for the diff.",
+                    wo.id, wo.id
                 )))
             }
         }
@@ -355,7 +373,7 @@ async fn dispatch_tool_call(
             let wait_secs = args
                 .get("wait_secs")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(35)
+                .unwrap_or(45)
                 .min(60);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
             let wo = loop {

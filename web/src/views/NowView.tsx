@@ -21,7 +21,9 @@ import {
   ChatMessage,
   CodeMapSummary,
   CodeSymbol,
+  EconomicsReport,
   fmtModelName,
+  fmtMoney,
   fmtTime,
   fmtTokens,
   OverviewPayload,
@@ -37,7 +39,7 @@ interface Props {
   refreshTick: number;
   onNavigate: (tab: 'now' | 'flow' | 'health') => void;
   onOpenSettings: (section?: 'connections' | 'local' | 'memory' | 'rules' | 'remote') => void;
-  onOpenHealthDrawer: (drawer: 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report') => void;
+  onOpenHealthDrawer: (drawer: 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics') => void;
   onRefresh: () => void;
   onToast: (msg: string) => void;
 }
@@ -60,6 +62,7 @@ export function NowView({
   onToast,
 }: Props) {
   const [agora, setAgora] = useState<AgoraSnapshot | null>(null);
+  const [econ, setEcon] = useState<EconomicsReport | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const autoSummarizedRef = useRef(false);
 
@@ -106,6 +109,7 @@ export function NowView({
         }
       })
       .catch(() => {});
+    api.economics(30).then(setEcon).catch(() => {});
   }, [refreshTick]);
 
   const selectedProject: ProjectPulse | null =
@@ -506,18 +510,32 @@ export function NowView({
         <div className="st-section-head">
           <span className="st-section-label">
             Cota 5h & economia · {fmtTokens(agora?.tokens_saved_total ?? overview.stats.frontier_tokens_saved)} tokens poupados
+            {econ && econ.api_equivalent_usd > 0
+              ? ` · ROI ${econ.roi_multiplier.toFixed(1)}× (${fmtMoney(econ.api_equivalent_usd, econ.currency, econ.usd_to_brl)} API)`
+              : ''}
           </span>
-          {agora && agora.gateway_recoverable_tokens >= 4000 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <button
-              className="eq-btn soft sm"
+              className="eq-btn ghost sm"
               onClick={() => {
                 onNavigate('health');
-                onOpenHealthDrawer('gateway');
+                onOpenHealthDrawer('economics');
               }}
             >
-              <Sparkles size={12} /> {agora.gateway_servers_count} ferramentas no Turno 0 → Modo leve (-{fmtTokens(agora.gateway_recoverable_tokens)})
+              Ver custos ($) <ArrowRight size={12} />
             </button>
-          )}
+            {agora && agora.gateway_recoverable_tokens >= 4000 && (
+              <button
+                className="eq-btn soft sm"
+                onClick={() => {
+                  onNavigate('health');
+                  onOpenHealthDrawer('gateway');
+                }}
+              >
+                <Sparkles size={12} /> {agora.gateway_servers_count} ferramentas no Turno 0 → Modo leve (-{fmtTokens(agora.gateway_recoverable_tokens)})
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="st-strip" style={{ marginBottom: 0 }}>
