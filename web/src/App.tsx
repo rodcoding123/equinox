@@ -124,11 +124,30 @@ export default function App() {
           return;
         }
         if (msg.type === 'economics_updated') invalidateCachedPrefix('economics:');
-        if (
-          msg.type === 'setup_updated' ||
-          msg.type === 'models_intel_updated' ||
-          msg.type === 'profile_updated'
-        ) {
+        if (msg.type === 'setup_updated') {
+          const job = msg.data as SetupStatus['install_job'] | undefined;
+          if (job && typeof job === 'object' && typeof job.state === 'string') {
+            setSetup((prev) => (prev ? { ...prev, install_job: job } : prev));
+            if (job.state === 'running') {
+              // Apply streaming download progress in 0ms directly from SSE (never starve behind 1100ms debounce!)
+              return;
+            }
+            if (job.state === 'done' || job.state === 'error') {
+              invalidateCachedPrefix('setup:');
+              invalidateCachedPrefix('models:');
+              invalidateCachedPrefix('arena');
+              invalidateCachedPrefix('profile:');
+              invalidateCachedPrefix('topology');
+              window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: job }));
+              if (job.message) showToast(job.message);
+              setRefreshTick((n) => n + 1);
+              return;
+            }
+          }
+          invalidateCachedPrefix('setup:');
+          invalidateCachedPrefix('models:');
+        }
+        if (msg.type === 'models_intel_updated' || msg.type === 'profile_updated') {
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');
           invalidateCachedPrefix('profile:');

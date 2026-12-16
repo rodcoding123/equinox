@@ -197,6 +197,17 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   }, [useCase]);
 
   useEffect(() => {
+    const onSetupDone = () => {
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('arena');
+      loadCatalog(useCase, true);
+    };
+    window.addEventListener('equinox:setup-done', onSetupDone);
+    return () => window.removeEventListener('equinox:setup-done', onSetupDone);
+  }, [useCase]);
+
+  useEffect(() => {
     fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000 })
       .then((k) => setAutoRun(k.latest_autoresearch))
       .catch(() => {});

@@ -670,6 +670,10 @@ pub async fn install_or_activate_model(
             message: format!("{} instalado e ativado como sua IA local gratuita!", spec.name),
         };
         *job.write().await = done.clone();
+        crate::warm_cache::evict_prefix("setup:");
+        crate::warm_cache::evict_prefix("models:");
+        crate::warm_cache::evict_prefix("profile:");
+        crate::warm_cache::evict_prefix("topology");
         let _ = db.log_event("engine", "local", &format!("{} instalado e ativo", spec.name), &spec.source_ref, 0, 0);
         let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
         notify::send_desktop_notification(
