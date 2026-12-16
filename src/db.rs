@@ -823,6 +823,32 @@ impl Db {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS arena_tasks (
+                id TEXT PRIMARY KEY,
+                suite TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                must_contain_json TEXT NOT NULL DEFAULT '[]',
+                must_not_contain_json TEXT NOT NULL DEFAULT '[]',
+                require_json INTEGER NOT NULL DEFAULT 0,
+                max_words INTEGER,
+                weight INTEGER NOT NULL DEFAULT 2,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS arena_runs (
+                id TEXT PRIMARY KEY,
+                suite TEXT NOT NULL,
+                winner_model TEXT,
+                summary_pt TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
             CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
@@ -3124,6 +3150,133 @@ impl Db {
         let changed = conn.execute("UPDATE review_cards SET approved = 1 WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
+
+    // ---------- ARENA (CUSTOM LOCAL MODEL BENCHMARK LAB) ----------
+
+    pub fn list_arena_tasks(&self) -> Result<Vec<ArenaTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
+                    require_json, max_words, weight, enabled, is_builtin, created_at, updated_at
+             FROM arena_tasks
+             ORDER BY is_builtin ASC, suite ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let mc_raw: String = r.get(5)?;
+                let mnc_raw: String = r.get(6)?;
+                Ok(ArenaTaskRow {
+                    id: r.get(0)?,
+                    suite: r.get(1)?,
+                    title: r.get(2)?,
+                    category: r.get(3)?,
+                    prompt: r.get(4)?,
+                    must_contain: serde_json::from_str(&mc_raw).unwrap_or_default(),
+                    must_not_contain: serde_json::from_str(&mnc_raw).unwrap_or_default(),
+                    require_json: r.get::<_, i64>(7)? != 0,
+                    max_words: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                    weight: (r.get::<_, i64>(9)?).clamp(1, 3) as u8,
+                    enabled: r.get::<_, i64>(10)? != 0,
+                    is_builtin: r.get::<_, i64>(11)? != 0,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_arena_task(&self, t: &ArenaTaskRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO arena_tasks (
+                id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
+                require_json, max_words, weight, enabled, is_builtin, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(id) DO UPDATE SET
+                suite=excluded.suite, title=excluded.title, category=excluded.category,
+                prompt=excluded.prompt, must_contain_json=excluded.must_contain_json,
+                must_not_contain_json=excluded.must_not_contain_json,
+                require_json=excluded.require_json, max_words=excluded.max_words,
+                weight=excluded.weight, enabled=excluded.enabled, updated_at=excluded.updated_at",
+            params![
+                t.id,
+                t.suite,
+                t.title,
+                t.category,
+                t.prompt,
+                serde_json::to_string(&t.must_contain)?,
+                serde_json::to_string(&t.must_not_contain)?,
+                if t.require_json { 1 } else { 0 },
+                t.max_words.map(|v| v as i64),
+                t.weight as i64,
+                if t.enabled { 1 } else { 0 },
+                if t.is_builtin { 1 } else { 0 },
+                t.created_at,
+                t.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_arena_task(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM arena_tasks WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_arena_tasks_by_suite(&self, suite: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM arena_tasks WHERE suite = ?1", params![suite])?;
+        Ok(changed)
+    }
+
+    pub fn insert_arena_run(
+        &self,
+        id: &str,
+        suite: &str,
+        winner_model: Option<&str>,
+        summary_pt: &str,
+        payload_json: &str,
+        created_at: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO arena_runs (id, suite, winner_model, summary_pt, payload_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, suite, winner_model, summary_pt, payload_json, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_arena_runs(&self, limit: usize) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM arena_runs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaTaskRow {
+    pub id: String,
+    pub suite: String,
+    pub title: String,
+    pub category: String,
+    pub prompt: String,
+    pub must_contain: Vec<String>,
+    pub must_not_contain: Vec<String>,
+    pub require_json: bool,
+    pub max_words: Option<u32>,
+    pub weight: u8,
+    pub enabled: bool,
+    pub is_builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {

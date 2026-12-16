@@ -25,7 +25,9 @@ import {
   InsightsOverviewPayload,
   KaizenDashboard,
   SessionWaterfallReport,
+  SystemPerfStats,
 } from '../api';
+import { fetchCached, getCached } from '../cache';
 import {
   DailyTrendChart,
   KaizenWeeklyChart,
@@ -54,12 +56,13 @@ export function HealthView({
   const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
   const [drawer, setDrawer] = useState<HealthDrawer>(null);
 
-  const [bench, setBench] = useState<BenchmarkReport | null>(null);
-  const [diet, setDiet] = useState<ContextDietAudit | null>(null);
-  const [gateway, setGateway] = useState<GatewayOverview | null>(null);
-  const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
-  const [kaizen, setKaizen] = useState<KaizenDashboard | null>(null);
-  const [insights, setInsights] = useState<InsightsOverviewPayload | null>(null);
+  const [bench, setBench] = useState<BenchmarkReport | null>(() => getCached(`benchmarks:${30}`));
+  const [diet, setDiet] = useState<ContextDietAudit | null>(() => getCached('context_diet'));
+  const [gateway, setGateway] = useState<GatewayOverview | null>(() => getCached('gateway'));
+  const [filterStats, setFilterStats] = useState<FilterStats | null>(() => getCached('filter_stats'));
+  const [kaizen, setKaizen] = useState<KaizenDashboard | null>(() => getCached('kaizen'));
+  const [insights, setInsights] = useState<InsightsOverviewPayload | null>(() => getCached('insights'));
+  const [sysPerf, setSysPerf] = useState<SystemPerfStats | null>(() => getCached('sys_perf'));
 
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -89,14 +92,17 @@ export function HealthView({
     }
   }, [requestedDrawer, onClearRequestedDrawer]);
 
-  async function loadAll() {
-    const [b, d, g, f, k, ins] = await Promise.all([
-      api.benchmarks(days).catch(() => null),
-      api.contextDiet().catch(() => null),
-      api.mcpGateway().catch(() => null),
-      api.filterStats().catch(() => null),
-      api.kaizenDashboard().catch(() => null),
-      api.insightsOverview().catch(() => null),
+  async function loadAll(force = false) {
+    const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
+    if (cachedB) setBench(cachedB);
+    const [b, d, g, f, k, ins, perf] = await Promise.all([
+      fetchCached(`benchmarks:${days}`, () => api.benchmarks(days), { maxAgeMs: 45_000, force }).catch(() => null),
+      fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
+      fetchCached('gateway', () => api.mcpGateway(), { maxAgeMs: 60_000, force }).catch(() => null),
+      fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
+      fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000, force }).catch(() => null),
+      fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000, force }).catch(() => null),
+      fetchCached('sys_perf', () => api.systemPerf(), { maxAgeMs: 30_000, force }).catch(() => null),
     ]);
     if (b) setBench(b);
     if (d) setDiet(d);
@@ -104,10 +110,11 @@ export function HealthView({
     if (f) setFilterStats(f);
     if (k) setKaizen(k);
     if (ins) setInsights(ins);
+    if (perf) setSysPerf(perf);
   }
 
   useEffect(() => {
-    loadAll();
+    loadAll(refreshTick > 0);
   }, [days, refreshTick]);
 
   async function openWaterfall(provider: string, sessionId: string) {
@@ -226,6 +233,11 @@ export function HealthView({
             {healthMode === 'economics'
               ? 'Valor equivalente em API, ROI das suas assinaturas e custo real por projeto.'
               : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
+            {sysPerf && (
+              <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11.5 }}>
+                · Equinox: {sysPerf.equinox_rss_mb.toFixed(0)} MB RAM · {sysPerf.hit_rate_pct.toFixed(0)}% cache quente
+              </span>
+            )}
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

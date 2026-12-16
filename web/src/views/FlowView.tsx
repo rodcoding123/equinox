@@ -24,6 +24,7 @@ import {
   ScheduledTask,
   WorkOrder,
 } from '../api';
+import { fetchCached, getCached } from '../cache';
 
 interface Props {
   refreshTick: number;
@@ -48,11 +49,19 @@ function statusLabel(s: string) {
 
 export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [sub, setSub] = useState<'map' | 'routines' | 'runs'>('map');
-  const [orch, setOrch] = useState<OrchestratorOverview | null>(null);
-  const [templates, setTemplates] = useState<MissionTemplate[]>([]);
-  const [tasks, setTasks] = useState<ScheduledTask[]>([]);
-  const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
-  const [activeMissionId, setActiveMissionId] = useState<string | null>(null);
+  const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
+  const [templates, setTemplates] = useState<MissionTemplate[]>(
+    () => getCached<{ items: MissionTemplate[] }>('templates')?.items ?? []
+  );
+  const [tasks, setTasks] = useState<ScheduledTask[]>(
+    () => getCached<{ tasks: ScheduledTask[] }>('tasks')?.tasks ?? []
+  );
+  const [workOrders, setWorkOrders] = useState<WorkOrder[]>(
+    () => getCached<{ items: WorkOrder[] }>('work_orders')?.items ?? []
+  );
+  const [activeMissionId, setActiveMissionId] = useState<string | null>(
+    () => getCached<OrchestratorOverview>('orch')?.missions[0]?.mission.id ?? null
+  );
   const [busy, setBusy] = useState<string | null>(null);
 
   // Popovers & Drawers (ZERO exposed forms on the canvas!)
@@ -85,12 +94,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
 
   const [selectedNode, setSelectedNode] = useState<MissionNode | null>(null);
 
-  async function loadAll() {
+  async function loadAll(force = false) {
     const [o, tpls, tsk, wos] = await Promise.all([
-      api.orchestratorOverview().catch(() => null),
-      api.templatesList().catch(() => ({ items: [] })),
-      api.tasksList().catch(() => ({ tasks: [], runs: [] })),
-      api.workOrdersList().catch(() => ({ items: [] })),
+      fetchCached('orch', () => api.orchestratorOverview(), { maxAgeMs: 20_000, force }).catch(() => null),
+      fetchCached('templates', () => api.templatesList(), { maxAgeMs: 60_000, force }).catch(() => ({ items: [] })),
+      fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => ({ tasks: [], runs: [] })),
+      fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 20_000, force }).catch(() => ({ items: [] })),
     ]);
     if (o) {
       setOrch(o);
@@ -102,7 +111,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   }
 
   useEffect(() => {
-    loadAll();
+    loadAll(refreshTick > 0);
   }, [refreshTick]);
 
   const activeMission: MissionWithNodes | null = useMemo(() => {

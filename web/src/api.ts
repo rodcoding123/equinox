@@ -1267,6 +1267,113 @@ export interface EconomicsReport {
   opportunities: SavingsOpportunity[];
 }
 
+export interface SystemPerfStats {
+  equinox_rss_mb: number;
+  cache_hits: number;
+  cache_misses: number;
+  hit_rate_pct: number;
+  warm_keys_count: number;
+  warm_keys: string[];
+  last_warm_ms: number;
+  last_warm_at: string | null;
+}
+
+export interface ArenaTask {
+  id: string;
+  suite: string;
+  title: string;
+  category: string;
+  prompt: string;
+  must_contain: string[];
+  must_not_contain: string[];
+  require_json: boolean;
+  max_words: number | null;
+  weight: number;
+  enabled: boolean;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArenaCheckResult {
+  label: string;
+  passed: boolean;
+}
+
+export interface ArenaTaskOutcome {
+  task_id: string;
+  task_title: string;
+  category: string;
+  weight: number;
+  quality_score: number;
+  speed_score: number;
+  total_score: number;
+  passed_checks: number;
+  total_checks: number;
+  checks: ArenaCheckResult[];
+  duration_ms: number;
+  tokens_per_sec: number;
+  output_tokens: number;
+  output_preview: string;
+  error: string | null;
+}
+
+export interface ArenaModelResult {
+  model: string;
+  rank: number;
+  overall_score: number;
+  quality_avg: number;
+  speed_avg_tps: number;
+  avg_latency_secs: number;
+  checks_passed: number;
+  checks_total: number;
+  pass_rate_pct: number;
+  tasks: ArenaTaskOutcome[];
+}
+
+export interface ArenaRunResult {
+  id: string;
+  suite: string;
+  suite_label_pt: string;
+  models_tested: string[];
+  tasks_count: number;
+  winner_model: string | null;
+  summary_pt: string;
+  duration_secs: number;
+  cancelled: boolean;
+  results: ArenaModelResult[];
+  created_at: string;
+}
+
+export interface ArenaSuiteInfo {
+  id: string;
+  label_pt: string;
+  description_pt: string;
+  task_count: number;
+}
+
+export interface ArenaProgressState {
+  running: boolean;
+  run_id: string | null;
+  suite: string;
+  current_model: string | null;
+  current_task_title: string | null;
+  completed_steps: number;
+  total_steps: number;
+  percent: number;
+  status_pt: string;
+  last_tps: number | null;
+}
+
+export interface ArenaOverview {
+  installed_models: string[];
+  active_model: string;
+  suites: ArenaSuiteInfo[];
+  tasks: ArenaTask[];
+  progress: ArenaProgressState;
+  runs: ArenaRunResult[];
+}
+
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
 
 export function getRemoteToken(): string | null {
@@ -1827,6 +1934,40 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  // v5.3: Background Warm-Cache Telemetry & Custom Local Benchmark Arena
+  systemPerf: () => req<SystemPerfStats>('/api/system/perf'),
+  arenaOverview: () => req<ArenaOverview>('/api/arena'),
+  arenaUpsertTask: (body: {
+    id?: string;
+    suite?: string;
+    title: string;
+    category: string;
+    prompt: string;
+    must_contain?: string[];
+    must_not_contain?: string[];
+    require_json?: boolean;
+    max_words?: number | null;
+    weight?: number;
+    enabled?: boolean;
+  }) =>
+    req<ArenaTask>('/api/arena/tasks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  arenaDeleteTask: (id: string) =>
+    req<{ ok: boolean }>(`/api/arena/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  arenaGeneratePersonal: () =>
+    req<{ ok: boolean; count: number; tasks: ArenaTask[]; message: string }>(
+      '/api/arena/tasks/generate-personal',
+      { method: 'POST', body: '{}' }
+    ),
+  arenaRun: (body: { suite?: string; models?: string[]; task_ids?: string[] }) =>
+    req<ArenaProgressState>('/api/arena/run', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  arenaCancel: () =>
+    req<{ ok: boolean; cancelled: boolean }>('/api/arena/cancel', { method: 'POST', body: '{}' }),
 };
 
 export function fmtMoney(

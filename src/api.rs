@@ -1,4 +1,5 @@
 use crate::agora;
+use crate::arena;
 use crate::bootstrap;
 use crate::brain;
 use crate::codemap;
@@ -20,6 +21,7 @@ use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
 use crate::setup::{self, InstallJobState};
 use crate::telemetry::{self, CaptureHandoffReq};
+use crate::warm_cache;
 use crate::wiki;
 use crate::worker::{self, DispatchWorkOrderReq};
 use axum::extract::{Path, Query, Request, State};
@@ -156,6 +158,14 @@ pub fn build_router(state: AppState) -> Router {
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
         .route("/api/economics/config", post(update_economics_config))
+        // Equinox v5.3: Background Warm-Cache Telemetry & Custom Local Benchmark Arena
+        .route("/api/system/perf", get(get_system_perf))
+        .route("/api/arena", get(get_arena_overview_api))
+        .route("/api/arena/tasks", post(upsert_arena_task_api))
+        .route("/api/arena/tasks/{id}", put(update_arena_task_api).delete(delete_arena_task_api))
+        .route("/api/arena/tasks/generate-personal", post(generate_personal_arena_suite_api))
+        .route("/api/arena/run", post(start_arena_run_api))
+        .route("/api/arena/cancel", post(cancel_arena_run_api))
         // Per-Provider Telemetry & Cross-Provider Session Relay ("Passagem de Bastão")
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
@@ -401,7 +411,10 @@ async fn toggle_hooks(
     Json(body): Json<ToggleBoolBody>,
 ) -> impl IntoResponse {
     match setup::set_hooks_enforcement(body.enabled, &state.cfg, &state.db, &state.tx).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(val) => {
+            warm_cache::evict_prefix("setup:");
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -442,27 +455,22 @@ async fn export_backup(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("overview") {
+        if hit.stale && warm_cache::try_begin_refresh("overview") {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let cfg = st.cfg.read().await.clone();
+                let v = warm_cache::compute_overview_json(&st.db, &cfg, &st.engine).await;
+                warm_cache::put("overview", v, 25);
+            });
+        }
+        return Json(hit.value);
+    }
+    warm_cache::record_miss();
     let cfg = state.cfg.read().await.clone();
-    let hw = config::detect_hardware();
-    let engine = state.engine.status(&cfg.local_engine).await;
-    let provs = providers::detect_providers(&cfg).await;
-    let stats = state.db.meridian_stats().ok();
-    let events = state.db.list_events(25).unwrap_or_default();
-    let work_orders = state.db.list_work_orders(12).unwrap_or_default();
-    let tasks = state.db.list_tasks().unwrap_or_default();
-    let queue = worker::queue_status(&cfg, &state.engine).await;
-
-    Json(json!({
-        "hardware": hw,
-        "stats": stats,
-        "engine": engine,
-        "queue": queue,
-        "providers": provs,
-        "recent_events": events,
-        "recent_work_orders": work_orders,
-        "tasks": tasks,
-        "server_url": cfg.base_url(),
-    }))
+    let v = warm_cache::compute_overview_json(&state.db, &cfg, &state.engine).await;
+    warm_cache::put("overview", v.clone(), 25);
+    Json(v)
 }
 
 #[derive(Deserialize)]
@@ -862,9 +870,33 @@ async fn trigger_task_run(
 }
 
 async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
+    // Always serve live uncached status while an install download is actively streaming progress
+    let installing = state.install_job.read().await.state == "running";
+    if !installing {
+        if let Some(hit) = warm_cache::get("setup:status") {
+            if hit.stale && warm_cache::try_begin_refresh("setup:status") {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let cfg = st.cfg.read().await.clone();
+                    let status = setup::get_setup_status(&cfg, &st.engine, &st.install_job).await;
+                    if let Ok(v) = serde_json::to_value(&status) {
+                        warm_cache::put("setup:status", v, 25);
+                    } else {
+                        warm_cache::end_refresh("setup:status");
+                    }
+                });
+            }
+            return Json(hit.value);
+        }
+    }
+    warm_cache::record_miss();
     let cfg = state.cfg.read().await.clone();
     let status = setup::get_setup_status(&cfg, &state.engine, &state.install_job).await;
-    Json(status)
+    let val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+    if !installing {
+        warm_cache::put("setup:status", val.clone(), 25);
+    }
+    Json(val)
 }
 
 #[derive(Deserialize)]
@@ -924,7 +956,12 @@ async fn install_model_oneclick(
     )
     .await
     {
-        Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Ok(job) => {
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("setup:");
+            warm_cache::mark_stale_prefix("overview");
+            (StatusCode::ACCEPTED, Json(job)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -942,7 +979,12 @@ async fn uninstall_model_oneclick(
     )
     .await
     {
-        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(res) => {
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("setup:");
+            warm_cache::mark_stale_prefix("overview");
+            (StatusCode::OK, Json(res)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -957,17 +999,34 @@ async fn recommend_models(
     State(state): State<AppState>,
     Query(q): Query<RecommendQuery>,
 ) -> impl IntoResponse {
+    let uc = q.use_case.as_deref().unwrap_or("coding").to_string();
+    let refresh = q.refresh.unwrap_or(false);
+    let cache_key = format!("models:{uc}");
+    if !refresh {
+        if let Some(hit) = warm_cache::get(&cache_key) {
+            if hit.stale && warm_cache::try_begin_refresh(&cache_key) {
+                let st = state.clone();
+                let uc_c = uc.clone();
+                let key_c = cache_key.clone();
+                tokio::spawn(async move {
+                    let cfg = st.cfg.read().await.clone();
+                    let res = setup::recommend_catalog(&st.db, &cfg, &st.engine, &uc_c, false).await;
+                    if let Ok(v) = serde_json::to_value(&res) {
+                        warm_cache::put(&key_c, v, 120);
+                    } else {
+                        warm_cache::end_refresh(&key_c);
+                    }
+                });
+            }
+            return Json(hit.value);
+        }
+    }
+    warm_cache::record_miss();
     let cfg = state.cfg.read().await.clone();
-    let uc = q.use_case.as_deref().unwrap_or("coding");
-    let res = setup::recommend_catalog(
-        &state.db,
-        &cfg,
-        &state.engine,
-        uc,
-        q.refresh.unwrap_or(false),
-    )
-    .await;
-    Json(res)
+    let res = setup::recommend_catalog(&state.db, &cfg, &state.engine, &uc, refresh).await;
+    let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+    warm_cache::put(&cache_key, val.clone(), 120);
+    Json(val)
 }
 
 #[derive(Deserialize)]
@@ -1006,6 +1065,7 @@ async fn update_model_intel_config(
         clean.is_some()
     };
     crate::model_intel::invalidate_intel_cache();
+    warm_cache::evict_prefix("models:");
     let _ = state.tx.send(json!({"type": "models_intel_updated"}).to_string());
     (
         StatusCode::OK,
@@ -1188,18 +1248,72 @@ async fn get_benchmarks(
     Query(q): Query<BenchmarkQuery>,
 ) -> impl IntoResponse {
     let days = q.days.unwrap_or(7).clamp(1, 90);
-    let db = state.db.clone();
     let cat = q.category.clone();
+    let cat_key = cat.as_deref().unwrap_or("all");
+    let cache_key = format!("benchmarks:{days}:{cat_key}");
+    if let Some(hit) = warm_cache::get(&cache_key) {
+        if hit.stale && warm_cache::try_begin_refresh(&cache_key) {
+            let db = state.db.clone();
+            let cat_c = cat.clone();
+            let key_c = cache_key.clone();
+            tokio::spawn(async move {
+                if let Ok(rep) = tokio::task::spawn_blocking(move || {
+                    insights::compute_benchmark_report(&db, days, cat_c.as_deref())
+                })
+                .await
+                {
+                    if let Ok(v) = serde_json::to_value(&rep) {
+                        warm_cache::put(&key_c, v, 55);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh(&key_c);
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
+    let db = state.db.clone();
     match tokio::task::spawn_blocking(move || insights::compute_benchmark_report(&db, days, cat.as_deref())).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            if let Ok(v) = serde_json::to_value(&report) {
+                warm_cache::put(&cache_key, v.clone(), 55);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(report)).into_response()
+            }
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
 async fn get_context_diet(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("context_diet") {
+        if hit.stale && warm_cache::try_begin_refresh("context_diet") {
+            let db = state.db.clone();
+            tokio::spawn(async move {
+                if let Ok(audit) = tokio::task::spawn_blocking(move || insights::audit_context_diet(&db)).await {
+                    if let Ok(v) = serde_json::to_value(&audit) {
+                        warm_cache::put("context_diet", v, 55);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh("context_diet");
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
     let db = state.db.clone();
     match tokio::task::spawn_blocking(move || insights::audit_context_diet(&db)).await {
-        Ok(audit) => (StatusCode::OK, Json(audit)).into_response(),
+        Ok(audit) => {
+            if let Ok(v) = serde_json::to_value(&audit) {
+                warm_cache::put("context_diet", v.clone(), 55);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(audit)).into_response()
+            }
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -1619,9 +1733,32 @@ async fn get_session_waterfall(Query(q): Query<WaterfallQuery>) -> impl IntoResp
 // ---------- Equinox v3.0: Kaizen PDCA Engine & AutoResearch ----------
 
 async fn get_kaizen_dashboard(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("kaizen") {
+        if hit.stale && warm_cache::try_begin_refresh("kaizen") {
+            let db = state.db.clone();
+            tokio::spawn(async move {
+                if let Ok(dash) = tokio::task::spawn_blocking(move || kaizen::compute_kaizen_dashboard(&db)).await {
+                    if let Ok(v) = serde_json::to_value(&dash) {
+                        warm_cache::put("kaizen", v, 55);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh("kaizen");
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
     let db = state.db.clone();
     match tokio::task::spawn_blocking(move || kaizen::compute_kaizen_dashboard(&db)).await {
-        Ok(dash) => (StatusCode::OK, Json(dash)).into_response(),
+        Ok(dash) => {
+            if let Ok(v) = serde_json::to_value(&dash) {
+                warm_cache::put("kaizen", v.clone(), 55);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(dash)).into_response()
+            }
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -1978,10 +2115,35 @@ async fn serve_pwa_manifest() -> impl IntoResponse {
 // ---------- EQUINOX v5.0: AGORA, TERSE MODE, CONTEXT-MODE, CODEMAP, WIKI & REVIEW CARDS ----------
 
 async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("agora") {
+        if hit.stale && warm_cache::try_begin_refresh("agora") {
+            let db = state.db.clone();
+            let cfg_lock = state.cfg.clone();
+            tokio::spawn(async move {
+                let cfg = cfg_lock.read().await.clone();
+                if let Ok(snap) = tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db, &cfg)).await {
+                    if let Ok(v) = serde_json::to_value(&snap) {
+                        warm_cache::put("agora", v, 30);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh("agora");
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
     let db = state.db.clone();
     let cfg = state.cfg.read().await.clone();
     match tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db, &cfg)).await {
-        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(snap) => {
+            if let Ok(v) = serde_json::to_value(&snap) {
+                warm_cache::put("agora", v.clone(), 30);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(snap)).into_response()
+            }
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -1989,6 +2151,9 @@ async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse 
 async fn summarize_agora_gpu(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.cfg.read().await.clone();
     let snap = agora::summarize_agora_with_gpu(&state.db, &cfg, &state.engine).await;
+    if let Ok(v) = serde_json::to_value(&snap) {
+        warm_cache::put("agora", v, 30);
+    }
     Json(snap)
 }
 
@@ -2136,12 +2301,43 @@ async fn get_economics_report(
     Query(q): Query<EconomicsQuery>,
 ) -> impl IntoResponse {
     let days = q.days.unwrap_or(30).clamp(1, 90);
+    let cache_key = format!("economics:{days}");
+    if let Some(hit) = warm_cache::get(&cache_key) {
+        if hit.stale && warm_cache::try_begin_refresh(&cache_key) {
+            let db = state.db.clone();
+            let cfg_lock = state.cfg.clone();
+            let key_c = cache_key.clone();
+            tokio::spawn(async move {
+                let cfg = cfg_lock.read().await.clone();
+                if let Ok(rep) = tokio::task::spawn_blocking(move || {
+                    economics::compute_economics_report_cached(&db, &cfg, days)
+                })
+                .await
+                {
+                    if let Ok(v) = serde_json::to_value(&rep) {
+                        warm_cache::put(&key_c, v, 60);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh(&key_c);
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
     let db = state.db.clone();
     let cfg = state.cfg.read().await.clone();
     match tokio::task::spawn_blocking(move || economics::compute_economics_report_cached(&db, &cfg, days))
         .await
     {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            if let Ok(v) = serde_json::to_value(&report) {
+                warm_cache::put(&cache_key, v.clone(), 60);
+                (StatusCode::OK, Json(v)).into_response()
+            } else {
+                (StatusCode::OK, Json(report)).into_response()
+            }
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2199,6 +2395,106 @@ async fn update_economics_config(
         cfg.economics.clone()
     };
     economics::invalidate_economics_cache();
+    warm_cache::evict_prefix("economics:");
     let _ = state.tx.send(json!({"type": "economics_updated"}).to_string());
     (StatusCode::OK, Json(json!({ "ok": true, "economics": updated }))).into_response()
+}
+
+async fn get_system_perf() -> impl IntoResponse {
+    Json(warm_cache::perf_stats())
+}
+
+async fn get_arena_overview_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    let ov = arena::get_arena_overview(&state.db, &cfg).await;
+    Json(ov)
+}
+
+async fn upsert_arena_task_api(
+    State(state): State<AppState>,
+    Json(req): Json<arena::UpsertArenaTaskReq>,
+) -> impl IntoResponse {
+    if req.title.trim().is_empty() || req.prompt.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Informe título e prompt da tarefa.".into());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let row = crate::db::ArenaTaskRow {
+        id,
+        suite: req
+            .suite
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "custom".to_string()),
+        title: req.title.trim().to_string(),
+        category: req.category.trim().to_string(),
+        prompt: req.prompt.trim().to_string(),
+        must_contain: req.must_contain,
+        must_not_contain: req.must_not_contain,
+        require_json: req.require_json,
+        max_words: req.max_words,
+        weight: req.weight.unwrap_or(2).clamp(1, 3),
+        enabled: req.enabled.unwrap_or(true),
+        is_builtin: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    match state.db.upsert_arena_task(&row) {
+        Ok(()) => (StatusCode::CREATED, Json(row)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn update_arena_task_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut req): Json<arena::UpsertArenaTaskReq>,
+) -> impl IntoResponse {
+    req.id = Some(id);
+    upsert_arena_task_api(State(state), Json(req)).await.into_response()
+}
+
+async fn delete_arena_task_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.delete_arena_task(&id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn generate_personal_arena_suite_api(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || arena::generate_personal_suite(&db)).await {
+        Ok(Ok(tasks)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "count": tasks.len(),
+                "tasks": tasks,
+                "message": format!("{} tarefas criadas sob medida para o seu stack real!", tasks.len())
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn start_arena_run_api(
+    State(state): State<AppState>,
+    Json(req): Json<arena::StartArenaRunReq>,
+) -> impl IntoResponse {
+    match arena::start_arena_run(state.db.clone(), state.tx.clone(), req).await {
+        Ok(progress) => (StatusCode::ACCEPTED, Json(progress)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn cancel_arena_run_api() -> impl IntoResponse {
+    let cancelled = arena::request_cancel();
+    Json(json!({ "ok": true, "cancelled": cancelled }))
 }

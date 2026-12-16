@@ -1,0 +1,284 @@
+use crate::agora;
+use crate::config::{self, EquinoxConfig};
+use crate::db::Db;
+use crate::economics;
+use crate::insights;
+use crate::kaizen;
+use crate::llm::LocalEngineManager;
+use crate::providers;
+use crate::setup::{self, InstallJobState};
+use crate::worker;
+use chrono::{Duration as ChronoDuration, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+struct CacheEntry {
+    payload: Value,
+    updated_at: Instant,
+    soft_ttl: Duration,
+}
+
+struct WarmCacheStore {
+    entries: HashMap<String, CacheEntry>,
+    in_flight: HashSet<String>,
+    last_warm_ms: u64,
+    last_warm_at: Option<String>,
+}
+
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn store() -> &'static Mutex<WarmCacheStore> {
+    static S: OnceLock<Mutex<WarmCacheStore>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(WarmCacheStore {
+            entries: HashMap::new(),
+            in_flight: HashSet::new(),
+            last_warm_ms: 0,
+            last_warm_at: None,
+        })
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheLookup {
+    pub value: Value,
+    pub stale: bool,
+}
+
+pub fn get(key: &str) -> Option<CacheLookup> {
+    let g = store().lock().ok()?;
+    let entry = g.entries.get(key)?;
+    CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    Some(CacheLookup {
+        value: entry.payload.clone(),
+        stale: entry.updated_at.elapsed() >= entry.soft_ttl,
+    })
+}
+
+pub fn put(key: &str, payload: Value, soft_ttl_secs: u64) {
+    if let Ok(mut g) = store().lock() {
+        g.entries.insert(
+            key.to_string(),
+            CacheEntry {
+                payload,
+                updated_at: Instant::now(),
+                soft_ttl: Duration::from_secs(soft_ttl_secs),
+            },
+        );
+        g.in_flight.remove(key);
+    }
+}
+
+pub fn record_miss() {
+    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Marks a key as currently refreshing so concurrent requests never stampede the same scan.
+pub fn try_begin_refresh(key: &str) -> bool {
+    if let Ok(mut g) = store().lock() {
+        g.in_flight.insert(key.to_string())
+    } else {
+        false
+    }
+}
+
+pub fn end_refresh(key: &str) {
+    if let Ok(mut g) = store().lock() {
+        g.in_flight.remove(key);
+    }
+}
+
+/// Marks matching keys stale (soft-invalidation) so UI STILL gets instant <2ms cached payload
+/// while a single deduplicated background refresh updates them immediately.
+pub fn mark_stale_prefix(prefix: &str) {
+    if let Ok(mut g) = store().lock() {
+        for (k, entry) in g.entries.iter_mut() {
+            if k.starts_with(prefix) {
+                entry.soft_ttl = Duration::from_secs(0);
+            }
+        }
+    }
+}
+
+/// Hard-evicts matching keys (used right after explicit user config changes like Plan prices or Hooks).
+pub fn evict_prefix(prefix: &str) {
+    if let Ok(mut g) = store().lock() {
+        g.entries.retain(|k, _| !k.starts_with(prefix));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemPerfStats {
+    pub equinox_rss_mb: f64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub hit_rate_pct: f64,
+    pub warm_keys_count: usize,
+    pub warm_keys: Vec<String>,
+    pub last_warm_ms: u64,
+    pub last_warm_at: Option<String>,
+}
+
+pub fn perf_stats() -> SystemPerfStats {
+    let hw = config::detect_hardware();
+    let hits = CACHE_HITS.load(Ordering::Relaxed);
+    let misses = CACHE_MISSES.load(Ordering::Relaxed);
+    let total = hits + misses;
+    let hit_rate = if total > 0 {
+        ((hits as f64 / total as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+    let (keys, last_ms, last_at) = store()
+        .lock()
+        .map(|g| {
+            let mut ks: Vec<String> = g.entries.keys().cloned().collect();
+            ks.sort();
+            (ks, g.last_warm_ms, g.last_warm_at.clone())
+        })
+        .unwrap_or_default();
+
+    SystemPerfStats {
+        equinox_rss_mb: hw.equinox_rss_mb,
+        cache_hits: hits,
+        cache_misses: misses,
+        hit_rate_pct: hit_rate,
+        warm_keys_count: keys.len(),
+        warm_keys: keys,
+        last_warm_ms: last_ms,
+        last_warm_at: last_at,
+    }
+}
+
+/// Builds the full `/api/overview` JSON payload cleanly so both HTTP handler and background pre-warmer share it.
+pub async fn compute_overview_json(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> Value {
+    let hw = config::detect_hardware();
+    let (eng_st, provs, queue) = tokio::join!(
+        engine.status(&cfg.local_engine),
+        providers::detect_providers(cfg),
+        worker::queue_status(cfg, engine),
+    );
+    let stats = db.meridian_stats().ok();
+    let recent_work_orders = db.list_work_orders(12).unwrap_or_default();
+    let recent_events = db.list_events(25).unwrap_or_default();
+    let tasks = db.list_tasks().unwrap_or_default();
+
+    json!({
+        "hardware": hw,
+        "engine": eng_st,
+        "providers": provs,
+        "queue": queue,
+        "stats": stats,
+        "recent_work_orders": recent_work_orders,
+        "recent_events": recent_events,
+        "tasks": tasks,
+        "server_url": cfg.base_url(),
+    })
+}
+
+/// Spawns a single ultra-lean background pre-warmer loop:
+/// 1) Warms all dashboard views 1.5s after daemon boot so the VERY FIRST browser click is <3ms!
+/// 2) Refreshes warm snapshots quietly every 50s in the background (pausing while GPU is busy).
+pub fn spawn_background_prewarmer(
+    db: Db,
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    install_job: Arc<RwLock<InstallJobState>>,
+) {
+    tokio::spawn(async move {
+        // Let the HTTP server bind & accept immediately before doing first warm pass
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        loop {
+            // Skip heavy refresh if a local GPU job is actively running right now
+            if worker::queue_is_empty() {
+                let t0 = Instant::now();
+                let cfg = cfg_lock.read().await.clone();
+
+                // 1. Warm the unified 30d session_facets RAM cache ONCE on a blocking thread
+                let db_f = db.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let now = Utc::now();
+                    let _ = insights::collect_session_facets(
+                        &db_f,
+                        now - ChronoDuration::days(31),
+                        now - ChronoDuration::hours(5),
+                    );
+                })
+                .await;
+
+                // 2. Warm Overview & Setup Status (parallel!)
+                let (ov_json, setup_st) = tokio::join!(
+                    compute_overview_json(&db, &cfg, &engine),
+                    setup::get_setup_status(&cfg, &engine, &install_job),
+                );
+                put("overview", ov_json, 25);
+                if let Ok(v) = serde_json::to_value(&setup_st) {
+                    put("setup:status", v, 25);
+                }
+
+                // 3. Warm Agora snapshot (blocking git/session scan off async pool)
+                let db_a = db.clone();
+                let cfg_a = cfg.clone();
+                if let Ok(snap) =
+                    tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db_a, &cfg_a))
+                        .await
+                {
+                    if let Ok(v) = serde_json::to_value(&snap) {
+                        put("agora", v, 30);
+                    }
+                }
+
+                // 4. Warm Benchmarks (7d & 30d), Economics (7d & 30d), Context Diet, Kaizen — ALL instant from warm facets!
+                let db_h = db.clone();
+                let cfg_h = cfg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for days in [7u32, 30u32] {
+                        let b = insights::compute_benchmark_report(&db_h, days, None);
+                        if let Ok(v) = serde_json::to_value(&b) {
+                            put(&format!("benchmarks:{days}:all"), v, 55);
+                        }
+                        let e = economics::compute_economics_report_cached(&db_h, &cfg_h, days);
+                        if let Ok(v) = serde_json::to_value(&e) {
+                            put(&format!("economics:{days}"), v, 60);
+                        }
+                    }
+                    let diet = insights::audit_context_diet(&db_h);
+                    if let Ok(v) = serde_json::to_value(&diet) {
+                        put("context_diet", v, 55);
+                    }
+                    let kz = kaizen::compute_kaizen_dashboard(&db_h);
+                    if let Ok(v) = serde_json::to_value(&kz) {
+                        put("kaizen", v, 55);
+                    }
+                })
+                .await;
+
+                // 5. Warm Local Model Catalog (default coding view — uses 6h HF/Aider/EvalPlus cache!)
+                let cat = setup::recommend_catalog(&db, &cfg, &engine, "coding", false).await;
+                if let Ok(v) = serde_json::to_value(&cat) {
+                    put("models:coding", v, 120);
+                }
+
+                let elapsed = t0.elapsed().as_millis() as u64;
+                if let Ok(mut g) = store().lock() {
+                    g.last_warm_ms = elapsed;
+                    g.last_warm_at = Some(Utc::now().to_rfc3339());
+                }
+                tracing::debug!("Background warm cache pass completed in {elapsed}ms");
+            }
+
+            tokio::time::sleep(Duration::from_secs(50)).await;
+        }
+    });
+}

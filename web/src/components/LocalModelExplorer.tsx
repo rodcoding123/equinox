@@ -5,6 +5,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  FlaskConical,
   Gem,
   Heart,
   KeyRound,
@@ -22,6 +23,8 @@ import {
   ModelRecommendation,
   SetupStatus,
 } from '../api';
+import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
+import { ArenaPanel } from './ArenaPanel';
 
 type UseCaseTab = 'coding' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
 
@@ -75,14 +78,17 @@ function AxisBar({ label, value }: { label: string; value: number }) {
 }
 
 export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
+  const [section, setSection] = useState<'catalog' | 'arena'>('catalog');
   const [useCase, setUseCase] = useState<UseCaseTab>('coding');
   const [onlyFitsGpu, setOnlyFitsGpu] = useState(true);
-  const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [catalog, setCatalog] = useState<CatalogResponse | null>(() => getCached('models:coding'));
+  const [loading, setLoading] = useState(() => !getCached('models:coding'));
   const [refreshingIntel, setRefreshingIntel] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const [autoRun, setAutoRun] = useState<AutoResearchResult | null>(null);
+  const [autoRun, setAutoRun] = useState<AutoResearchResult | null>(
+    () => getCached<{ latest_autoresearch: AutoResearchResult | null }>('kaizen')?.latest_autoresearch ?? null
+  );
   const [busy, setBusy] = useState<string | null>(null);
 
   // Optional Artificial Analysis / LLM Insights API key popover (hidden at rest!)
@@ -96,10 +102,20 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
 
   async function loadCatalog(uc: UseCaseTab, forceRefresh = false) {
     const apiUc = uc === 'hf_radar' ? 'coding' : uc;
+    const key = `models:${apiUc}`;
+    const cached = getCached<CatalogResponse>(key);
+    if (cached && !forceRefresh) {
+      setCatalog(cached);
+      setLoading(false);
+    }
     if (forceRefresh) setRefreshingIntel(true);
-    else if (!catalog) setLoading(true);
+    else if (!cached && !catalog) setLoading(true);
     try {
-      const res = await api.modelsRecommend(apiUc, forceRefresh);
+      const res = await fetchCached(
+        key,
+        () => api.modelsRecommend(apiUc, forceRefresh),
+        { maxAgeMs: 90_000, force: forceRefresh }
+      );
       setCatalog(res);
       if (forceRefresh) {
         onToast(`Scores sincronizados: ${res.active_sources.join(' · ')}`);
@@ -117,16 +133,21 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   }, [useCase]);
 
   useEffect(() => {
-    api.kaizenDashboard().then((k) => setAutoRun(k.latest_autoresearch)).catch(() => {});
+    fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000 })
+      .then((k) => setAutoRun(k.latest_autoresearch))
+      .catch(() => {});
   }, []);
 
   async function handleInstall(id: string, displayName: string) {
     setBusy(`inst_${id}`);
     try {
       const res = await api.setupInstallModel(id);
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('arena');
       onToast(res.message || `Instalando/ativando ${displayName}…`);
       onRefresh();
-      await loadCatalog(useCase, false);
+      await loadCatalog(useCase, true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao instalar modelo.');
     } finally {
@@ -138,9 +159,12 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     setBusy(`del_${id}`);
     try {
       const r = await api.setupUninstallModel(id);
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('arena');
       onToast(r.message);
       onRefresh();
-      await loadCatalog(useCase, false);
+      await loadCatalog(useCase, true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao remover modelo.');
     } finally {
@@ -213,6 +237,35 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Top 2-Mode Switcher: Catálogo & Radar <-> Arena (Meu Benchmark Customizado) */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <div className="eq-seg">
+          <button
+            className={`eq-seg-btn ${section === 'catalog' ? 'active' : ''}`}
+            onClick={() => setSection('catalog')}
+          >
+            <Cpu size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
+            Catálogo & Radar
+          </button>
+          <button
+            className={`eq-seg-btn ${section === 'arena' ? 'active' : ''}`}
+            onClick={() => setSection('arena')}
+          >
+            <FlaskConical size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
+            Arena (Meu Benchmark)
+          </button>
+        </div>
+        {section === 'catalog' && (
+          <button className="eq-btn ghost sm" onClick={() => setSection('arena')}>
+            Testar modelos na minha GPU →
+          </button>
+        )}
+      </div>
+
+      {section === 'arena' ? (
+        <ArenaPanel onRefresh={onRefresh} onToast={onToast} />
+      ) : (
+      <>
       {/* 1. Hardware Physics & Smart Personalized Advisor */}
       <div className="st-panel">
         <div className="st-row">
@@ -752,6 +805,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
             )}
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

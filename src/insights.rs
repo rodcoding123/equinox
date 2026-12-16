@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -778,7 +780,56 @@ pub fn compute_benchmark_report(
     }
 }
 
+/// Level-1 per-file RAM cache: `(provider:sid) -> (mtime_secs, SessionFacet)` so even hot active
+/// sessions (<6h) NEVER re-parse multi-MB JSONL files unless their file mtime actually changed!
+fn file_facet_ram_cache() -> &'static Mutex<HashMap<String, (i64, SessionFacet)>> {
+    static C: OnceLock<Mutex<HashMap<String, (i64, SessionFacet)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Level-2 unified 30-day facet snapshot cache (30s TTL): `/api/benchmarks`, `/api/kaizen`,
+/// `/api/economics`, `/api/context-diet`, `/api/quota-radar` and `/api/agora` ALL share ONE scan!
+fn snapshot_facets_ram_cache() -> &'static Mutex<Option<(Instant, DateTime<Utc>, Vec<SessionFacet>)>>
+{
+    static C: OnceLock<Mutex<Option<(Instant, DateTime<Utc>, Vec<SessionFacet>)>>> =
+        OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
 pub(crate) fn collect_session_facets(
+    db: &Db,
+    cutoff: DateTime<Utc>,
+    five_hours_ago: DateTime<Utc>,
+) -> Vec<SessionFacet> {
+    // Fast path: reuse unified 30d RAM snapshot if fresh (<30s) and covers `cutoff`
+    if let Ok(g) = snapshot_facets_ram_cache().lock() {
+        if let Some((ts, snap_cutoff, ref facets)) = *g {
+            if ts.elapsed() < StdDuration::from_secs(30) && snap_cutoff <= cutoff + Duration::minutes(5) {
+                let cutoff_iso = cutoff.to_rfc3339();
+                return facets
+                    .iter()
+                    .filter(|f| f.last_active_at >= cutoff_iso)
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
+
+    // Always scan at least 31 days on cache miss so subsequent 7d / 14d / 30d calls hit RAM in <1ms!
+    let effective_cutoff = cutoff.min(Utc::now() - Duration::days(31));
+    let all = collect_session_facets_uncached(db, effective_cutoff, five_hours_ago);
+
+    if let Ok(mut g) = snapshot_facets_ram_cache().lock() {
+        *g = Some((Instant::now(), effective_cutoff, all.clone()));
+    }
+
+    let cutoff_iso = cutoff.to_rfc3339();
+    all.into_iter()
+        .filter(|f| f.last_active_at >= cutoff_iso)
+        .collect()
+}
+
+fn collect_session_facets_uncached(
     db: &Db,
     cutoff: DateTime<Utc>,
     five_hours_ago: DateTime<Utc>,
@@ -811,11 +862,23 @@ pub(crate) fn collect_session_facets(
                 .unwrap_or("claude")
                 .to_string();
             let mtime_secs = mtime.timestamp();
+            let ram_key = format!("claude:{sid}");
+            if let Ok(g) = file_facet_ram_cache().lock() {
+                if let Some((cached_mt, f)) = g.get(&ram_key) {
+                    if *cached_mt == mtime_secs {
+                        out.push(f.clone());
+                        continue;
+                    }
+                }
+            }
             // Only reuse SQLite cache when session hasn't moved into/out of 5h window (older than 6h)
             let can_cache = mtime < Utc::now() - Duration::hours(6);
             if can_cache {
                 if let Ok(Some(raw)) = db.get_cached_session_facet("claude", &sid, mtime_secs) {
                     if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                        if let Ok(mut g) = file_facet_ram_cache().lock() {
+                            g.insert(ram_key, (mtime_secs, facet.clone()));
+                        }
                         out.push(facet);
                         continue;
                     }
@@ -826,6 +889,9 @@ pub(crate) fn collect_session_facets(
                     if let Ok(j) = serde_json::to_string(&facet) {
                         let _ = db.upsert_cached_session_facet("claude", &sid, mtime_secs, &j);
                     }
+                }
+                if let Ok(mut g) = file_facet_ram_cache().lock() {
+                    g.insert(ram_key, (mtime_secs, facet.clone()));
                 }
                 out.push(facet);
             }
@@ -855,10 +921,22 @@ pub(crate) fn collect_session_facets(
                 .unwrap_or("codex")
                 .to_string();
             let mtime_secs = mtime.timestamp();
+            let ram_key = format!("codex:{sid}");
+            if let Ok(g) = file_facet_ram_cache().lock() {
+                if let Some((cached_mt, f)) = g.get(&ram_key) {
+                    if *cached_mt == mtime_secs {
+                        out.push(f.clone());
+                        continue;
+                    }
+                }
+            }
             let can_cache = mtime < Utc::now() - Duration::hours(6);
             if can_cache {
                 if let Ok(Some(raw)) = db.get_cached_session_facet("codex", &sid, mtime_secs) {
                     if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                        if let Ok(mut g) = file_facet_ram_cache().lock() {
+                            g.insert(ram_key, (mtime_secs, facet.clone()));
+                        }
                         out.push(facet);
                         continue;
                     }
@@ -869,6 +947,9 @@ pub(crate) fn collect_session_facets(
                     if let Ok(j) = serde_json::to_string(&facet) {
                         let _ = db.upsert_cached_session_facet("codex", &sid, mtime_secs, &j);
                     }
+                }
+                if let Ok(mut g) = file_facet_ram_cache().lock() {
+                    g.insert(ram_key, (mtime_secs, facet.clone()));
                 }
                 out.push(facet);
             }
@@ -896,10 +977,22 @@ pub(crate) fn collect_session_facets(
                 }
                 let sid = entry.file_name().to_string_lossy().to_string();
                 let mtime_secs = mtime.timestamp();
+                let ram_key = format!("gemini:{sid}");
+                if let Ok(g) = file_facet_ram_cache().lock() {
+                    if let Some((cached_mt, f)) = g.get(&ram_key) {
+                        if *cached_mt == mtime_secs {
+                            out.push(f.clone());
+                            continue;
+                        }
+                    }
+                }
                 let can_cache = mtime < Utc::now() - Duration::hours(6);
                 if can_cache {
                     if let Ok(Some(raw)) = db.get_cached_session_facet("gemini", &sid, mtime_secs) {
                         if let Ok(facet) = serde_json::from_str::<SessionFacet>(&raw) {
+                            if let Ok(mut g) = file_facet_ram_cache().lock() {
+                                g.insert(ram_key, (mtime_secs, facet.clone()));
+                            }
                             out.push(facet);
                             continue;
                         }
@@ -912,6 +1005,9 @@ pub(crate) fn collect_session_facets(
                         if let Ok(j) = serde_json::to_string(&facet) {
                             let _ = db.upsert_cached_session_facet("gemini", &sid, mtime_secs, &j);
                         }
+                    }
+                    if let Ok(mut g) = file_facet_ram_cache().lock() {
+                        g.insert(ram_key, (mtime_secs, facet.clone()));
                     }
                     out.push(facet);
                 }

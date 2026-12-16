@@ -1,5 +1,6 @@
 mod agora;
 mod api;
+mod arena;
 mod bootstrap;
 mod brain;
 mod catalog;
@@ -25,6 +26,7 @@ mod router;
 mod scheduler;
 mod setup;
 mod telemetry;
+mod warm_cache;
 mod wiki;
 mod worker;
 
@@ -262,12 +264,20 @@ async fn main() -> Result<()> {
                 tx.clone(),
             );
 
+            let install_job = Arc::new(RwLock::new(setup::InstallJobState::default()));
+            warm_cache::spawn_background_prewarmer(
+                db.clone(),
+                cfg_lock.clone(),
+                engine.clone(),
+                install_job.clone(),
+            );
+
             let state = api::AppState {
                 db,
                 cfg: cfg_lock,
                 engine,
                 tx,
-                install_job: Arc::new(RwLock::new(setup::InstallJobState::default())),
+                install_job,
             };
             let app = api::build_router(state);
 

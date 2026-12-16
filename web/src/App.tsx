@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Command, Settings, Smartphone } from 'lucide-react';
 import {
   api,
@@ -7,6 +7,7 @@ import {
   setRemoteToken,
   SetupStatus,
 } from './api';
+import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews } from './cache';
 import { NowView } from './views/NowView';
 import { FlowView } from './views/FlowView';
 import { HealthDrawer, HealthView } from './views/HealthView';
@@ -18,9 +19,10 @@ export type Tab = 'now' | 'flow' | 'health';
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('now');
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [setup, setSetup] = useState<SetupStatus | null>(null);
+  const [overview, setOverview] = useState<OverviewPayload | null>(() => getCached('overview'));
+  const [setup, setSetup] = useState<SetupStatus | null>(() => getCached('setup:status'));
   const [refreshTick, setRefreshTick] = useState(0);
+  const sseTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
@@ -39,9 +41,12 @@ export default function App() {
     }, 3800);
   }, []);
 
-  const loadCore = useCallback(async () => {
+  const loadCore = useCallback(async (force = false) => {
     try {
-      const [ov, st] = await Promise.all([api.overview(), api.setupStatus()]);
+      const [ov, st] = await Promise.all([
+        fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force }),
+        fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force }),
+      ]);
       setOverview(ov);
       setSetup(st);
       setNeedsPairing(false);
@@ -88,7 +93,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadCore();
+    loadCore(refreshTick > 0);
+    if (refreshTick === 0) {
+      prefetchAllViews();
+    }
   }, [loadCore, refreshTick]);
 
   useEffect(() => {
@@ -99,8 +107,37 @@ export default function App() {
     const tok = getRemoteToken();
     const url = tok ? `/api/events?token=${encodeURIComponent(tok)}` : '/api/events';
     const es = new EventSource(url);
-    es.onmessage = () => setRefreshTick((n) => n + 1);
-    return () => es.close();
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string; data?: unknown };
+        if (msg.type === 'arena_progress' || msg.type === 'arena_finished') {
+          window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
+          if (msg.type === 'arena_finished') {
+            invalidateCachedPrefix('arena');
+          }
+          return;
+        }
+        if (msg.type === 'economics_updated') invalidateCachedPrefix('economics:');
+        if (msg.type === 'setup_updated' || msg.type === 'models_intel_updated') {
+          invalidateCachedPrefix('setup:');
+          invalidateCachedPrefix('models:');
+        }
+        if (msg.type === 'work_order_step') {
+          // High-frequency step ticks shouldn't re-fetch heavy analytics pages
+          return;
+        }
+      } catch {
+        // non-JSON heartbeat
+      }
+      if (sseTimerRef.current) window.clearTimeout(sseTimerRef.current);
+      sseTimerRef.current = window.setTimeout(() => {
+        setRefreshTick((n) => n + 1);
+      }, 1100);
+    };
+    return () => {
+      if (sseTimerRef.current) window.clearTimeout(sseTimerRef.current);
+      es.close();
+    };
   }, [needsPairing]);
 
   async function handlePairSubmit(e: React.FormEvent) {

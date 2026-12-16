@@ -32,6 +32,7 @@ import {
   SetupStatus,
   WikiPage,
 } from '../api';
+import { fetchCached, getCached, setCached } from '../cache';
 
 interface Props {
   overview: OverviewPayload;
@@ -61,8 +62,8 @@ export function NowView({
   onRefresh,
   onToast,
 }: Props) {
-  const [agora, setAgora] = useState<AgoraSnapshot | null>(null);
-  const [econ, setEcon] = useState<EconomicsReport | null>(null);
+  const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
+  const [econ, setEcon] = useState<EconomicsReport | null>(() => getCached('economics:30'));
   const [summarizing, setSummarizing] = useState(false);
   const autoSummarizedRef = useRef(false);
 
@@ -94,8 +95,7 @@ export function NowView({
   const [savingHf, setSavingHf] = useState(false);
 
   useEffect(() => {
-    api
-      .agoraGet()
+    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 25_000, force: refreshTick > 0 })
       .then((snap) => {
         setAgora(snap);
         if (snap.needs_gpu_summary && !autoSummarizedRef.current) {
@@ -103,13 +103,18 @@ export function NowView({
           setSummarizing(true);
           api
             .agoraSummarize()
-            .then(setAgora)
+            .then((s) => {
+              setCached('agora', s);
+              setAgora(s);
+            })
             .catch(() => {})
             .finally(() => setSummarizing(false));
         }
       })
       .catch(() => {});
-    api.economics(30).then(setEcon).catch(() => {});
+    fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000 })
+      .then(setEcon)
+      .catch(() => {});
   }, [refreshTick]);
 
   const selectedProject: ProjectPulse | null =

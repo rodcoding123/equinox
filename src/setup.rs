@@ -1301,7 +1301,7 @@ pub async fn test_local_engine(
     }))
 }
 
-async fn detect_ollama_models() -> Vec<String> {
+pub(crate) async fn detect_ollama_models() -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
 
     // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests/registry.ollama.ai/library/<name>/<tag>

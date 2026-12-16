@@ -15,6 +15,7 @@ import {
   fmtMoney,
   fmtTokens,
 } from '../api';
+import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import { DailyCostChart, providerColor } from './InsightCharts';
 
 interface Props {
@@ -32,8 +33,8 @@ export function EconomicsPanel({
   onOpenGateway,
   onToast,
 }: Props) {
-  const [report, setReport] = useState<EconomicsReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [report, setReport] = useState<EconomicsReport | null>(() => getCached(`economics:${days}`));
+  const [loading, setLoading] = useState(() => !getCached(`economics:${days}`));
   const [ledgerTab, setLedgerTab] = useState<'projects' | 'models'>('projects');
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -45,9 +46,15 @@ export function EconomicsPanel({
   const [usdToBrl, setUsdToBrl] = useState(5.8);
   const [kwhUsd, setKwhUsd] = useState(0.16);
 
-  async function load() {
+  async function load(force = false) {
+    const key = `economics:${days}`;
+    const cached = getCached<EconomicsReport>(key);
+    if (cached && !force) {
+      setReport(cached);
+      setLoading(false);
+    }
     try {
-      const rep = await api.economics(days);
+      const rep = await fetchCached(key, () => api.economics(days), { maxAgeMs: 45_000, force });
       setReport(rep);
       const findPlan = (p: string, fallback: number) =>
         rep.providers.find((x) => x.provider === p)?.monthly_plan_usd ?? fallback;
@@ -63,14 +70,17 @@ export function EconomicsPanel({
   }
 
   useEffect(() => {
-    load();
+    load(false);
   }, [days, refreshTick]);
 
   async function switchCurrency(next: 'USD' | 'BRL') {
     if (!report || report.currency === next) return;
-    setReport({ ...report, currency: next });
+    const optimistic = { ...report, currency: next };
+    setReport(optimistic);
+    setCached(`economics:${days}`, optimistic);
     try {
       await api.economicsConfig({ currency: next });
+      invalidateCachedPrefix('economics:');
     } catch {
       // keep optimistic currency
     }
@@ -88,8 +98,9 @@ export function EconomicsPanel({
         electricity_kwh_usd: Math.max(0, Number(kwhUsd) || 0.16),
       });
       setPlanModalOpen(false);
+      invalidateCachedPrefix('economics:');
       onToast('Valores das assinaturas atualizados.');
-      await load();
+      await load(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao salvar planos.');
     } finally {
