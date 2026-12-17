@@ -566,12 +566,12 @@ body,
    ========================================================= */
 .st-ombro-wrap {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  left: 20px;
+  bottom: 18px;
   z-index: 45;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: 10px;
 }
 
@@ -1363,6 +1363,83 @@ body,
   gap: 6px;
 }
 
+.eq-quickstart {
+  background: var(--eq-card);
+  border: 1px solid var(--eq-line-strong);
+  border-radius: var(--eq-r-lg);
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  box-shadow: var(--eq-shadow);
+}
+
+.eq-quickstart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.eq-quickstart-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.eq-qs-step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--eq-r-md);
+  background: var(--eq-subtle);
+  border: 1px solid var(--eq-line);
+}
+
+.eq-qs-step.done {
+  background: var(--eq-green-bg);
+  border-color: rgba(21, 128, 61, 0.2);
+}
+
+.eq-qs-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--eq-ink-1);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.eq-qs-step.done .eq-qs-num {
+  background: var(--eq-green);
+}
+
+.eq-ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  background: var(--eq-amber-bg);
+  color: var(--eq-amber);
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.eq-ctx-pill:hover {
+  background: #fef3c7;
+}
+
 /* Mobile Responsive (Equinox Remote PWA!) */
 @media (max-width: 720px) {
   .eq-savings-bar {
@@ -1394,21 +1471,32 @@ body,
   }
   .st-float-bar {
     height: 44px;
-    padding: 0 6px 0 10px;
+    padding: 0 6px 0 8px;
     gap: 4px;
     max-width: 100%;
+    overflow: hidden;
   }
   .st-pill-btn {
-    padding: 0 9px;
+    padding: 0 8px;
     font-size: 11.5px;
   }
   .st-brand-name,
-  .st-kbd-btn {
+  .st-kbd-btn,
+  .st-qr-btn {
     display: none;
   }
   .st-nav-btn {
-    padding: 5px 11px;
-    font-size: 12.5px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .eq-lane-chip {
+    font-size: 11px;
+    padding: 4px 7px;
+    gap: 4px;
+  }
+  .st-ombro-wrap {
+    left: 12px;
+    bottom: 14px;
   }
   .st-main {
     padding: 14px 14px 96px;

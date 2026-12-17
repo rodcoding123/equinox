@@ -91,11 +91,14 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         force,
       });
       setDash(d);
-      setRamGb(d.budget.min_free_ram_gb);
-      setVramPct(d.budget.max_vram_pct);
-      setCpuPct(d.budget.max_cpu_pct);
-      setGpuPct(d.budget.max_gpu_util_pct);
-      setMaxLvl(d.budget.max_level_cap);
+      // Never clobber unsaved user slider edits while the resource editor is open!
+      if (!slidersOpen) {
+        setRamGb(d.budget.min_free_ram_gb);
+        setVramPct(d.budget.max_vram_pct);
+        setCpuPct(d.budget.max_cpu_pct);
+        setGpuPct(d.budget.max_gpu_util_pct);
+        setMaxLvl(d.budget.max_level_cap);
+      }
       if (d.portfolio_optimizer?.best_value) {
         setBudgetSliderUsd((prev) =>
           prev === 240 ? Math.max(40, Math.round(d.portfolio_optimizer!.best_value.monthly_cost_usd)) : prev
@@ -849,12 +852,12 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   applyBudget(
                     { adaptive_enabled: e.target.checked },
                     e.target.checked
-                      ? 'Auto-Dialer Adaptativo ativado!'
-                      : 'Auto-Dialer pausado (travado em L1 seguro).'
+                      ? 'Otimização automática ativada!'
+                      : 'Otimização automática pausada (modo conservador).'
                   )
                 }
               />
-              Auto-Dialer ativo
+              Otimização automática ativa
             </label>
           </div>
 

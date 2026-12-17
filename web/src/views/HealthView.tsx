@@ -102,29 +102,31 @@ export function HealthView({
   }, [requestedDrawer, onClearRequestedDrawer]);
 
   async function loadAll(force = false) {
-    // Only fetch what the active sub-tab actually renders (<=3 initial requests instead of 7!)
+    // Strictly <=3 requests on Eficiência mount: benchmarks, context_diet, AND filter_stats (so terminal switch is always accurate!)
     if (healthMode !== 'efficiency' && !drawer) {
       return;
     }
     const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
     if (cachedB) setBench(cachedB);
-    const [b, d, k] = await Promise.all([
+    const [b, d, f] = await Promise.all([
       fetchCached(`benchmarks:${days}`, () => api.benchmarks(days), { maxAgeMs: 45_000, force }).catch(() => null),
       fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
-      fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000, force }).catch(() => null),
+      fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
     ]);
     if (b) setBench(b);
     if (d) setDiet(d);
-    if (k) setKaizen(k);
+    if (f) setFilterStats(f);
   }
 
   // Lazy-fetch drawer-only telemetry when opened
   useEffect(() => {
-    if (drawer === 'gateway' && !gateway) {
+    if (drawer === 'gateway') {
       fetchCached('gateway', () => api.mcpGateway(), { maxAgeMs: 60_000 }).then(setGateway).catch(() => {});
-    } else if (drawer === 'filter' && !filterStats) {
+    } else if (drawer === 'filter') {
       fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000 }).then(setFilterStats).catch(() => {});
-    } else if (drawer === 'report' && !insights) {
+    } else if (drawer === 'kaizen') {
+      fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000 }).then(setKaizen).catch(() => {});
+    } else if (drawer === 'report') {
       fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000 }).then(setInsights).catch(() => {});
     }
   }, [drawer]);
@@ -147,10 +149,13 @@ export function HealthView({
   }
 
   async function handleToggleFilter(next: boolean) {
+    if (!filterStats) return;
     setBusy('filter_toggle');
     try {
       await api.filterConfig(next);
       setFilterStats((prev) => (prev ? { ...prev, cli_filter_enabled: next } : prev));
+      const fresh = await fetchCached('filter_stats', () => api.filterStats(), { force: true }).catch(() => null);
+      if (fresh) setFilterStats(fresh);
       onToast(next ? 'Modo enxuto no terminal ativado.' : 'Modo enxuto pausado.');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao alterar filtro.');
@@ -179,7 +184,9 @@ export function HealthView({
     try {
       const r = await api.mcpGatewayAbsorb(provider);
       onToast(r.message || 'Ferramentas movidas para carregamento sob demanda (backup salvo).');
-      await loadAll();
+      const freshGw = await fetchCached('gateway', () => api.mcpGateway(), { force: true }).catch(() => null);
+      if (freshGw) setGateway(freshGw);
+      await loadAll(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao ativar modo leve.');
     } finally {
@@ -192,7 +199,9 @@ export function HealthView({
     try {
       const r = await api.mcpGatewayRestore(provider);
       onToast(r.message || 'Backup restaurado com sucesso.');
-      await loadAll();
+      const freshGw = await fetchCached('gateway', () => api.mcpGateway(), { force: true }).catch(() => null);
+      if (freshGw) setGateway(freshGw);
+      await loadAll(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao restaurar backup.');
     } finally {
@@ -417,9 +426,10 @@ export function HealthView({
             <div className="st-row-right" onClick={(e) => e.stopPropagation()}>
               <button
                 className={`eq-switch ${filterStats?.cli_filter_enabled ? 'on' : ''}`}
-                disabled={busy === 'filter_toggle'}
-                onClick={() => handleToggleFilter(!(filterStats?.cli_filter_enabled ?? true))}
+                disabled={!filterStats || busy === 'filter_toggle'}
+                onClick={() => filterStats && handleToggleFilter(!filterStats.cli_filter_enabled)}
                 aria-label="Alternar modo enxuto no terminal"
+                title={!filterStats ? 'Carregando estado do filtro…' : undefined}
               />
               <ChevronRight size={15} color="var(--eq-ink-4)" onClick={() => setDrawer('filter')} />
             </div>

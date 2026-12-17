@@ -1440,6 +1440,7 @@ export interface ProjectPulse {
   dirty_files_count: number;
   has_collision: boolean;
   has_obese_session: boolean;
+  context_health_pct?: number;
   wiki_exists: boolean;
   last_active_label: string;
   pending_handoff: SessionHandoff | null;

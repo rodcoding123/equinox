@@ -4,12 +4,13 @@ use crate::llm::LocalEngineManager;
 use crate::providers;
 use crate::warm_cache;
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use tokio::sync::broadcast;
@@ -72,7 +73,7 @@ pub struct PeerReviewVote {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CouncilReviewResult {
-    /// "unanimous_pass" | "single_pass" | "partial_pass" | "disagreement" | "blocker" | "incomplete"
+    /// "unanimous_pass" | "single_pass" | "partial_pass" | "clean_tree" | "disagreement" | "blocker" | "incomplete"
     pub consensus: String,
     pub disagreement_pt: Option<String>,
     pub card: ReviewCard,
@@ -82,6 +83,7 @@ pub struct CouncilReviewResult {
     pub files_covered: usize,
     pub files_total: usize,
     pub untracked_files: Vec<String>,
+    pub omitted_files: Vec<String>,
     pub diff_fingerprint: String,
     pub deduplicated: bool,
 }
@@ -98,6 +100,8 @@ struct ExtractedDiff {
     lines_removed: i64,
     changed_files: Vec<String>,
     untracked_files: Vec<String>,
+    omitted_files: Vec<String>,
+    has_omitted_content: bool,
     fingerprint: String,
 }
 
@@ -114,11 +118,17 @@ pub fn canonicalize_repo_path(raw: &str) -> String {
     s
 }
 
-/// Redacts secrets, tokens, private keys, and `.env` credential assignments before external peer dispatch.
+/// Checks BEFORE redaction whether raw diff contains PEM private key material (even incomplete blocks!).
+fn contains_pem_private_key(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("-----begin ") && lower.contains("private key-----")
+}
+
+/// Redacts secrets, tokens, PEM private keys (complete OR truncated), JSON credentials, DB URLs, and `.env` assignments.
 pub fn redact_secrets_in_diff(diff: &str) -> String {
     let patterns = [
-        // Multi-line PEM private keys
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        // Complete OR incomplete/truncated PEM private key blocks (stops at END marker, next diff header, or EOF)
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\ndiff --git |$)",
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
         // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack tokens
         r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
@@ -139,6 +149,22 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
             out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
         }
     }
+    // Redact database/broker URLs containing embedded passwords (`postgres://user:pass@host`)
+    if let Ok(url_re) = Regex::new(
+        r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]+:)([^@\s/]+)(@)",
+    ) {
+        out = url_re
+            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+            .into_owned();
+    }
+    // Redact quoted JSON/JS credential properties (`"password": "..."`, `"apiKey": "..."`, etc.)
+    if let Ok(json_re) = Regex::new(
+        r#"(?i)(["'](?:[A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|private_?key|client_?secret|signing_?key))["']\s*:\s*["'])([^"'\r\n]{6,})(["'])"#,
+    ) {
+        out = json_re
+            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+            .into_owned();
+    }
     // Redact .env / config secret key=value assignments while preserving key names
     if let Ok(env_re) = Regex::new(
         r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*\s*[:=]\s*["']?)([^\s"'#]{6,})(["']?)"#,
@@ -150,13 +176,18 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
     out
 }
 
-/// Returns true if high-risk secret markers still appear present even after redaction (fail-closed guard).
+/// Belt-and-suspenders post-redaction check: detects if any known secret prefix survived redaction.
 fn has_unresolved_secret_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("begin rsa private key")
         || lower.contains("begin openssh private key")
         || lower.contains("begin ec private key")
         || lower.contains("begin private key")
+        || lower.contains("sk_live_")
+        || lower.contains("sk-proj-")
+        || lower.contains("sk-ant-")
+        || lower.contains("github_pat_")
+        || text.contains("AKIA")
 }
 
 fn sha256_short(input: &str) -> String {
@@ -170,7 +201,7 @@ fn sha256_short(input: &str) -> String {
         .collect::<String>()
 }
 
-fn run_git_checked(repo_path: &str, args: &[&str]) -> Result<String> {
+fn run_git_checked(repo_path: &str, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_path)
@@ -185,7 +216,12 @@ fn run_git_checked(repo_path: &str, args: &[&str]) -> Result<String> {
             if stderr.is_empty() { "exit != 0".to_string() } else { stderr }
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(out.stdout)
+}
+
+fn run_git_checked_str(repo_path: &str, args: &[&str]) -> Result<String> {
+    let bytes = run_git_checked(repo_path, args)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 fn parse_numstat(numstat: &str) -> (i64, i64, i64, Vec<String>) {
@@ -207,6 +243,49 @@ fn parse_numstat(numstat: &str) -> (i64, i64, i64, Vec<String>) {
     (files.len() as i64, added, removed, files)
 }
 
+/// Safely reads AT MOST `max_bytes` from a verified regular file strictly inside `repo_root` (NEVER follows symlinks!).
+fn read_bounded_regular_file(
+    repo_root: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> std::result::Result<(Vec<u8>, u64, bool, u64), String> {
+    let full = repo_root.join(rel_path);
+    let sym_meta = std::fs::symlink_metadata(&full)
+        .map_err(|e| format!("ilegível ({e})"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("symlink ignorado por segurança".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("não é arquivo regular".to_string());
+    }
+    let canon_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| format!("repo inválido ({e})"))?;
+    let canon_file = std::fs::canonicalize(&full)
+        .map_err(|e| format!("caminho inválido ({e})"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("caminho escapa da raiz do repositório".to_string());
+    }
+    let total_len = sym_meta.len();
+    let mtime_secs = sym_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut file = std::fs::File::open(&canon_file)
+        .map_err(|e| format!("erro ao abrir ({e})"))?;
+    let mut buf = Vec::with_capacity((total_len as usize).min(max_bytes + 1));
+    file.by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("erro de leitura ({e})"))?;
+    let truncated = buf.len() > max_bytes || total_len > max_bytes as u64;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, total_len, truncated, mtime_secs))
+}
+
 fn extract_diff(
     db: &Db,
     repo_path: &str,
@@ -224,6 +303,7 @@ fn extract_diff(
                 "Work Order `{wo_id}` não possui diff gravado para revisão — nada pode ser aprovado."
             ));
         }
+        let has_wo_trunc = d.contains("...[truncated]") || d.contains("TRUNCATED");
         let (fc, add, rem, files) = parse_diff_metrics(&d);
         let fp = sha256_short(&format!("{}\n{}", wo.id, d));
         return Ok(ExtractedDiff {
@@ -237,6 +317,12 @@ fn extract_diff(
             lines_removed: rem,
             changed_files: files,
             untracked_files: vec![],
+            omitted_files: if has_wo_trunc {
+                vec!["work_order_diff_truncated".to_string()]
+            } else {
+                vec![]
+            },
+            has_omitted_content: has_wo_trunc,
             fingerprint: fp,
         });
     }
@@ -247,7 +333,7 @@ fn extract_diff(
     }
 
     // H1: Verify valid Git repository explicitly (NEVER fall back to empty diff -> fake "safe"!)
-    let inside = run_git_checked(&canonical_repo, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = run_git_checked_str(&canonical_repo, &["rev-parse", "--is-inside-work-tree"])?;
     if inside.trim() != "true" {
         return Err(anyhow!(
             "Diretório `{canonical_repo}` não é uma worktree Git válida."
@@ -261,24 +347,23 @@ fn extract_diff(
         .unwrap_or(false);
 
     let (stat_tracked, numstat_raw, mut diff) = if has_head {
-        let st = run_git_checked(&canonical_repo, &["diff", "--stat", "HEAD"])?;
-        let ns = run_git_checked(&canonical_repo, &["diff", "--numstat", "HEAD"])?;
-        let df = run_git_checked(&canonical_repo, &["diff", "HEAD"])?;
+        let st = run_git_checked_str(&canonical_repo, &["diff", "--stat", "HEAD"])?;
+        let ns = run_git_checked_str(&canonical_repo, &["diff", "--numstat", "HEAD"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "HEAD"])?;
         (st, ns, df)
     } else {
-        // Unborn HEAD (brand-new repo with 0 commits): inspect staged diff cleanly
-        let st = run_git_checked(&canonical_repo, &["diff", "--cached", "--stat"])?;
-        let ns = run_git_checked(&canonical_repo, &["diff", "--cached", "--numstat"])?;
-        let df = run_git_checked(&canonical_repo, &["diff", "--cached"])?;
+        let st = run_git_checked_str(&canonical_repo, &["diff", "--cached", "--stat"])?;
+        let ns = run_git_checked_str(&canonical_repo, &["diff", "--cached", "--numstat"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "--cached"])?;
         (st, ns, df)
     };
 
-    // H1: Discover untracked non-ignored files so repos with only new files are NEVER rubber-stamped "safe"
-    let porcelain = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-uall"])?;
+    // Machine-readable NUL-delimited status (`-z`): zero filename quoting bugs!
+    let porcelain_z = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-z", "-uall"])?;
     let mut untracked_files: Vec<String> = Vec::new();
-    for line in porcelain.lines() {
-        if let Some(rest) = line.strip_prefix("?? ") {
-            let p = rest.trim().trim_matches('"').to_string();
+    for entry in porcelain_z.split(|b| *b == 0) {
+        if entry.len() > 3 && &entry[0..3] == b"?? " {
+            let p = String::from_utf8_lossy(&entry[3..]).to_string();
             if !p.is_empty() {
                 untracked_files.push(p);
             }
@@ -295,6 +380,10 @@ fn extract_diff(
     }
 
     let mut stat = stat_tracked;
+    let mut omitted_files: Vec<String> = Vec::new();
+    let mut has_omitted_content = false;
+    let mut untracked_fp_meta = String::new();
+
     if !untracked_files.is_empty() {
         stat.push_str(&format!(
             "\nArquivos novos (untracked, {}): {}",
@@ -306,44 +395,73 @@ fn extract_diff(
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        for uf in untracked_files.iter().take(UNTRACKED_PREVIEW_MAX_FILES) {
+        for (idx, uf) in untracked_files.iter().enumerate() {
             if !changed_files.contains(uf) {
                 changed_files.push(uf.clone());
                 files_changed += 1;
             }
-            let full_path = root.join(uf);
-            if let Ok(bytes) = std::fs::read(&full_path) {
-                // Skip obvious binaries (NUL bytes)
-                if !bytes.iter().take(1024).any(|b| *b == 0) {
-                    let preview_raw = String::from_utf8_lossy(
-                        &bytes[..bytes.len().min(UNTRACKED_PREVIEW_MAX_BYTES)],
-                    );
-                    let added_lines = preview_raw.lines().count() as i64;
-                    lines_added += added_lines;
-                    diff.push_str(&format!("\ndiff --git a/{uf} b/{uf}\nnew file (untracked)\n+++ b/{uf}\n"));
-                    for l in preview_raw.lines() {
-                        diff.push('+');
-                        diff.push_str(l);
-                        diff.push('\n');
+            if idx >= UNTRACKED_PREVIEW_MAX_FILES {
+                // Still record full metadata (size + mtime) in fingerprint so edits always bust cache!
+                let meta_tag = std::fs::symlink_metadata(root.join(uf))
+                    .map(|m| {
+                        let mt = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        format!("{uf}:{}:{mt};", m.len())
+                    })
+                    .unwrap_or_else(|_| format!("{uf}:err;"));
+                untracked_fp_meta.push_str(&meta_tag);
+                omitted_files.push(format!("{uf} (acima do limite de prévia)"));
+                has_omitted_content = true;
+                continue;
+            }
+
+            match read_bounded_regular_file(root, uf, UNTRACKED_PREVIEW_MAX_BYTES) {
+                Ok((bytes, total_len, truncated, mtime_secs)) => {
+                    untracked_fp_meta.push_str(&format!("{uf}:{total_len}:{mtime_secs};"));
+                    if bytes.iter().take(1024).any(|b| *b == 0) {
+                        diff.push_str(&format!(
+                            "\ndiff --git a/{uf} b/{uf}\nBinary untracked file ({total_len} bytes)\n"
+                        ));
+                        omitted_files.push(format!("{uf} (binário, {total_len} bytes)"));
+                        has_omitted_content = true;
+                    } else {
+                        let preview_raw = String::from_utf8_lossy(&bytes);
+                        lines_added += preview_raw.lines().count() as i64;
+                        diff.push_str(&format!(
+                            "\ndiff --git a/{uf} b/{uf}\nnew file (untracked)\n+++ b/{uf}\n"
+                        ));
+                        for l in preview_raw.lines() {
+                            diff.push('+');
+                            diff.push_str(l);
+                            diff.push('\n');
+                        }
+                        if truncated {
+                            diff.push_str(&format!(
+                                "+[TRUNCATED untracked file: {} bytes previewed of {} bytes total]\n",
+                                bytes.len(),
+                                total_len
+                            ));
+                            omitted_files.push(format!("{uf} (truncado: {total_len} bytes)"));
+                            has_omitted_content = true;
+                        }
                     }
-                    if bytes.len() > UNTRACKED_PREVIEW_MAX_BYTES {
-                        diff.push_str(&format!("+[TRUNCATED untracked file: {} bytes total]\n", bytes.len()));
-                    }
-                } else {
-                    diff.push_str(&format!("\ndiff --git a/{uf} b/{uf}\nBinary untracked file ({} bytes)\n", bytes.len()));
                 }
-            }
-        }
-        // Account for any remaining untracked files beyond preview cap
-        for uf in untracked_files.iter().skip(UNTRACKED_PREVIEW_MAX_FILES) {
-            if !changed_files.contains(uf) {
-                changed_files.push(uf.clone());
-                files_changed += 1;
+                Err(reason) => {
+                    untracked_fp_meta.push_str(&format!("{uf}:skip:{reason};"));
+                    omitted_files.push(format!("{uf} ({reason})"));
+                    has_omitted_content = true;
+                }
             }
         }
     }
 
-    let fp = sha256_short(&format!("{canonical_repo}\n{stat}\n{diff}"));
+    let fp = sha256_short(&format!(
+        "{canonical_repo}\n{stat}\n{untracked_fp_meta}\n{diff}"
+    ));
     Ok(ExtractedDiff {
         source_kind: "git_diff".to_string(),
         source_ref: format!("diff:{}", &fp[..12]),
@@ -355,22 +473,42 @@ fn extract_diff(
         lines_removed,
         changed_files,
         untracked_files,
+        omitted_files,
+        has_omitted_content,
         fingerprint: fp,
     })
 }
 
-fn compute_diff_coverage(redacted_diff: &str, total_files: usize) -> (String, u8, usize) {
+fn compute_diff_coverage(
+    redacted_diff: &str,
+    total_files: usize,
+    omitted_count: usize,
+    has_omitted_content: bool,
+) -> (String, u8, usize) {
     let total_chars = redacted_diff.chars().count();
-    if total_chars == 0 {
+    if total_chars == 0 && !has_omitted_content {
         return (String::new(), 100, total_files);
     }
     let clip: String = redacted_diff.chars().take(REVIEW_DIFF_CLIP_CHARS).collect();
     let sent_chars = clip.chars().count();
-    let coverage_pct = if sent_chars >= total_chars {
+    let mut coverage_pct = if total_chars == 0 {
+        if has_omitted_content { 1u8 } else { 100u8 }
+    } else if sent_chars >= total_chars && !has_omitted_content {
         100u8
+    } else if sent_chars >= total_chars && has_omitted_content {
+        let covered_ratio = if total_files > 0 {
+            ((total_files.saturating_sub(omitted_count)) as f64 / total_files as f64) * 100.0
+        } else {
+            50.0
+        };
+        (covered_ratio.floor() as u8).clamp(1, 99)
     } else {
         (((sent_chars as f64 / total_chars as f64) * 100.0).floor() as u8).clamp(1, 99)
     };
+    if has_omitted_content && coverage_pct >= 100 {
+        coverage_pct = 99;
+    }
+
     let mut covered_files = BTreeSet::new();
     for line in clip.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -390,7 +528,10 @@ fn compute_diff_coverage(redacted_diff: &str, total_files: usize) -> (String, u8
     } else if coverage_pct == 100 {
         total_files
     } else {
-        covered_files.len().min(total_files)
+        covered_files
+            .len()
+            .min(total_files.saturating_sub(omitted_count).max(0))
+            .min(total_files)
     };
     (clip, coverage_pct, files_covered)
 }
@@ -423,7 +564,7 @@ async fn run_single_peer_vote(
     let started = std::time::Instant::now();
     let coverage_note = if coverage_pct < 100 {
         format!(
-            "ATENÇÃO: este trecho cobre apenas {coverage_pct}% do diff ({files_covered}/{files_total} arquivos). NÃO afirme que todos os arquivos foram revisados."
+            "ATENÇÃO: este trecho cobre apenas {coverage_pct}% do diff ({files_covered}/{files_total} arquivos completos). NÃO afirme que todos os arquivos foram revisados."
         )
     } else {
         format!("Cobertura completa: 100% do diff ({files_total} arquivo(s)).")
@@ -620,7 +761,7 @@ pub fn synthesize_council_consensus(
             "partial_pass",
             "check",
             Some(format!(
-                "Cobertura parcial ({coverage_pct}% do diff) — o restante não foi lido e precisa de conferência."
+                "Cobertura parcial ({coverage_pct}% do diff) — há conteúdo truncado/omitido que precisa de conferência."
             )),
         );
     }
@@ -635,8 +776,23 @@ pub fn synthesize_council_consensus(
     ("unanimous_pass", "safe", None)
 }
 
+fn parse_stored_consensus(source_kind: &str, fallback_verdict: &str) -> String {
+    if let Some(rest) = source_kind.strip_prefix("council:") {
+        if let Some((cons, _)) = rest.split_once(':') {
+            if !cons.is_empty() {
+                return cons.to_string();
+            }
+        }
+    }
+    match fallback_verdict {
+        "blocker" => "blocker".to_string(),
+        "safe" => "unanimous_pass".to_string(),
+        _ => "disagreement".to_string(),
+    }
+}
+
 /// Generates a human-digestible 3-bullet Executive Review Card ("Driver -> Isolated Read-Only Reviewer").
-/// Fails closed on git errors, partial coverage, malformed output, or unresolved secrets.
+/// Fails closed on git errors, partial/omitted coverage, malformed output, or sensitive private-key material.
 pub async fn generate_review_card(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -654,19 +810,28 @@ pub async fn generate_review_card(
         .unwrap_or_else(|| "local".to_string());
 
     let mut static_risks = static_risk_scan(&extracted.diff_text);
+    let raw_had_pem = contains_pem_private_key(&extracted.diff_text);
     let redacted_diff = redact_secrets_in_diff(&extracted.diff_text);
     let redacted_stat = redact_secrets_in_diff(&extracted.stat_text);
     let safe_project = redact_secrets_in_diff(&project);
-    if has_unresolved_secret_marker(&redacted_diff) || has_unresolved_secret_marker(&redacted_stat) {
+    if raw_had_pem
+        || has_unresolved_secret_marker(&redacted_diff)
+        || has_unresolved_secret_marker(&redacted_stat)
+    {
         reviewer = "local".to_string();
-        static_risks.push("Material sensível de chave privada detectado — envio externo bloqueado (mantido só na GPU local).".into());
+        static_risks.push("Material sensível detectado — envio externo bloqueado (mantido só na GPU local).".into());
     }
 
-    let (diff_clip, coverage_pct, files_covered) =
-        compute_diff_coverage(&redacted_diff, extracted.files_changed.max(0) as usize);
+    let (diff_clip, coverage_pct, files_covered) = compute_diff_coverage(
+        &redacted_diff,
+        extracted.files_changed.max(0) as usize,
+        extracted.omitted_files.len(),
+        extracted.has_omitted_content,
+    );
 
     let (verdict, headline_pt, changes_pt, risks_pt) = if extracted.diff_text.trim().is_empty()
         && extracted.untracked_files.is_empty()
+        && !extracted.has_omitted_content
     {
         (
             "safe".to_string(),
@@ -702,7 +867,7 @@ pub async fn generate_review_card(
                 extracted.files_changed
             );
             risks.push(format!(
-                "Apenas {coverage_pct}% do diff coube no contexto ({files_covered}/{} arquivos).",
+                "Apenas {coverage_pct}% do diff foi coberto ({files_covered}/{} arquivos completos).",
                 extracted.files_changed
             ));
         }
@@ -786,10 +951,10 @@ fn select_independent_reviewers(
 }
 
 /// Proactive Cross-Provider Adversarial Council Review:
-/// - Verified isolated tool-disabled peer CLIs in empty sandbox dirs (NEVER mutating user repo)
-/// - Deduplicates identical `(canonical_repo, diff_fingerprint, reviewers)` within 10 minutes
-/// - Enforces secret redaction & local-only fallback on unresolved private-key material
-/// - Requires >=2 distinct completed safe votes AND 100% diff coverage for `unanimous_pass`
+/// - Verified isolated tool-disabled & hook-disabled peer CLIs in ephemeral sandbox dirs
+/// - Regular-file-only bounded untracked discovery (zero symlink escape, zero OOM)
+/// - Full coverage tracking & fingerprint (omitted/truncated files NEVER get 100% / `unanimous_pass`)
+/// - Lossless SQL-windowed 10-minute deduplication preserving exact original consensus
 pub async fn generate_adversarial_council_review(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -801,16 +966,18 @@ pub async fn generate_adversarial_council_review(
     let project = resolve_project_name(req.project.as_deref(), &extracted.canonical_repo);
     let mut static_risks = static_risk_scan(&extracted.diff_text);
 
+    let raw_had_pem = contains_pem_private_key(&extracted.diff_text);
     let redacted_diff = redact_secrets_in_diff(&extracted.diff_text);
     let redacted_stat = redact_secrets_in_diff(&extracted.stat_text);
     let safe_project = redact_secrets_in_diff(&project);
 
-    let unresolved_secret =
-        has_unresolved_secret_marker(&redacted_diff) || has_unresolved_secret_marker(&redacted_stat);
-    let force_local_only = req.local_only || unresolved_secret;
-    if unresolved_secret {
+    let sensitive_block = raw_had_pem
+        || has_unresolved_secret_marker(&redacted_diff)
+        || has_unresolved_secret_marker(&redacted_stat);
+    let force_local_only = req.local_only || sensitive_block;
+    if sensitive_block {
         static_risks.push(
-            "Material sensível de chave privada detectado — envio externo bloqueado (mantido só na GPU local)."
+            "Material sensível detectado — envio externo bloqueado (mantido só na GPU local)."
                 .into(),
         );
     }
@@ -822,32 +989,25 @@ pub async fn generate_adversarial_council_review(
         force_local_only,
     );
     let reviewer_label = format!("council:{}", selected.join("+"));
-    let (diff_clip, coverage_pct, files_covered) =
-        compute_diff_coverage(&redacted_diff, extracted.files_changed.max(0) as usize);
+    let (diff_clip, coverage_pct, files_covered) = compute_diff_coverage(
+        &redacted_diff,
+        extracted.files_changed.max(0) as usize,
+        extracted.omitted_files.len(),
+        extracted.has_omitted_content,
+    );
 
-    // H4: Idempotent deduplication within 10 minutes for identical (canonical_repo, source_ref, reviewer_label)
-    let cutoff_10m = Utc::now() - Duration::minutes(10);
-    if let Ok(recent) = db.list_review_cards(None, 40) {
+    // Lossless SQL-windowed 10-minute deduplication (preserves exact original consensus!)
+    let cutoff_10m_iso = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+    if let Ok(recent) = db.list_review_cards_since(&cutoff_10m_iso, 200) {
         if let Some(existing) = recent.into_iter().find(|c| {
             canonicalize_repo_path(&c.repo_path).eq_ignore_ascii_case(&extracted.canonical_repo)
                 && c.source_ref == extracted.source_ref
                 && c.reviewer_engine == reviewer_label
-                && DateTime::parse_from_rfc3339(&c.created_at)
-                    .map(|dt| dt.with_timezone(&Utc) >= cutoff_10m)
-                    .unwrap_or(false)
         }) {
-            let consensus = if existing.verdict == "blocker" {
-                "blocker"
-            } else if existing.verdict == "safe" {
-                "unanimous_pass"
-            } else if coverage_pct < 100 {
-                "partial_pass"
-            } else {
-                "disagreement"
-            };
+            let stored_consensus = parse_stored_consensus(&existing.source_kind, &existing.verdict);
             return Ok(CouncilReviewResult {
-                consensus: consensus.to_string(),
-                disagreement_pt: if consensus == "unanimous_pass" {
+                consensus: stored_consensus.clone(),
+                disagreement_pt: if matches!(stored_consensus.as_str(), "unanimous_pass" | "clean_tree") {
                     None
                 } else {
                     Some(existing.headline_pt.clone())
@@ -859,14 +1019,16 @@ pub async fn generate_adversarial_council_review(
                 files_covered,
                 files_total: extracted.files_changed.max(0) as usize,
                 untracked_files: extracted.untracked_files,
+                omitted_files: extracted.omitted_files,
                 diff_fingerprint: extracted.fingerprint,
                 deduplicated: true,
             });
         }
     }
 
-    let nothing_to_review =
-        extracted.diff_text.trim().is_empty() && extracted.untracked_files.is_empty();
+    let nothing_to_review = extracted.diff_text.trim().is_empty()
+        && extracted.untracked_files.is_empty()
+        && !extracted.has_omitted_content;
 
     let votes: Vec<PeerReviewVote> = if nothing_to_review {
         vec![PeerReviewVote {
@@ -919,8 +1081,20 @@ pub async fn generate_adversarial_council_review(
     let mut risks_pt: Vec<String> = Vec::new();
     if coverage_pct < 100 {
         risks_pt.push(format!(
-            "Cobertura parcial: {coverage_pct}% do diff ({files_covered}/{} arquivos) foi lido pelos revisores.",
+            "Cobertura parcial: {coverage_pct}% do diff ({files_covered}/{} arquivos completos).",
             extracted.files_changed
+        ));
+    }
+    if !extracted.omitted_files.is_empty() {
+        risks_pt.push(format!(
+            "Arquivos omitidos/truncados: {}",
+            extracted
+                .omitted_files
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !extracted.untracked_files.is_empty() {
@@ -958,7 +1132,7 @@ pub async fn generate_adversarial_council_review(
         id: format!("rev_{}", &Uuid::new_v4().simple().to_string()[..10]),
         project: safe_project.clone(),
         repo_path: extracted.canonical_repo,
-        source_kind: format!("council_{}", extracted.source_kind),
+        source_kind: format!("council:{consensus}:{}", extracted.source_kind),
         source_ref: extracted.source_ref,
         reviewer_engine: reviewer_label,
         verdict: card_verdict.to_string(),
@@ -1027,6 +1201,7 @@ pub async fn generate_adversarial_council_review(
         files_covered,
         files_total: extracted.files_changed.max(0) as usize,
         untracked_files: extracted.untracked_files,
+        omitted_files: extracted.omitted_files,
         diff_fingerprint: extracted.fingerprint,
         deduplicated: false,
     })
@@ -1107,7 +1282,9 @@ fn parse_diff_metrics(diff: &str) -> (i64, i64, i64, Vec<String>) {
 fn static_risk_scan(diff: &str) -> Vec<String> {
     let mut risks = Vec::new();
     let mut has_console_log = false;
-    let mut has_unsafe_delete = false;
+    let mut has_unsafe_sql = false;
+    let mut has_destructive_shell = false;
+    let mut has_xss_eval = false;
     let mut has_secret_hint = false;
     for line in diff.lines() {
         if !line.starts_with('+') || line.starts_with("+++") {
@@ -1117,8 +1294,20 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
         if lower.contains("console.log(") {
             has_console_log = true;
         }
-        if lower.contains("delete from ") && !lower.contains("where ") {
-            has_unsafe_delete = true;
+        if (lower.contains("delete from ") && !lower.contains("where "))
+            || lower.contains("drop table ")
+            || lower.contains("truncate table ")
+        {
+            has_unsafe_sql = true;
+        }
+        if lower.contains("chmod 777") || lower.contains("rm -rf /") || lower.contains("rm -rf ~") {
+            has_destructive_shell = true;
+        }
+        if lower.contains("dangerouslysetinnerhtml")
+            || lower.contains(".innerhtml =")
+            || lower.contains("eval(")
+        {
+            has_xss_eval = true;
         }
         if (lower.contains("api_key = \"")
             || lower.contains("sk_live_")
@@ -1132,8 +1321,14 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
             has_secret_hint = true;
         }
     }
-    if has_unsafe_delete {
-        risks.push("Detectado `DELETE FROM` sem cláusula `WHERE` em linha adicionada.".into());
+    if has_unsafe_sql {
+        risks.push("Detectada operação SQL destrutiva (`DELETE` sem `WHERE`, `DROP TABLE` ou `TRUNCATE`) em linha adicionada.".into());
+    }
+    if has_destructive_shell {
+        risks.push("Comando destrutivo/inseguro (`chmod 777` ou `rm -rf`) detectado em linha adicionada.".into());
+    }
+    if has_xss_eval {
+        risks.push("Uso de `eval(` / `innerHTML` / `dangerouslySetInnerHTML` adicionado — revisar vetor XSS/injeção.".into());
     }
     if has_secret_hint {
         risks.push("Possível segredo/chave hardcoded em linha adicionada — verifique antes de commitar.".into());
@@ -1160,35 +1355,55 @@ mod tests {
 
     #[test]
     fn diff_metrics_and_static_risk_scan_catch_real_hazards() {
-        let sample = "+++ b/src/db.rs\n+DELETE FROM users;\n+console.log('dbg');\n-old line\n";
+        let sample = "+++ b/src/db.rs\n+DELETE FROM users;\n+DROP TABLE sessions;\n+el.innerHTML = userInput;\n+console.log('dbg');\n-old line\n";
         let (f, a, r, names) = parse_diff_metrics(sample);
         assert_eq!(f, 1);
-        assert_eq!(a, 2);
+        assert_eq!(a, 4);
         assert_eq!(r, 1);
         assert_eq!(names[0], "src/db.rs");
         let risks = static_risk_scan(sample);
-        assert!(risks.iter().any(|x| x.contains("DELETE FROM")));
+        assert!(risks.iter().any(|x| x.contains("SQL destrutiva")));
+        assert!(risks.iter().any(|x| x.contains("XSS")));
         assert!(risks.iter().any(|x| x.contains("console.log")));
     }
 
     #[test]
-    fn redacts_modern_provider_tokens_private_keys_and_env_values() {
+    fn redacts_json_creds_db_urls_incomplete_pems_and_provider_tokens() {
         let dirty = concat!(
             "+const a = 'sk-proj-AbCdEfGhIjKlMnOpQrStUv1234';\n",
             "+const b = 'github_pat_11ABCDEFG_0123456789abcdef';\n",
             "+const c = 'AKIAIOSFODNN7EXAMPLE';\n",
             "+const d = 'npm_abcdefghijklmnopqrstuvwxyz1234';\n",
             "+STRIPE_SECRET_KEY=whsec_supersecretvalue123\n",
-            "+-----BEGIN PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n+-----END PRIVATE KEY-----\n",
+            "+{\"password\": \"MyUltraSecretPass99\", \"apiKey\": \"super_secret_json_key_123\"}\n",
+            "+const db = 'postgres://admin:S3cr3tDbPass@db.internal:5432/prod';\n",
+            "+-----BEGIN PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwTruncatedNoEnd\n",
         );
+        assert!(contains_pem_private_key(dirty));
         let clean = redact_secrets_in_diff(dirty);
         assert!(!clean.contains("sk-proj-"));
         assert!(!clean.contains("github_pat_"));
         assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!clean.contains("npm_abc"));
         assert!(!clean.contains("whsec_supersecretvalue123"));
+        assert!(!clean.contains("MyUltraSecretPass99"));
+        assert!(!clean.contains("super_secret_json_key_123"));
+        assert!(!clean.contains("S3cr3tDbPass"));
         assert!(!clean.contains("MIIEvQIBADAN"));
+        assert!(!has_unresolved_secret_marker(&clean));
         assert!(clean.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn coverage_caps_below_100_when_untracked_files_are_omitted_or_truncated() {
+        let (_clip, pct, covered) = compute_diff_coverage("diff --git a/a.rs b/a.rs\n+hi\n", 7, 1, true);
+        assert!(pct < 100);
+        assert_eq!(covered, 1);
+
+        // Stored consensus roundtrip preserves clean_tree without turning into unanimous_pass
+        assert_eq!(parse_stored_consensus("council:clean_tree:git_diff", "safe"), "clean_tree");
+        assert_eq!(parse_stored_consensus("council:partial_pass:git_diff", "check"), "partial_pass");
+        assert_eq!(parse_stored_consensus("council:unanimous_pass:git_diff", "safe"), "unanimous_pass");
     }
 
     #[test]
@@ -1218,12 +1433,10 @@ mod tests {
                 error: None,
             },
         ];
-        // Partial coverage MUST NOT emit unanimous_pass!
         let (c_partial, v_partial, _) = synthesize_council_consensus(&two_safe, 42);
         assert_eq!(c_partial, "partial_pass");
         assert_eq!(v_partial, "check");
 
-        // Full coverage + 2 distinct independent safe votes => unanimous_pass!
         let (c_full, v_full, _) = synthesize_council_consensus(&two_safe, 100);
         assert_eq!(c_full, "unanimous_pass");
         assert_eq!(v_full, "safe");

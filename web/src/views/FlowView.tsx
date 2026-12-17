@@ -121,27 +121,34 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   }
 
   async function loadAll(force = false) {
-    const [o, tpls, tsk, wos, topo] = await Promise.all([
+    // Keep Flow initial load <=2 requests on the default map view; load routines/runs/partituras lazily on demand!
+    const [o, topo] = await Promise.all([
       fetchCached('orch', () => api.orchestratorOverview(), { maxAgeMs: 20_000, force }).catch(() => null),
-      fetchCached('templates', () => api.templatesList(), { maxAgeMs: 60_000, force }).catch(() => ({ items: [] })),
-      fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => ({ tasks: [], runs: [] })),
-      fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 20_000, force }).catch(() => ({ items: [] })),
       fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 6_000, force }).catch(() => null),
     ]);
-    if (o) {
-      setOrch(o);
+    if (o) setOrch(o);
+    if (topo) setTopology(topo);
+
+    if (sub === 'routines') {
+      const tsk = await fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => null);
+      if (tsk) setTasks(tsk.tasks);
+    } else if (sub === 'runs') {
+      const wos = await fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 20_000, force }).catch(() => null);
+      if (wos) setWorkOrders(wos.items);
     }
-    if (topo) {
-      setTopology(topo);
-    }
-    setTemplates(tpls.items);
-    setTasks(tsk.tasks);
-    setWorkOrders(wos.items);
   }
 
   useEffect(() => {
+    if (partiturasOpen && templates.length === 0) {
+      fetchCached('templates', () => api.templatesList(), { maxAgeMs: 60_000 })
+        .then((r) => setTemplates(r.items))
+        .catch(() => {});
+    }
+  }, [partiturasOpen]);
+
+  useEffect(() => {
     loadAll(refreshTick > 0);
-  }, [refreshTick]);
+  }, [refreshTick, sub]);
 
   // Real-time SSE push updates for live topology & local GPU FIFO queue (debounced 350ms, zero polling!)
   useEffect(() => {

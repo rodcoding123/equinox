@@ -1755,30 +1755,73 @@ fn pristine_backup_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(bak_name)
 }
 
+/// Atomic, verified write-once pristine backup.
+/// Writes and fsyncs a temp file first, verifies byte length == source, then commits atomically via `hard_link`
+/// so a write failure NEVER leaves a 0-byte/partial `.equinox.orig.bak` that later runs would mistakenly trust!
 fn backup_pristine_once(path: &std::path::Path) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
     }
     let bak = pristine_backup_path(path);
-    use std::io::Write;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&bak)
+    if bak.exists() {
+        return Ok(Some(bak));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Diretório pai inválido para {}", path.display()))?;
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Falha ao ler {} para backup original", path.display()))?;
+    let tmp = parent.join(format!(".equinox.bak.tmp.{}", uuid::Uuid::new_v4().simple()));
     {
-        Ok(mut f) => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("Falha ao ler {} para backup original", path.display()))?;
-            f.write_all(&bytes)
-                .with_context(|| format!("Falha ao gravar backup em {}", bak.display()))?;
-            let _ = f.sync_all();
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("Falha ao criar arquivo temporário de backup {}", tmp.display()))?;
+        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!("Falha ao gravar backup em {}: {e}", tmp.display()));
+        }
+    }
+    // Verify written size before atomic publish
+    let written_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if written_len != bytes.len() as u64 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!(
+            "Verificação de integridade do backup falhou (esperado {} bytes, gravado {} bytes).",
+            bytes.len(),
+            written_len
+        ));
+    }
+    match std::fs::hard_link(&tmp, &bak) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
             Ok(Some(bak))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some(bak)),
-        Err(e) => Err(anyhow!(
-            "Não foi possível criar backup imutável {} ({e}). Operação abortada para proteger sua configuração.",
-            bak.display()
-        )),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(Some(bak))
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard_link support: create_new + remove on partial error
+            use std::io::Write;
+            let _ = std::fs::remove_file(&tmp);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&bak) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                        let _ = std::fs::remove_file(&bak);
+                        return Err(anyhow!("Falha ao gravar backup em {}: {e}", bak.display()));
+                    }
+                    Ok(Some(bak))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some(bak)),
+                Err(e) => Err(anyhow!(
+                    "Não foi possível criar backup imutável {} ({e}). Operação abortada para proteger sua configuração.",
+                    bak.display()
+                )),
+            }
+        }
     }
 }
 
@@ -1828,11 +1871,37 @@ fn upsert_codex_mcp_toml(raw: &str, exe: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
-/// Strictly removes ONLY `[mcp_servers.equinox]` via `toml_edit`, preserving every unrelated section and user edit.
-fn remove_codex_mcp_toml(raw: &str) -> Result<(String, bool)> {
+/// Strictly removes ONLY `[mcp_servers.equinox]` (or restores a pre-existing original `[mcp_servers.equinox]`
+/// from `orig_bak_raw` when `--restore` is requested), preserving 100% of unrelated sections & post-install user edits.
+fn remove_or_restore_codex_mcp_toml(
+    raw: &str,
+    orig_bak_raw: Option<&str>,
+) -> Result<(String, bool, bool)> {
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .context("config.toml contém TOML inválido — remoção abortada para proteger suas configurações.")?;
+
+    let orig_equinox_item = orig_bak_raw
+        .and_then(|b| b.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|d| {
+            d.get("mcp_servers")
+                .and_then(|s| s.as_table_like())
+                .and_then(|t| t.get("equinox"))
+                .cloned()
+        });
+
+    if let Some(orig_item) = orig_equinox_item {
+        if !doc.contains_key("mcp_servers") {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            doc["mcp_servers"] = toml_edit::Item::Table(t);
+        }
+        if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
+            servers.insert("equinox", orig_item);
+            return Ok((doc.to_string(), true, true));
+        }
+    }
+
     let removed = if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
         servers.remove("equinox").is_some()
     } else {
@@ -1848,7 +1917,13 @@ fn remove_codex_mcp_toml(raw: &str) -> Result<(String, bool)> {
             doc.remove("mcp_servers");
         }
     }
-    Ok((doc.to_string(), removed))
+    Ok((doc.to_string(), removed, false))
+}
+
+#[cfg(test)]
+fn remove_codex_mcp_toml(raw: &str) -> Result<(String, bool)> {
+    let (s, changed, _) = remove_or_restore_codex_mcp_toml(raw, None)?;
+    Ok((s, changed))
 }
 
 /// Strictly validates & upserts `mcpServers.equinox` in any JSON MCP config file without wiping corrupt JSON.
@@ -1894,9 +1969,12 @@ fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_json_mcp_server(path: &std::path::Path) -> Result<bool> {
+fn remove_or_restore_json_mcp_server(
+    path: &std::path::Path,
+    restore_preexisting: bool,
+) -> Result<(bool, bool)> {
     if !path.is_file() {
-        return Ok(false);
+        return Ok((false, false));
     }
     let raw = std::fs::read_to_string(path)?;
     let mut root: Value = serde_json::from_str(&raw).with_context(|| {
@@ -1905,6 +1983,27 @@ fn remove_json_mcp_server(path: &std::path::Path) -> Result<bool> {
             path.display()
         )
     })?;
+
+    if restore_preexisting {
+        let bak = pristine_backup_path(path);
+        if let Ok(bak_raw) = std::fs::read_to_string(&bak) {
+            if let Ok(bak_root) = serde_json::from_str::<Value>(&bak_raw) {
+                if let Some(orig_eq) = bak_root
+                    .get("mcpServers")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("equinox"))
+                    .cloned()
+                {
+                    if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                        servers.insert("equinox".to_string(), orig_eq);
+                        atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+                        return Ok((true, true));
+                    }
+                }
+            }
+        }
+    }
+
     let removed = root
         .get_mut("mcpServers")
         .and_then(|v| v.as_object_mut())
@@ -1913,7 +2012,7 @@ fn remove_json_mcp_server(path: &std::path::Path) -> Result<bool> {
     if removed {
         atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
     }
-    Ok(removed)
+    Ok((removed, false))
 }
 
 fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Result<bool> {
@@ -1978,14 +2077,31 @@ fn merge_hook_event_group(
     event_key: &str,
     new_group: Option<Value>,
 ) {
-    let mut list: Vec<Value> = hooks_obj
+    let mut list: Vec<Value> = Vec::new();
+    for entry in hooks_obj
         .get(event_key)
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| !is_equinox_hook_entry(entry))
-        .collect();
+    {
+        // Preserve unrelated sibling hooks inside mixed hook groups!
+        if let Some(sub) = entry.get("hooks").and_then(|v| v.as_array()) {
+            let kept: Vec<Value> = sub
+                .iter()
+                .filter(|h| !is_equinox_hook_entry(h))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                let mut cloned = entry.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert("hooks".to_string(), Value::Array(kept));
+                }
+                list.push(cloned);
+            }
+        } else if !is_equinox_hook_entry(&entry) {
+            list.push(entry);
+        }
+    }
 
     if let Some(group) = new_group {
         list.push(group);
@@ -2678,28 +2794,23 @@ pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
     let mut actions = Vec::new();
     let mut warnings = Vec::new();
 
-    // 1. Codex config.toml — surgical toml_edit removal (preserves post-install edits!)
+    // 1. Codex config.toml — surgical toml_edit removal OR pre-existing registration restore (preserves post-install edits!)
     let codex_cfg = home.join(".codex").join("config.toml");
     if codex_cfg.is_file() {
         let raw = std::fs::read_to_string(&codex_cfg)?;
-        let (cleaned, removed) = remove_codex_mcp_toml(&raw)?;
-        if removed {
+        let bak_raw = if restore_backups {
+            std::fs::read_to_string(pristine_backup_path(&codex_cfg)).ok()
+        } else {
+            None
+        };
+        let (cleaned, changed, restored_orig) =
+            remove_or_restore_codex_mcp_toml(&raw, bak_raw.as_deref())?;
+        if changed {
             atomic_write_text(&codex_cfg, &cleaned)?;
-            actions.push("Codex: removed [mcp_servers.equinox] via toml_edit (post-install edits preserved)".to_string());
-        }
-        if restore_backups {
-            let bak = pristine_backup_path(&codex_cfg);
-            if bak.is_file() {
-                if let Ok(meta) = std::fs::metadata(&bak) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().map(|d| d.as_secs() > 7 * 86400).unwrap_or(false) {
-                            warnings.push(format!(
-                                "Original backup {} is >7 days old; kept surgical removal to avoid overwriting newer settings.",
-                                bak.display()
-                            ));
-                        }
-                    }
-                }
+            if restored_orig {
+                actions.push("Codex: restored pre-existing [mcp_servers.equinox] from pristine backup (post-install edits preserved)".to_string());
+            } else {
+                actions.push("Codex: removed [mcp_servers.equinox] via toml_edit (post-install edits preserved)".to_string());
             }
         }
     }
@@ -2715,17 +2826,19 @@ pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
     }
     for (label, path) in json_targets {
         if path.is_file() {
-            match remove_json_mcp_server(&path) {
-                Ok(true) => actions.push(format!("{label}: removed `mcpServers.equinox` cleanly (post-install edits preserved)")),
-                Ok(false) => {}
+            match remove_or_restore_json_mcp_server(&path, restore_backups) {
+                Ok((true, true)) => actions.push(format!("{label}: restored pre-existing `mcpServers.equinox` from pristine backup (post-install edits preserved)")),
+                Ok((true, false)) => actions.push(format!("{label}: removed `mcpServers.equinox` cleanly (post-install edits preserved)")),
+                Ok((false, _)) => {}
                 Err(e) => warnings.push(format!("{label}: skipped ({e})")),
             }
         }
     }
 
-    // 3. Hooks cleanup (Antigravity, Claude Code, Codex)
+    // 3. Hooks cleanup (BOTH ~/.gemini/config/hooks.json AND legacy ~/.gemini/antigravity/hooks.json, plus Claude & Codex)
     let hook_targets = [
-        ("Antigravity hooks", home.join(".gemini").join("antigravity").join("hooks.json"), "gemini"),
+        ("Gemini/Antigravity hooks", home.join(".gemini").join("config").join("hooks.json"), "gemini"),
+        ("Antigravity legacy hooks", home.join(".gemini").join("antigravity").join("hooks.json"), "gemini"),
         ("Claude hooks", home.join(".claude").join("settings.json"), "claude"),
         ("Codex hooks", home.join(".codex").join("hooks.json"), "codex"),
     ];
@@ -2916,6 +3029,27 @@ mod tests {
         assert!(sync_gemini_hooks_at(&corrupt_json, true, "equinox").is_err());
         assert!(sync_codex_hooks_at(&corrupt_json, true, "equinox").is_err());
         assert_eq!(std::fs::read_to_string(&corrupt_json).unwrap(), bad_bytes);
+
+        // 3. Mixed hook group: removing Equinox MUST preserve unrelated sibling hooks in the same group!
+        let mixed_path = dir.join("mixed_claude.json");
+        std::fs::write(
+            &mixed_path,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"equinox hook pre-tool --provider claude"},{"type":"command","command":"echo keep-me"}]}]}}"#,
+        )
+        .unwrap();
+        sync_claude_hooks_at(&mixed_path, false, "equinox").unwrap();
+        let after_mixed: Value = serde_json::from_str(&std::fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        let kept_hooks = after_mixed["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        assert_eq!(kept_hooks.len(), 1);
+        assert_eq!(kept_hooks[0]["command"], "echo keep-me");
+
+        // 4. Restore pre-existing Equinox registration while keeping post-install edits!
+        let orig_with_eq = "[mcp_servers.equinox]\ncommand = \"/old/custom/equinox\"\nargs = [\"mcp\"]\n";
+        let cur_with_later = "[mcp_servers.equinox]\ncommand = \"/new/equinox\"\nargs = [\"mcp\"]\n\n[mcp_servers.added_later]\ncommand = \"later\"\n";
+        let (restored, changed, was_orig) = remove_or_restore_codex_mcp_toml(cur_with_later, Some(orig_with_eq)).unwrap();
+        assert!(changed && was_orig);
+        assert!(restored.contains("/old/custom/equinox"));
+        assert!(restored.contains("added_later"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

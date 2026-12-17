@@ -7,6 +7,7 @@ interface Entry<T> {
 
 const store = new Map<string, Entry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+const epochs = new Map<string, number>();
 
 export function getCached<T>(key: string): T | null {
   const hit = store.get(key);
@@ -14,21 +15,23 @@ export function getCached<T>(key: string): T | null {
 }
 
 export function setCached<T>(key: string, data: T): void {
+  epochs.set(key, (epochs.get(key) ?? 0) + 1);
   store.set(key, { data, ts: Date.now() });
 }
 
 export function invalidateCachedPrefix(prefix: string): void {
-  for (const k of store.keys()) {
+  for (const k of new Set([...store.keys(), ...inflight.keys(), ...epochs.keys()])) {
     if (k.startsWith(prefix)) {
+      epochs.set(k, (epochs.get(k) ?? 0) + 1);
       store.delete(k);
+      inflight.delete(k);
     }
   }
 }
 
 /**
- * Stale-While-Revalidate deduplicated fetch helper:
- * - If fresh (< maxAgeMs) and not forced, resolves immediately from RAM with ZERO HTTP calls.
- * - If already in-flight, joins the existing promise (zero duplicate calls).
+ * Stale-While-Revalidate deduplicated fetch helper with epoch guard:
+ * - Older in-flight responses invalidated mid-flight NEVER overwrite fresh state!
  */
 export async function fetchCached<T>(
   key: string,
@@ -41,18 +44,25 @@ export async function fetchCached<T>(
     return hit.data as T;
   }
 
-  const running = inflight.get(key);
-  if (running) {
-    return running as Promise<T>;
+  if (!opts?.force) {
+    const running = inflight.get(key);
+    if (running) {
+      return running as Promise<T>;
+    }
   }
 
+  const startEpoch = epochs.get(key) ?? 0;
   const p = fetcher()
     .then((data) => {
-      store.set(key, { data, ts: Date.now() });
+      if ((epochs.get(key) ?? 0) === startEpoch) {
+        store.set(key, { data, ts: Date.now() });
+      }
       return data;
     })
     .finally(() => {
-      inflight.delete(key);
+      if (inflight.get(key) === p) {
+        inflight.delete(key);
+      }
     });
 
   inflight.set(key, p);
@@ -106,8 +116,7 @@ export function prefetchTab(tab: 'now' | 'flow' | 'health'): void {
     warm('topology', () => api.orchestratorTopology());
     warm('orch', () => api.orchestratorOverview());
   } else if (tab === 'health') {
-    // system performance and economics for the health tab
-    warm('sys_perf', () => api.systemPerf());
+    // Keep Saúde strictly <=3 requests (no speculative sys_perf call on hover!)
     warm('economics:30', () => api.economics(30));
   }
 }

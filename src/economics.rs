@@ -332,14 +332,15 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         me.api_usd += row_usd;
     }
 
-    // Local GPU offload savings & honest electricity cost
+    // Local GPU offload savings (ONLY succeeded/applied jobs!) & honest electricity cost (ALL local runs!)
     let mut local_gpu_savings_usd = 0.0;
     let mut local_gpu_duration_ms = 0i64;
     for w in &wos {
         if w.assigned_engine == "local" {
             local_gpu_duration_ms += w.duration_ms.max(0);
         }
-        if w.frontier_tokens_saved > 0 {
+        let is_realized_success = w.status == "succeeded" || w.status == "applied";
+        if is_realized_success && w.frontier_tokens_saved > 0 {
             let blended_rate = match w.requested_by.to_ascii_lowercase().as_str() {
                 "claude" => 7.50,
                 "codex" => 5.50,

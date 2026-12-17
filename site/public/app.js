@@ -164,8 +164,9 @@
     document.getElementById('offload-pct-label').textContent = `${pct}%`;
     document.getElementById('sim-sub-spend').textContent = `$${p.subUsd} / mo`;
     document.getElementById('sim-headroom').textContent = `+${pct}% capacity`;
-    document.getElementById('sim-api-saved').textContent = `~$${apiSaved.toLocaleString('en-US')} / mo`;
-    document.getElementById('sim-payback').textContent = paybackDays <= 1 ? '< 24 hours' : `~${paybackDays} days`;
+    document.getElementById('sim-api-saved').textContent = `~$${apiSaved.toLocaleString('en-US')} / mo (est.)`;
+    document.getElementById('sim-payback').textContent =
+      paybackDays <= 1 ? '< 24h (API-equiv.)' : `~${paybackDays}d (API-equiv.)`;
   }
 
   function updateCompanySeats(nextSeats) {

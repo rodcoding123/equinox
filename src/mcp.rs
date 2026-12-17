@@ -1528,7 +1528,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_adversarial_review",
-            "description": "Proactive Cross-Provider Adversarial Council: dispatches the redacted diff in strict READ-ONLY mode to 2 independent peer providers (excluding author_provider), flags disagreements/blockers, and proactively notifies the author in Equinox Inbox.",
+            "description": "Proactive Cross-Provider Adversarial Council: dispatches the redacted diff in strict isolated READ-ONLY mode to 2 independent peer providers (excluding author_provider), flags disagreements/blockers, and proactively notifies the author in Equinox Inbox.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1536,8 +1536,9 @@ fn mcp_tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "author_provider": { "type": "string", "enum": ["claude", "codex", "gemini"] },
                     "work_order_id": { "type": "string" },
-                    "reviewers": { "type": "array", "items": { "type": "string", "enum": ["claude", "codex", "gemini", "local"] } },
-                    "notify_author": { "type": "boolean" }
+                    "reviewers": { "type": "array", "items": { "type": "string", "enum": ["claude", "codex", "local"] } },
+                    "notify_author": { "type": "boolean" },
+                    "local_only": { "type": "boolean", "description": "Keep review strictly on local GPU ($0); never send diff to external peer CLIs" }
                 },
                 "required": ["repo_path"]
             }

@@ -79,8 +79,12 @@ test('health, config, static HTML, security headers, and path traversal guard', 
     assert.equal(prompt.status, 200);
     const pText = await prompt.text();
     assert.ok(pText.includes('SHA256SUMS.txt'));
-    assert.ok(pText.includes('equinox onboard'));
-    assert.ok(pText.includes('equinox uninstall --restore'));
+    assert.ok(pText.includes('./target/release/equinox onboard'));
+    assert.ok(pText.includes('.equinox.orig.bak'));
+    assert.ok(pText.includes('uninstall --restore'));
+    // Safety invariant: NEVER recommend unverified shell-pipe installers
+    assert.ok(!/curl\s+[^|\n]*\|\s*(?:ba)?sh/i.test(pText));
+    assert.ok(pText.indexOf('onboard`') < pText.indexOf('onboard --apply'));
 
     const llms = await fetch(`${baseUrl}/llms.txt`);
     assert.equal(llms.status, 200);

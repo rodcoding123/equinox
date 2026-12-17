@@ -254,7 +254,8 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 /// Zero-friction ONLY for verified loopback peer sockets & loopback Origin;
-/// enforces Bearer token + Origin validation on BOTH `/api/*` and `/mcp` (per MCP 2025-11-25 spec).
+/// unconditionally rejects invalid supplied Origins on BOTH `/api/*` and `/mcp` (per MCP 2025-11-25 spec),
+/// and enforces Bearer token for remote LAN/Tailscale peers.
 async fn remote_auth_guard(
     State(state): State<AppState>,
     req: Request,
@@ -266,29 +267,51 @@ async fn remote_auth_guard(
         return next.run(req).await;
     }
 
-    // 1. Validate peer IP from kernel socket when available (cannot be spoofed via Host header!)
-    let peer_is_loopback = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
-        .unwrap_or_else(|| {
+    let cfg = state.cfg.read().await.clone();
+
+    // 1. Validate Origin header STRICTLY & UNCONDITIONALLY when supplied (MCP 2025-11-25 spec).
+    // Even valid remote credentials MUST NOT authorize a request carrying a forged/untrusted browser Origin!
+    if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+        let origin_allowed = is_loopback_origin(origin_hdr)
+            || (cfg.remote.enabled && {
+                let raw = origin_hdr.to_str().unwrap_or("").trim().to_ascii_lowercase();
+                let req_host = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                !req_host.is_empty()
+                    && (raw == format!("http://{req_host}") || raw == format!("https://{req_host}"))
+            });
+        if !origin_allowed {
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "Header Origin não autorizado para esta instância do Equinox.".into(),
+            );
+        }
+    }
+
+    // 2. Validate peer IP from kernel socket when available (cannot be spoofed via Host header!).
+    // If ConnectInfo is absent while remote mode is enabled, fail closed to non-loopback.
+    let peer_is_loopback = match req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        Some(ci) => ci.0.ip().is_loopback(),
+        None if cfg.remote.enabled => false,
+        None => {
             let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
             remote::is_loopback_host(host_hdr)
-        });
+        }
+    };
 
-    // 2. Validate Origin header strictly on /api/* and /mcp to defeat DNS rebinding & cross-site browser attacks
-    let origin_hdr = req.headers().get(header::ORIGIN);
-    let origin_is_loopback = origin_hdr.map(is_loopback_origin).unwrap_or(true);
-
-    if peer_is_loopback && origin_is_loopback {
+    if peer_is_loopback {
         return next.run(req).await;
     }
 
-    let cfg = state.cfg.read().await.clone();
     if !cfg.remote.enabled {
         return err_json(
             StatusCode::FORBIDDEN,
-            "Origem ou acesso remoto não autorizado no Equinox desktop.".into(),
+            "Acesso remoto desativado no Equinox desktop.".into(),
         );
     }
     let auth_ok = req
@@ -1279,6 +1302,8 @@ async fn serve_embedded_ui(uri: Uri) -> Response {
             [
                 (header::CONTENT_TYPE, mime.as_ref()),
                 (header::CACHE_CONTROL, cache_ctl),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             file.data.into_owned(),
         )
@@ -1292,6 +1317,8 @@ async fn serve_embedded_ui(uri: Uri) -> Response {
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-cache"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             index.data.into_owned(),
         )

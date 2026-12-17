@@ -54,6 +54,9 @@ pub struct ProjectPulse {
     pub dirty_files_count: usize,
     pub has_collision: bool,
     pub has_obese_session: bool,
+    /// Estimated peak context fill percentage (0..=100) across active sessions (>60% flags Context-Rot warning!)
+    #[serde(default)]
+    pub context_health_pct: u8,
     pub wiki_exists: bool,
     pub last_active_label: String,
     pub raw_sig: String,
@@ -291,6 +294,19 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             .max()
             .unwrap_or(0);
         let has_obese_session = b.sessions.iter().any(|s| s.obese);
+        let peak_session_tokens = b
+            .sessions
+            .iter()
+            .map(|s| s.billable_tokens)
+            .max()
+            .unwrap_or(0);
+        // Context-Rot scale: 200k billable tokens = 100%, obese sessions floor at >=70%
+        let mut context_health_pct = ((peak_session_tokens as f64 / 200_000.0) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        if has_obese_session && context_health_pct < 70 {
+            context_health_pct = 70;
+        }
         let min_idle_secs = b
             .sessions
             .iter()
@@ -459,6 +475,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             dirty_files_count,
             has_collision: b.has_collision,
             has_obese_session,
+            context_health_pct,
             wiki_exists: has_wiki,
             last_active_label,
             raw_sig,
@@ -612,11 +629,12 @@ pub async fn summarize_agora_with_gpu(
     }
 
     let mut batch_prompt = String::from(
-        "Você é o assistente executivo do Equinox. Transforme o contexto técnico bruto de cada projeto abaixo em UM resumo humano calmo em português do Brasil (zero jargão, zero prompt copiado, zero inglês cru).\nResponda APENAS JSON válido no formato:\n{\"projects\":{\"NomeDoProjeto\":{\"title\":\"título humano curto (5-9 palavras)\",\"status\":\"1 frase curta do estado atual (<= 95 chars)\"}}}\n\nProjetos:\n",
+        "Você é o assistente executivo do Equinox. Transforme o contexto técnico bruto de cada projeto abaixo em UM resumo humano calmo em português do Brasil (zero jargão, zero prompt copiado, zero inglês cru).\nResponda APENAS JSON válido usando EXATAMENTE a chave `key` fornecida para cada projeto:\n{\"projects\":{\"<key>\":{\"title\":\"título humano curto (5-9 palavras)\",\"status\":\"1 frase curta do estado atual (<= 95 chars)\"}}}\n\nProjetos:\n",
     );
     for p in &targets {
         batch_prompt.push_str(&format!(
-            "\n### {}\n{}\n",
+            "\n### key={} (projeto: {})\n{}\n",
+            p.project_key,
             p.project,
             p.raw_context_for_gpu.chars().take(420).collect::<String>()
         ));
@@ -632,11 +650,30 @@ pub async fn summarize_agora_with_gpu(
             if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {
                 let now = Utc::now().to_rfc3339();
                 for p in &targets {
-                    let hit = map.get(&p.project).or_else(|| {
-                        map.iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&p.project))
-                            .map(|(_, v)| v)
-                    });
+                    // Match canonically by `project_key` first so identically named repos NEVER collide!
+                    let hit = map
+                        .get(&p.project_key)
+                        .or_else(|| {
+                            map.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&p.project_key))
+                                .map(|(_, v)| v)
+                        })
+                        .or_else(|| {
+                            // Only fall back to display name when it is unique in this batch
+                            let same_name_count = targets
+                                .iter()
+                                .filter(|other| other.project.eq_ignore_ascii_case(&p.project))
+                                .count();
+                            if same_name_count == 1 {
+                                map.get(&p.project).or_else(|| {
+                                    map.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&p.project))
+                                        .map(|(_, v)| v)
+                                })
+                            } else {
+                                None
+                            }
+                        });
                     if let Some(obj) = hit {
                         let title = obj
                             .get("title")

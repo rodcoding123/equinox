@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Command, Settings, Smartphone } from 'lucide-react';
+import { Command, Globe, Settings, Smartphone } from 'lucide-react';
 import {
   api,
   getRemoteToken,
@@ -8,6 +8,7 @@ import {
   SetupStatus,
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
+import { useLocale } from './i18n';
 import { NowView } from './views/NowView';
 import type { HealthDrawer } from './views/HealthView';
 import type { SettingsTab } from './components/StudioSettingsModal';
@@ -26,12 +27,20 @@ const CommandPalette = lazy(() =>
 export type Tab = 'now' | 'flow' | 'health';
 
 export default function App() {
+  const { locale, toggle: toggleLocale, t } = useLocale();
   const [tab, setTab] = useState<Tab>('now');
   const [overview, setOverview] = useState<OverviewPayload | null>(() => getCached('overview'));
   const [setup, setSetup] = useState<SetupStatus | null>(() => getCached('setup:status'));
   const [refreshTick, setRefreshTick] = useState(0);
+  const [hudReady, setHudReady] = useState(false);
   const sseTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Defer secondary Ombro HUD chunk until browser idle after initial paint
+  useEffect(() => {
+    const id = window.setTimeout(() => setHudReady(true), 1200);
+    return () => window.clearTimeout(id);
+  }, []);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -258,50 +267,59 @@ export default function App() {
             <span className="st-brand-name">Equinox</span>
           </div>
 
-          <nav className="st-nav" aria-label="Navegação principal">
+          <nav className="st-nav" aria-label={t('Navegação principal', 'Primary navigation')}>
             <button
               className={`st-nav-btn ${tab === 'now' ? 'active' : ''}`}
               onMouseEnter={() => prefetchTab('now')}
               onClick={() => setTab('now')}
             >
-              Agora
+              {t('Agora', 'Now')}
             </button>
             <button
               className={`st-nav-btn ${tab === 'flow' ? 'active' : ''}`}
               onMouseEnter={() => prefetchTab('flow')}
               onClick={() => setTab('flow')}
             >
-              Fluxo
+              {t('Fluxo', 'Flow')}
             </button>
             <button
               className={`st-nav-btn ${tab === 'health' ? 'active' : ''}`}
               onMouseEnter={() => prefetchTab('health')}
               onClick={() => setTab('health')}
             >
-              Saúde
+              {t('Saúde', 'Health')}
             </button>
           </nav>
 
           <div className="st-actions">
-            <button className="st-kbd-btn" onClick={() => setCmdOpen(true)} title="Atalhos rápidos (Ctrl+K)">
+            <button
+              className="st-kbd-btn"
+              onClick={toggleLocale}
+              title={t('Switch interface to English', 'Mudar interface para Português')}
+              aria-label="Toggle language"
+            >
+              <Globe size={12} /> {locale.toUpperCase()}
+            </button>
+
+            <button className="st-kbd-btn" onClick={() => setCmdOpen(true)} title={t('Atalhos rápidos (Ctrl+K)', 'Quick shortcuts (Ctrl+K)')}>
               <Command size={12} /> K
             </button>
 
             <button
               className="st-pill-btn"
               onClick={() => setSettingsTab('local')}
-              title="Gerenciar GPU local e modelos"
+              title={t('Gerenciar GPU local e modelos', 'Manage local GPU & models')}
             >
               <span
                 className={`eq-dot ${localReady || localStandby ? 'green' : installing ? 'amber' : 'gray'}`}
               />
-              {localReady ? 'GPU ativa' : installing ? 'Baixando…' : 'GPU local'}
+              {localReady ? t('GPU ativa', 'GPU ready') : installing ? t('Baixando…', 'Downloading…') : t('GPU local', 'Local GPU')}
             </button>
 
             <button
-              className="st-icon-btn"
+              className="st-icon-btn st-qr-btn"
               onClick={() => setSettingsTab('remote')}
-              title="Parear celular (QR Code)"
+              title={t('Parear celular (QR Code)', 'Pair phone (QR Code)')}
             >
               <Smartphone size={14} />
             </button>
@@ -309,7 +327,7 @@ export default function App() {
             <button
               className="st-icon-btn"
               onClick={() => setSettingsTab('connections')}
-              title="Ajustes (Conexões, Memória, Regras)"
+              title={t('Ajustes (Conexões, Memória, Regras)', 'Settings (Connections, Memory, Rules)')}
             >
               <Settings size={14} />
             </button>
@@ -357,14 +375,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Bottom-Right Floating Ombro Companion */}
-      <Suspense fallback={null}>
-        <OmbroHud
-          refreshTick={refreshTick}
-          onNavigateFlow={() => setTab('flow')}
-          onToast={showToast}
-        />
-      </Suspense>
+      {/* Bottom-Left Floating Ombro Companion (deferred past initial paint, never overlaps right column!) */}
+      {hudReady && (
+        <Suspense fallback={null}>
+          <OmbroHud
+            refreshTick={refreshTick}
+            onNavigateFlow={() => setTab('flow')}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* macOS-Style Preferences Modal Sheet */}
       {settingsTab && (

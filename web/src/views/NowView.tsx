@@ -34,6 +34,7 @@ import {
   WikiPage,
 } from '../api';
 import { fetchCached, getCached, setCached } from '../cache';
+import { useLocale } from '../i18n';
 
 interface Props {
   overview: OverviewPayload;
@@ -63,16 +64,28 @@ export function NowView({
   onRefresh,
   onToast,
 }: Props) {
+  const { t } = useLocale();
   const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
   const [econ, setEcon] = useState<EconomicsReport | null>(() => getCached('economics:30'));
   const [econStatus, setEconStatus] = useState<'loading' | 'ready' | 'error'>(() =>
     getCached('economics:30') ? 'ready' : 'loading'
   );
   const [summarizing, setSummarizing] = useState(false);
+  const [quickstartDismissed, setQuickstartDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('equinox_quickstart_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const autoSummarizedRef = useRef(false);
 
   // Project Executive Slide-Over Drawer (keyed by canonical project_key so same-name repos NEVER collide!)
   const [selectedProjKey, setSelectedProjKey] = useState<string | null>(null);
+  const activeProjKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeProjKeyRef.current = selectedProjKey;
+  }, [selectedProjKey]);
   const [drawerTab, setDrawerTab] = useState<'summary' | 'review' | 'wiki' | 'codemap'>('summary');
   const [wikiPages, setWikiPages] = useState<WikiPage[]>([]);
   const [activeWikiPage, setActiveWikiPage] = useState<string>('index.md');
@@ -191,6 +204,7 @@ export function NowView({
 
   async function handleGenerateReview(engine: 'local' | 'codex' | 'claude') {
     if (!selectedProject?.repo_path) return;
+    const reqKey = projKey(selectedProject);
     setBusyDrawer(`rev_${engine}`);
     try {
       const card = await api.reviewGenerate({
@@ -198,8 +212,10 @@ export function NowView({
         project: selectedProject.project,
         reviewer_engine: engine,
       });
-      setLiveReview(card);
-      setCouncilResult(null);
+      if (activeProjKeyRef.current === reqKey) {
+        setLiveReview(card);
+        setCouncilResult(null);
+      }
       onToast(`Revisão concluída via ${engine === 'local' ? 'GPU local' : engine}.`);
       onRefresh();
     } catch (err) {
@@ -228,9 +244,12 @@ export function NowView({
       if (openDrawerAfter) {
         setSelectedProjKey(key);
         setDrawerTab('review');
+        setLiveReview(res.card);
+        setCouncilResult(res);
+      } else if (activeProjKeyRef.current === key) {
+        setLiveReview(res.card);
+        setCouncilResult(res);
       }
-      setLiveReview(res.card);
-      setCouncilResult(res);
       onToast(
         res.deduplicated
           ? `Revisão recente idêntica reutilizada (0 tokens extras · ${res.coverage_pct ?? 100}% cob.).`
@@ -375,6 +394,21 @@ export function NowView({
   }
 
   const localReady = setup.local_ready || overview.engine.status === 'ready';
+  const connectedCount = [setup.claude_connected, setup.codex_connected, setup.gemini_connected].filter(Boolean).length;
+  const showQuickstart = !quickstartDismissed && (connectedCount === 0 || !localReady);
+  const shortMobileLabel = (provider: string) =>
+    provider === 'gemini' ? 'AGY' : provider === 'local' ? 'GPU' : provider === 'claude' ? 'Claude' : 'Codex';
+
+  function openCleanHandoffForProject(p: ProjectPulse) {
+    setHfProj(p.project);
+    setHfRepo(p.repo_path || '');
+    const prov = p.sessions[0]?.provider?.toLowerCase();
+    if (prov && ['claude', 'codex', 'gemini'].includes(prov)) {
+      setHfFrom(prov);
+      setHfTo(prov === 'claude' ? 'codex' : 'claude');
+    }
+    setHandoffOpen(true);
+  }
   const findQ = (p: string) => agora?.quotas.find((q) => q.provider === p);
   const claudeQ = findQ('claude');
   const codexQ = findQ('codex');
@@ -436,13 +470,66 @@ export function NowView({
             <RefreshCw size={13} className={summarizing ? 'spin' : ''} />
           </button>
           <button className="eq-btn soft sm" onClick={() => setHandoffOpen(true)}>
-            + Bastão
+            {t('+ Bastão', '+ Handoff')}
           </button>
           <button className="eq-btn primary sm" onClick={openAskModal}>
-            <MessageSquare size={12} /> Perguntar às IAs
+            <MessageSquare size={12} /> {t('Perguntar às IAs', 'Ask AIs')}
           </button>
         </div>
       </div>
+
+      {/* 1.5 GUIDED 60-SECOND FIRST-RUN QUICKSTART (appears only when 0 AIs connected or GPU inactive) */}
+      {showQuickstart && (
+        <section className="eq-quickstart" aria-label={t('Configuração rápida em 60 segundos', '60-second quickstart')}>
+          <div className="eq-quickstart-head">
+            <div>
+              <strong>{t('Configure o Equinox em 60 segundos', 'Set up Equinox in 60 seconds')}</strong>
+              <span style={{ fontSize: 12, color: 'var(--eq-ink-2)', marginLeft: 8 }}>
+                {t('Zero edição de JSON · backup .equinox.orig.bak automático', 'Zero manual JSON · automatic .equinox.orig.bak backup')}
+              </span>
+            </div>
+            <button
+              className="eq-btn ghost sm"
+              onClick={() => {
+                setQuickstartDismissed(true);
+                try { localStorage.setItem('equinox_quickstart_dismissed', '1'); } catch {}
+              }}
+            >
+              {t('Ocultar', 'Dismiss')}
+            </button>
+          </div>
+          <div className="eq-quickstart-steps">
+            <div className={`eq-qs-step ${connectedCount > 0 ? 'done' : ''}`}>
+              <span className="eq-qs-num">{connectedCount > 0 ? '✓' : '1'}</span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  {t('Conectar suas IAs', 'Connect your AIs')} ({connectedCount}/3)
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                  Claude, Codex & Antigravity
+                </div>
+              </div>
+              <button className="eq-btn soft sm" onClick={() => onOpenSettings('connections')}>
+                {connectedCount > 0 ? t('Gerenciar', 'Manage') : t('Conectar', 'Connect')}
+              </button>
+            </div>
+            <div className={`eq-qs-step ${localReady ? 'done' : ''}`}>
+              <span className="eq-qs-num">{localReady ? '✓' : '2'}</span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  {t('Ativar GPU local ($0)', 'Enable local GPU ($0)')}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                  {localReady ? overview.engine.active_model : t('Comprime logs e micro-tarefas grátis', 'Compresses logs & micro-tasks free')}
+                </div>
+              </div>
+              <button className="eq-btn soft sm" onClick={() => onOpenSettings('local')}>
+                {localReady ? t('Ativa', 'Ready') : t('Ativar', 'Enable')}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 2. PRECISA DE VOCÊ AGORA — Urgências e divergências do Conselho SEMPRE acima de economia */}
       {agora && agora.blockers.length > 0 && (
@@ -499,40 +586,40 @@ export function NowView({
       )}
 
       {/* 3. ECONOMIA SIMPLES ESTILO APPLE — 2 números claros e honestos + 1 ação (zero jargão!) */}
-      <section className="eq-savings-bar" aria-label="Resumo de economia">
+      <section className="eq-savings-bar" aria-label={t('Resumo de economia', 'Savings summary')}>
         <div className="eq-savings-metric">
-          <span className="eq-savings-label">Economia estimada (30 dias)</span>
+          <span className="eq-savings-label">{t('Economia estimada (30 dias)', 'Estimated savings (30 days)')}</span>
           <span className={`eq-savings-value ${savedMonthlyUsd >= 0 ? 'green' : ''}`}>
             {econStatus === 'loading'
-              ? 'Calculando…'
+              ? t('Calculando…', 'Calculating…')
               : econStatus === 'error'
-                ? 'Indisponível'
+                ? t('Indisponível', 'Unavailable')
                 : fmtMoney(savedMonthlyUsd, currency, usdToBrl)}
           </span>
           <span className="eq-savings-hint">
-            Valor API evitado (GPU local + filtro) · energia descontada
+            {t('Valor API evitado (GPU local + filtro) · energia descontada', 'API-equivalent offset (local GPU + filter) · power deducted')}
           </span>
         </div>
 
         <div className="eq-savings-metric">
-          <span className="eq-savings-label">Você ainda pode economizar</span>
+          <span className="eq-savings-label">{t('Você ainda pode economizar', 'Potential additional savings')}</span>
           <span className="eq-savings-value">
             {econStatus === 'loading'
-              ? 'Calculando…'
+              ? t('Calculando…', 'Calculating…')
               : econStatus === 'error'
                 ? '—'
                 : potentialMoreUsd > 0
                   ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}/mês`
-                  : 'No ponto ótimo'}
+                  : t('No ponto ótimo', 'Optimized')}
           </span>
           <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
             {econStatus === 'loading'
-              ? 'Analisando assinaturas e consumo recente…'
+              ? t('Analisando assinaturas e consumo recente…', 'Analyzing plans and recent usage…')
               : econStatus === 'error'
-                ? 'Não foi possível ler os dados financeiros agora.'
+                ? t('Não foi possível ler os dados financeiros agora.', 'Could not load financial data right now.')
                 : topOpportunity
                   ? topOpportunity.title_pt
-                  : 'Suas IAs e GPU local já estão operando em alta eficiência.'}
+                  : t('Suas IAs e GPU local já estão operando em alta eficiência.', 'Your AIs and local GPU are running at high efficiency.')}
           </span>
         </div>
 
@@ -545,7 +632,7 @@ export function NowView({
                 onOpenHealthDrawer(topOpportunity?.action_kind === 'gateway' ? 'gateway' : 'economics');
               }}
             >
-              <Sparkles size={12} /> Economizar mais
+              <Sparkles size={12} /> {t('Economizar mais', 'Save more')}
             </button>
           )}
           <button
@@ -555,7 +642,7 @@ export function NowView({
               onOpenHealthDrawer('economics');
             }}
           >
-            Detalhes <ArrowRight size={12} />
+            {t('Detalhes', 'Details')} <ArrowRight size={12} />
           </button>
         </div>
       </section>
@@ -565,11 +652,11 @@ export function NowView({
         <div className="st-section-head" style={{ gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <span className="st-section-label" style={{ whiteSpace: 'nowrap' }}>
-              Projetos × IAs ({allProjects.length})
+              {t('Projetos × IAs', 'Projects × AIs')} ({allProjects.length})
             </span>
             {summarizing && (
               <span className="eq-pill gray" style={{ fontSize: 11 }}>
-                Atualizando resumos…
+                {t('Atualizando resumos…', 'Updating summaries…')}
               </span>
             )}
           </div>
@@ -578,14 +665,14 @@ export function NowView({
               <input
                 className="eq-input"
                 style={{ width: 190, padding: '5px 10px', fontSize: 12.5 }}
-                placeholder="Filtrar projeto…"
+                placeholder={t('Filtrar projeto…', 'Filter project…')}
                 value={projFilter}
                 onChange={(e) => setProjFilter(e.target.value)}
-                aria-label="Filtrar projetos"
+                aria-label={t('Filtrar projetos', 'Filter projects')}
               />
             )}
             <button className="eq-btn ghost sm" onClick={() => onNavigate('flow')}>
-              Mapa de fluxo <ArrowRight size={12} />
+              {t('Mapa de fluxo', 'Flow map')} <ArrowRight size={12} />
             </button>
           </div>
         </div>
@@ -655,6 +742,22 @@ export function NowView({
                           {p.dirty_files_count} arq.
                         </span>
                       )}
+                      {(p.context_health_pct ?? 0) >= 60 && (
+                        <button
+                          type="button"
+                          className="eq-ctx-pill"
+                          title={t(
+                            'Contexto pesado (>60%): clique para gerar um Bastão limpo e evitar perda de foco.',
+                            'Heavy context (>60%): click to generate a clean Handoff and prevent context rot.'
+                          )}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openCleanHandoffForProject(p);
+                          }}
+                        >
+                          {t('Ctx', 'Ctx')} {p.context_health_pct}%
+                        </button>
+                      )}
                     </div>
                     <div className="eq-matrix-proj-sub" title={p.headline_pt}>
                       {p.headline_pt}
@@ -664,7 +767,7 @@ export function NowView({
                   {lanes.map((lane) => (
                     <div key={lane.provider} title={lane.detail_pt || lane.status_pt} style={{ minWidth: 0 }}>
                       <span className={`eq-lane-chip ${lane.state}`}>
-                        <span className="eq-lane-mob-label">{lane.label}:</span>
+                        <span className="eq-lane-mob-label">{shortMobileLabel(lane.provider)}:</span>
                         {lane.state !== 'none' && <span className={`eq-lane-dot ${lane.state}`} />}
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{lane.status_pt}</span>
                       </span>
@@ -675,10 +778,13 @@ export function NowView({
                     <button
                       className="eq-btn soft sm"
                       disabled={!p.repo_path || isBusyCouncil}
-                      title="Pedir revisão adversarial independente entre 2 IAs diferentes do autor"
+                      title={t(
+                        'Pedir revisão adversarial independente entre 2 IAs diferentes do autor',
+                        'Run independent read-only adversarial review across 2 peer AIs'
+                      )}
                       onClick={() => handleRunCouncil(p, true)}
                     >
-                      <ShieldCheck size={12} /> {isBusyCouncil ? 'Revisando…' : 'Revisar'}
+                      <ShieldCheck size={12} /> {isBusyCouncil ? t('Revisando…', 'Reviewing…') : t('Revisar', 'Review')}
                     </button>
                   </div>
                 </div>

@@ -216,6 +216,9 @@ enum Commands {
         /// Author provider to exclude from the Adversarial Council (claude | codex | gemini)
         #[arg(long)]
         author: Option<String>,
+        /// Force local GPU only (never transmit diff to external subscription CLIs)
+        #[arg(long)]
+        local_only: bool,
     },
     /// Zero-friction onboarding: detect Claude/Codex/Gemini + GPU, preview changes, and connect MCP safely with backups
     Onboard {
@@ -778,6 +781,7 @@ async fn main() -> Result<()> {
             engine: rev_engine,
             council,
             author,
+            local_only,
         } => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let local_eng = LocalEngineManager::new(&cfg.local_engine);
@@ -796,7 +800,7 @@ async fn main() -> Result<()> {
                         work_order_id: None,
                         reviewers: vec![],
                         notify_author: true,
-                        local_only: false,
+                        local_only,
                     },
                 )
                 .await?;

@@ -3461,6 +3461,43 @@ impl Db {
         Ok(out)
     }
 
+    pub fn list_review_cards_since(&self, since_iso: &str, limit: usize) -> Result<Vec<ReviewCard>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, repo_path, source_kind, source_ref, reviewer_engine, verdict, headline_pt, changes_json, risks_json, files_changed, lines_added, lines_removed, approved, created_at
+             FROM review_cards
+             WHERE created_at >= ?1
+             ORDER BY created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_iso, limit as i64], |r| {
+            let c_json: String = r.get(8)?;
+            let r_json: String = r.get(9)?;
+            Ok(ReviewCard {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                repo_path: r.get(2)?,
+                source_kind: r.get(3)?,
+                source_ref: r.get(4)?,
+                reviewer_engine: r.get(5)?,
+                verdict: r.get(6)?,
+                headline_pt: r.get(7)?,
+                changes_pt: serde_json::from_str(&c_json).unwrap_or_default(),
+                risks_pt: serde_json::from_str(&r_json).unwrap_or_default(),
+                files_changed: r.get(10)?,
+                lines_added: r.get(11)?,
+                lines_removed: r.get(12)?,
+                approved: r.get::<_, i64>(13)? != 0,
+                created_at: r.get(14)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn approve_review_card(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute("UPDATE review_cards SET approved = 1 WHERE id = ?1", params![id])?;

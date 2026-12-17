@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
@@ -51,14 +51,30 @@ export function StudioSettingsModal({
   const [newRuleContent, setNewRuleContent] = useState('');
 
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
+  const memSeqRef = useRef(0);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
+  // Escape key closes modal cleanly (WAI-ARIA dialog pattern)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   useEffect(() => {
     if (tab === 'memory') {
-      api.brainList({ q: memQuery || undefined }).then((r) => setMemories(r.items)).catch(() => {});
+      const seq = ++memSeqRef.current;
+      api
+        .brainList({ q: memQuery || undefined })
+        .then((r) => {
+          if (seq === memSeqRef.current) setMemories(r.items);
+        })
+        .catch(() => {});
     } else if (tab === 'rules') {
       api.rulesList().then((r) => setRules(r.rules)).catch(() => {});
     } else if (tab === 'remote') {
@@ -90,7 +106,7 @@ equinox filter -- git status`;
 
   return (
     <div className="st-backdrop center" onClick={onClose}>
-      <div className="st-modal wide" role="dialog" aria-label="Ajustes do Equinox" onClick={(e) => e.stopPropagation()}>
+      <div className="st-modal wide" role="dialog" aria-modal="true" aria-label="Ajustes do Equinox" onClick={(e) => e.stopPropagation()}>
         <div className="st-drawer-head">
           <h3 className="st-drawer-title">Ajustes do Equinox</h3>
           <button className="st-icon-btn" aria-label="Fechar" onClick={onClose}><X size={14} /></button>
@@ -232,9 +248,14 @@ equinox filter -- git status`;
                     <span className="st-section-label">Modo CLI-First (zero custo de schema)</span>
                     <button
                       className="eq-btn ghost sm"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(cliCheatsheet);
-                        onToast('Comandos CLI copiados.');
+                      onClick={async () => {
+                        try {
+                          if (!navigator.clipboard?.writeText) throw new Error('blocked');
+                          await navigator.clipboard.writeText(cliCheatsheet);
+                          onToast('Comandos CLI copiados.');
+                        } catch {
+                          onToast('Não foi possível copiar automaticamente.');
+                        }
                       }}
                     >
                       <Copy size={12} /> Copiar
@@ -476,9 +497,14 @@ equinox filter -- git status`;
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <button
                           className="eq-btn soft sm"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(remote.pair_url);
-                            onToast('Link de pareamento copiado.');
+                          onClick={async () => {
+                            try {
+                              if (!navigator.clipboard?.writeText) throw new Error('blocked');
+                              await navigator.clipboard.writeText(remote.pair_url);
+                              onToast('Link de pareamento copiado.');
+                            } catch {
+                              onToast('Não foi possível copiar o link automaticamente.');
+                            }
                           }}
                         >
                           <Copy size={12} /> Copiar link

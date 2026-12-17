@@ -104,25 +104,44 @@ pub fn generate_fresh_pin_and_token() -> (String, String) {
 }
 
 pub fn is_loopback_host(host: Option<&str>) -> bool {
-    let Some(raw) = host else {
-        return true;
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
     };
-    let clean = raw
-        .trim()
-        .trim_start_matches('[')
-        .split(']')
-        .next()
-        .unwrap_or(raw)
-        .split(':')
-        .next()
-        .unwrap_or(raw)
-        .to_ascii_lowercase();
-    matches!(clean.as_str(), "127.0.0.1" | "localhost" | "::1" | "")
+    let host_only = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        inside.to_ascii_lowercase()
+    } else if raw.matches(':').count() == 1 {
+        raw.split(':').next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        raw.to_ascii_lowercase()
+    };
+    matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_host_parser_is_fail_closed_and_handles_ipv6_strictly() {
+        assert!(!is_loopback_host(None));
+        assert!(!is_loopback_host(Some("")));
+        assert!(!is_loopback_host(Some("[")));
+        assert!(!is_loopback_host(Some(":7420")));
+        assert!(!is_loopback_host(Some("evil.com")));
+        assert!(!is_loopback_host(Some("127.0.0.1.evil.com")));
+        assert!(!is_loopback_host(Some("[::1]evil.com")));
+        assert!(is_loopback_host(Some("127.0.0.1")));
+        assert!(is_loopback_host(Some("127.0.0.1:7420")));
+        assert!(is_loopback_host(Some("localhost:5173")));
+        assert!(is_loopback_host(Some("[::1]:7420")));
+        assert!(is_loopback_host(Some("::1")));
+    }
 
     #[test]
     fn remote_pin_and_qr_svg_generate_cleanly() {

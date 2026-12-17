@@ -163,8 +163,15 @@ pub async fn run_subscription_cli(
     Ok(if !stdout.is_empty() { stdout } else { stderr })
 }
 
-/// Strictly isolated, tool-disabled READ-ONLY subscription CLI runner for adversarial peer reviews.
-/// Guarantees peer reviewers CANNOT mutate files, invoke MCP tools, persist sessions, or access the repo cwd.
+struct TempSandboxGuard(std::path::PathBuf);
+impl Drop for TempSandboxGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Strictly isolated, tool-disabled, hook-disabled READ-ONLY subscription CLI runner for adversarial peer reviews.
+/// Guarantees peer reviewers CANNOT mutate files, invoke hooks/MCP tools, persist sessions, or access the repo cwd.
 /// Fails closed on any provider whose CLI does not guarantee tool-disabled/read-only isolation.
 fn build_readonly_review_cli_args(
     provider: &str,
@@ -176,6 +183,7 @@ fn build_readonly_review_cli_args(
         "claude" => {
             let mut args = vec![
                 "-p".into(),
+                "--bare".into(),
                 "--tools".into(),
                 String::new(),
                 "--strict-mcp-config".into(),
@@ -196,6 +204,7 @@ fn build_readonly_review_cli_args(
             "exec".into(),
             "-s".into(),
             "read-only".into(),
+            "--ephemeral".into(),
             "--ignore-user-config".into(),
             "--skip-git-repo-check".into(),
             "-C".into(),
@@ -251,8 +260,10 @@ pub async fn run_readonly_review_cli(
     };
 
     // Execute inside an empty ephemeral sandbox directory (NEVER the user's real repository!).
+    // RAII TempSandboxGuard ensures cleanup even on timeout, async cancellation, or panic.
     let sandbox_dir = std::env::temp_dir().join(format!("eq_review_sandbox_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&sandbox_dir).context("Falha ao criar sandbox temporário de revisão")?;
+    let _sandbox_guard = TempSandboxGuard(sandbox_dir.clone());
     let empty_mcp = sandbox_dir.join("empty_mcp.json");
     std::fs::write(&empty_mcp, r#"{"mcpServers":{}}"#).context("Falha ao gravar empty_mcp.json")?;
     let sandbox_str = sandbox_dir.to_string_lossy().to_string();
@@ -269,7 +280,7 @@ pub async fn run_readonly_review_cli(
     cmd.current_dir(&sandbox_dir);
 
     let res = spawn_and_pipe_stdin(cmd, prompt, timeout_secs.clamp(15, 180)).await;
-    let _ = std::fs::remove_dir_all(&sandbox_dir);
+    drop(_sandbox_guard);
 
     let (ok, stdout, stderr) =
         res.map_err(|e| anyhow!("Read-only reviewer `{provider}` falhou: {e}"))?;
@@ -1113,6 +1124,7 @@ mod tests {
     #[test]
     fn readonly_review_cli_enforces_strict_isolation_and_fails_closed_for_gemini() {
         let claude = build_readonly_review_cli_args("claude", false, "/tmp/sandbox", Some("/tmp/empty.json")).unwrap();
+        assert!(claude.contains(&"--bare".to_string()));
         assert!(claude.contains(&"--strict-mcp-config".to_string()));
         assert!(claude.contains(&"plan".to_string()));
         assert!(claude.contains(&"--no-session-persistence".to_string()));
@@ -1122,6 +1134,7 @@ mod tests {
 
         let codex = build_readonly_review_cli_args("codex", false, "/tmp/sandbox", None).unwrap();
         assert!(codex.contains(&"read-only".to_string()));
+        assert!(codex.contains(&"--ephemeral".to_string()));
         assert!(codex.contains(&"--ignore-user-config".to_string()));
         assert!(codex.contains(&"/tmp/sandbox".to_string()));
 
