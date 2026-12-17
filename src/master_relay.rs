@@ -34,10 +34,10 @@ use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
 const URGENT_WHISPER_COOLDOWN_SECS: i64 = 90;
-const AUTO_WAKE_MIN_AGE_SECS: i64 = 240; // 4m (active sessions receive <0.2ms mid-turn whispers immediately at 0s)
+const AUTO_WAKE_MIN_AGE_SECS: i64 = 480; // 8m (active sessions receive <0.2ms mid-turn whispers immediately at 0s)
 const AUTO_WAKE_MAX_AGE_SECS: i64 = 4 * 3600;
 const AUTO_WAKE_COOLDOWN_SECS: u64 = 900; // 15 min per (target_provider, project) anti-loop guard
-const ACTIVE_PEER_WINDOW_SECS: i64 = 300; // 5m recent activity guard against colliding CLI spawns
+const ACTIVE_PEER_WINDOW_SECS: i64 = 480; // 8m recent activity guard against colliding CLI spawns
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UrgentInboxEntry {
@@ -684,8 +684,12 @@ pub async fn spawn_provider_session(
                 } else {
                     summary.clone()
                 });
-                // Proactively send result back to coordinator so flow never stalls!
-                if sess_bg.requested_by != "dashboard" && sess_bg.requested_by != sess_bg.target_provider {
+                // Proactively send result back to coordinator for explicit spawns (skip noisy auto-wake echoes)
+                let is_auto_wake = sess_bg.title.starts_with("[Auto-Wake]");
+                if !is_auto_wake
+                    && sess_bg.requested_by != "dashboard"
+                    && sess_bg.requested_by != sess_bg.target_provider
+                {
                     let _ = orchestrator::send_agent_message(
                         &db_c,
                         &tx_c,
@@ -705,7 +709,11 @@ pub async fn spawn_provider_session(
                 sess_bg.status = "failed".into();
                 sess_bg.error = Some(err_s.clone());
                 sess_bg.output_summary = Some(format!("Falhou: {err_s}"));
-                if sess_bg.requested_by != "dashboard" && sess_bg.requested_by != sess_bg.target_provider {
+                let is_auto_wake = sess_bg.title.starts_with("[Auto-Wake]");
+                if !is_auto_wake
+                    && sess_bg.requested_by != "dashboard"
+                    && sess_bg.requested_by != sess_bg.target_provider
+                {
                     let _ = orchestrator::send_agent_message(
                         &db_c,
                         &tx_c,
@@ -839,7 +847,7 @@ pub async fn run_watchdog_patrol_once(
                             repo_by_project.entry(pk.clone()).or_insert(rp);
                         }
                     }
-                    if s.state == "working" {
+                    if s.state == "working" || s.state == "attention" {
                         working_providers_by_project.insert((norm_provider(&s.provider), pk.clone()));
                     }
                 }
@@ -913,14 +921,25 @@ pub async fn run_watchdog_patrol_once(
         }
     }
 
-    // Group genuinely unanswered peer-to-peer messages (>4m old, <4h old) by (to_provider, project)
+    // Group genuinely unanswered actionable peer-to-peer messages (>8m old, <4h old) by (to_provider, project)
     let unread = db.list_agent_messages(None, true, 40).unwrap_or_default();
     let mut grouped: HashMap<(String, String), Vec<AgentMessage>> = HashMap::new();
     for m in unread {
         if m.status != "unread" || !is_peer_provider(&m.from_provider) {
             continue;
         }
-        if m.subject.starts_with("[Spawn ") || m.subject.contains("[Auto-Wake]") {
+        let subj_l = m.subject.trim().to_ascii_lowercase();
+        if m.subject.starts_with("[Spawn ")
+            || m.subject.contains("[Auto-Wake]")
+            || subj_l.starts_with("[falha ")
+            || subj_l.starts_with("[concluído ")
+            || subj_l.starts_with("[overwatch]")
+            || subj_l.starts_with("ack ")
+            || subj_l.starts_with("ack:")
+            || subj_l.contains("] ack ")
+            || subj_l.contains("| ack ")
+        {
+            // Never auto-spawn a duplicate CLI process just for an ACK or status receipt!
             continue;
         }
         let from_p = norm_provider(&m.from_provider);

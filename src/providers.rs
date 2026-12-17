@@ -796,7 +796,7 @@ pub async fn run_autonomous_provider_session(
                 .ok_or_else(|| anyhow!("Codex CLI não encontrado no PATH."))?;
             let out_tmp = std::env::temp_dir().join(format!("eq_codex_sess_{}.txt", Uuid::new_v4().simple()));
             let out_tmp_s = out_tmp.to_string_lossy().to_string();
-            let mut args = vec!["exec", "--full-auto", "--skip-git-repo-check", "--json", "-o", &out_tmp_s];
+            let mut args = vec!["exec", "-s", "workspace-write", "--skip-git-repo-check", "--json", "-o", &out_tmp_s];
             if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
                 args.push("-C");
                 args.push(repo_path);
