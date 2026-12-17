@@ -147,6 +147,21 @@ pub struct ArenaModelResult {
     pub strict_pass_count: usize,
     #[serde(default)]
     pub strict_pass_rate_pct: f32,
+    /// "local" | "claude" | "codex" | "gemini"
+    #[serde(default = "default_provider_local")]
+    pub provider_kind: String,
+    #[serde(default)]
+    pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    #[serde(default)]
+    pub est_cost_usd: f64,
+}
+
+fn default_provider_local() -> String {
+    "local".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +246,8 @@ pub struct ArenaOverview {
     pub node_runtime_available: bool,
     #[serde(default)]
     pub rubric_version: String,
+    #[serde(default)]
+    pub connected_cloud_models: Vec<providers::CloudBenchmarkTarget>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2043,6 +2060,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         }
     }
 
+    let connected_cloud_models = providers::discover_cloud_benchmark_targets(cfg);
+
     let count_suite = |s: &str| tasks.iter().filter(|t| t.suite == s && t.enabled).count();
     let suite_ids = ["harness_pro", "personal", "codigo_tools", "raciocinio", "velocidade_resumo", "custom"];
     let mut tested_by_suite: HashMap<String, Vec<String>> = HashMap::new();
@@ -2058,11 +2077,24 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         }
         let fp = compute_tasks_fingerprint(&stasks);
         let reusable = find_reusable_model_results(&runs, sid, &stasks, &fp);
-        let tested: Vec<String> = installed_models
+        let mut tested: Vec<String> = installed_models
             .iter()
             .filter(|m| reusable.contains_key(&m.to_ascii_lowercase()))
             .cloned()
             .collect();
+        for cm in &connected_cloud_models {
+            if reusable.contains_key(&cm.id.to_ascii_lowercase()) {
+                tested.push(cm.id.clone());
+            }
+        }
+        // Also include any custom cloud/local target previously tested in this suite
+        for k in reusable.keys() {
+            if !tested.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+                if let Some((mr, _, _)) = reusable.get(k) {
+                    tested.push(mr.model.clone());
+                }
+            }
+        }
         tested_by_suite.insert(sid.to_string(), tested);
     }
 
@@ -2121,6 +2153,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         tested_by_suite,
         node_runtime_available: crate::arena_verifier::node_available(),
         rubric_version: "v2_unified_50_25_15_10".into(),
+        connected_cloud_models,
     }
 }
 
@@ -2337,6 +2370,7 @@ pub async fn start_arena_run(
         let run_system_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
             .await
             .unwrap_or_else(|_| capture_system_context(false));
+        let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
@@ -2352,24 +2386,40 @@ pub async fn start_arena_run(
                 break;
             }
 
-            let model_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
-                .await
-                .unwrap_or_else(|_| run_system_ctx.clone());
+            let cloud_info = providers::parse_cloud_target(model);
+            let is_cloud = cloud_info.is_some();
+            let provider_kind = cloud_info
+                .as_ref()
+                .map(|(p, _, _)| p.clone())
+                .unwrap_or_else(|| "local".to_string());
 
-            if let Ok(mut g) = live_progress().lock() {
-                g.current_model = Some(model.clone());
-                g.current_task_title = Some("Aquecendo VRAM…".into());
-                g.status_pt = format!(
-                    "Carregando {model} na GPU ({}/{}) · {}…",
-                    mi + 1,
-                    models_to_run.len(),
-                    model_ctx.label_pt
-                );
-            }
-            let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-            let _ = run_single_ollama_prompt(&client, model, "Responda OK.", 8).await;
+            let model_ctx = if is_cloud {
+                None
+            } else {
+                let ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
+                    .await
+                    .unwrap_or_else(|_| run_system_ctx.clone());
+                if let Ok(mut g) = live_progress().lock() {
+                    g.current_model = Some(model.clone());
+                    g.current_task_title = Some("Aquecendo VRAM…".into());
+                    g.status_pt = format!(
+                        "Carregando {model} na GPU ({}/{}) · {}…",
+                        mi + 1,
+                        models_to_run.len(),
+                        ctx.label_pt
+                    );
+                }
+                let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
+                let _ = run_single_ollama_prompt(&client, model, "Responda OK.", 8).await;
+                Some(ctx)
+            };
 
             let mut outcomes: Vec<ArenaTaskOutcome> = Vec::new();
+            let mut total_in_tok = 0u64;
+            let mut total_out_tok = 0u64;
+            let mut total_cost_usd = 0.0f64;
+            let mut resolved_model: Option<String> = None;
+
             for (ti, task) in selected_tasks.iter().enumerate() {
                 if ARENA_CANCEL.load(Ordering::SeqCst) {
                     cancelled = true;
@@ -2381,8 +2431,9 @@ pub async fn start_arena_run(
                     g.current_task_title = Some(task.title.clone());
                     g.completed_steps = completed_steps;
                     g.percent = (((completed_steps as f32 / total_steps.max(1) as f32) * 96.0).max(4.0)) as u8;
+                    let prefix = if is_cloud { "Testando nuvem" } else { "Testando" };
                     g.status_pt = format!(
-                        "Testando {model} ({}/{}) · tarefa {}/{}: {}",
+                        "{prefix} {model} ({}/{}) · tarefa {}/{}: {}",
                         mi + 1,
                         models_to_run.len(),
                         ti + 1,
@@ -2392,44 +2443,88 @@ pub async fn start_arena_run(
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
 
-                let max_tok = if crate::arena_verifier::has_dedicated_verifier(&task.id) {
-                    900
-                } else {
-                    512
-                };
-                let outcome = match run_single_ollama_prompt(&client, model, &task.prompt, max_tok).await {
-                    Ok((text, dur_ms, tps, out_tok)) => {
-                        if let Ok(mut g) = live_progress().lock() {
-                            g.last_tps = Some((tps * 10.0).round() / 10.0);
+                let outcome = if is_cloud {
+                    match providers::run_arena_cloud_prompt(&run_cfg, model, &task.prompt).await {
+                        Ok(res) => {
+                            total_in_tok += res.input_tokens;
+                            total_out_tok += res.output_tokens;
+                            total_cost_usd += res.est_cost_usd;
+                            if resolved_model.is_none() {
+                                resolved_model = res.resolved_model;
+                            }
+                            if let Ok(mut g) = live_progress().lock() {
+                                g.last_tps = Some((res.tokens_per_sec * 10.0).round() / 10.0);
+                            }
+                            score_arena_output(task, &res.content, res.duration_ms, res.tokens_per_sec, res.output_tokens)
                         }
-                        score_arena_output(task, &text, dur_ms, tps, out_tok)
+                        Err(e) => ArenaTaskOutcome {
+                            task_id: task.id.clone(),
+                            task_title: task.title.clone(),
+                            category: task.category.clone(),
+                            weight: task.weight,
+                            quality_score: 0,
+                            speed_score: 0,
+                            total_score: 0,
+                            passed_checks: 0,
+                            total_checks: 1,
+                            checks: vec![ArenaCheckResult {
+                                label: "Chamada do provedor sem erro".into(),
+                                passed: false,
+                            }],
+                            duration_ms: 0,
+                            tokens_per_sec: 0.0,
+                            output_tokens: 0,
+                            output_preview: String::new(),
+                            error: Some(e.to_string()),
+                            correctness_score: 0,
+                            compliance_score: 0,
+                            resilience_score: 0,
+                            efficiency_score: 0,
+                            strict_passed: false,
+                            verified_by: "error".into(),
+                        },
                     }
-                    Err(e) => ArenaTaskOutcome {
-                        task_id: task.id.clone(),
-                        task_title: task.title.clone(),
-                        category: task.category.clone(),
-                        weight: task.weight,
-                        quality_score: 0,
-                        speed_score: 0,
-                        total_score: 0,
-                        passed_checks: 0,
-                        total_checks: 1,
-                        checks: vec![ArenaCheckResult {
-                            label: "Execução sem erro".into(),
-                            passed: false,
-                        }],
-                        duration_ms: 0,
-                        tokens_per_sec: 0.0,
-                        output_tokens: 0,
-                        output_preview: String::new(),
-                        error: Some(e.to_string()),
-                        correctness_score: 0,
-                        compliance_score: 0,
-                        resilience_score: 0,
-                        efficiency_score: 0,
-                        strict_passed: false,
-                        verified_by: "error".into(),
-                    },
+                } else {
+                    let max_tok = if crate::arena_verifier::has_dedicated_verifier(&task.id) {
+                        900
+                    } else {
+                        512
+                    };
+                    match run_single_ollama_prompt(&client, model, &task.prompt, max_tok).await {
+                        Ok((text, dur_ms, tps, out_tok)) => {
+                            total_out_tok += out_tok;
+                            if let Ok(mut g) = live_progress().lock() {
+                                g.last_tps = Some((tps * 10.0).round() / 10.0);
+                            }
+                            score_arena_output(task, &text, dur_ms, tps, out_tok)
+                        }
+                        Err(e) => ArenaTaskOutcome {
+                            task_id: task.id.clone(),
+                            task_title: task.title.clone(),
+                            category: task.category.clone(),
+                            weight: task.weight,
+                            quality_score: 0,
+                            speed_score: 0,
+                            total_score: 0,
+                            passed_checks: 0,
+                            total_checks: 1,
+                            checks: vec![ArenaCheckResult {
+                                label: "Execução sem erro".into(),
+                                passed: false,
+                            }],
+                            duration_ms: 0,
+                            tokens_per_sec: 0.0,
+                            output_tokens: 0,
+                            output_preview: String::new(),
+                            error: Some(e.to_string()),
+                            correctness_score: 0,
+                            compliance_score: 0,
+                            resilience_score: 0,
+                            efficiency_score: 0,
+                            strict_passed: false,
+                            verified_by: "error".into(),
+                        },
+                    }
                 };
 
                 outcomes.push(outcome);
@@ -2505,7 +2600,7 @@ pub async fn start_arena_run(
                     checks_total,
                     pass_rate_pct: (pass_rate_pct * 10.0).round() / 10.0,
                     tasks: outcomes,
-                    system_context: Some(model_ctx),
+                    system_context: model_ctx,
                     tested_at: Some(Utc::now().to_rfc3339()),
                     reused_from_run_id: None,
                     correctness_avg: (correctness_avg * 10.0).round() / 10.0,
@@ -2514,6 +2609,11 @@ pub async fn start_arena_run(
                     efficiency_avg: (efficiency_avg * 10.0).round() / 10.0,
                     strict_pass_count,
                     strict_pass_rate_pct: (strict_pass_rate_pct * 10.0).round() / 10.0,
+                    provider_kind,
+                    resolved_model,
+                    total_input_tokens: total_in_tok,
+                    total_output_tokens: total_out_tok,
+                    est_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
                 });
             }
         }
@@ -2801,6 +2901,11 @@ mod tests {
                 efficiency_avg: 90.0,
                 strict_pass_count: 1,
                 strict_pass_rate_pct: 100.0,
+                provider_kind: "local".into(),
+                resolved_model: None,
+                total_input_tokens: 0,
+                total_output_tokens: 40,
+                est_cost_usd: 0.0,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,

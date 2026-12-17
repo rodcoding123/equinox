@@ -1852,6 +1852,17 @@ export interface ArenaSystemContext {
   label_pt: string;
 }
 
+export interface CloudBenchmarkTarget {
+  id: string;
+  provider: 'claude' | 'codex' | 'gemini' | string;
+  provider_label: string;
+  model: string;
+  display_label: string;
+  installed: boolean;
+  reasoning_effort?: string | null;
+  note_pt: string;
+}
+
 export interface ArenaModelResult {
   model: string;
   rank: number;
@@ -1872,6 +1883,11 @@ export interface ArenaModelResult {
   efficiency_avg?: number;
   strict_pass_count?: number;
   strict_pass_rate_pct?: number;
+  provider_kind?: 'local' | 'claude' | 'codex' | 'gemini' | string;
+  resolved_model?: string | null;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  est_cost_usd?: number;
 }
 
 export interface ArenaJudgeVerdict {
@@ -1951,6 +1967,7 @@ export interface ArenaOverview {
   tested_by_suite?: Record<string, string[]>;
   node_runtime_available?: boolean;
   rubric_version?: string;
+  connected_cloud_models?: CloudBenchmarkTarget[];
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';

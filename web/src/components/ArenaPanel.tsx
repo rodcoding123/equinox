@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  Cloud,
   Copy,
   Download,
   Eye,
@@ -71,6 +72,26 @@ function scoreTone(score: number): 'green' | 'amber' | 'red' {
   if (score >= 78) return 'green';
   if (score >= 52) return 'amber';
   return 'red';
+}
+
+function isCloudModelId(id?: string | null): boolean {
+  if (!id) return false;
+  const l = id.trim().toLowerCase();
+  return l.startsWith('claude/') || l.startsWith('codex/') || l.startsWith('gemini/');
+}
+
+function cloudProviderBadge(kind?: string, modelId?: string): { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' } {
+  const k = (kind || (isCloudModelId(modelId) ? modelId!.split('/')[0] : 'local')).toLowerCase();
+  if (k === 'claude') return { label: 'Claude', tone: 'amber' };
+  if (k === 'codex') return { label: 'Codex', tone: 'blue' };
+  if (k === 'gemini') return { label: 'Gemini', tone: 'blue' };
+  return { label: 'GPU Local · $0', tone: 'green' };
+}
+
+function fmtBenchUsd(v?: number): string {
+  if (!v || v <= 0) return '$0';
+  if (v < 0.01) return `US$ ${v.toFixed(4)}`;
+  return `US$ ${v.toFixed(3)}`;
 }
 
 function verifierLabel(v?: string): { text: string; tone: 'green' | 'blue' | 'amber' | 'gray' } | null {
@@ -156,6 +177,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   // Incremental reuse toggle (default ON: only run untested models on this suite!)
   const [skipTested, setSkipTested] = useState(true);
   const [expandedHistoryModel, setExpandedHistoryModel] = useState<string | null>(null);
+  const [customCloudInput, setCustomCloudInput] = useState('');
 
   // Cross-Provider Judge picker bar
   const [judgePickerOpen, setJudgePickerOpen] = useState(false);
@@ -668,12 +690,12 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           </div>
         </div>
 
-        {/* Model Selector Chips */}
+        {/* Model Selector Chips (Local GPU + Connected Cloud Providers) */}
         <div style={{ padding: '10px 16px', borderTop: '1px solid var(--eq-line)', background: 'var(--eq-canvas)' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
-              Modelos na sua máquina ({selectedModels.length}/{installedModels.length} selecionados
-              {reusedSelected.length > 0 ? ` · ${reusedSelected.length} já testado(s) nesta suite` : ''})
+              GPU Local · $0 ({selectedModels.filter((m) => !isCloudModelId(m)).length}/{installedModels.length} · total {selectedModels.length} selecionado(s)
+              {reusedSelected.length > 0 ? ` · ${reusedSelected.length} já testado(s)` : ''})
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <label
@@ -685,7 +707,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   color: 'var(--eq-ink-2)',
                   cursor: 'pointer',
                 }}
-                title="Pula modelos que já têm nota nesta suite exata e os une no pódio; desmarque para re-testar sob nova carga do PC"
+                title="Pula modelos (locais ou nuvem) que já têm nota nesta suite exata e os une no mesmo pódio — poupa GPU e cota semanal!"
               >
                 <input
                   type="checkbox"
@@ -699,20 +721,24 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 <button
                   className="eq-btn ghost sm"
                   style={{ padding: '1px 6px', fontSize: 11 }}
-                  onClick={() =>
+                  onClick={() => {
+                    const cloudKept = selectedModels.filter((m) => isCloudModelId(m));
+                    const localPicked = selectedModels.filter((m) => !isCloudModelId(m));
                     setSelectedModels(
-                      selectedModels.length === installedModels.length ? [] : installedModels
-                    )
-                  }
+                      localPicked.length === installedModels.length
+                        ? cloudKept
+                        : [...installedModels, ...cloudKept]
+                    );
+                  }}
                 >
-                  {selectedModels.length === installedModels.length ? 'Limpar' : 'Todos'}
+                  {selectedModels.filter((m) => !isCloudModelId(m)).length === installedModels.length ? 'Limpar locais' : 'Todos locais'}
                 </button>
               )}
             </div>
           </div>
           {installedModels.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Perfil</strong>.
+              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Perfil</strong> ou selecione seus provedores na nuvem abaixo.
             </div>
           ) : (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -737,6 +763,96 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {/* Connected Cloud Providers (Claude / Codex / Gemini via user's subscription CLIs!) */}
+          {(data?.connected_cloud_models?.length ?? 0) > 0 && (
+            <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--eq-line)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Cloud size={12} />
+                  Provedores Conectados na Nuvem (sua assinatura · 0 chaves extras)
+                </span>
+                <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                  Modo ultra-enxuto: sem MCP, sem salvar sessão (~600 tok no Claude)
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {(data?.connected_cloud_models ?? []).map((cm) => {
+                  const picked = selectedModels.includes(cm.id);
+                  const alreadyTested = testedInSuiteSet.has(cm.id.toLowerCase());
+                  return (
+                    <button
+                      key={cm.id}
+                      type="button"
+                      disabled={progress.running || !cm.installed}
+                      className={`eq-btn sm ${picked ? 'primary' : 'soft'}`}
+                      style={{
+                        fontSize: 11.5,
+                        padding: '4px 10px',
+                        opacity: cm.installed ? 1 : 0.45,
+                      }}
+                      onClick={() => cm.installed && toggleModel(cm.id)}
+                      title={cm.installed ? `${cm.id} — ${cm.note_pt}` : cm.note_pt}
+                    >
+                      {picked && <Check size={11} />}
+                      <span>{cm.display_label}</span>
+                      {alreadyTested && <span style={{ opacity: 0.78, fontSize: 10 }}>· ✓</span>}
+                      {!cm.installed && <span style={{ opacity: 0.75, fontSize: 10 }}>· CLI ausente</span>}
+                    </button>
+                  );
+                })}
+                {/* Render any custom cloud targets added by the user */}
+                {selectedModels
+                  .filter(
+                    (id) =>
+                      isCloudModelId(id) &&
+                      !(data?.connected_cloud_models ?? []).some((c) => c.id === id)
+                  )
+                  .map((customId) => (
+                    <button
+                      key={customId}
+                      type="button"
+                      disabled={progress.running}
+                      className="eq-btn sm primary"
+                      style={{ fontSize: 11.5, padding: '4px 10px' }}
+                      onClick={() => toggleModel(customId)}
+                    >
+                      <Check size={11} />
+                      <span className="mono">{customId}</span>
+                    </button>
+                  ))}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const v = customCloudInput.trim();
+                    if (!isCloudModelId(v)) {
+                      onToast('Use o formato claude/<modelo>, codex/<modelo>[:low|high] ou gemini/<modelo>.');
+                      return;
+                    }
+                    if (!selectedModels.includes(v)) {
+                      setSelectedModels((prev) => [...prev, v]);
+                    }
+                    setCustomCloudInput('');
+                  }}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                >
+                  <input
+                    className="eq-input mono"
+                    style={{ width: 178, fontSize: 11, padding: '3px 8px' }}
+                    placeholder="+ claude/sonnet ou codex/o4-mini"
+                    value={customCloudInput}
+                    disabled={progress.running}
+                    onChange={(e) => setCustomCloudInput(e.target.value)}
+                  />
+                  {customCloudInput.trim().length > 0 && (
+                    <button type="submit" className="eq-btn soft sm" style={{ padding: '3px 7px', fontSize: 11 }}>
+                      Add
+                    </button>
+                  )}
+                </form>
+              </div>
             </div>
           )}
 
@@ -939,15 +1055,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </select>
               )}
 
-              {!blindMode && activeRun.winner_model && activeRun.winner_model !== data?.active_model && (
-                <button
-                  className="eq-btn primary sm"
-                  disabled={busy === `act_${activeRun.winner_model}`}
-                  onClick={() => handleActivateWinner(activeRun.winner_model!)}
-                >
-                  Ativar vencedor
-                </button>
-              )}
+              {!blindMode &&
+                activeRun.winner_model &&
+                !isCloudModelId(activeRun.winner_model) &&
+                activeRun.winner_model !== data?.active_model && (
+                  <button
+                    className="eq-btn primary sm"
+                    disabled={busy === `act_${activeRun.winner_model}`}
+                    onClick={() => handleActivateWinner(activeRun.winner_model!)}
+                  >
+                    Ativar vencedor
+                  </button>
+                )}
             </div>
           </div>
 
@@ -1159,12 +1278,48 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             </div>
           ) : (
             <>
+              {/* Local vs Cloud Head-to-Head Summary Banner (only when both Local & Cloud ran together!) */}
+              {(() => {
+                const bestLocal = activeRun.results.find((r) => !isCloudModelId(r.model));
+                const bestCloud = activeRun.results.find((r) => isCloudModelId(r.model));
+                if (!bestLocal || !bestCloud) return null;
+                const parityPct = bestCloud.overall_score > 0
+                  ? Math.round((bestLocal.overall_score / bestCloud.overall_score) * 100)
+                  : 0;
+                const localWinsTasks = bestLocal.tasks.filter((t) => t.strict_passed).length;
+                return (
+                  <div
+                    style={{
+                      padding: '9px 16px',
+                      borderTop: '1px solid var(--eq-line)',
+                      background: 'rgba(21, 128, 61, 0.045)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>
+                      <strong>Local vs Nuvem:</strong>{' '}
+                      <span className="mono">{bestLocal.model}</span> ($0) atingiu{' '}
+                      <strong>{parityPct}%</strong> da nota de{' '}
+                      <span className="mono">{bestCloud.model}</span> ({fmtBenchUsd(bestCloud.est_cost_usd)} equiv · {bestCloud.avg_latency_secs.toFixed(1)}s)
+                      {localWinsTasks > 0 ? ` — ${localWinsTasks}/${bestLocal.tasks.length} tarefa(s) resolvidas de graça na GPU!` : '.'}
+                    </span>
+                  </div>
+                );
+              })()}
+
               {/* Ranked Podium Rows */}
               {activeRun.results.map((mr) => {
+                const isCloud = isCloudModelId(mr.model) || (mr.provider_kind != null && mr.provider_kind !== 'local');
+                const provBadge = cloudProviderBadge(mr.provider_kind, mr.model);
                 const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
                 const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
                 const bWins = blindTally.counts[mr.model] || 0;
-                const mCtx = mr.system_context ?? activeRun.system_context ?? null;
+                const mCtx = isCloud ? null : (mr.system_context ?? activeRun.system_context ?? null);
                 const hist = historyByModel[mr.model] ?? [];
                 const histOpen = expandedHistoryModel === mr.model;
                 const minTps = hist.length > 1 ? Math.min(...hist.map((h) => h.tps)) : 0;
@@ -1178,7 +1333,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <div style={{ minWidth: 0 }}>
                           <div className="st-row-title mono" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <span>{mr.model}</span>
-                            {mr.model === data?.active_model && (
+                            <span className={`eq-pill ${provBadge.tone}`} style={{ fontFamily: 'inherit', fontSize: 10 }}>
+                              {isCloud
+                                ? `${provBadge.label} · ${fmtBenchUsd(mr.est_cost_usd)}`
+                                : provBadge.label}
+                            </span>
+                            {isCloud && mr.resolved_model && mr.resolved_model !== mr.model && (
+                              <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
+                                ({mr.resolved_model})
+                              </span>
+                            )}
+                            {!isCloud && mr.model === data?.active_model && (
                               <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
                                 Ativo
                               </span>
@@ -1260,7 +1425,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
                           </div>
                         </div>
-                        {mr.model !== data?.active_model && (
+                        {!isCloud && mr.model !== data?.active_model && (
                           <button
                             className="eq-btn soft sm"
                             disabled={busy === `act_${mr.model}`}

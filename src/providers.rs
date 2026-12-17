@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderStatus {
@@ -180,5 +182,585 @@ fn build_os_command(bin: &PathBuf, args: &[&str]) -> Command {
         let mut c = Command::new(bin);
         c.args(args);
         c
+    }
+}
+
+// ============================================================================
+// EQUINOX v5.13.0 — HYBRID CLOUD PROVIDER BENCHMARKING (CLAUDE / CODEX / GEMINI)
+// Zero extra API keys: invokes user's own connected subscription CLIs in ultra-lean
+// isolated mode (no MCP bloat, no session persistence, no disk edits, stdin piping).
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudBenchmarkTarget {
+    /// Canonical Arena target ID: "claude/sonnet", "codex/gpt-6.3-astra:low", "gemini/gemini-2.5-pro"
+    pub id: String,
+    /// "claude" | "codex" | "gemini"
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub display_label: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    pub note_pt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudPromptResult {
+    pub content: String,
+    pub duration_ms: u64,
+    pub tokens_per_sec: f32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub est_cost_usd: f64,
+    pub resolved_model: Option<String>,
+}
+
+/// Parses a cloud Arena model ID (`claude/<model>`, `codex/<model>[:effort]`, `gemini/<model>`).
+/// Returns `None` for Ollama local models.
+pub fn parse_cloud_target(raw: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = raw.trim();
+    let (prov_raw, rest) = trimmed.split_once('/')?;
+    let prov = prov_raw.trim().to_ascii_lowercase();
+    if !matches!(prov.as_str(), "claude" | "codex" | "gemini") {
+        return None;
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if prov == "codex" {
+        if let Some((m, eff)) = rest.rsplit_once(':') {
+            let eff_l = eff.trim().to_ascii_lowercase();
+            if matches!(eff_l.as_str(), "low" | "medium" | "high" | "xhigh") {
+                return Some((prov, m.trim().to_string(), Some(eff_l)));
+            }
+        }
+    }
+    Some((prov, rest.to_string(), None))
+}
+
+fn read_codex_configured_model() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let raw = std::fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("model") {
+            let rest = rest.trim();
+            if let Some(val) = rest.strip_prefix('=') {
+                let clean = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !clean.is_empty() && !clean.contains(' ') {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_claude_opus_label() -> String {
+    let Some(home) = dirs::home_dir() else {
+        return "Opus".into();
+    };
+    let Ok(raw) = std::fs::read_to_string(home.join(".claude").join("settings.json")) else {
+        return "Opus".into();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return "Opus".into();
+    };
+    v.get("env")
+        .and_then(|e| e.get("ANTHROPIC_DEFAULT_OPUS_MODEL"))
+        .and_then(|s| s.as_str())
+        .map(|s| format!("Opus ({s})"))
+        .unwrap_or_else(|| "Opus".into())
+}
+
+/// Fast (<2ms) discovery of all connected cloud provider benchmark targets using the user's own CLIs.
+pub fn discover_cloud_benchmark_targets(cfg: &EquinoxConfig) -> Vec<CloudBenchmarkTarget> {
+    let has_claude = which_binary(&cfg.providers.claude_bin).is_some();
+    let has_codex = which_binary(&cfg.providers.codex_bin).is_some();
+    let has_gemini = which_binary(&cfg.providers.gemini_bin).is_some();
+
+    let codex_default = read_codex_configured_model().unwrap_or_else(|| "gpt-5.4".to_string());
+    let opus_label = read_claude_opus_label();
+
+    let mut out = vec![
+        CloudBenchmarkTarget {
+            id: "claude/haiku".into(),
+            provider: "claude".into(),
+            provider_label: "Claude Code".into(),
+            model: "haiku".into(),
+            display_label: "Claude Haiku".into(),
+            installed: has_claude,
+            reasoning_effort: None,
+            note_pt: "Ultra-rápido (~1–2s · ~US$ 0.002/rodada) — ótimo baseline de velocidade".into(),
+        },
+        CloudBenchmarkTarget {
+            id: "claude/sonnet".into(),
+            provider: "claude".into(),
+            provider_label: "Claude Code".into(),
+            model: "sonnet".into(),
+            display_label: "Claude Sonnet".into(),
+            installed: has_claude,
+            reasoning_effort: None,
+            note_pt: "Equilíbrio principal de código (sem MCP/sessão)".into(),
+        },
+        CloudBenchmarkTarget {
+            id: "claude/opus".into(),
+            provider: "claude".into(),
+            provider_label: "Claude Code".into(),
+            model: "opus".into(),
+            display_label: format!("Claude {opus_label}"),
+            installed: has_claude,
+            reasoning_effort: None,
+            note_pt: "Teto de inteligência Claude Max (sem MCP/sessão)".into(),
+        },
+        CloudBenchmarkTarget {
+            id: format!("codex/{codex_default}:low"),
+            provider: "codex".into(),
+            provider_label: "Codex CLI".into(),
+            model: codex_default.clone(),
+            display_label: format!("Codex {codex_default} (low)"),
+            installed: has_codex,
+            reasoning_effort: Some("low".into()),
+            note_pt: "Seu modelo ativo no Codex em modo rápido (--ephemeral)".into(),
+        },
+        CloudBenchmarkTarget {
+            id: format!("codex/{codex_default}:high"),
+            provider: "codex".into(),
+            provider_label: "Codex CLI".into(),
+            model: codex_default.clone(),
+            display_label: format!("Codex {codex_default} (high)"),
+            installed: has_codex,
+            reasoning_effort: Some("high".into()),
+            note_pt: "Seu modelo ativo no Codex com raciocínio profundo (--ephemeral)".into(),
+        },
+    ];
+
+    if codex_default != "gpt-5.4-mini" {
+        out.push(CloudBenchmarkTarget {
+            id: "codex/gpt-5.4-mini:low".into(),
+            provider: "codex".into(),
+            provider_label: "Codex CLI".into(),
+            model: "gpt-5.4-mini".into(),
+            display_label: "Codex gpt-5.4-mini".into(),
+            installed: has_codex,
+            reasoning_effort: Some("low".into()),
+            note_pt: "Modelo leve da OpenAI para comparar custo-benefício com a GPU local".into(),
+        });
+    }
+
+    out.push(CloudBenchmarkTarget {
+        id: "gemini/gemini-2.5-flash".into(),
+        provider: "gemini".into(),
+        provider_label: "Gemini CLI".into(),
+        model: "gemini-2.5-flash".into(),
+        display_label: "Gemini 2.5 Flash".into(),
+        installed: has_gemini,
+        reasoning_effort: None,
+        note_pt: if has_gemini {
+            "Rápido via Gemini CLI conectado".into()
+        } else {
+            "Instale `npm i -g @google/gemini-cli` para medir Gemini na Arena".into()
+        },
+    });
+    out.push(CloudBenchmarkTarget {
+        id: "gemini/gemini-2.5-pro".into(),
+        provider: "gemini".into(),
+        provider_label: "Gemini CLI".into(),
+        model: "gemini-2.5-pro".into(),
+        display_label: "Gemini 2.5 Pro".into(),
+        installed: has_gemini,
+        reasoning_effort: None,
+        note_pt: if has_gemini {
+            "Máxima precisão via Gemini CLI conectado".into()
+        } else {
+            "Instale `npm i -g @google/gemini-cli` para medir Gemini na Arena".into()
+        },
+    });
+
+    out
+}
+
+/// Runs a single isolated, zero-bloat benchmark prompt against a connected subscription CLI
+/// (`claude/<model>`, `codex/<model>[:effort]`, or `gemini/<model>`).
+pub async fn run_arena_cloud_prompt(
+    cfg: &EquinoxConfig,
+    target_id: &str,
+    prompt: &str,
+) -> Result<CloudPromptResult> {
+    let (provider, model, effort) = parse_cloud_target(target_id)
+        .ok_or_else(|| anyhow!("Alvo de nuvem inválido: `{target_id}`"))?;
+
+    match provider.as_str() {
+        "claude" => run_claude_arena_prompt(cfg, &model, prompt).await,
+        "codex" => run_codex_arena_prompt(cfg, &model, effort.as_deref(), prompt).await,
+        "gemini" => run_gemini_arena_prompt(cfg, &model, prompt).await,
+        _ => Err(anyhow!("Provedor não suportado: {provider}")),
+    }
+}
+
+async fn spawn_and_pipe_stdin(
+    mut cmd: Command,
+    stdin_payload: &str,
+    timeout_secs: u64,
+) -> Result<(bool, String, String)> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("Falha ao iniciar CLI do provedor")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("Timeout após {timeout_secs}s na chamada do provedor"))?
+        .context("Falha aguardando saída do CLI do provedor")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+async fn run_claude_arena_prompt(
+    cfg: &EquinoxConfig,
+    model: &str,
+    prompt: &str,
+) -> Result<CloudPromptResult> {
+    let bin_path = which_binary(&cfg.providers.claude_bin)
+        .ok_or_else(|| anyhow!("Claude CLI (`{}`) não encontrado no PATH.", cfg.providers.claude_bin))?;
+
+    // Empty MCP config temp file ensures zero MCP schema bloat (cuts ~300k -> ~600 input tokens!)
+    let mcp_tmp = std::env::temp_dir().join(format!("eq_empty_mcp_{}.json", Uuid::new_v4().simple()));
+    let _ = std::fs::write(&mcp_tmp, r#"{"mcpServers":{}}"#);
+    let mcp_path_s = mcp_tmp.to_string_lossy().to_string();
+
+    let sys_prompt = "Responda de forma direta, técnica e rigorosa seguindo exatamente o formato pedido. Nunca inclua preâmbulos desnecessários.";
+    let mut args = vec![
+        "-p",
+        "--tools",
+        "",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        &mcp_path_s,
+        "--system-prompt",
+        sys_prompt,
+        "--output-format",
+        "json",
+    ];
+    if !model.is_empty() && model != "default" {
+        args.push("--model");
+        args.push(model);
+    }
+
+    let t0 = Instant::now();
+    let cmd = build_os_command(&bin_path, &args);
+    let res = spawn_and_pipe_stdin(cmd, prompt, 110).await;
+    let _ = std::fs::remove_file(&mcp_tmp);
+
+    let (ok, stdout, stderr) = res?;
+    let wall_ms = t0.elapsed().as_millis().max(1) as u64;
+    if !ok && stdout.is_empty() {
+        return Err(anyhow!(
+            "Claude CLI falhou: {}",
+            stderr.chars().take(240).collect::<String>()
+        ));
+    }
+
+    parse_claude_json_output(&stdout, wall_ms)
+        .or_else(|e| {
+            if !ok {
+                Err(anyhow!(
+                    "Claude CLI erro: {}",
+                    if !stderr.is_empty() { stderr } else { stdout }
+                        .chars()
+                        .take(240)
+                        .collect::<String>()
+                ))
+            } else {
+                Err(e)
+            }
+        })
+}
+
+pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
+    let val: serde_json::Value = serde_json::from_str(stdout.trim())
+        .or_else(|_| {
+            stdout
+                .lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+                .ok_or_else(|| anyhow!("Saída JSON inválida do Claude CLI"))
+        })?;
+
+    if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Erro retornado pelo Claude CLI");
+        return Err(anyhow!("{msg}"));
+    }
+
+    let content = val
+        .get("result")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let api_ms = val
+        .get("duration_api_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|&m| m > 0)
+        .unwrap_or(wall_ms);
+    let usage = val.get("usage");
+    let in_tok = usage
+        .map(|u| {
+            u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                + u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                + u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let out_tok = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| (content.len() as u64 / 4).max(1));
+    let est_cost_usd = val
+        .get("total_cost_usd")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let resolved_model = val
+        .get("modelUsage")
+        .and_then(|m| m.as_object())
+        .and_then(|obj| obj.keys().next().cloned());
+    let tps = (out_tok as f64 / (api_ms as f64 / 1000.0).max(0.05)) as f32;
+
+    Ok(CloudPromptResult {
+        content,
+        duration_ms: wall_ms,
+        tokens_per_sec: tps,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        est_cost_usd,
+        resolved_model,
+    })
+}
+
+async fn run_codex_arena_prompt(
+    cfg: &EquinoxConfig,
+    model: &str,
+    effort: Option<&str>,
+    prompt: &str,
+) -> Result<CloudPromptResult> {
+    let bin_path = which_binary(&cfg.providers.codex_bin)
+        .ok_or_else(|| anyhow!("Codex CLI (`{}`) não encontrado no PATH.", cfg.providers.codex_bin))?;
+
+    let empty_dir = std::env::temp_dir().join("equinox_bench_cwd");
+    let _ = std::fs::create_dir_all(&empty_dir);
+    let empty_dir_s = empty_dir.to_string_lossy().to_string();
+
+    let out_tmp = std::env::temp_dir().join(format!("eq_codex_out_{}.txt", Uuid::new_v4().simple()));
+    let out_tmp_s = out_tmp.to_string_lossy().to_string();
+
+    let effort_cfg = format!("model_reasoning_effort={}", effort.unwrap_or("low"));
+    let mut args = vec![
+        "exec",
+        "-C",
+        &empty_dir_s,
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "-c",
+        &effort_cfg,
+        "--json",
+        "-o",
+        &out_tmp_s,
+    ];
+    if !model.is_empty() && model != "default" {
+        args.push("-m");
+        args.push(model);
+    }
+    args.push("-");
+
+    let full_prompt = format!(
+        "INSTRUÇÃO ESTRITA: Responda apenas com o conteúdo solicitado sem usar ferramentas, sem ler disco e sem texto introdutório.\n\n{prompt}"
+    );
+
+    let t0 = Instant::now();
+    let cmd = build_os_command(&bin_path, &args);
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &full_prompt, 120).await?;
+    let wall_ms = t0.elapsed().as_millis().max(1) as u64;
+
+    let file_msg = std::fs::read_to_string(&out_tmp).ok();
+    let _ = std::fs::remove_file(&out_tmp);
+
+    let parsed = parse_codex_jsonl_output(&stdout, file_msg.as_deref(), model, wall_ms);
+    if !ok && parsed.content.trim().is_empty() {
+        return Err(anyhow!(
+            "Codex CLI falhou: {}",
+            stderr.chars().take(240).collect::<String>()
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn parse_codex_jsonl_output(
+    stdout: &str,
+    last_msg_file: Option<&str>,
+    model: &str,
+    wall_ms: u64,
+) -> CloudPromptResult {
+    let mut msg_from_stream = String::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        if !t.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
+            continue;
+        };
+        match v.get("type").and_then(|s| s.as_str()) {
+            Some("item.completed") => {
+                if v.get("item").and_then(|i| i.get("type")).and_then(|s| s.as_str())
+                    == Some("agent_message")
+                {
+                    if let Some(txt) = v.get("item").and_then(|i| i.get("text")).and_then(|s| s.as_str()) {
+                        msg_from_stream = txt.to_string();
+                    }
+                }
+            }
+            Some("turn.completed") => {
+                if let Some(u) = v.get("usage") {
+                    input_tokens += u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                    output_tokens += u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let content = last_msg_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or(msg_from_stream);
+    if output_tokens == 0 {
+        output_tokens = (content.len() as u64 / 4).max(1);
+    }
+
+    // Honest API-equivalent list pricing estimate (mini vs flagship)
+    let is_mini = model.to_ascii_lowercase().contains("mini");
+    let (in_rate, out_rate) = if is_mini { (0.60, 2.40) } else { (2.50, 10.0) };
+    let est_cost_usd =
+        (input_tokens as f64 / 1_000_000.0) * in_rate + (output_tokens as f64 / 1_000_000.0) * out_rate;
+    let tps = (output_tokens as f64 / (wall_ms as f64 / 1000.0).max(0.05)) as f32;
+
+    CloudPromptResult {
+        content,
+        duration_ms: wall_ms,
+        tokens_per_sec: tps,
+        input_tokens,
+        output_tokens,
+        est_cost_usd,
+        resolved_model: if model.is_empty() { None } else { Some(model.to_string()) },
+    }
+}
+
+async fn run_gemini_arena_prompt(
+    cfg: &EquinoxConfig,
+    model: &str,
+    prompt: &str,
+) -> Result<CloudPromptResult> {
+    let bin_path = which_binary(&cfg.providers.gemini_bin)
+        .ok_or_else(|| anyhow!("Gemini CLI (`{}`) não encontrado no PATH. Instale com `npm i -g @google/gemini-cli`.", cfg.providers.gemini_bin))?;
+
+    let mut args = vec!["-p", ""];
+    if !model.is_empty() && model != "default" {
+        args.push("-m");
+        args.push(model);
+    }
+
+    let full_prompt = format!(
+        "Responda de forma direta, técnica e rigorosa seguindo exatamente o formato pedido, sem preâmbulos.\n\n{prompt}"
+    );
+    let t0 = Instant::now();
+    let cmd = build_os_command(&bin_path, &args);
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &full_prompt, 110).await?;
+    let wall_ms = t0.elapsed().as_millis().max(1) as u64;
+    if !ok && stdout.is_empty() {
+        return Err(anyhow!(
+            "Gemini CLI falhou: {}",
+            stderr.chars().take(240).collect::<String>()
+        ));
+    }
+
+    let input_tokens = (full_prompt.len() as u64 / 4).max(1);
+    let output_tokens = (stdout.len() as u64 / 4).max(1);
+    let is_flash = model.to_ascii_lowercase().contains("flash");
+    let (in_rate, out_rate) = if is_flash { (0.30, 2.50) } else { (1.25, 10.0) };
+    let est_cost_usd =
+        (input_tokens as f64 / 1_000_000.0) * in_rate + (output_tokens as f64 / 1_000_000.0) * out_rate;
+    let tps = (output_tokens as f64 / (wall_ms as f64 / 1000.0).max(0.05)) as f32;
+
+    Ok(CloudPromptResult {
+        content: stdout,
+        duration_ms: wall_ms,
+        tokens_per_sec: tps,
+        input_tokens,
+        output_tokens,
+        est_cost_usd,
+        resolved_model: if model.is_empty() { None } else { Some(model.to_string()) },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cloud_targets_and_keeps_local_ollama_models_separate() {
+        assert_eq!(parse_cloud_target("granite4:tiny-h"), None);
+        assert_eq!(parse_cloud_target("qwen3.5:9b"), None);
+        assert_eq!(
+            parse_cloud_target("claude/sonnet"),
+            Some(("claude".into(), "sonnet".into(), None))
+        );
+        assert_eq!(
+            parse_cloud_target("codex/gpt-6.3-astra:high"),
+            Some(("codex".into(), "gpt-6.3-astra".into(), Some("high".into())))
+        );
+        assert_eq!(
+            parse_cloud_target("gemini/gemini-2.5-pro"),
+            Some(("gemini".into(), "gemini-2.5-pro".into(), None))
+        );
+    }
+
+    #[test]
+    fn parses_claude_json_and_codex_jsonl_benchmark_outputs() {
+        let claude_raw = r#"{"duration_api_ms":1127,"total_cost_usd":0.00013,"usage":{"input_tokens":2,"cache_creation_input_tokens":627,"output_tokens":18},"modelUsage":{"claude-haiku-5-5":{"canonicalModel":"claude-haiku-5-5"}},"is_error":false,"result":"OK"}"#;
+        let c = parse_claude_json_output(claude_raw, 1449).unwrap();
+        assert_eq!(c.content, "OK");
+        assert_eq!(c.input_tokens, 629);
+        assert_eq!(c.output_tokens, 18);
+        assert_eq!(c.resolved_model.as_deref(), Some("claude-haiku-5-5"));
+        assert!(c.est_cost_usd > 0.0);
+
+        let codex_raw = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"HELLO\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":40}}";
+        let x = parse_codex_jsonl_output(codex_raw, None, "gpt-6.3-astra", 4000);
+        assert_eq!(x.content, "HELLO");
+        assert_eq!(x.input_tokens, 5000);
+        assert_eq!(x.output_tokens, 40);
+        assert!(x.est_cost_usd > 0.0);
     }
 }
