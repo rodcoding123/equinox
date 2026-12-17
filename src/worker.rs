@@ -850,7 +850,7 @@ pub async fn execute_work_order(
     }
 
     // Prepare workspace (isolated git worktree when inside a git repo and requested).
-    // If repo_path is a subdirectory of a git repo (e.g. ParadiseHMS/web), create the worktree
+    // If repo_path is a subdirectory of a git repo (e.g. AcmeApp/web), create the worktree
     // at the git toplevel and run the worker inside the matching subdirectory.
     let git_root = git_toplevel(&repo);
     let is_git = git_root.is_some();

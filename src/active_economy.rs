@@ -1269,8 +1269,8 @@ mod tests {
         assert!(!is_shadow_code_file("README.md"));
         assert!(!is_shadow_code_file(".codex/hooks/guard.mjs"));
         assert_eq!(
-            normalize_repo_key("D:/Dev/runelabs/ParadiseHMS\\"),
-            normalize_repo_key("D:\\Dev\\runelabs\\ParadiseHMS")
+            normalize_repo_key("D:/Projects/AcmeApp\\"),
+            normalize_repo_key("D:\\Projects\\AcmeApp")
         );
 
         let dirty = vec![

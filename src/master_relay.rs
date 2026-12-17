@@ -1076,15 +1076,15 @@ mod tests {
             id: "msg_abc123".into(),
             from_provider: "codex".into(),
             to_provider: "gemini".into(),
-            project: "Hearthbar".into(),
-            subject: "DIVISA K | audio e graficos".into(),
+            project: "CitySim".into(),
+            subject: "Wave K | audio e graficos".into(),
             body_preview: "Comece audio e graficos sem tocar em src/sim.".into(),
             created_at: Utc::now().to_rfc3339(),
         };
         let msg = format_urgent_inbox_whisper("gemini", &[&e]);
         assert!(msg.contains("Equinox Inbox ATIVA"));
         assert!(msg.contains("CODEX"));
-        assert!(msg.contains("Hearthbar"));
+        assert!(msg.contains("CitySim"));
         assert!(msg.contains("equinox_agent_inbox"));
     }
 
@@ -1098,8 +1098,8 @@ mod tests {
             target_provider: "gemini".into(),
             requested_by: "codex".into(),
             model: Some("gemini-4-neon-xhigh".into()),
-            repo_path: "D:/Dev/games/Hearthbar".into(),
-            project: "Hearthbar".into(),
+            repo_path: "D:/Projects/CitySim".into(),
+            project: "CitySim".into(),
             title: "Lote K".into(),
             prompt: "Run wave".into(),
             mode: "antigravity_queue".into(),
@@ -1147,7 +1147,7 @@ mod tests {
             id: "msg_old_req".into(),
             from_provider: "codex".into(),
             to_provider: "gemini".into(),
-            project: "hearthbar".into(),
+            project: "citysim".into(),
             subject: "Onda 1".into(),
             body: "Faca audio".into(),
             thread_id: "thr_1".into(),
@@ -1159,7 +1159,7 @@ mod tests {
             id: "msg_new_ack".into(),
             from_provider: "gemini".into(),
             to_provider: "codex".into(),
-            project: "Hearthbar".into(),
+            project: "CitySim".into(),
             subject: "ACK Onda 1".into(),
             body: "Confirmado".into(),
             thread_id: "thr_1".into(),
@@ -1176,7 +1176,7 @@ mod tests {
 
         // Now codex replies back -> auto-acks msg_new_ack immediately!
         let acked = db
-            .ack_replied_peer_messages("codex", "gemini", "hearthbar")
+            .ack_replied_peer_messages("codex", "gemini", "citysim")
             .unwrap();
         assert_eq!(acked, 1);
         assert!(db.list_agent_messages(None, true, 10).unwrap().is_empty());
@@ -1186,7 +1186,7 @@ mod tests {
             id: "msg_stale_all".into(),
             from_provider: "codex".into(),
             to_provider: "all".into(),
-            project: "Hearthbar".into(),
+            project: "CitySim".into(),
             subject: "Old broadcast".into(),
             body: "Old info".into(),
             thread_id: "thr_2".into(),
@@ -1198,7 +1198,7 @@ mod tests {
             id: "msg_fresh_direct".into(),
             from_provider: "codex".into(),
             to_provider: "gemini".into(),
-            project: "Hearthbar".into(),
+            project: "CitySim".into(),
             subject: "Fresh order".into(),
             body: "Run Onda 2".into(),
             thread_id: "thr_3".into(),
@@ -1213,7 +1213,7 @@ mod tests {
             id: "msg_ack_receipt".into(),
             from_provider: "gemini".into(),
             to_provider: "codex".into(),
-            project: "Hearthbar".into(),
+            project: "CitySim".into(),
             subject: "[Lote K] ACK Onda 9 — 4 frentes iniciadas".into(),
             body: "Recebido".into(),
             thread_id: "thr_4".into(),

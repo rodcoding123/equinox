@@ -671,9 +671,9 @@ mod tests {
         let ag = AttentionAgentItem {
             id: "s1".into(),
             provider: "gemini".into(),
-            project: "DivisaUE5".into(),
-            repo_path: Some("D:/Dev/games/DivisaUE5".into()),
-            title: "Você é o Diretor Técnico e Arquiteto de um spin-off tático RTS fotorrealista do projeto **DIVISA** construído em **Unreal Engine 5**...".into(),
+            project: "GameEngine".into(),
+            repo_path: Some("D:/Projects/GameEngine".into()),
+            title: "Você é o Diretor Técnico e Arquiteto de um spin-off tático RTS fotorrealista do projeto **GameEngine** construído em **Unreal Engine 5**...".into(),
             state: "working".into(),
             state_reason: "Ativo agora".into(),
             billable_tokens: 50000,
@@ -682,9 +682,9 @@ mod tests {
             last_active_at: Utc::now().to_rfc3339(),
             idle_seconds: 10,
         };
-        let (headline, _) = deterministic_human_summary("DivisaUE5", &[ag], None, &[]);
+        let (headline, _) = deterministic_human_summary("GameEngine", &[ag], None, &[]);
         assert!(!headline.contains("Diretor Técnico"));
-        assert!(headline.contains("DivisaUE5"));
+        assert!(headline.contains("GameEngine"));
         assert!(headline.contains("4 arquivos"));
     }
 }

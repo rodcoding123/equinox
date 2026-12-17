@@ -17,6 +17,7 @@ mod filter;
 mod hooks;
 mod insights;
 mod kaizen;
+mod license;
 mod llm;
 mod master_relay;
 mod mcp;
@@ -215,6 +216,32 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         days: u32,
     },
+    /// Offline Ed25519 commercial binary license management (zero phone-home; MIT source is always free)
+    License {
+        #[command(subcommand)]
+        action: Option<LicenseAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LicenseAction {
+    /// Print current license standing (Community/MIT, Active Updates, Perpetual Fallback, or SandboxTest)
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and store an offline Ed25519 license key (reads from --stdin, --file, or EQUINOX_LICENSE_KEY to avoid argv leaks)
+    Activate {
+        /// Read license key from stdin (recommended: `echo "$KEY" | equinox license activate --stdin`)
+        #[arg(long)]
+        stdin: bool,
+        /// Read license key from a file path
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Remove the saved commercial license key and return to Community/Personal mode
+    Clear,
 }
 
 #[tokio::main]
@@ -846,6 +873,42 @@ async fn main() -> Result<()> {
             println!("\nCodex CLI (~/.codex/config.toml):\n{}", mcp.codex_toml);
             println!("Gemini / Antigravity (mcp_config.json):\n{}", mcp.gemini_json);
         }
+        Commands::License { action } => match action.unwrap_or(LicenseAction::Status { json: false }) {
+            LicenseAction::Status { json } => {
+                let st = license::current_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("=== EQUINOX LICENSE STATUS (100% OFFLINE) ===");
+                    println!("Standing   : {:?}", st.standing);
+                    println!("Summary    : {}", st.message);
+                    println!("Key File   : {}", st.key_path.display());
+                    println!("Key SHA256 : {}", st.pubkey_sha256_prefix);
+                    if let Some(p) = &st.payload {
+                        println!("License ID : {}", p.id);
+                        println!("Holder     : {}", p.email);
+                        println!("Tier/Seats : {} ({} seat(s))", p.tier, p.seats);
+                        println!("Mode       : {}", p.mode);
+                    }
+                }
+                if st.standing == license::LicenseStanding::InvalidKey {
+                    std::process::exit(2);
+                }
+            }
+            LicenseAction::Activate { stdin, file } => {
+                let raw = license::read_key_input(file.as_deref(), stdin)?;
+                let st = license::activate_license_key(&raw)?;
+                println!("✓ Offline Ed25519 signature verified and saved privately.");
+                println!("  {}", st.message);
+            }
+            LicenseAction::Clear => {
+                if license::clear_license_key()? {
+                    println!("✓ Removed commercial license key. Running in Community / MIT mode.");
+                } else {
+                    println!("No license key file found ({}).", license::license_path().display());
+                }
+            }
+        },
     }
     Ok(())
 }

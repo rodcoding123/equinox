@@ -921,7 +921,7 @@ mod tests {
             &db,
             &tx,
             AcquireLeaseReq {
-                repo_path: "D:/Dev/Equinox".into(),
+                repo_path: "D:/Projects/Equinox".into(),
                 files: vec!["src/api.rs".into()],
                 holder_provider: "claude".into(),
                 holder_session: Some("c1".into()),
@@ -938,7 +938,7 @@ mod tests {
             &db,
             &tx,
             AcquireLeaseReq {
-                repo_path: "D:\\Dev\\Equinox".into(),
+                repo_path: "D:\\Projects\\Equinox".into(),
                 files: vec!["src/api.rs".into(), "src/other.rs".into()],
                 holder_provider: "codex".into(),
                 holder_session: Some("x1".into()),
@@ -958,7 +958,7 @@ mod tests {
             CreateMissionReq {
                 title: "Test DAG".into(),
                 objective: "Build and test feature".into(),
-                repo_path: "D:/Dev/Equinox".into(),
+                repo_path: "D:/Projects/Equinox".into(),
                 nodes: vec![
                     NewMissionNodeInput {
                         title: "Core logic".into(),

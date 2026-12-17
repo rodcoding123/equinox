@@ -2450,7 +2450,7 @@ mod tests {
     fn hooks_sync_merges_and_removes_cleanly_across_all_three_providers() {
         let dir = std::env::temp_dir().join(format!("equinox_hooks_sync_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = "D:/Dev/outfight/Equinox/target/release/equinox.exe";
+        let exe = "D:/Projects/Equinox/target/release/equinox.exe";
 
         // 1. Antigravity: preserves user's other named hooks
         let gemini_path = dir.join("gemini_hooks.json");

@@ -1754,7 +1754,7 @@ mod tests {
                 source_provider: Some("codex".into()),
                 source_session_id: Some("sess_123".into()),
                 target_provider: Some("claude".into()),
-                project: Some("ParadiseHMS".into()),
+                project: Some("AcmeApp".into()),
                 repo_path: Some(dir.to_string_lossy().to_string()),
                 title: Some("Migração P2 Cloudbeds".into()),
                 objective: Some("Finalizar adaptador de tarifas".into()),
@@ -1771,7 +1771,7 @@ mod tests {
         assert!(saved.resume_prompt.contains("Finalizar adaptador de tarifas"));
 
         let (claimed, md) =
-            resume_handoff_markdown(&db, &tx, Some(&saved.id), Some("ParadiseHMS"), "claude")
+            resume_handoff_markdown(&db, &tx, Some(&saved.id), Some("AcmeApp"), "claude")
                 .unwrap();
         assert_eq!(claimed.status, "claimed");
         assert_eq!(claimed.claimed_by.as_deref(), Some("claude"));

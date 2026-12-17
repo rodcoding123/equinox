@@ -1161,12 +1161,12 @@ mod tests {
     fn antigravity_write_file_blocks_large_code_in_maximum_mode() {
         let payload = json!({
             "hookEventName": "PreToolUse",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "toolCall": {
                 "id": "call_1",
                 "name": "write_file",
                 "args": {
-                    "Path": "D:/Dev/runelabs/ParadiseHMS/web/src/stores/booking.ts",
+                    "Path": "D:/Projects/AcmeApp/web/src/stores/booking.ts",
                     "Content": sample_code(28)
                 }
             }
@@ -1195,9 +1195,9 @@ mod tests {
     fn claude_edit_allows_small_surgical_fix_and_blocks_large_multiedit() {
         let small = json!({
             "tool_name": "Edit",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "tool_input": {
-                "file_path": "D:/Dev/runelabs/ParadiseHMS/app/Services/RateService.php",
+                "file_path": "D:/Projects/AcmeApp/app/Services/RateService.php",
                 "old_string": "$a = 1;\n$b = 2;",
                 "new_string": "$a = 2;\n$b = 3;"
             }
@@ -1210,9 +1210,9 @@ mod tests {
 
         let multi = json!({
             "tool_name": "MultiEdit",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "tool_input": {
-                "file_path": "D:/Dev/runelabs/ParadiseHMS/app/Services/RateService.php",
+                "file_path": "D:/Projects/AcmeApp/app/Services/RateService.php",
                 "edits": [
                     { "old_string": "a", "new_string": sample_code(8) },
                     { "old_string": "b", "new_string": sample_code(9) }
@@ -1238,7 +1238,7 @@ mod tests {
         );
         let payload = json!({
             "tool_name": "apply_patch",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "tool_input": { "patch": patch }
         });
         let insp = parse_tool_inspection(&HookProvider::Codex, &payload);
@@ -1252,7 +1252,7 @@ mod tests {
         // Normal Bash command (git status / cargo test) must NEVER be blocked
         let normal_bash = json!({
             "tool_name": "Bash",
-            "cwd": "D:/Dev/outfight/Equinox",
+            "cwd": "D:/Projects/Equinox",
             "tool_input": { "command": "git status --short && cargo test" }
         });
         let bash_insp = parse_tool_inspection(&HookProvider::Codex, &normal_bash);
@@ -1269,7 +1269,7 @@ mod tests {
         );
         let write_bash = json!({
             "tool_name": "Bash",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "tool_input": { "command": heredoc }
         });
         let write_insp = parse_tool_inspection(&HookProvider::Codex, &write_bash);
@@ -1284,10 +1284,10 @@ mod tests {
     fn non_code_files_and_balanced_mode_rules_are_respected() {
         // Markdown & SQL always allowed even in maximum mode
         for path in [
-            "D:/Dev/runelabs/ParadiseHMS/docs/PLAN.md",
-            "D:/Dev/runelabs/ParadiseHMS/database/migrations/2026_add_folios.sql",
-            "C:/Users/Specter/.claude/settings.json",
-            "D:/Dev/runelabs/ParadiseHMS/package.json",
+            "D:/Projects/AcmeApp/docs/PLAN.md",
+            "D:/Projects/AcmeApp/database/migrations/2026_add_folios.sql",
+            "C:/Users/dev/.claude/settings.json",
+            "D:/Projects/AcmeApp/package.json",
         ] {
             let p = json!({
                 "tool_name": "Write",
@@ -1342,9 +1342,9 @@ mod tests {
     fn safety_guards_prevent_deadlocks_and_oom() {
         let payload = json!({
             "tool_name": "Write",
-            "cwd": "D:/Dev/runelabs/ParadiseHMS",
+            "cwd": "D:/Projects/AcmeApp",
             "tool_input": {
-                "file_path": "D:/Dev/runelabs/ParadiseHMS/src/foo.ts",
+                "file_path": "D:/Projects/AcmeApp/src/foo.ts",
                 "content": sample_code(30)
             }
         });
@@ -1423,7 +1423,7 @@ mod tests {
             id: format!("wo_{}", &Uuid::new_v4().simple().to_string()[..10]),
             title: "Test slice".into(),
             spec: "Edit foo.ts".into(),
-            repo_path: "D:/Dev/runelabs/ParadiseHMS".into(),
+            repo_path: "D:/Projects/AcmeApp".into(),
             files_hint: vec!["src/foo.ts".into()],
             verify_cmd: None,
             use_worktree: false,
@@ -1458,8 +1458,8 @@ mod tests {
         db.insert_work_order(&wo).unwrap();
         assert!(!db
             .has_recent_failed_work_order(
-                Some("D:/Dev/runelabs/ParadiseHMS"),
-                &["D:/Dev/runelabs/ParadiseHMS/src/foo.ts".into()],
+                Some("D:/Projects/AcmeApp"),
+                &["D:/Projects/AcmeApp/src/foo.ts".into()],
                 600
             )
             .unwrap());
@@ -1469,8 +1469,8 @@ mod tests {
         db.update_work_order(&wo).unwrap();
         assert!(db
             .has_recent_failed_work_order(
-                Some("D:/Dev/runelabs/ParadiseHMS"),
-                &["D:/Dev/runelabs/ParadiseHMS/src/foo.ts".into()],
+                Some("D:/Projects/AcmeApp"),
+                &["D:/Projects/AcmeApp/src/foo.ts".into()],
                 600
             )
             .unwrap());
@@ -1480,16 +1480,16 @@ mod tests {
     #[test]
     fn v511_godot_yaml_codex_exec_and_claude_smart_whispers() {
         // 1. Godot .gd/.gdshader and CI .yml are offloadable code, while pnpm-lock.yaml stays protected
-        assert!(is_code_or_test_path("D:/Dev/games/Hearthbar/src/assets/AudioBank.gd", 14));
-        assert!(is_code_or_test_path("D:/Dev/games/Hearthbar/shaders/fog.gdshader", 12));
-        assert!(is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/.github/workflows/deploy.yml", 12));
-        assert!(!is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/pnpm-lock.yaml", 200));
-        assert!(!is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/docker-compose.yml", 40));
+        assert!(is_code_or_test_path("D:/Projects/CitySim/src/assets/AudioBank.gd", 14));
+        assert!(is_code_or_test_path("D:/Projects/CitySim/shaders/fog.gdshader", 12));
+        assert!(is_code_or_test_path("D:/Projects/AcmeApp/.github/workflows/deploy.yml", 12));
+        assert!(!is_code_or_test_path("D:/Projects/AcmeApp/pnpm-lock.yaml", 200));
+        assert!(!is_code_or_test_path("D:/Projects/AcmeApp/docker-compose.yml", 40));
 
         // 2. Codex `exec` with `input` containing apply_patch is intercepted, while read-only exec is allowed
         let exec_patch = json!({
             "tool_name": "exec",
-            "cwd": "D:/Dev/games/Hearthbar",
+            "cwd": "D:/Projects/CitySim",
             "tool_input": {
                 "input": "*** Begin Patch\n*** Update File: src/assets/AudioBank.gd\n+func play_sfx():\n+    pass\n+var a = 1\n+var b = 2\n+var c = 3\n+var d = 4\n+var e = 5\n+var f = 6\n+var g = 7\n+var h = 8\n*** End Patch"
             }
@@ -1503,7 +1503,7 @@ mod tests {
 
         let exec_read = json!({
             "tool_name": "exec",
-            "cwd": "D:/Dev/games/Hearthbar",
+            "cwd": "D:/Projects/CitySim",
             "tool_input": { "input": "rg -n 'play_sfx' src/" }
         });
         let read_insp = parse_tool_inspection(&HookProvider::Codex, &exec_read);
