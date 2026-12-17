@@ -1896,7 +1896,7 @@ fn sync_claude_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
         "PreToolUse",
         enabled.then(|| {
             json!({
-                "matcher": "Write|Edit|MultiEdit",
+                "matcher": "Write|Edit|MultiEdit|Bash|Read|Agent",
                 "hooks": [
                     {
                         "type": "command",
@@ -1976,7 +1976,7 @@ fn sync_codex_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Resu
         "PreToolUse",
         enabled.then(|| {
             json!({
-                "matcher": "Bash|apply_patch|Write|Edit|MultiEdit|write_file|edit_file",
+                "matcher": "exec|Bash|apply_patch|Write|Edit|MultiEdit|write_file|edit_file",
                 "hooks": [
                     {
                         "type": "command",
@@ -2111,7 +2111,7 @@ pub async fn set_hooks_enforcement(
     let (hooks_installed, hooks_providers) = check_hooks_status();
     let msg = if enabled {
         format!(
-            "Hooks PreToolUse ativos em {} ({} IAs). Edições de código ≥ 12 linhas agora redirecionam automaticamente para sua IA local!",
+            "Hooks PreToolUse ativos em {} ({} IAs). Edições de código ≥ 8 linhas + RTK Bash + dicas de Compressor agora redirecionam automaticamente para sua IA local!",
             synced.join(", "),
             hooks_providers.len()
         )
@@ -2478,6 +2478,7 @@ mod tests {
         let c_val: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
         assert_eq!(c_val["env"]["FOO"], "1");
         assert_eq!(c_val["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert!(c_val["hooks"]["PreToolUse"][1]["matcher"].as_str().unwrap().contains("Bash|Read|Agent"));
         sync_claude_hooks_at(&claude_path, false, exe).unwrap();
         let c_off: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
         assert_eq!(c_off["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
@@ -2487,7 +2488,9 @@ mod tests {
         let codex_path = dir.join("codex_hooks.json");
         sync_codex_hooks_at(&codex_path, true, exe).unwrap();
         let o_val: Value = serde_json::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
-        assert!(o_val["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap().contains("apply_patch"));
+        let codex_matcher = o_val["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
+        assert!(codex_matcher.contains("exec|"));
+        assert!(codex_matcher.contains("apply_patch"));
         assert!(o_val["hooks"]["SessionStart"].is_array());
         assert!(o_val["hooks"]["UserPromptSubmit"].is_array());
 

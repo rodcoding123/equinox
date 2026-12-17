@@ -1517,6 +1517,7 @@ fn mcp_tool_definitions() -> Value {
 pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
     let http_url = format!("{}/mcp", cfg.base_url());
     let http_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(1500))
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
@@ -1552,18 +1553,26 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
             }
         };
 
-        // Try live daemon first so dashboard updates in real time
-        let forwarded = match http_client.post(&http_url).json(&req).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
-                if text.trim().is_empty() {
-                    Some(None)
-                } else {
-                    serde_json::from_str::<Value>(&text).ok().map(Some)
+        // Try live daemon first so all providers share one global GPU FIFO queue and Dashboard SSE stays in sync.
+        // Retry once after 350ms on transient connect failure (e.g. during hot daemon reload).
+        let mut forwarded = None;
+        for attempt in 0..2 {
+            match http_client.post(&http_url).json(&req).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let text = resp.text().await.unwrap_or_default();
+                    forwarded = if text.trim().is_empty() {
+                        Some(None)
+                    } else {
+                        serde_json::from_str::<Value>(&text).ok().map(Some)
+                    };
+                    break;
                 }
+                Err(e) if attempt == 0 && e.is_connect() => {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+                _ => break,
             }
-            _ => None,
-        };
+        }
 
         let response = match forwarded {
             Some(resp) => resp,

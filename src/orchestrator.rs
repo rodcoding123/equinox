@@ -1107,6 +1107,8 @@ pub struct LocalQueueItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentLocalJob {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
     pub title: String,
     pub project: String,
     pub requested_by: String,
@@ -1209,6 +1211,40 @@ fn clean_activity_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn parse_secs_from_title(title: &str) -> Option<f32> {
+    // Matches "(10.6s)" or "(10s ·"
+    for part in title.split('(').skip(1) {
+        let token = part
+            .split(|c: char| c == ')' || c == ' ' || c == '·')
+            .next()
+            .unwrap_or("");
+        if let Some(num) = token.strip_suffix('s') {
+            if let Ok(v) = num.parse::<f32>() {
+                if v > 0.0 && v < 600.0 {
+                    return Some((v * 10.0).round() / 10.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_project_from_event_title(title: &str) -> Option<String> {
+    if let Some((_, rest)) = title.split_once("revisou ") {
+        let proj = rest.split('(').next().unwrap_or("").trim();
+        if !proj.is_empty() {
+            return Some(proj.to_string());
+        }
+    }
+    if let Some((_, rest)) = title.split_once(": ") {
+        let proj = rest.split('(').next().unwrap_or("").trim();
+        if !proj.is_empty() {
+            return Some(proj.to_string());
+        }
+    }
+    None
+}
+
 /// Builds a live, low-latency (<10ms) snapshot of what every node on the Fluxo topology map is
 /// ACTUALLY working on right now, including the exact in-memory FIFO queue for the Local GPU.
 pub async fn build_live_topology_snapshot(
@@ -1294,7 +1330,8 @@ pub async fn build_live_topology_snapshot(
 
     // Also include any live DB work order not yet in memory map (and sweep orphans cleanly!)
     let recent_wos = db.list_work_orders(35).unwrap_or_default();
-    let mut recent_jobs: Vec<RecentLocalJob> = Vec::new();
+    let mut unified_recent: Vec<(String, RecentLocalJob)> = Vec::new();
+    let mut wo_recent_count = 0usize;
     for mut wo in recent_wos {
         if wo.assigned_engine != "local" {
             continue;
@@ -1311,26 +1348,81 @@ pub async fn build_live_topology_snapshot(
                     queued_jobs.push(build_queue_item(&wo, pos, "queued"));
                 }
             }
-        } else if recent_jobs.len() < 6
+        } else if wo_recent_count < 8
             && matches!(wo.status.as_str(), "succeeded" | "applied" | "failed")
         {
+            wo_recent_count += 1;
             let fin = wo
                 .finished_at
                 .as_deref()
-                .unwrap_or(&wo.created_at);
-            recent_jobs.push(RecentLocalJob {
-                id: wo.id.clone(),
-                title: clean_activity_line(&wo.title, 68),
-                project: project_from_repo(&wo.repo_path),
-                requested_by: wo.requested_by.clone(),
-                status: wo.status.clone(),
-                duration_secs: ((wo.duration_ms as f32 / 1000.0) * 10.0).round() / 10.0,
-                quality_score: wo.quality_score,
-                tokens_saved: wo.frontier_tokens_saved,
-                finished_label: short_rel_age(fin),
-            });
+                .unwrap_or(&wo.created_at)
+                .to_string();
+            unified_recent.push((
+                fin.clone(),
+                RecentLocalJob {
+                    id: wo.id.clone(),
+                    kind: "work_order".to_string(),
+                    title: clean_activity_line(&wo.title, 68),
+                    project: project_from_repo(&wo.repo_path),
+                    requested_by: wo.requested_by.clone(),
+                    status: wo.status.clone(),
+                    duration_secs: ((wo.duration_ms as f32 / 1000.0) * 10.0).round() / 10.0,
+                    quality_score: wo.quality_score,
+                    tokens_saved: wo.frontier_tokens_saved,
+                    finished_label: short_rel_age(&fin),
+                },
+            ));
         }
     }
+
+    // Merge autonomous Local GPU deliveries (Shadow Pre-Review, Test Blueprint, Big-File Dossier, Context Compressor)
+    // so every real GPU delivery appears in "Últimas entregas na GPU local" — even across daemon restarts!
+    if let Ok(events) = db.list_events(60) {
+        let mut auto_count = 0usize;
+        for ev in events {
+            if auto_count >= 8 {
+                break;
+            }
+            let status_tag = match ev.kind.as_str() {
+                "shadow_review" => "pre-review",
+                "shadow_test_draft" => "testes",
+                "shadow_digest" => "dossiê",
+                "context_compress" => "compressor",
+                _ => continue,
+            };
+            auto_count += 1;
+            let dur = parse_secs_from_title(&ev.title).unwrap_or(0.0);
+            let proj = extract_project_from_event_title(&ev.title)
+                .unwrap_or_else(|| "GPU Autônoma".to_string());
+            let clean_title = if ev.kind == "context_compress" && !ev.detail.trim().is_empty() {
+                clean_activity_line(&format!("{} — {}", ev.title, ev.detail), 72)
+            } else {
+                clean_activity_line(&ev.title, 72)
+            };
+            unified_recent.push((
+                ev.created_at.clone(),
+                RecentLocalJob {
+                    id: format!("ev_{}", ev.id),
+                    kind: ev.kind.clone(),
+                    title: clean_title,
+                    project: proj,
+                    requested_by: ev.provider.clone(),
+                    status: status_tag.to_string(),
+                    duration_secs: dur,
+                    quality_score: 0,
+                    tokens_saved: ev.tokens_saved,
+                    finished_label: short_rel_age(&ev.created_at),
+                },
+            ));
+        }
+    }
+
+    unified_recent.sort_by(|a, b| b.0.cmp(&a.0));
+    let recent_jobs: Vec<RecentLocalJob> = unified_recent
+        .into_iter()
+        .take(10)
+        .map(|(_, item)| item)
+        .collect();
 
     let local_requesters: HashSet<&'static str> = running_jobs
         .iter()

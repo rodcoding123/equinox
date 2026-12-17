@@ -12,8 +12,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
-const MAX_SHADOW_HISTORY: usize = 8;
+const MAX_SHADOW_HISTORY: usize = 12;
 const MAX_DIFF_CHARS: usize = 5400;
+const MAX_STAGE_SNIPPET_CHARS: usize = 4400;
+
+fn default_shadow_kind() -> String {
+    "shadow_review".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveWorkOffer {
@@ -34,6 +39,12 @@ pub struct ActiveWorkOffer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowReviewItem {
     pub id: String,
+    #[serde(default = "default_shadow_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub kind_label_pt: String,
+    #[serde(default)]
+    pub target_file: Option<String>,
     pub provider: String,
     pub project: String,
     pub repo_path: String,
@@ -88,7 +99,7 @@ struct ActiveEconomyInner {
     gpu_idle_mins: u64,
     active_offers: HashMap<String, ActiveWorkOffer>,
     last_offer_sent_at: HashMap<String, Instant>,
-    last_shadow_by_repo: HashMap<String, (String, Instant)>, // repo -> (diff_hash, when)
+    last_shadow_by_key: HashMap<(String, String), (String, Instant)>, // (repo, stage_kind) -> (content_hash, when)
     recent_shadows: VecDeque<ShadowReviewItem>,
     total_offers_sent: u64,
     total_shadow_runs: u64,
@@ -504,27 +515,41 @@ pub async fn run_patrol_once(
         let _ = tx.send(json!({"type": "active_economy_updated", "action": "solicited", "targets": solicited_labels}).to_string());
     }
 
-    // 2. AUTONOMOUS READ-ONLY SHADOW COPILOT (Local GPU Pre-Review & Test Blueprint on active dirty git diff!)
+    // 2. AUTONOMOUS 3-STAGE READ-ONLY SHADOW COPILOT PIPELINE:
+    //    Stage 1: `shadow_review` (git diff pre-review)
+    //    Stage 2: `shadow_test_draft` (copy-ready unit test blueprint for untested modified source files)
+    //    Stage 3: `shadow_digest` (surgical ~250-tok symbol dossier for modified >420-line files)
+    // Runs AT MOST 1 stage across distinct dirty repos per patrol cycle (zero git mutation, $0 GPU).
     if allow_shadow {
-        let shadow_candidate = active_by_provider
+        let mut candidates: Vec<&ActiveTarget> = active_by_provider
             .values()
             .filter(|t| t.repo_path.as_deref().map(|r| Path::new(r).is_dir()).unwrap_or(false))
-            .max_by_key(|t| t.dirty_files);
+            .collect();
+        candidates.sort_by(|a, b| b.dirty_files.cmp(&a.dirty_files));
 
-        if let Some(cand) = shadow_candidate {
-            if let Some(ref repo_path) = cand.repo_path {
-                run_shadow_copilot_if_needed(
-                    db,
-                    cfg,
-                    engine,
-                    tx,
-                    &cand.provider,
-                    &cand.project,
-                    repo_path,
-                    &model_name,
-                    force_manual,
-                )
-                .await;
+        let mut seen_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for cand in candidates {
+            let Some(ref repo_path) = cand.repo_path else {
+                continue;
+            };
+            let norm_repo = normalize_repo_key(repo_path);
+            if !seen_repos.insert(norm_repo) {
+                continue;
+            }
+            if run_next_shadow_stage_for_repo(
+                db,
+                cfg,
+                engine,
+                tx,
+                &cand.provider,
+                &cand.project,
+                repo_path,
+                &model_name,
+                force_manual,
+            )
+            .await
+            {
+                break;
             }
         }
     }
@@ -532,7 +557,50 @@ pub async fn run_patrol_once(
     get_status(cfg)
 }
 
-async fn run_shadow_copilot_if_needed(
+#[derive(Debug, Clone)]
+struct PlannedShadowStage {
+    kind: &'static str,
+    kind_label_pt: &'static str,
+    target_file: Option<String>,
+    content_hash: String,
+    action_pt: String,
+    system_prompt: &'static str,
+    user_prompt: String,
+    max_tokens: u32,
+    est_tokens_saved: i64,
+    memory_title: String,
+    inbox_subject: String,
+}
+
+fn normalize_repo_key(repo_path: &str) -> String {
+    repo_path
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn stage_already_fresh(repo_path: &str, stage_kind: &str, content_hash: &str, cd: Duration) -> bool {
+    let key = (normalize_repo_key(repo_path), stage_kind.to_string());
+    let g = state().lock().unwrap();
+    if let Some((prev_hash, when)) = g.last_shadow_by_key.get(&key) {
+        prev_hash == content_hash || when.elapsed() < cd
+    } else {
+        false
+    }
+}
+
+fn stage_exact_hash_done(repo_path: &str, stage_kind: &str, content_hash: &str) -> bool {
+    let key = (normalize_repo_key(repo_path), stage_kind.to_string());
+    let g = state().lock().unwrap();
+    g.last_shadow_by_key
+        .get(&key)
+        .map(|(h, _)| h == content_hash)
+        .unwrap_or(false)
+}
+
+/// Picks the next uncompleted read-only Shadow Copilot stage for `repo_path` and executes it on the idle local GPU.
+/// Returns `true` if a stage actually ran on the GPU.
+async fn run_next_shadow_stage_for_repo(
     db: &Db,
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
@@ -542,43 +610,54 @@ async fn run_shadow_copilot_if_needed(
     repo_path: &str,
     model_name: &str,
     force_manual: bool,
-) {
-    let repo_owned = repo_path.to_string();
-    let diff_bundle = tokio::task::spawn_blocking(move || collect_readonly_git_diff(&repo_owned))
-        .await
-        .ok()
-        .flatten();
-
-    let Some((stat_text, diff_text)) = diff_bundle else {
-        return;
-    };
-    let diff_hash = fnv1a_hex(&format!("{stat_text}\n{diff_text}"));
-
-    let shadow_cd = Duration::from_secs(cfg.active_economy.shadow_cooldown_mins.max(3) * 60);
-    {
-        let g = state().lock().unwrap();
-        if !force_manual {
-            if let Some((prev_hash, when)) = g.last_shadow_by_repo.get(repo_path) {
-                if prev_hash == &diff_hash || when.elapsed() < shadow_cd {
-                    return;
-                }
-            }
-        }
-    }
-
-    // Mark GPU as actively running Shadow Copilot (pulses the Fluxo topology cable live!)
+) -> bool {
+    // Atomic claim BEFORE git/disk work so two overlapping triggers never execute concurrently
     {
         let mut g = state().lock().unwrap();
+        if g.running_shadow {
+            return false;
+        }
         g.running_shadow = true;
-        g.current_action_pt = Some(format!(
-            "Shadow Copilot revisando diff de {project} para {}…",
-            provider_label(provider)
-        ));
+    }
+
+    let shadow_cd = Duration::from_secs(cfg.active_economy.shadow_cooldown_mins.max(3) * 60);
+    let repo_owned = repo_path.to_string();
+    let project_owned = project.to_string();
+    let provider_lbl = provider_label(provider).to_string();
+    let model_owned = model_name.to_string();
+
+    let planned = tokio::task::spawn_blocking(move || {
+        plan_shadow_stage(
+            &repo_owned,
+            &project_owned,
+            &provider_lbl,
+            &model_owned,
+            shadow_cd,
+            force_manual,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(stage) = planned else {
+        if let Ok(mut g) = state().lock() {
+            g.running_shadow = false;
+            g.current_action_pt = None;
+        }
+        return false;
+    };
+
+    // Update live action description (pulses the Fluxo topology cable live!)
+    {
+        let mut g = state().lock().unwrap();
+        g.current_action_pt = Some(stage.action_pt.clone());
     }
     let _ = tx.send(
         json!({
             "type": "active_economy_updated",
             "action": "shadow_started",
+            "stage": stage.kind,
             "project": project,
             "provider": provider
         })
@@ -589,16 +668,16 @@ async fn run_shadow_copilot_if_needed(
     let messages = vec![
         json!({
             "role": "system",
-            "content": "Você é o Equinox Shadow Copilot rodando localmente na GPU gratuita ($0) enquanto Claude/Codex/Gemini codam. Analise o git diff fornecido (somente leitura) e responda em português ultra-direto (máx. 220 palavras) com 3 blocos curtos:\n1. **Riscos / Edge Cases** (2–3 pontos concretos com nome de arquivo/função, só se houver risco real)\n2. **Testes Prontos p/ Offload Local** (1–2 sugestões cirúrgicas de testes unitários que podem ser delegadas via equinox_offload_task)\n3. **Resumo p/ IAs Paralelas** (2 bullets para outra IA entender rápido sem ler o diff inteiro)."
+            "content": stage.system_prompt
         }),
         json!({
             "role": "user",
-            "content": format!("Projeto: {project} (ativo em {})\n\n=== GIT DIFF STAT ===\n{stat_text}\n\n=== GIT DIFF (TRECHO) ===\n{diff_text}", provider_label(provider))
+            "content": stage.user_prompt
         }),
     ];
 
     let chat_res = engine
-        .chat(&cfg.local_engine, &messages, None, 0.15, 520)
+        .chat(&cfg.local_engine, &messages, None, 0.15, stage.max_tokens)
         .await;
     let duration_ms = t0.elapsed().as_millis() as u64;
 
@@ -608,21 +687,23 @@ async fn run_shadow_copilot_if_needed(
             let first_line = findings
                 .lines()
                 .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .unwrap_or("Pre-review local concluído")
+                .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
+                .unwrap_or(stage.kind_label_pt)
                 .chars()
                 .take(120)
                 .collect::<String>();
-            let raw_tokens = ((stat_text.len() + diff_text.len()) as i64 / 4).max(600);
             let out_tokens = (findings.len() as i64 / 4).max(120);
-            let tokens_saved = (raw_tokens + 1800).saturating_sub(out_tokens).max(400);
+            let tokens_saved = stage.est_tokens_saved.saturating_sub(out_tokens).max(450);
 
             let item = ShadowReviewItem {
                 id: format!("shd_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                kind: stage.kind.to_string(),
+                kind_label_pt: stage.kind_label_pt.to_string(),
+                target_file: stage.target_file.clone(),
                 provider: provider.to_string(),
                 project: project.to_string(),
                 repo_path: repo_path.to_string(),
-                diff_hash: diff_hash.clone(),
+                diff_hash: stage.content_hash.clone(),
                 model: model_name.to_string(),
                 summary_pt: first_line.clone(),
                 findings_md: findings.clone(),
@@ -631,14 +712,18 @@ async fn run_shadow_copilot_if_needed(
                 created_at: Utc::now().to_rfc3339(),
             };
 
-            // Persist into Shared Brain + Provider Inbox + Telemetry!
             let _ = db.insert_memory(NewMemory {
-                kind: "shadow_review".into(),
+                kind: stage.kind.to_string(),
                 scope: project.to_string(),
-                title: format!("Shadow Pre-Review ({model_name}): {project}"),
+                title: stage.memory_title.clone(),
                 content: findings.clone(),
                 source_provider: "local_gpu".into(),
-                tags: vec!["shadow_copilot".into(), "active_economy".into(), provider.into()],
+                tags: vec![
+                    "shadow_copilot".into(),
+                    "active_economy".into(),
+                    stage.kind.into(),
+                    provider.into(),
+                ],
                 pinned: false,
             });
             let shd_msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -647,16 +732,26 @@ async fn run_shadow_copilot_if_needed(
                 from_provider: "local_gpu".into(),
                 to_provider: provider.to_string(),
                 project: project.to_string(),
-                subject: format!("Shadow Pre-Review grátis ($0) em {project}"),
+                subject: stage.inbox_subject.clone(),
                 body: findings.clone(),
                 thread_id: shd_msg_id,
                 status: "unread".into(),
                 created_at: Utc::now().to_rfc3339(),
             });
+            let target_suffix = stage
+                .target_file
+                .as_deref()
+                .and_then(|f| Path::new(f).file_name().and_then(|s| s.to_str()))
+                .map(|b| format!(" ({b})"))
+                .unwrap_or_default();
             let _ = db.log_event(
-                "shadow_review",
+                stage.kind,
                 provider,
-                &format!("Shadow Copilot revisou {project} ({}s · ~{} tok poupados)", (duration_ms / 1000).max(1), tokens_saved),
+                &format!(
+                    "{}: {project}{target_suffix} ({:.1}s)",
+                    stage.kind_label_pt,
+                    (duration_ms as f32 / 1000.0).max(0.1)
+                ),
                 &first_line,
                 resp.prompt_tokens + resp.completion_tokens,
                 tokens_saved,
@@ -668,8 +763,10 @@ async fn run_shadow_copilot_if_needed(
                 g.gpu_idle_mins = 0;
                 g.total_shadow_runs += 1;
                 g.total_tokens_saved += tokens_saved;
-                g.last_shadow_by_repo
-                    .insert(repo_path.to_string(), (diff_hash, Instant::now()));
+                g.last_shadow_by_key.insert(
+                    (normalize_repo_key(repo_path), stage.kind.to_string()),
+                    (stage.content_hash, Instant::now()),
+                );
                 g.recent_shadows.push_front(item);
                 while g.recent_shadows.len() > MAX_SHADOW_HISTORY {
                     g.recent_shadows.pop_back();
@@ -681,13 +778,15 @@ async fn run_shadow_copilot_if_needed(
                 json!({
                     "type": "active_economy_updated",
                     "action": "shadow_done",
+                    "stage": stage.kind,
                     "project": project,
                     "provider": provider,
                     "tokens_saved": tokens_saved
                 })
                 .to_string(),
             );
-            let _ = tx.send(json!({"type": "telemetry_updated", "kind": "shadow_review"}).to_string());
+            let _ = tx.send(json!({"type": "telemetry_updated", "kind": stage.kind}).to_string());
+            true
         }
         _ => {
             if let Ok(mut g) = state().lock() {
@@ -695,8 +794,298 @@ async fn run_shadow_copilot_if_needed(
                 g.current_action_pt = None;
             }
             let _ = tx.send(json!({"type": "active_economy_updated", "action": "shadow_skipped"}).to_string());
+            false
         }
     }
+}
+
+fn plan_shadow_stage(
+    repo_path: &str,
+    project: &str,
+    provider_lbl: &str,
+    model_name: &str,
+    shadow_cd: Duration,
+    force_manual: bool,
+) -> Option<PlannedShadowStage> {
+    let mut fallback_review: Option<PlannedShadowStage> = None;
+
+    // Stage 1: Shadow Pre-Review on active git diff
+    if let Some((stat_text, diff_text)) = collect_readonly_git_diff(repo_path) {
+        let diff_hash = fnv1a_hex(&format!("{stat_text}\n{diff_text}"));
+        let raw_tokens = ((stat_text.len() + diff_text.len()) as i64 / 4).max(600);
+        let stage = PlannedShadowStage {
+            kind: "shadow_review",
+            kind_label_pt: "Shadow Pre-Review",
+            target_file: None,
+            content_hash: diff_hash.clone(),
+            action_pt: format!("Shadow Copilot revisando diff de {project} para {provider_lbl}…"),
+            system_prompt: "Você é o Equinox Shadow Copilot rodando localmente na GPU gratuita ($0) enquanto Claude/Codex/Gemini codam. Analise o git diff fornecido (somente leitura) e responda em português ultra-direto (máx. 220 palavras) com 3 blocos curtos:\n1. **Riscos / Edge Cases** (2–3 pontos concretos com nome de arquivo/função, só se houver risco real)\n2. **Testes Prontos p/ Offload Local** (1–2 sugestões cirúrgicas de testes unitários que podem ser delegadas via equinox_offload_task)\n3. **Resumo p/ IAs Paralelas** (2 bullets para outra IA entender rápido sem ler o diff inteiro).",
+            user_prompt: format!("Projeto: {project} (ativo em {provider_lbl})\n\n=== GIT DIFF STAT ===\n{stat_text}\n\n=== GIT DIFF (TRECHO) ===\n{diff_text}"),
+            max_tokens: 520,
+            est_tokens_saved: raw_tokens + 1800,
+            memory_title: format!("Shadow Pre-Review ({model_name}): {project}"),
+            inbox_subject: format!("Shadow Pre-Review grátis ($0) em {project}"),
+        };
+        let done_same = stage_exact_hash_done(repo_path, "shadow_review", &diff_hash);
+        if (!force_manual && !stage_already_fresh(repo_path, "shadow_review", &diff_hash, shadow_cd))
+            || (force_manual && !done_same)
+        {
+            return Some(stage);
+        }
+        fallback_review = Some(stage);
+    }
+
+    // Collect dirty file list once for Stages 2 & 3
+    let dirty_files = collect_dirty_code_paths(repo_path);
+
+    // Stage 2: Autonomous Unit Test Blueprint for modified source files without companion test changes
+    if let Some((rel_path, snippet)) = find_untested_modified_source(repo_path, &dirty_files) {
+        let stage_hash = fnv1a_hex(&format!("test:{rel_path}\n{snippet}"));
+        let done_same = stage_exact_hash_done(repo_path, "shadow_test_draft", &stage_hash);
+        if (!force_manual
+            && !stage_already_fresh(repo_path, "shadow_test_draft", &stage_hash, shadow_cd))
+            || (force_manual && !done_same)
+        {
+            let basename = Path::new(&rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_path);
+            let raw_tokens = (snippet.len() as i64 / 4).max(500);
+            return Some(PlannedShadowStage {
+                kind: "shadow_test_draft",
+                kind_label_pt: "Blueprint Testes",
+                target_file: Some(rel_path.clone()),
+                content_hash: stage_hash,
+                action_pt: format!("Shadow Copilot criando blueprint de testes para {basename} ({project})…"),
+                system_prompt: "Você é o Equinox Shadow Copilot (GPU local $0, somente leitura). Escreva um blueprint enxuto e pronto para uso de 2–3 testes unitários cirúrgicos cobrindo edge cases do arquivo modificado. Use o framework idiomático da linguagem (Vitest/Jest para TS/JS, #[test] para Rust, GUT/assert para GDScript .gd, pytest para Python). Máximo 260 palavras + 1 bloco de código limpo pronto para colar ou passar ao `equinox_offload_task`.",
+                user_prompt: format!("Projeto: {project} (ativo em {provider_lbl})\nArquivo modificado sem teste acompanhando: `{rel_path}`\n\n=== TRECHO / DIFF ===\n{snippet}"),
+                max_tokens: 580,
+                est_tokens_saved: raw_tokens + 1700,
+                memory_title: format!("Blueprint de Testes ({model_name}): {project} / {basename}"),
+                inbox_subject: format!("Blueprint de testes grátis ($0) p/ {basename} em {project}"),
+            });
+        }
+    }
+
+    // Stage 3: Surgical Big-File Dossier for modified >420-line files (saves 8k-20k tokens on sibling AI reads!)
+    if let Some((rel_path, total_lines, file_bytes, digest_input)) =
+        find_large_modified_source(repo_path, &dirty_files)
+    {
+        let stage_hash = fnv1a_hex(&format!("digest:{rel_path}:{total_lines}\n{digest_input}"));
+        let done_same = stage_exact_hash_done(repo_path, "shadow_digest", &stage_hash);
+        if (!force_manual
+            && !stage_already_fresh(repo_path, "shadow_digest", &stage_hash, shadow_cd))
+            || (force_manual && !done_same)
+        {
+            let basename = Path::new(&rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_path);
+            let saved_est = ((file_bytes / 4) as i64).clamp(1400, 14_000);
+            return Some(PlannedShadowStage {
+                kind: "shadow_digest",
+                kind_label_pt: "Dossiê Arquivo",
+                target_file: Some(rel_path.clone()),
+                content_hash: stage_hash,
+                action_pt: format!("Shadow Copilot gerando dossiê de {basename} ({total_lines}L · {project})…"),
+                system_prompt: "Você é o Equinox Shadow Copilot (GPU local $0). Gere um dossiê cirúrgico (máx. 180 palavras em português) sobre este arquivo grande para que Claude/Codex/Gemini entendam sua arquitetura sem precisar ler as centenas de linhas inteiras:\n1. **Símbolos & Responsabilidade** (funções/exports-chave)\n2. **Estado & Fluxo Crítico**\n3. **Armadilhas ao Editar**.",
+                user_prompt: format!("Projeto: {project}\nArquivo grande modificado: `{rel_path}` ({total_lines} linhas)\n\n{digest_input}"),
+                max_tokens: 400,
+                est_tokens_saved: saved_est,
+                memory_title: format!("Dossiê ({model_name}): {project} / {basename} ({total_lines}L)"),
+                inbox_subject: format!("Dossiê cirúrgico grátis ($0) de {basename} ({total_lines}L)"),
+            });
+        }
+    }
+
+    if force_manual {
+        return fallback_review;
+    }
+    None
+}
+
+fn is_shadow_code_file(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    if norm.starts_with(".codex/")
+        || norm.starts_with(".claude/")
+        || norm.starts_with(".gemini/")
+        || norm.starts_with(".agents/")
+        || norm.starts_with(".equinox/")
+        || norm.contains("/node_modules/")
+        || norm.contains("/dist/")
+        || norm.contains("/target/")
+    {
+        return false;
+    }
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        ext,
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "gd" | "py" | "go" | "php" | "vue" | "svelte"
+    )
+}
+
+fn collect_dirty_code_paths(repo_path: &str) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args(["-C", repo_path, "status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let status = &line[..2];
+        if status.contains('D') {
+            continue;
+        }
+        let raw_path = line[3..].trim();
+        let clean = raw_path
+            .rsplit(" -> ")
+            .next()
+            .unwrap_or(raw_path)
+            .trim_matches('"');
+        if is_shadow_code_file(clean) {
+            paths.push(clean.to_string());
+        }
+    }
+    paths
+}
+
+fn pick_untested_sources_from_paths(dirty_paths: &[String]) -> Vec<String> {
+    let test_stems: Vec<String> = dirty_paths
+        .iter()
+        .filter(|p| crate::hooks::is_test_file(p))
+        .filter_map(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+        .map(|s| {
+            s.to_ascii_lowercase()
+                .replace(".test", "")
+                .replace(".spec", "")
+                .replace("_test", "")
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for p in dirty_paths {
+        if crate::hooks::is_test_file(p) {
+            continue;
+        }
+        let stem = Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !stem.is_empty() && !test_stems.iter().any(|t| t == &stem) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+fn find_untested_modified_source(repo_path: &str, dirty_paths: &[String]) -> Option<(String, String)> {
+    for rel in pick_untested_sources_from_paths(dirty_paths) {
+        let full = Path::new(repo_path).join(&rel);
+        let Ok(content) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let line_count = content.lines().count();
+        if line_count < 18 {
+            continue;
+        }
+        // Prefer focused git diff of that file if non-empty; otherwise bounded head of file
+        let mut snippet = Command::new("git")
+            .args(["-C", repo_path, "diff", "-U3", "--no-color", "--", &rel])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if snippet.len() < 40 {
+            snippet = content.chars().take(MAX_STAGE_SNIPPET_CHARS).collect();
+        } else if snippet.len() > MAX_STAGE_SNIPPET_CHARS {
+            snippet = snippet.chars().take(MAX_STAGE_SNIPPET_CHARS).collect();
+        }
+        return Some((rel, snippet));
+    }
+    None
+}
+
+fn extract_symbol_outline(content: &str, max_lines: usize) -> String {
+    let mut out = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with("pub fn ")
+            || t.starts_with("pub async fn ")
+            || t.starts_with("fn ")
+            || t.starts_with("pub struct ")
+            || t.starts_with("export function ")
+            || t.starts_with("export async function ")
+            || t.starts_with("export const ")
+            || t.starts_with("export interface ")
+            || t.starts_with("export class ")
+            || t.starts_with("func ")
+            || t.starts_with("class_name ")
+            || t.starts_with("signal ")
+            || t.starts_with("def ")
+            || t.starts_with("class ")
+        {
+            let short: String = t.chars().take(100).collect();
+            out.push(format!("L{}: {short}", idx + 1));
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn find_large_modified_source(
+    repo_path: &str,
+    dirty_paths: &[String],
+) -> Option<(String, usize, u64, String)> {
+    let mut best: Option<(String, usize, u64, String)> = None;
+    for rel in dirty_paths {
+        if crate::hooks::is_test_file(rel) {
+            continue;
+        }
+        let full = Path::new(repo_path).join(rel);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        let bytes = meta.len();
+        if bytes < 12 * 1024 || bytes > 512 * 1024 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let lines = content.lines().count();
+        if lines < 420 {
+            continue;
+        }
+        let replace = best.as_ref().map(|b| lines > b.1).unwrap_or(true);
+        if replace {
+            let outline = extract_symbol_outline(&content, 38);
+            let head: String = content.chars().take(2400).collect();
+            let tail: String = content
+                .chars()
+                .rev()
+                .take(900)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let digest_input = format!(
+                "=== SÍMBOLOS DETECTADOS ===\n{outline}\n\n=== INÍCIO DO ARQUIVO ===\n{head}\n\n=== FINAL DO ARQUIVO ===\n{tail}"
+            );
+            best = Some((rel.clone(), lines, bytes, digest_input));
+        }
+    }
+    best
 }
 
 fn collect_readonly_git_diff(repo_path: &str) -> Option<(String, String)> {
@@ -756,5 +1145,33 @@ mod tests {
         assert_ne!(fnv1a_hex("abc"), fnv1a_hex("abd"));
         let st = get_status(&cfg);
         assert!(st.enabled);
+    }
+
+    #[test]
+    fn three_stage_shadow_helpers_pick_untested_sources_and_extract_symbols() {
+        assert!(is_shadow_code_file("src/assets/AudioBank.gd"));
+        assert!(is_shadow_code_file("src/adaptive.rs"));
+        assert!(!is_shadow_code_file("README.md"));
+        assert!(!is_shadow_code_file(".codex/hooks/guard.mjs"));
+        assert_eq!(
+            normalize_repo_key("D:/Dev/runelabs/ParadiseHMS\\"),
+            normalize_repo_key("D:\\Dev\\runelabs\\ParadiseHMS")
+        );
+
+        let dirty = vec![
+            "src/billing.ts".to_string(),
+            "src/billing.test.ts".to_string(),
+            "src/assets/AudioBank.gd".to_string(),
+        ];
+        assert_eq!(
+            pick_untested_sources_from_paths(&dirty).first().map(String::as_str),
+            Some("src/assets/AudioBank.gd")
+        );
+
+        let sample = "class_name AudioBank\nsignal track_changed(id)\nfunc play_sfx(name):\n    pass\npub fn compute_roi() {}\n";
+        let outline = extract_symbol_outline(sample, 10);
+        assert!(outline.contains("L1: class_name AudioBank"));
+        assert!(outline.contains("L3: func play_sfx(name):"));
+        assert!(outline.contains("L5: pub fn compute_roi() {}"));
     }
 }

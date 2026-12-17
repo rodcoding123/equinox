@@ -107,7 +107,7 @@ pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
         .unwrap_or(0);
     let tracked = is_tracked_in_queue(&wo.id);
-    if (!tracked && age_secs >= 25) || age_secs >= 210 {
+    if (!tracked && age_secs >= 90) || age_secs >= 210 {
         wo.status = "failed".to_string();
         wo.error = Some(if !tracked {
             "Worker local órfão/interrompido (não está mais na fila ativa) — não espere; conclua esta fatia direto no frontier.".to_string()
@@ -678,6 +678,8 @@ pub async fn compress_context(
         "telemetry_updated",
         json!({"kind": "context_compress", "saved": frontier_tokens_saved}),
     );
+    crate::warm_cache::mark_stale_prefix("overview");
+    crate::warm_cache::mark_stale_prefix("economics:");
 
     Ok(CompressContextResult {
         model: resp.model,

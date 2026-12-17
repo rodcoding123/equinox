@@ -712,6 +712,7 @@ export interface LocalQueueItem {
 
 export interface RecentLocalJob {
   id: string;
+  kind?: string;
   title: string;
   project: string;
   requested_by: string;
@@ -739,6 +740,9 @@ export interface ActiveWorkOffer {
 
 export interface ShadowReviewItem {
   id: string;
+  kind?: string;
+  kind_label_pt?: string;
+  target_file?: string | null;
   provider: string;
   project: string;
   repo_path: string;

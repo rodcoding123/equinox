@@ -8,10 +8,11 @@ use std::time::Duration;
 use sysinfo::System;
 
 const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
-const SMALL_EDIT_MAX_LINES_MAXIMUM: usize = 12;
-const SMALL_EDIT_MAX_LINES_BALANCED_TEST: usize = 12;
+const SMALL_EDIT_MAX_LINES_MAXIMUM: usize = 8;
+const SMALL_EDIT_MAX_LINES_BALANCED_TEST: usize = 10;
 const SMALL_CREATE_MAX_LINES_BALANCED: usize = 35;
 const FAILED_WO_COOLDOWN_SECS: i64 = 600;
+const SMART_HINT_COOLDOWN_SECS: i64 = 180;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookProvider {
@@ -161,8 +162,12 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
 
     let inspection = parse_tool_inspection(provider, payload);
     if !inspection.is_edit_tool {
-        // Non-blocking Economia Ativa whisper: when local GPU is idle while Claude/Codex are
-        // actively reading/running commands, gently ask for 1 offload slice (rate-limited <=1x/5m).
+        // 1) Contextual non-blocking local-GPU hint on Claude Read (large files >450L) or paid Agent spawns
+        if let Some(hint) = maybe_pop_smart_tool_whisper(cfg, provider, payload) {
+            return emit_allow_with_whisper(provider, &hint);
+        }
+        // 2) Non-blocking Economia Ativa whisper: when local GPU is idle while Claude/Codex are
+        // actively reading/running commands, gently ask for 1 offload slice (rate-limited <=1x/cooldown).
         if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
             return emit_allow_with_whisper(provider, &whisper);
         }
@@ -322,9 +327,9 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
 
 pub fn build_session_start_message(cfg: &EquinoxConfig, ready_handoffs: usize) -> String {
     let mode_desc = if cfg.routing.offload_mode == "maximum" {
-        "Modo Economia Máxima (PreToolUse bloqueia edições diretas >=12 linhas em código/testes e redireciona para `equinox_offload_task`)"
+        "Modo Economia Máxima (PreToolUse bloqueia edições diretas >=8 linhas em código/testes e redireciona para `equinox_offload_task`)"
     } else {
-        "Modo Equilibrado (PreToolUse redireciona testes >=12 linhas e criações >=35 linhas para `equinox_offload_task`)"
+        "Modo Equilibrado (PreToolUse redireciona testes >=10 linhas e criações >=35 linhas para `equinox_offload_task`)"
     };
     let handoff_note = if ready_handoffs > 0 {
         format!(
@@ -519,12 +524,12 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
                 parse_apply_patch_into(patch, &mut out);
             }
         }
-        // Codex `Bash` / `exec_command` / `shell_command`: ONLY intercept clear inline file writes!
+        // Codex `Bash` / `exec_command` / `shell_command` / `exec`: ONLY intercept clear inline file writes!
         "bash" | "exec_command" | "shell_command" | "exec" if *provider == HookProvider::Codex => {
             let cmd = if let Some(s) = args.as_str() {
                 Some(s)
             } else {
-                first_str(args, &["command", "cmd", "script"])
+                first_str(args, &["command", "cmd", "script", "input"])
             };
             if let Some(cmd_str) = cmd {
                 inspect_codex_bash_write(cmd_str, &mut out);
@@ -890,12 +895,15 @@ pub fn is_protected_or_non_code_path(raw: &str) -> bool {
             | "wrangler.json"
             | "cargo.toml"
             | "cargo.lock"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
             | ".gitignore"
             | ".dockerignore"
             | ".env"
             | ".env.example"
             | ".env.local"
     ) || file_name.starts_with("tsconfig.")
+        || file_name.starts_with("docker-compose")
         || file_name.starts_with(".eslintrc")
         || file_name.starts_with(".prettierrc")
         || file_name.starts_with(".env.")
@@ -915,8 +923,6 @@ pub fn is_protected_or_non_code_path(raw: &str) -> bool {
             | "rst"
             | "sql"
             | "toml"
-            | "yaml"
-            | "yml"
             | "ini"
             | "cfg"
             | "conf"
@@ -961,8 +967,8 @@ pub fn is_code_or_test_path(raw: &str, changed_lines: usize) -> bool {
         .unwrap_or("");
 
     if ext == "json" {
-        // Only offload substantial non-config JSON files (e.g., i18n locale dictionaries / fixtures)
-        return changed_lines >= 25;
+        // Offload substantial non-config JSON files (e.g., i18n locale dictionaries / fixtures)
+        return changed_lines >= 15;
     }
 
     matches!(
@@ -993,6 +999,14 @@ pub fn is_code_or_test_path(raw: &str, changed_lines: usize) -> bool {
             | "exs"
             | "scala"
             | "zig"
+            | "gd"
+            | "gdshader"
+            | "glsl"
+            | "wgsl"
+            | "hlsl"
+            | "lua"
+            | "yml"
+            | "yaml"
             | "css"
             | "scss"
             | "sass"
@@ -1001,6 +1015,86 @@ pub fn is_code_or_test_path(raw: &str, changed_lines: usize) -> bool {
             | "sh"
             | "ps1"
     )
+}
+
+/// Evaluates non-blocking contextual local-GPU suggestions for Claude `Read` (large files)
+/// and Claude `Agent` (paid subagent spawns). Always returns an advisory whisper (never denies).
+pub fn build_smart_tool_whisper(
+    cfg: &EquinoxConfig,
+    provider: &HookProvider,
+    payload: &Value,
+) -> Option<String> {
+    if !matches!(provider, HookProvider::Claude) || !cfg.routing.enforce_hooks {
+        return None;
+    }
+    let tname = payload
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let args = payload.get("tool_input").unwrap_or(&Value::Null);
+    let model = &cfg.local_engine.model;
+
+    match tname.as_str() {
+        "read" => {
+            // Skip narrow slices (limit <= 200 lines)
+            if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
+                if limit <= 200 {
+                    return None;
+                }
+            }
+            let file_path = first_str(args, &["file_path", "path", "Path"])?;
+            let path_obj = Path::new(file_path);
+            let meta = std::fs::metadata(path_obj).ok()?;
+            let size_bytes = meta.len();
+            if size_bytes < 16 * 1024 {
+                return None;
+            }
+            let est_lines = std::fs::read_to_string(path_obj)
+                .map(|s| s.lines().count())
+                .unwrap_or((size_bytes / 42) as usize);
+            if est_lines < 450 && size_bytes < 22 * 1024 {
+                return None;
+            }
+            let basename = path_obj
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_path);
+            Some(format!(
+                "[Equinox Compressor Local — $0] `{basename}` tem ~{est_lines} linhas. Em vez de queimar tokens pagos lendo arquivos longos inteiros, use `equinox_compress_context(paths=[\"{file_path}\"], question=\"...\")` na GPU local (`{model}`) para receber um dossiê cirúrgico (~300 tokens)!"
+            ))
+        }
+        "agent" | "task" => {
+            let sub_type = first_str(args, &["subagent_type", "type"]).unwrap_or("subagente");
+            Some(format!(
+                "[Equinox Hub — GPU Local Grátis] Antes de abrir `{sub_type}` pago para ler arquivos longos ou escrever testes/mocks/i18n/helpers, lembre que sua GPU local (`{model}`, $0) executa `equinox_compress_context` e `equinox_offload_task(wait=true)` em segundos preservando sua cota semanal!"
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn maybe_pop_smart_tool_whisper(
+    cfg: &EquinoxConfig,
+    provider: &HookProvider,
+    payload: &Value,
+) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let hint = build_smart_tool_whisper(cfg, provider, payload)?;
+    let marker = EquinoxConfig::home_dir().join(format!("smart_hint_ts_{}.txt", provider.id()));
+    let now_epoch = chrono::Utc::now().timestamp();
+    if let Ok(prev) = std::fs::read_to_string(&marker) {
+        if let Ok(ts) = prev.trim().parse::<i64>() {
+            if now_epoch - ts < SMART_HINT_COOLDOWN_SECS {
+                return None;
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, now_epoch.to_string());
+    Some(hint)
 }
 
 fn first_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -1375,5 +1469,71 @@ mod tests {
             )
             .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v511_godot_yaml_codex_exec_and_claude_smart_whispers() {
+        // 1. Godot .gd/.gdshader and CI .yml are offloadable code, while pnpm-lock.yaml stays protected
+        assert!(is_code_or_test_path("D:/Dev/games/Hearthbar/src/assets/AudioBank.gd", 14));
+        assert!(is_code_or_test_path("D:/Dev/games/Hearthbar/shaders/fog.gdshader", 12));
+        assert!(is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/.github/workflows/deploy.yml", 12));
+        assert!(!is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/pnpm-lock.yaml", 200));
+        assert!(!is_code_or_test_path("D:/Dev/runelabs/ParadiseHMS/docker-compose.yml", 40));
+
+        // 2. Codex `exec` with `input` containing apply_patch is intercepted, while read-only exec is allowed
+        let exec_patch = json!({
+            "tool_name": "exec",
+            "cwd": "D:/Dev/games/Hearthbar",
+            "tool_input": {
+                "input": "*** Begin Patch\n*** Update File: src/assets/AudioBank.gd\n+func play_sfx():\n+    pass\n+var a = 1\n+var b = 2\n+var c = 3\n+var d = 4\n+var e = 5\n+var f = 6\n+var g = 7\n+var h = 8\n*** End Patch"
+            }
+        });
+        let exec_insp = parse_tool_inspection(&HookProvider::Codex, &exec_patch);
+        assert!(exec_insp.is_edit_tool);
+        assert!(matches!(
+            evaluate_pre_tool(&test_cfg("maximum"), &HookProvider::Codex, &exec_insp, &ready_env()),
+            PreToolDecision::Deny { .. }
+        ));
+
+        let exec_read = json!({
+            "tool_name": "exec",
+            "cwd": "D:/Dev/games/Hearthbar",
+            "tool_input": { "input": "rg -n 'play_sfx' src/" }
+        });
+        let read_insp = parse_tool_inspection(&HookProvider::Codex, &exec_read);
+        assert!(!read_insp.is_edit_tool);
+
+        // 3. Claude Agent & large-file Read emit non-blocking contextual hints; narrow Read stays silent
+        let cfg = test_cfg("maximum");
+        let agent_payload = json!({
+            "tool_name": "Agent",
+            "tool_input": { "subagent_type": "Explore", "prompt": "Search files" }
+        });
+        let agent_hint = build_smart_tool_whisper(&cfg, &HookProvider::Claude, &agent_payload);
+        assert!(agent_hint.as_deref().unwrap_or("").contains("equinox_compress_context"));
+
+        let tmp = std::env::temp_dir().join(format!("equinox_big_read_{}.ts", Uuid::new_v4()));
+        let big_body = (0..520)
+            .map(|i| format!("export const bigLine_{i} = 'padding_value_{i}_for_size_threshold';"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&tmp, &big_body).unwrap();
+
+        let big_read = json!({
+            "tool_name": "Read",
+            "tool_input": { "file_path": tmp.to_string_lossy().to_string() }
+        });
+        assert!(build_smart_tool_whisper(&cfg, &HookProvider::Claude, &big_read)
+            .as_deref()
+            .unwrap_or("")
+            .contains("equinox_compress_context"));
+
+        let narrow_read = json!({
+            "tool_name": "Read",
+            "tool_input": { "file_path": tmp.to_string_lossy().to_string(), "limit": 120 }
+        });
+        assert!(build_smart_tool_whisper(&cfg, &HookProvider::Claude, &narrow_read).is_none());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

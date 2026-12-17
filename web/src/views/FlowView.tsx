@@ -968,7 +968,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           </div>
                           <span
                             className={`eq-pill ${
-                              gpu && (gpu.running_count > 0 || gpu.queued_count > 0)
+                              gpu && (gpu.running_count > 0 || gpu.queued_count > 0 || gpu.active_economy?.running_shadow)
                                 ? 'blue'
                                 : gpu?.arena_running
                                   ? 'amber'
@@ -980,7 +980,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               ? `Arena ${gpu.arena_percent}%`
                               : gpu && (gpu.running_count > 0 || gpu.queued_count > 0)
                                 ? `${gpu.running_count} rodando · ${gpu.queued_count} fila`
-                                : 'Livre · 0 fila'}
+                                : gpu?.active_economy?.running_shadow
+                                  ? 'Shadow ativo'
+                                  : 'Livre · 0 fila'}
                           </span>
                         </div>
 
@@ -1036,7 +1038,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           ) : gpu?.active_economy?.recent_shadows?.[0] ? (
                             <>
                               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: '#15803d', fontWeight: 600 }}>
-                                <span>⚡ Shadow ({gpu.active_economy.recent_shadows[0].project})</span>
+                                <span>⚡ {gpu.active_economy.recent_shadows[0].kind_label_pt || 'Shadow'} ({gpu.active_economy.recent_shadows[0].project})</span>
                                 <span>~{fmtTokens(gpu.active_economy.recent_shadows[0].tokens_saved)} tok</span>
                               </div>
                               <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
@@ -1870,11 +1872,14 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     )}
                     {ae.recent_shadows.length > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--eq-line)', paddingTop: 8 }}>
-                        {ae.recent_shadows.slice(0, 3).map((sh) => (
+                        {ae.recent_shadows.slice(0, 5).map((sh) => (
                           <div key={sh.id} style={{ padding: 9, borderRadius: 8, background: 'var(--eq-canvas)', border: '1px solid var(--eq-line)' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, fontWeight: 600 }}>
-                              <span>Shadow · {sh.project} → {sh.provider}</span>
-                              <span style={{ color: '#15803d' }}>~{fmtTokens(sh.tokens_saved)} tok · {(sh.duration_ms / 1000).toFixed(1)}s</span>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 600 }}>
+                              <span>
+                                {sh.kind_label_pt || 'Shadow'} · {sh.project} → {sh.provider}
+                                {sh.target_file ? ` (${sh.target_file.split(/[\\/]/).pop()})` : ''}
+                              </span>
+                              <span style={{ color: '#15803d', flexShrink: 0 }}>~{fmtTokens(sh.tokens_saved)} tok · {(sh.duration_ms / 1000).toFixed(1)}s</span>
                             </div>
                             <pre
                               style={{
@@ -1978,20 +1983,32 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     </button>
                   </div>
                   <div className="st-panel">
-                    {topology.local_gpu.recent_jobs.map((r) => (
-                      <div key={r.id} className="st-row">
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div className="st-row-title" style={{ fontSize: 12.5 }}>{r.title}</div>
-                          <div className="st-row-sub">
-                            {r.project} · via {r.requested_by} · {r.duration_secs}s · nota {r.quality_score}/100 · {r.finished_label}
-                            {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}
+                    {topology.local_gpu.recent_jobs.map((r) => {
+                      const isAuto = r.kind != null && r.kind !== 'work_order';
+                      const pillCls =
+                        r.status === 'failed'
+                          ? 'red'
+                          : isAuto
+                            ? 'blue'
+                            : 'green';
+                      return (
+                        <div key={r.id} className="st-row">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="st-row-title" style={{ fontSize: 12.5 }}>{r.title}</div>
+                            <div className="st-row-sub">
+                              {r.project} · via {r.requested_by}
+                              {r.duration_secs > 0 ? ` · ${r.duration_secs}s` : ''}
+                              {r.quality_score > 0 ? ` · nota ${r.quality_score}/100` : ' · grátis ($0)'}
+                              {` · ${r.finished_label}`}
+                              {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}
+                            </div>
                           </div>
+                          <span className={`eq-pill ${pillCls}`} style={{ fontSize: 10.5 }}>
+                            {r.status}
+                          </span>
                         </div>
-                        <span className={`eq-pill ${r.status === 'failed' ? 'red' : 'green'}`} style={{ fontSize: 10.5 }}>
-                          {r.status}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
