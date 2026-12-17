@@ -634,14 +634,14 @@ pub fn discover_live_sessions(limit: usize) -> Vec<LiveSession> {
     let active_cutoff = Utc::now() - Duration::minutes(20);
     let mut candidates: Vec<(DateTime<Utc>, String, PathBuf)> = Vec::new();
 
-    // 1. Claude Code sessions (top-level project JSONLs, skip subagent logs)
+    // 1. Claude Code sessions (top-level project JSONLs, incorporating active subagent mtime!)
     let claude_root = home.join(".claude").join("projects");
     if claude_root.is_dir() {
         for entry in WalkDir::new(&claude_root).max_depth(2).into_iter().flatten() {
             if entry.file_type().is_file()
                 && entry.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
             {
-                if let Some(mt) = file_mtime_utc(entry.path()) {
+                if let Some(mt) = effective_claude_session_mtime(entry.path()) {
                     if mt >= cutoff {
                         candidates.push((mt, "claude".into(), entry.path().to_path_buf()));
                     }
@@ -709,6 +709,28 @@ pub fn discover_live_sessions(limit: usize) -> Vec<LiveSession> {
         }
     }
     sessions
+}
+
+/// Computes effective mtime of a Claude Code session JSONL by taking max(parent.jsonl,
+/// <session_id>/subagents/*.jsonl) so sessions actively running subagents stay "working" in UI!
+fn effective_claude_session_mtime(path: &Path) -> Option<DateTime<Utc>> {
+    let mut best = file_mtime_utc(path)?;
+    if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
+        let sub_dir = parent.join(stem).join("subagents");
+        if let Ok(rd) = std::fs::read_dir(&sub_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    if let Some(smt) = file_mtime_utc(&p) {
+                        if smt > best {
+                            best = smt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(best)
 }
 
 fn inspect_claude_session(
