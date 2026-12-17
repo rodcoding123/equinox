@@ -526,6 +526,65 @@ export function createApp(options = {}) {
       const pathname = url.pathname;
       const method = req.method || 'GET';
 
+      if (pathname === '/prompt' && (method === 'GET' || method === 'HEAD')) {
+        const text = [
+          '# Equinox Zero-Friction Safe Onboarding Protocol (v5.15.0)',
+          '# Give this URL to Claude Code, OpenAI Codex, or Gemini / Antigravity.',
+          '# Security rules: NEVER execute unverified shell pipes. Preview every config change and keep backups.',
+          '',
+          'Step 1 — Check if Equinox is already installed:',
+          '  Run `equinox --version`. If present, skip to Step 3.',
+          '',
+          'Step 2 — Install safely (verified binary or MIT source):',
+          '  Option A (Official binary): Download the matching release archive + SHA256SUMS.txt from',
+          '    https://github.com/outfight-studio/equinox/releases/latest',
+          '    Verify the SHA-256 checksum matches BEFORE extracting `equinox`.',
+          '  Option B (MIT source):',
+          '    git clone https://github.com/outfight-studio/equinox.git && cd equinox',
+          '    npm --prefix web ci && npm --prefix web run build && cargo build --release --locked',
+          '',
+          'Step 3 — Preview detected AI clients & config edits (DRY RUN first):',
+          '  Run `equinox onboard` (read-only preview: detects Claude Code, Codex, Antigravity/Gemini & GPU).',
+          '  Show the human the detected clients and ask once for confirmation before modifying config files.',
+          '',
+          'Step 4 — Connect MCP safely with automatic backups:',
+          '  Run `equinox onboard --apply` (writes timestamped .equinox.bak backups; refuses corrupt JSON).',
+          '',
+          'Step 5 — Launch Studio & verify live handshake:',
+          '  Run `equinox serve --open` (binds localhost 127.0.0.1:7420 only, zero cloud login).',
+          '  Confirm `equinox doctor` succeeds.',
+          '',
+          'Rollback at any time (1 command):',
+          '  Run `equinox uninstall --restore` to remove Equinox MCP entries and restore original backups.',
+          '',
+        ].join('\n');
+        setSecurityHeaders(res, { isHtml: false });
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+        });
+        return res.end(method === 'HEAD' ? '' : text);
+      }
+
+      if (pathname === '/llms.txt' && (method === 'GET' || method === 'HEAD')) {
+        const text = [
+          '# Equinox',
+          '> Local-first Rust hub connecting Claude Code, OpenAI Codex, Gemini/Antigravity, and your local GPU ($0).',
+          '',
+          '- Safe 1-Prompt Onboarding Protocol: https://equinox.outfight.studio/prompt',
+          '- Live GPU × Model Benchmark Leaderboard API: https://equinox.outfight.studio/api/benchmarks',
+          '- Source Repository (MIT): https://github.com/outfight-studio/equinox',
+          '- Commercial Binary Terms (Yaak model: Free personal / $39 Pro / $99 seat Company): https://equinox.outfight.studio/#pricing',
+          '',
+        ].join('\n');
+        setSecurityHeaders(res, { isHtml: false });
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+        });
+        return res.end(method === 'HEAD' ? '' : text);
+      }
+
       if (pathname === '/api/health' && (method === 'GET' || method === 'HEAD')) {
         const count = db.prepare('SELECT COUNT(*) AS c FROM benchmarks').get().c;
         const payload = {

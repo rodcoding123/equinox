@@ -1391,10 +1391,38 @@ export interface AgoraBlocker {
   ref_id: string | null;
 }
 
+export interface ProviderLanePulse {
+  provider: 'claude' | 'codex' | 'gemini' | 'local' | string;
+  label: string;
+  state: 'attention' | 'working' | 'review' | 'idle' | 'none' | string;
+  session_count: number;
+  status_pt: string;
+  detail_pt: string;
+}
+
+export interface PeerReviewVote {
+  reviewer: string;
+  verdict: 'safe' | 'check' | 'blocker' | 'incomplete' | string;
+  headline_pt: string;
+  changes_pt: string[];
+  risks_pt: string[];
+  duration_ms: number;
+  error: string | null;
+}
+
+export interface CouncilReviewResult {
+  consensus: 'unanimous_pass' | 'disagreement' | 'blocker' | 'incomplete' | string;
+  disagreement_pt: string | null;
+  card: ReviewCard;
+  votes: PeerReviewVote[];
+  notified_author: boolean;
+}
+
 export interface ProjectPulse {
   project: string;
   repo_path: string | null;
   providers: string[];
+  provider_lanes?: ProviderLanePulse[];
   session_count: number;
   state: 'attention' | 'working' | 'handoff' | 'calm' | string;
   state_label_pt: string;
@@ -2560,6 +2588,18 @@ export const api = {
     reviewer_engine?: 'local' | 'codex' | 'claude' | 'gemini';
   }) =>
     req<ReviewCard>('/api/reviews/generate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reviewCouncil: (body: {
+    repo_path: string;
+    project?: string;
+    author_provider?: string;
+    work_order_id?: string;
+    reviewers?: string[];
+    notify_author?: boolean;
+  }) =>
+    req<CouncilReviewResult>('/api/reviews/council', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

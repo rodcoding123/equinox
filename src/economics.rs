@@ -367,7 +367,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
 
     let cli_and_context_savings_usd =
         round2(((filter_tok_saved + ctx_tok_saved).max(0) as f64 / 1_000_000.0) * 5.0);
-    let direct_equinox_saved_usd = round2(local_gpu_savings_usd + cli_and_context_savings_usd);
+    // Honestly deduct estimated local GPU electricity cost from direct Equinox savings
+    let direct_equinox_saved_usd =
+        round2((local_gpu_savings_usd + cli_and_context_savings_usd - local_gpu_power_usd).max(0.0));
 
     // Per-Provider ROI & Plan Advisor
     let scale_to_30d = 30.0 / (days as f64);

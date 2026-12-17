@@ -1136,8 +1136,236 @@ body,
   max-width: min(480px, calc(100vw - 32px));
 }
 
+/* =========================================================
+   CYCLE 1: APPLE-SIMPLE SAVINGS BAR & FLIGHT-STATUS MATRIX
+   ========================================================= */
+.eq-savings-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  background: var(--eq-card);
+  border: 1px solid var(--eq-line);
+  border-radius: var(--eq-r-lg);
+  padding: 16px 20px;
+  margin-bottom: 22px;
+  box-shadow: var(--eq-shadow);
+}
+
+.eq-savings-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.eq-savings-metric + .eq-savings-metric {
+  padding-left: 18px;
+  border-left: 1px solid var(--eq-line);
+}
+
+.eq-savings-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--eq-ink-3);
+}
+
+.eq-savings-value {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--eq-ink-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.eq-savings-value.green {
+  color: var(--eq-green);
+}
+
+.eq-savings-hint {
+  font-size: 12px;
+  color: var(--eq-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eq-savings-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Flight-Status Parallel Matrix: Projects x 4 Providers */
+.eq-matrix {
+  background: var(--eq-card);
+  border: 1px solid var(--eq-line);
+  border-radius: var(--eq-r-lg);
+  overflow: hidden;
+  box-shadow: var(--eq-shadow);
+}
+
+.eq-matrix-head,
+.eq-matrix-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 1.75fr) repeat(4, minmax(96px, 0.85fr)) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+}
+
+.eq-matrix-head {
+  background: var(--eq-subtle);
+  border-bottom: 1px solid var(--eq-line);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--eq-ink-3);
+}
+
+.eq-matrix-row {
+  border-bottom: 1px solid var(--eq-line);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.eq-matrix-row:last-child {
+  border-bottom: none;
+}
+
+.eq-matrix-row:hover {
+  background: var(--eq-hover);
+}
+
+.eq-matrix-row.is-attention {
+  background: rgba(180, 83, 9, 0.035);
+}
+
+.eq-matrix-proj {
+  min-width: 0;
+}
+
+.eq-matrix-proj-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.eq-matrix-proj-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--eq-ink-1);
+  letter-spacing: -0.015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eq-matrix-proj-sub {
+  font-size: 12px;
+  color: var(--eq-ink-3);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eq-lane-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 8px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eq-lane-chip.working {
+  background: rgba(0, 102, 255, 0.09);
+  color: #0052cc;
+}
+
+.eq-lane-chip.attention {
+  background: var(--eq-amber-bg);
+  color: var(--eq-amber);
+}
+
+.eq-lane-chip.review {
+  background: rgba(124, 58, 237, 0.09);
+  color: #6d28d9;
+}
+
+.eq-lane-chip.idle {
+  background: var(--eq-subtle);
+  color: var(--eq-ink-2);
+}
+
+.eq-lane-chip.none {
+  background: transparent;
+  color: var(--eq-ink-4);
+  padding-left: 2px;
+}
+
+.eq-lane-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.eq-lane-dot.working { background: var(--eq-blue); }
+.eq-lane-dot.attention { background: var(--eq-amber); }
+.eq-lane-dot.review { background: #7c3aed; }
+.eq-lane-dot.idle { background: var(--eq-green); }
+
+.eq-matrix-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--eq-subtle);
+  border-top: 1px solid var(--eq-line);
+  font-size: 12px;
+  color: var(--eq-ink-2);
+}
+
+.eq-council-votes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* Mobile Responsive (Equinox Remote PWA!) */
 @media (max-width: 720px) {
+  .eq-savings-bar {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .eq-savings-metric + .eq-savings-metric {
+    padding-left: 0;
+    padding-top: 12px;
+    border-left: none;
+    border-top: 1px solid var(--eq-line);
+  }
+  .eq-matrix-head {
+    display: none;
+  }
+  .eq-matrix-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .eq-matrix-proj {
+    grid-column: 1 / -1;
+  }
   .st-top-wrap {
     padding: 10px 12px 8px;
   }

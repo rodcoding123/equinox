@@ -257,6 +257,38 @@ h1 {
   margin-bottom: 22px;
 }
 
+.onboard-box {
+  margin-bottom: 16px;
+}
+.onboard-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.onboard-tab {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.onboard-tab.active {
+  color: var(--amber-bright);
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.onboard-note {
+  font-size: 0.78rem;
+  color: var(--ink-dim);
+  margin-top: -8px;
+}
+.onboard-note strong { color: var(--ink-muted); }
+
 .install-bar {
   display: flex;
   align-items: center;

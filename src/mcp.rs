@@ -113,35 +113,24 @@ async fn dispatch_tool_call(
                     };
                     let is_maximum = cfg.routing.offload_mode == "maximum";
                     let adaptive_directive = crate::adaptive::build_provider_directive(db, &cfg, caller);
-                    let directive = if is_maximum {
-                        format!(
-                            "\n\n## Local GPU Offload Engine (ADAPTIVE HYBRID ECONOMICS — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (single-flight 1 job at a time).\n\
-                            - **{adaptive_directive}**\n\
-                            - **Smart Offload Policy (High-ROI only):**\n\
-                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic slice at a time** within your current Adaptive level above (standalone unit/parity/QA scripts <=450L, mocks, i18n, pure helpers — or via CLI `equinox offload --engine local --wait ...`). NEVER stack 2+ parallel `wait=false` local jobs or polling loops.\n\
-                              2. **Above your current Adaptive level or GPU busy:** Edit directly in frontier (e.g. >450L core engine/physics files) OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
-                              3. **Free token compression:** Use `equinox_compress_context` before reading 600+ line logs/files and `equinox_run_filtered` for noisy test/git output.\n\
-                            - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
-                        )
-                    } else {
-                        format!(
-                            "\n\n## Local GPU Offload Engine (ADAPTIVE BALANCED — $0 Frontier Cost)\n\
-                            - **Engine:** `{model_label}` (single-flight 1 job at a time).\n\
-                            - **{adaptive_directive}**\n\
-                            - **Smart Offload Split:**\n\
-                              1. **Free Local GPU (`wait=true`):** Send **ONE slice at a time** within your Adaptive level above. NEVER stack 2+ local jobs or use timers/polling loops.\n\
-                              2. **Heavier edits:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
-                              3. **Free token compression:** Use `equinox_compress_context` for large logs/files and `equinox_run_filtered` for verbose CLI output.\n\
-                            - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
-                        )
-                    };
+                    let directive = format!(
+                        "\n\n## Equinox Hub ({model_label} · {mode_tag})\n\
+                        - {adaptive_directive}\n\
+                        - Atomic slices (<=2 files): `equinox_offload_task(target_engine=\"local\", wait=true)` ($0). Logs/diffs: `equinox_compress_context` / `equinox_run_filtered`.\n\
+                        - Peer check before major merges: `equinox_adversarial_review(repo_path, author_provider=\"{caller}\")`.",
+                        mode_tag = if is_maximum { "hybrid-max" } else { "balanced" }
+                    );
                     markdown.push_str(&directive);
                 }
                 let parallel = telemetry::build_parallel_awareness_markdown(db, &digest.scope, caller);
                 if !parallel.is_empty() {
                     markdown.push_str(&parallel);
                 }
+            }
+            // Enforce caller's max_chars budget strictly on the FINAL response (zero post-budget bloat)
+            if markdown.chars().count() > max_chars {
+                markdown = markdown.chars().take(max_chars.saturating_sub(24)).collect::<String>();
+                markdown.push_str("\n…[trimmed to budget]");
             }
             let _ = db.log_event(
                 "mcp_call",
@@ -754,6 +743,48 @@ async fn dispatch_tool_call(
             .await
             .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&serde_json::to_string_pretty(&card).unwrap()))
+        }
+        "equinox_adversarial_review" => {
+            let repo_path = args
+                .get("repo_path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `repo_path`".to_string()))?
+                .to_string();
+            let reviewers = args
+                .get("reviewers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let result = crate::review::generate_adversarial_council_review(
+                db,
+                &cfg,
+                engine,
+                tx,
+                crate::review::CouncilReviewReq {
+                    repo_path,
+                    project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                    author_provider: args
+                        .get("author_provider")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    work_order_id: args
+                        .get("work_order_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    reviewers,
+                    notify_author: args
+                        .get("notify_author")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                },
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&serde_json::to_string_pretty(&result).unwrap()))
         }
         "equinox_arena_curate" => {
             let curated_by = args
@@ -1491,6 +1522,22 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "equinox_adversarial_review",
+            "description": "Proactive Cross-Provider Adversarial Council: dispatches the redacted diff in strict READ-ONLY mode to 2 independent peer providers (excluding author_provider), flags disagreements/blockers, and proactively notifies the author in Equinox Inbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "project": { "type": "string" },
+                    "author_provider": { "type": "string", "enum": ["claude", "codex", "gemini"] },
+                    "work_order_id": { "type": "string" },
+                    "reviewers": { "type": "array", "items": { "type": "string", "enum": ["claude", "codex", "gemini", "local"] } },
+                    "notify_author": { "type": "boolean" }
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
             "name": "equinox_arena_curate",
             "description": "Co-create a hyper-personalized Local GPU Benchmark Arena suite directly from your current conversation knowledge about the user's real stack, repo, style, and recent tasks. Saves up to 8 verifiable benchmark tasks into Equinox Arena (suite='personal').",
             "inputSchema": {
@@ -1761,8 +1808,9 @@ mod tests {
         .unwrap();
         let md = ctx["result"]["content"][0]["text"].as_str().unwrap();
         assert!(md.contains("Codex refactored parser"));
-        assert!(md.contains("Local GPU Offload Engine"));
-        assert!(md.contains("equinox_apply_work_order"));
+        assert!(md.contains("## Equinox Hub"));
+        assert!(md.contains("equinox_adversarial_review"));
+        assert!(md.chars().count() <= 4000);
 
         let curated = handle_rpc(
             json!({

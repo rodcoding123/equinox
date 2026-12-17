@@ -74,23 +74,40 @@ export function prefetchAllViews(): void {
     fetchCached(key, fn, { maxAgeMs: 45_000 }).catch(() => {});
   };
 
-  setTimeout(() => {
+  // Only warm the two most critical views to avoid boot storm
+  const run = () => {
     warm('agora', () => api.agoraGet());
     warm('economics:30', () => api.economics(30));
-    warm('adaptive', () => api.adaptiveDashboard());
-    warm('orch', () => api.orchestratorOverview());
+  };
+
+  // Prefer requestIdleCallback with timeout fallback to avoid blocking main thread
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(run, { timeout: 600 });
+  } else {
+    setTimeout(run, 350);
+  }
+}
+
+/**
+ * Prefetch a tab's worth of data based on the active tab.
+ * This warms only the most relevant keys for that tab to keep the boot cost low.
+ */
+export function prefetchTab(tab: 'now' | 'flow' | 'health'): void {
+  const warm = <T,>(key: string, fn: () => Promise<T>) => {
+    fetchCached(key, fn, { maxAgeMs: 45_000 }).catch(() => {});
+  };
+
+  if (tab === 'now') {
+    // agora + economics are the primary views for the 'now' tab
+    warm('agora', () => api.agoraGet());
+    warm('economics:30', () => api.economics(30));
+  } else if (tab === 'flow') {
+    // topology and orchestrator views for the flow tab
     warm('topology', () => api.orchestratorTopology());
-    warm('templates', () => api.templatesList());
-    warm('tasks', () => api.tasksList());
-    warm('work_orders', () => api.workOrdersList());
-    warm('benchmarks:30', () => api.benchmarks(30));
-    warm('context_diet', () => api.contextDiet());
-    warm('gateway', () => api.mcpGateway());
-    warm('filter_stats', () => api.filterStats());
-    warm('kaizen', () => api.kaizenDashboard());
-    warm('insights', () => api.insightsOverview());
-    warm('models:for_you', () => api.modelsRecommend('for_you'));
-    warm('arena', () => api.arenaOverview());
+    warm('orch', () => api.orchestratorOverview());
+  } else if (tab === 'health') {
+    // system performance and economics for the health tab
     warm('sys_perf', () => api.systemPerf());
-  }, 220);
+    warm('economics:30', () => api.economics(30));
+  }
 }

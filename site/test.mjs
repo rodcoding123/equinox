@@ -74,6 +74,17 @@ test('health, config, static HTML, security headers, and path traversal guard', 
 
     const trav = await fetch(`${baseUrl}/..%2Fserver.mjs`);
     assert.ok([400, 403, 404].includes(trav.status));
+
+    const prompt = await fetch(`${baseUrl}/prompt`);
+    assert.equal(prompt.status, 200);
+    const pText = await prompt.text();
+    assert.ok(pText.includes('SHA256SUMS.txt'));
+    assert.ok(pText.includes('equinox onboard'));
+    assert.ok(pText.includes('equinox uninstall --restore'));
+
+    const llms = await fetch(`${baseUrl}/llms.txt`);
+    assert.equal(llms.status, 200);
+    assert.ok((await llms.text()).includes('/prompt'));
   });
 });
 

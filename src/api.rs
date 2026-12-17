@@ -161,6 +161,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/wiki/auto-mem", post(run_auto_mem_api))
         .route("/api/reviews", get(list_reviews_api))
         .route("/api/reviews/generate", post(generate_review_api))
+        .route("/api/reviews/council", post(generate_council_review_api))
         .route("/api/reviews/{id}/approve", post(approve_review_api))
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
@@ -2405,6 +2406,20 @@ async fn generate_review_api(
     let cfg = state.cfg.read().await.clone();
     match review::generate_review_card(&state.db, &cfg, &state.engine, &state.tx, req).await {
         Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn generate_council_review_api(
+    State(state): State<AppState>,
+    Json(req): Json<review::CouncilReviewReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match review::generate_adversarial_council_review(&state.db, &cfg, &state.engine, &state.tx, req).await {
+        Ok(res) => {
+            warm_cache::mark_stale_prefix("agora");
+            (StatusCode::CREATED, Json(res)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

@@ -7,7 +7,7 @@ import {
   setRemoteToken,
   SetupStatus,
 } from './api';
-import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews } from './cache';
+import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
 import { NowView } from './views/NowView';
 import { FlowView } from './views/FlowView';
 import { HealthDrawer, HealthView } from './views/HealthView';
@@ -251,13 +251,25 @@ export default function App() {
           </div>
 
           <nav className="st-nav" aria-label="Navegação principal">
-            <button className={`st-nav-btn ${tab === 'now' ? 'active' : ''}`} onClick={() => setTab('now')}>
+            <button
+              className={`st-nav-btn ${tab === 'now' ? 'active' : ''}`}
+              onMouseEnter={() => prefetchTab('now')}
+              onClick={() => setTab('now')}
+            >
               Agora
             </button>
-            <button className={`st-nav-btn ${tab === 'flow' ? 'active' : ''}`} onClick={() => setTab('flow')}>
+            <button
+              className={`st-nav-btn ${tab === 'flow' ? 'active' : ''}`}
+              onMouseEnter={() => prefetchTab('flow')}
+              onClick={() => setTab('flow')}
+            >
               Fluxo
             </button>
-            <button className={`st-nav-btn ${tab === 'health' ? 'active' : ''}`} onClick={() => setTab('health')}>
+            <button
+              className={`st-nav-btn ${tab === 'health' ? 'active' : ''}`}
+              onMouseEnter={() => prefetchTab('health')}
+              onClick={() => setTab('health')}
+            >
               Saúde
             </button>
           </nav>

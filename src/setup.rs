@@ -218,12 +218,18 @@ pub async fn connect_provider(
             let mut root: Value = if path.exists() {
                 let raw = std::fs::read_to_string(&path)?;
                 let _ = std::fs::write(agy_dir.join("mcp_config.json.equinox.bak"), &raw);
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "mcpServers": {} }))
+                serde_json::from_str(&raw).map_err(|e| {
+                    anyhow!(
+                        "mcp_config.json contém JSON inválido ({e}). Backup preservado em mcp_config.json.equinox.bak — corrija o arquivo antes de conectar para não perder outros servidores MCP."
+                    )
+                })?
             } else {
                 json!({ "mcpServers": {} })
             };
             if !root.is_object() {
-                root = json!({ "mcpServers": {} });
+                return Err(anyhow!(
+                    "mcp_config.json não tem um objeto JSON na raiz (backup salvo). Abortado para preservar sua configuração."
+                ));
             }
             if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
                 root["mcpServers"] = json!({});
@@ -232,8 +238,10 @@ pub async fn connect_provider(
                 "command": exe,
                 "args": ["mcp"]
             });
-            std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-            "Antigravity / Gemini conectado ao Equinox com sucesso!".to_string()
+            let tmp = agy_dir.join(format!(".mcp_config.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&root)?)?;
+            std::fs::rename(&tmp, &path)?;
+            "Antigravity / Gemini conectado ao Equinox com sucesso! (Backup salvo em mcp_config.json.equinox.bak)".to_string()
         }
         other => return Err(anyhow!("Provedor desconhecido: {other}")),
     };
@@ -2410,6 +2418,144 @@ foreach ($lnkPath in @($startMenu, $desktop)) {{
         Ok("Atalho do Equinox criado na Área de Trabalho e no Menu Iniciar (abre sem janela preta)!".to_string())
     } else {
         Ok(format!("Use `{exe} serve --open` para iniciar e abrir o Equinox no navegador."))
+    }
+}
+
+/// Zero-Friction Safe Onboarding (`equinox onboard`):
+/// Detects installed AI clients (Claude Code, Codex, Antigravity/Gemini) and local GPU,
+/// previews or applies idempotent MCP connections with backups, and prints exact rollback instructions.
+pub async fn run_onboard_cli(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    tx: &broadcast::Sender<String>,
+    apply: bool,
+) -> Result<String> {
+    let hw = config::detect_hardware();
+    let claude_ok = which_binary(&cfg.providers.claude_bin).is_some()
+        || dirs::home_dir().map(|h| h.join(".claude").exists()).unwrap_or(false);
+    let codex_ok = which_binary(&cfg.providers.codex_bin).is_some()
+        || dirs::home_dir().map(|h| h.join(".codex").exists()).unwrap_or(false);
+    let gemini_ok = which_binary("agy").is_some()
+        || which_binary(&cfg.providers.gemini_bin).is_some()
+        || dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").exists()).unwrap_or(false);
+
+    let mut lines = vec![
+        "=== EQUINOX ZERO-FRICTION ONBOARD ===".to_string(),
+        format!(
+            "Hardware : {} ({} MB RAM)",
+            hw.gpu.as_ref().map(|g| g.name.as_str()).unwrap_or(&hw.cpu_brand),
+            hw.ram_total_mb
+        ),
+        format!(
+            "Detected : Claude={} | Codex={} | Antigravity/Gemini={}",
+            if claude_ok { "yes" } else { "no" },
+            if codex_ok { "yes" } else { "no" },
+            if gemini_ok { "yes" } else { "no" }
+        ),
+    ];
+
+    if !apply {
+        lines.push("Mode     : DRY-RUN PREVIEW (no config files modified yet)".to_string());
+        lines.push("Next     : Run `equinox onboard --apply` to connect detected clients safely (backups created automatically).".to_string());
+        lines.push("Rollback : Run `equinox uninstall --restore` at any time to revert every change.".to_string());
+        return Ok(lines.join("\n"));
+    }
+
+    let mut connected = Vec::new();
+    for (name, present) in [("claude", claude_ok), ("codex", codex_ok), ("gemini", gemini_ok)] {
+        if !present {
+            continue;
+        }
+        match connect_provider(name, cfg, db, tx).await {
+            Ok(msg) => {
+                connected.push(name);
+                lines.push(format!("  ✓ {name}: {msg}"));
+            }
+            Err(err) => {
+                lines.push(format!("  ! {name}: skipped ({err})"));
+            }
+        }
+    }
+
+    lines.push(format!(
+        "Summary  : Connected {} client(s). Launch Studio with `equinox serve --open` or undo with `equinox uninstall --restore`.",
+        connected.len()
+    ));
+    Ok(lines.join("\n"))
+}
+
+/// Clean Reversibility (`equinox uninstall --restore`):
+/// Restores `.equinox.bak` backups when present or removes only Equinox MCP entries without touching other tools.
+pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
+    let mut actions = Vec::new();
+
+    // 1. Codex config.toml
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let codex_bak = home.join(".codex").join("config.toml.equinox.bak");
+    if restore_backups && codex_bak.exists() {
+        std::fs::copy(&codex_bak, &codex_cfg)?;
+        actions.push("Codex: restored config.toml from config.toml.equinox.bak".to_string());
+    } else if codex_cfg.exists() {
+        let raw = std::fs::read_to_string(&codex_cfg)?;
+        if raw.contains("[mcp_servers.equinox]") {
+            let mut out = Vec::new();
+            let mut skipping = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t == "# Conectado automaticamente pelo Equinox" || t == "[mcp_servers.equinox]" {
+                    skipping = true;
+                    continue;
+                }
+                if skipping && t.starts_with('[') && t.ends_with(']') {
+                    skipping = false;
+                }
+                if !skipping {
+                    out.push(line);
+                }
+            }
+            std::fs::write(&codex_cfg, format!("{}\n", out.join("\n").trim_end()))?;
+            actions.push("Codex: removed [mcp_servers.equinox] cleanly".to_string());
+        }
+    }
+
+    // 2. Antigravity / Gemini mcp_config.json
+    let gem_cfg = home.join(".gemini").join("antigravity").join("mcp_config.json");
+    let gem_bak = home.join(".gemini").join("antigravity").join("mcp_config.json.equinox.bak");
+    if restore_backups && gem_bak.exists() {
+        std::fs::copy(&gem_bak, &gem_cfg)?;
+        actions.push("Antigravity/Gemini: restored mcp_config.json from backup".to_string());
+    } else if gem_cfg.exists() {
+        if let Ok(mut root) = serde_json::from_str::<Value>(&std::fs::read_to_string(&gem_cfg)?) {
+            if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                if servers.remove("equinox").is_some() {
+                    std::fs::write(&gem_cfg, serde_json::to_string_pretty(&root)?)?;
+                    actions.push("Antigravity/Gemini: removed mcpServers.equinox cleanly".to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Claude Code (~/.claude.json)
+    let claude_cfg = home.join(".claude.json");
+    if claude_cfg.exists() {
+        if let Ok(mut root) = serde_json::from_str::<Value>(&std::fs::read_to_string(&claude_cfg)?) {
+            if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                if servers.remove("equinox").is_some() {
+                    std::fs::write(&claude_cfg, serde_json::to_string_pretty(&root)?)?;
+                    actions.push("Claude Code: removed mcpServers.equinox cleanly".to_string());
+                }
+            }
+        }
+    }
+
+    if actions.is_empty() {
+        Ok("No Equinox MCP registrations or backups needed removal — environment is already clean.".to_string())
+    } else {
+        Ok(format!(
+            "=== EQUINOX UNINSTALL COMPLETE ===\n{}",
+            actions.into_iter().map(|a| format!("  ✓ {a}")).collect::<Vec<_>>().join("\n")
+        ))
     }
 }
 

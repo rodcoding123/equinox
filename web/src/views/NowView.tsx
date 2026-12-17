@@ -21,13 +21,14 @@ import {
   ChatMessage,
   CodeMapSummary,
   CodeSymbol,
+  CouncilReviewResult,
   EconomicsReport,
-  fmtModelName,
   fmtMoney,
   fmtTime,
   fmtTokens,
   OverviewPayload,
   ProjectPulse,
+  ProviderLanePulse,
   ReviewCard,
   SetupStatus,
   WikiPage,
@@ -77,6 +78,10 @@ export function NowView({
   const [symHits, setSymHits] = useState<CodeSymbol[]>([]);
   const [busyDrawer, setBusyDrawer] = useState<string | null>(null);
   const [liveReview, setLiveReview] = useState<ReviewCard | null>(null);
+  const [councilResult, setCouncilResult] = useState<CouncilReviewResult | null>(null);
+  const [councilBusyProject, setCouncilBusyProject] = useState<string | null>(null);
+  const [projFilter, setProjFilter] = useState('');
+  const [showIdleProjects, setShowIdleProjects] = useState(false);
 
   // Floating Modals (zero forms exposed on the main page!)
   const [askOpen, setAskOpen] = useState(false);
@@ -124,6 +129,7 @@ export function NowView({
     setSelectedProjName(proj.project);
     setDrawerTab(initialTab);
     setLiveReview(proj.latest_review);
+    setCouncilResult(null);
     setCodeMap(null);
     setSymHits([]);
     setSymQuery('');
@@ -174,11 +180,47 @@ export function NowView({
         reviewer_engine: engine,
       });
       setLiveReview(card);
+      setCouncilResult(null);
       onToast(`Revisão concluída via ${engine === 'local' ? 'GPU local' : engine}.`);
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao revisar diff.');
     } finally {
+      setBusyDrawer(null);
+    }
+  }
+
+  async function handleRunCouncil(proj: ProjectPulse, openDrawerAfter = true) {
+    if (!proj.repo_path) {
+      onToast('Este projeto não tem caminho Git local detectado.');
+      return;
+    }
+    const primaryAuthor = proj.sessions[0]?.provider?.toLowerCase();
+    setCouncilBusyProject(proj.project);
+    setBusyDrawer('rev_council');
+    try {
+      const res = await api.reviewCouncil({
+        repo_path: proj.repo_path,
+        project: proj.project,
+        author_provider: primaryAuthor && ['claude', 'codex', 'gemini'].includes(primaryAuthor) ? primaryAuthor : undefined,
+        notify_author: true,
+      });
+      if (openDrawerAfter) {
+        setSelectedProjName(proj.project);
+        setDrawerTab('review');
+      }
+      setLiveReview(res.card);
+      setCouncilResult(res);
+      onToast(
+        res.consensus === 'unanimous_pass'
+          ? `Conselho aprovou ${proj.project} por unanimidade.`
+          : `Conselho sinalizou pontos em ${proj.project}${res.notified_author ? ' e avisou o autor na Inbox.' : '.'}`
+      );
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao rodar Conselho Adversarial.');
+    } finally {
+      setCouncilBusyProject(null);
       setBusyDrawer(null);
     }
   }
@@ -296,14 +338,49 @@ export function NowView({
   const codexQ = findQ('codex');
   const geminiQ = findQ('gemini');
 
+  const currency = econ?.currency ?? 'USD';
+  const usdToBrl = econ?.usd_to_brl ?? 5.5;
+  const savedMonthlyUsd = econ?.savings?.direct_equinox_saved_usd ?? 0;
+  const potentialMoreUsd =
+    econ?.potential_monthly_savings_usd ??
+    (econ?.opportunities ?? []).reduce((acc, o) => acc + (o.est_monthly_usd || 0), 0);
+  const topOpportunity = econ?.opportunities?.[0] ?? null;
+
+  const allProjects = agora?.projects ?? [];
+  const queryNorm = projFilter.trim().toLowerCase();
+  const filteredProjects = queryNorm
+    ? allProjects.filter(
+        (p) =>
+          p.project.toLowerCase().includes(queryNorm) ||
+          p.headline_pt.toLowerCase().includes(queryNorm) ||
+          p.providers.some((pr) => pr.toLowerCase().includes(queryNorm))
+      )
+    : allProjects;
+  const activeProjects = filteredProjects.filter((p) => p.state !== 'calm');
+  const idleProjects = filteredProjects.filter((p) => p.state === 'calm');
+  const visibleProjects =
+    queryNorm || showIdleProjects || activeProjects.length === 0
+      ? filteredProjects
+      : activeProjects;
+
+  function fallbackLanes(p: ProjectPulse): ProviderLanePulse[] {
+    if (p.provider_lanes && p.provider_lanes.length === 4) return p.provider_lanes;
+    return [
+      { provider: 'claude', label: 'Claude', state: p.providers.includes('Claude') ? 'working' : 'none', session_count: 0, status_pt: p.providers.includes('Claude') ? 'Ativo' : '—', detail_pt: '' },
+      { provider: 'codex', label: 'Codex', state: p.providers.includes('Codex') ? 'working' : 'none', session_count: 0, status_pt: p.providers.includes('Codex') ? 'Ativo' : '—', detail_pt: '' },
+      { provider: 'gemini', label: 'Antigravity', state: p.providers.includes('Antigravity') ? 'working' : 'none', session_count: 0, status_pt: p.providers.includes('Antigravity') ? 'Ativo' : '—', detail_pt: '' },
+      { provider: 'local', label: 'GPU Local', state: p.recent_deliveries.length > 0 ? 'idle' : 'none', session_count: p.recent_deliveries.length, status_pt: p.recent_deliveries.length > 0 ? `${p.recent_deliveries.length} entrega(s)` : '—', detail_pt: '' },
+    ];
+  }
+
   return (
     <div>
-      {/* 1. PULSO DO MOMENTO — Answers "What's happening & which AI should I open?" in 2 seconds */}
+      {/* 1. CABEÇALHO CALMO — Em 2 segundos: tudo bem ou o que precisa de você */}
       <div className="st-page-head">
         <div>
           <h1 className="st-h1">{agora?.pulse_headline_pt || 'Carregando panorama…'}</h1>
           <p className="st-sub">
-            {agora?.recommended_ai_pt || 'Verificando assinaturas e GPU local…'}
+            {agora?.recommended_ai_pt || 'Sincronizando seus projetos e IAs locais…'}
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -311,8 +388,8 @@ export function NowView({
             className="st-icon-btn"
             onClick={handleManualSummarize}
             disabled={summarizing}
-            title="Resumir projetos agora na GPU local ($0)"
-            aria-label="Resumir projetos na GPU"
+            title="Atualizar resumos na GPU local ($0)"
+            aria-label="Atualizar resumos"
           >
             <RefreshCw size={13} className={summarizing ? 'spin' : ''} />
           </button>
@@ -325,11 +402,59 @@ export function NowView({
         </div>
       </div>
 
-      {/* 2. PRECISA DE VOCÊ AGORA — ONLY appears when genuine blockers/collisions/reviews exist */}
+      {/* 2. ECONOMIA SIMPLES ESTILO APPLE — Só 2 números humanos + 1 ação (zero jargão técnico!) */}
+      <section className="eq-savings-bar" aria-label="Resumo de economia">
+        <div className="eq-savings-metric">
+          <span className="eq-savings-label">Você economizou (30 dias)</span>
+          <span className="eq-savings-value green">
+            {fmtMoney(savedMonthlyUsd, currency, usdToBrl)}
+          </span>
+          <span className="eq-savings-hint">
+            GPU local + filtro automático · energia já descontada
+          </span>
+        </div>
+
+        <div className="eq-savings-metric">
+          <span className="eq-savings-label">Você ainda pode economizar</span>
+          <span className="eq-savings-value">
+            {potentialMoreUsd > 0 ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}/mês` : 'No ponto ótimo'}
+          </span>
+          <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
+            {topOpportunity
+              ? topOpportunity.title_pt
+              : 'Suas IAs e GPU local já estão operando em alta eficiência.'}
+          </span>
+        </div>
+
+        <div className="eq-savings-actions">
+          {potentialMoreUsd > 0 && (
+            <button
+              className="eq-btn primary sm"
+              onClick={() => {
+                onNavigate('health');
+                onOpenHealthDrawer(agora && agora.gateway_recoverable_tokens >= 4000 ? 'gateway' : 'economics');
+              }}
+            >
+              <Sparkles size={12} /> Economizar mais
+            </button>
+          )}
+          <button
+            className="eq-btn ghost sm"
+            onClick={() => {
+              onNavigate('health');
+              onOpenHealthDrawer('economics');
+            }}
+          >
+            Detalhes <ArrowRight size={12} />
+          </button>
+        </div>
+      </section>
+
+      {/* 3. PRECISA DE VOCÊ AGORA — Apenas bloqueadores reais, conflitos e divergências do Conselho */}
       {agora && agora.blockers.length > 0 && (
         <section className="st-section">
           <div className="st-section-head">
-            <span className="st-section-label">Precisa de você agora</span>
+            <span className="st-section-label">Precisa de você agora ({agora.blockers.length})</span>
           </div>
           <div className="st-panel">
             {agora.blockers.map((b) => (
@@ -376,171 +501,138 @@ export function NowView({
         </section>
       )}
 
-      {/* 3. SEUS PROJETOS AO VIVO — Clean 2-column Project Cards with GPU 1-line Portuguese summaries */}
+      {/* 4. PAINEL UNIFICADO: TODOS OS PROJETOS × PROVIDERS EM PARALELO (Flight-Status Board) */}
       <section className="st-section">
-        <div className="st-section-head">
+        <div className="st-section-head" style={{ gap: 10, flexWrap: 'wrap' }}>
           <span className="st-section-label">
-            Seus projetos ao vivo {summarizing ? '· resumindo na GPU…' : ''}
+            Projetos × IAs em paralelo {summarizing ? '· resumindo na GPU…' : `(${allProjects.length})`}
           </span>
-          <button className="eq-btn ghost sm" onClick={() => onNavigate('flow')}>
-            Abrir mapa <ArrowRight size={12} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {allProjects.length > 3 && (
+              <input
+                className="eq-input"
+                style={{ width: 190, padding: '5px 10px', fontSize: 12.5 }}
+                placeholder="Filtrar projeto…"
+                value={projFilter}
+                onChange={(e) => setProjFilter(e.target.value)}
+                aria-label="Filtrar projetos"
+              />
+            )}
+            <button className="eq-btn ghost sm" onClick={() => onNavigate('flow')}>
+              Mapa de fluxo <ArrowRight size={12} />
+            </button>
+          </div>
         </div>
 
-        {!agora || agora.projects.length === 0 ? (
+        {visibleProjects.length === 0 ? (
           <div className="st-panel-pad" style={{ textAlign: 'center', padding: '36px 20px' }}>
-            <div style={{ fontSize: 15, fontWeight: 600 }}>Nenhum projeto ativo nas últimas horas</div>
+            <div style={{ fontSize: 15, fontWeight: 600 }}>Nenhum projeto ativo no momento</div>
             <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 4 }}>
-              Assim que você abrir Claude, Codex ou Antigravity em um repositório, o resumo limpo aparece aqui.
+              Assim que Claude, Codex ou Antigravity abrirem um repositório, o andamento em paralelo aparece aqui.
             </div>
             <button
               className="eq-btn primary sm"
               style={{ marginTop: 14 }}
-              onClick={() => onNavigate('flow')}
+              onClick={() => onOpenSettings('connections')}
             >
-              Iniciar uma Partitura no Fluxo
+              Conectar minhas IAs
             </button>
           </div>
         ) : (
-          <div className="eq-grid-2">
-            {agora.projects.map((p) => (
-              <div
-                key={p.project}
-                className="st-panel-pad"
-                style={{
-                  cursor: 'pointer',
-                  padding: '16px 18px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  borderColor:
-                    p.state === 'attention'
-                      ? 'rgba(180, 83, 9, 0.35)'
-                      : p.state === 'working'
-                        ? 'rgba(0, 102, 255, 0.28)'
-                        : 'var(--eq-line)',
-                  transition: 'border-color 0.14s ease, transform 0.14s ease',
-                }}
-                onClick={() => openProjectDrawer(p, 'summary')}
-              >
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                      <FolderGit2 size={14} color="var(--eq-ink-2)" />
-                      <strong style={{ fontSize: 15, letterSpacing: '-0.015em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {p.project}
-                      </strong>
-                    </div>
-                    <span
-                      className={`eq-pill ${
-                        p.state === 'attention'
-                          ? 'amber'
-                          : p.state === 'working'
-                            ? 'blue'
-                            : p.state === 'handoff'
-                              ? 'green'
-                              : 'gray'
-                      }`}
-                    >
-                      {p.state_label_pt}
-                    </span>
-                  </div>
+          <div className="eq-matrix">
+            <div className="eq-matrix-head">
+              <span>Projeto</span>
+              <span>Claude</span>
+              <span>Codex</span>
+              <span>Antigravity</span>
+              <span>GPU Local</span>
+              <span>Conselho</span>
+            </div>
 
-                  <div
-                    className="st-clamp-2"
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: 500,
-                      color: 'var(--eq-ink-1)',
-                      marginTop: 8,
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    {p.headline_pt}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--eq-ink-3)',
-                      marginTop: 4,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {p.status_pt}
-                  </div>
-                </div>
-
+            {visibleProjects.map((p) => {
+              const lanes = fallbackLanes(p);
+              const isBusyCouncil = councilBusyProject === p.project;
+              return (
                 <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    paddingTop: 10,
-                    borderTop: '1px solid var(--eq-line)',
-                    fontSize: 11.5,
-                    color: 'var(--eq-ink-3)',
-                  }}
+                  key={p.repo_path || p.project}
+                  className={`eq-matrix-row ${p.state === 'attention' ? 'is-attention' : ''}`}
+                  onClick={() => openProjectDrawer(p, 'summary')}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    {p.providers.map((prov) => (
-                      <span key={prov} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--eq-ink-2)', fontWeight: 500 }}>
-                        <span
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: '50%',
-                            background: PROVIDER_DOT[prov] ?? '#71717a',
-                          }}
-                        />
-                        {prov}
-                      </span>
-                    ))}
-                    {p.dirty_files_count > 0 && <span>· {p.dirty_files_count} arq.</span>}
-                    {p.wiki_exists && <span style={{ color: 'var(--eq-green)' }}>· Wiki</span>}
+                  <div className="eq-matrix-proj">
+                    <div className="eq-matrix-proj-top">
+                      <span
+                        className={`eq-dot ${
+                          p.state === 'attention'
+                            ? 'amber'
+                            : p.state === 'working'
+                              ? 'blue'
+                              : p.state === 'handoff'
+                                ? 'green'
+                                : 'gray'
+                        }`}
+                      />
+                      <FolderGit2 size={13} color="var(--eq-ink-3)" style={{ flexShrink: 0 }} />
+                      <span className="eq-matrix-proj-name">{p.project}</span>
+                      {p.dirty_files_count > 0 && (
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', flexShrink: 0 }}>
+                          {p.dirty_files_count} arq.
+                        </span>
+                      )}
+                    </div>
+                    <div className="eq-matrix-proj-sub" title={p.headline_pt}>
+                      {p.headline_pt}
+                    </div>
                   </div>
-                  <span className="mono">{p.last_active_label}</span>
+
+                  {lanes.map((lane) => (
+                    <div key={lane.provider} title={lane.detail_pt || lane.status_pt} style={{ minWidth: 0 }}>
+                      <span className={`eq-lane-chip ${lane.state}`}>
+                        {lane.state !== 'none' && <span className={`eq-lane-dot ${lane.state}`} />}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{lane.status_pt}</span>
+                      </span>
+                    </div>
+                  ))}
+
+                  <div onClick={(e) => e.stopPropagation()}>
+                    <button
+                      className="eq-btn soft sm"
+                      disabled={!p.repo_path || isBusyCouncil}
+                      title="Pedir revisão adversarial independente entre 2 IAs diferentes do autor"
+                      onClick={() => handleRunCouncil(p, true)}
+                    >
+                      <ShieldCheck size={12} /> {isBusyCouncil ? 'Revisando…' : 'Revisar'}
+                    </button>
+                  </div>
                 </div>
+              );
+            })}
+
+            {!queryNorm && idleProjects.length > 0 && activeProjects.length > 0 && (
+              <div className="eq-matrix-foot">
+                <span>
+                  {showIdleProjects
+                    ? `Mostrando todos os ${allProjects.length} projetos`
+                    : `${idleProjects.length} projeto(s) sem atividade recente recolhido(s)`}
+                </span>
+                <button
+                  className="eq-btn ghost sm"
+                  onClick={() => setShowIdleProjects((v) => !v)}
+                >
+                  {showIdleProjects ? 'Ocultar ociosos' : `Mostrar +${idleProjects.length}`}
+                </button>
               </div>
-            ))}
+            )}
           </div>
         )}
       </section>
 
-      {/* 4. DISCREET BOTTOM QUOTA & ECONOMY STRIP (Calm, compact, no giant dark wall!) */}
+      {/* 5. DISPONIBILIDADE DAS IAS (Compacta, humana, sem jargão de tokens) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label">
-            Cota 5h & economia · {fmtTokens(agora?.tokens_saved_total ?? overview.stats.frontier_tokens_saved)} tokens poupados
-            {econ && econ.api_equivalent_usd > 0
-              ? ` · ROI ${econ.roi_multiplier.toFixed(1)}× (${fmtMoney(econ.api_equivalent_usd, econ.currency, econ.usd_to_brl)} API)`
-              : ''}
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button
-              className="eq-btn ghost sm"
-              onClick={() => {
-                onNavigate('health');
-                onOpenHealthDrawer('economics');
-              }}
-            >
-              Ver custos ($) <ArrowRight size={12} />
-            </button>
-            {agora && agora.gateway_recoverable_tokens >= 4000 && (
-              <button
-                className="eq-btn soft sm"
-                onClick={() => {
-                  onNavigate('health');
-                  onOpenHealthDrawer('gateway');
-                }}
-              >
-                <Sparkles size={12} /> {agora.gateway_servers_count} ferramentas no Turno 0 → Modo leve (-{fmtTokens(agora.gateway_recoverable_tokens)})
-              </button>
-            )}
-          </div>
+          <span className="st-section-label">Disponibilidade das suas IAs</span>
+          <button className="eq-btn ghost sm" onClick={() => onOpenSettings('connections')}>
+            Gerenciar conexões <ArrowRight size={12} />
+          </button>
         </div>
 
         <div className="st-strip" style={{ marginBottom: 0 }}>
@@ -551,8 +643,7 @@ export function NowView({
               connected: setup.claude_connected,
               pct: claudeQ?.usage_pct ?? 0,
               color: 'var(--eq-claude)',
-              meta: claudeQ?.eta_minutes_to_limit != null ? `~${Math.round(claudeQ.eta_minutes_to_limit / 60)}h` : 'Livre',
-              foot: claudeQ ? `${fmtTokens(claudeQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+              meta: claudeQ?.usage_pct && claudeQ.usage_pct >= 80 ? 'Poupe cota' : setup.claude_connected ? 'Disponível' : 'Desconectado',
             },
             {
               id: 'codex',
@@ -560,8 +651,7 @@ export function NowView({
               connected: setup.codex_connected,
               pct: codexQ?.usage_pct ?? 0,
               color: 'var(--eq-codex)',
-              meta: codexQ?.eta_minutes_to_limit != null ? `~${Math.round(codexQ.eta_minutes_to_limit / 60)}h` : 'Livre',
-              foot: codexQ ? `${fmtTokens(codexQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+              meta: codexQ?.usage_pct && codexQ.usage_pct >= 80 ? 'Poupe cota' : setup.codex_connected ? 'Disponível' : 'Desconectado',
             },
             {
               id: 'gemini',
@@ -569,55 +659,38 @@ export function NowView({
               connected: setup.gemini_connected,
               pct: geminiQ?.usage_pct ?? 0,
               color: 'var(--eq-gemini)',
-              meta: geminiQ?.eta_minutes_to_limit != null ? `~${Math.round(geminiQ.eta_minutes_to_limit / 60)}h` : 'Livre',
-              foot: geminiQ ? `${fmtTokens(geminiQ.five_hour_tokens)} / 5h` : 'Bloco 5h',
+              meta: geminiQ?.usage_pct && geminiQ.usage_pct >= 80 ? 'Poupe cota' : setup.gemini_connected ? 'Disponível' : 'Desconectado',
             },
             {
               id: 'local',
               name: 'GPU Local',
               connected: localReady,
-              pct: localReady ? Math.min(100, Math.max(12, Math.round((overview.stats?.local_offload_ratio ?? 0.25) * 100))) : 0,
+              pct: localReady ? 100 : 0,
               color: 'var(--eq-local)',
-              topRight:
-                (overview.stats?.frontier_tokens_saved ?? 0) > 0
-                  ? `~${fmtTokens(overview.stats!.frontier_tokens_saved)} tok`
-                  : 'Pronta',
-              meta:
-                (overview.stats?.frontier_tokens_saved ?? 0) > 0
-                  ? 'poupados · $0'
-                  : 'Grátis ($0)',
-              foot: fmtModelName(overview.engine.active_model || setup.active_local_model),
+              meta: localReady ? 'Ativa · $0' : 'Em espera',
             },
           ].map((eng) => (
             <div
               key={eng.id}
               className="st-strip-cell"
-              style={{ padding: '12px 15px' }}
+              style={{ padding: '11px 14px' }}
               onClick={() => onOpenSettings(eng.id === 'local' ? 'local' : 'connections')}
             >
-              <div className="st-cell-top" style={{ marginBottom: 7 }}>
+              <div className="st-cell-top" style={{ marginBottom: 6 }}>
                 <span className="st-cell-name" style={{ fontSize: 12.5 }}>
                   <span className={`eq-dot ${eng.connected ? 'green' : 'gray'}`} />
                   {eng.name}
                 </span>
-                <span className="st-cell-meta">
-                  {'topRight' in eng && eng.topRight ? eng.topRight : `${Math.round(eng.pct)}%`}
-                </span>
+                <span className="st-cell-meta">{eng.meta}</span>
               </div>
-              <div className="st-track" style={{ marginBottom: 5 }}>
+              <div className="st-track">
                 <div
                   className="st-track-fill"
                   style={{
-                    width: `${Math.max(eng.connected ? 3 : 0, Math.min(100, eng.pct))}%`,
-                    background: eng.pct >= 80 ? 'var(--eq-red)' : eng.color,
+                    width: `${eng.id === 'local' ? (eng.connected ? 100 : 0) : Math.max(eng.connected ? 6 : 0, Math.min(100, eng.pct))}%`,
+                    background: eng.id !== 'local' && eng.pct >= 80 ? 'var(--eq-red)' : eng.color,
                   }}
                 />
-              </div>
-              <div className="st-cell-foot">
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 130 }}>
-                  {eng.foot}
-                </span>
-                <span>{eng.meta}</span>
               </div>
             </div>
           ))}
@@ -729,28 +802,58 @@ export function NowView({
                 </>
               )}
 
-              {/* TAB B: REVISÃO EXECUTIVA EM 10s (DRIVER -> REVIEWER) */}
+              {/* TAB B: CONSELHO ADVERSARIAL & REVISÃO EXECUTIVA */}
               {drawerTab === 'review' && (
                 <>
                   {selectedProject.repo_path ? (
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         className="eq-btn primary sm"
+                        disabled={busyDrawer === 'rev_council'}
+                        onClick={() => handleRunCouncil(selectedProject, false)}
+                      >
+                        <ShieldCheck size={13} /> {busyDrawer === 'rev_council' ? 'Consultando pares…' : 'Conselho Adversarial (2 IAs)'}
+                      </button>
+                      <button
+                        className="eq-btn soft sm"
                         disabled={busyDrawer === 'rev_local'}
                         onClick={() => handleGenerateReview('local')}
                       >
-                        <ShieldCheck size={13} /> {busyDrawer === 'rev_local' ? 'Revisando…' : 'Revisar diff na GPU ($0)'}
+                        {busyDrawer === 'rev_local' ? 'Revisando…' : 'GPU local ($0)'}
                       </button>
                       <button
                         className="eq-btn soft sm"
                         disabled={busyDrawer === 'rev_codex'}
                         onClick={() => handleGenerateReview('codex')}
                       >
-                        {busyDrawer === 'rev_codex' ? 'Rodando Codex…' : 'Revisão cruzada (Codex)'}
+                        {busyDrawer === 'rev_codex' ? 'Rodando…' : 'Só Codex'}
                       </button>
                     </div>
                   ) : (
                     <div className="eq-empty">Caminho do repositório indisponível para este card.</div>
+                  )}
+
+                  {councilResult && (
+                    <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span className="st-section-label">Votos independentes (somente leitura)</span>
+                        {councilResult.notified_author && (
+                          <span className="eq-pill blue">Autor avisado na Inbox</span>
+                        )}
+                      </div>
+                      <div className="eq-council-votes">
+                        {councilResult.votes.map((v) => (
+                          <span
+                            key={v.reviewer}
+                            className={`eq-pill ${
+                              v.verdict === 'safe' ? 'green' : v.verdict === 'blocker' ? 'red' : 'amber'
+                            }`}
+                          >
+                            {v.reviewer}: {v.verdict} ({(v.duration_ms / 1000).toFixed(1)}s)
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                   )}
 
                   {liveReview ? (

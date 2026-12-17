@@ -163,6 +163,119 @@ pub async fn run_subscription_cli(
     Ok(if !stdout.is_empty() { stdout } else { stderr })
 }
 
+/// Strictly READ-ONLY subscription CLI runner for adversarial peer reviews.
+/// Guarantees peer reviewers (Claude, Codex, Gemini) CANNOT edit files or execute destructive commands.
+fn build_readonly_review_cli_args(
+    provider: &str,
+    is_agy: bool,
+    cwd: Option<&str>,
+) -> Result<Vec<String>> {
+    match provider {
+        "claude" => Ok(vec![
+            "-p".into(),
+            "--tools".into(),
+            "Read,Glob,Grep".into(),
+            "--permission-mode".into(),
+            "bypassPermissions".into(),
+            "--output-format".into(),
+            "text".into(),
+        ]),
+        "codex" => {
+            let mut args = vec![
+                "exec".into(),
+                "-s".into(),
+                "read-only".into(),
+                "--skip-git-repo-check".into(),
+            ];
+            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
+                args.push("-C".into());
+                args.push(dir.to_string());
+            }
+            args.push("-".into());
+            Ok(args)
+        }
+        "gemini" => {
+            if is_agy {
+                Ok(vec!["-p".into(), "--mode".into(), "plan".into()])
+            } else {
+                Ok(vec!["-p".into(), String::new()])
+            }
+        }
+        other => Err(anyhow!("Unsupported read-only review provider: {other}")),
+    }
+}
+
+pub fn available_review_peers(cfg: &EquinoxConfig, exclude_author: Option<&str>) -> Vec<String> {
+    let excl = exclude_author
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    if excl != "claude" && which_binary(&cfg.providers.claude_bin).is_some() {
+        out.push("claude".to_string());
+    }
+    if excl != "codex" && which_binary(&cfg.providers.codex_bin).is_some() {
+        out.push("codex".to_string());
+    }
+    if excl != "gemini"
+        && excl != "antigravity"
+        && (which_binary("agy").is_some() || which_binary(&cfg.providers.gemini_bin).is_some())
+    {
+        out.push("gemini".to_string());
+    }
+    out
+}
+
+pub async fn run_readonly_review_cli(
+    cfg: &EquinoxConfig,
+    provider: &str,
+    prompt: &str,
+    cwd: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String> {
+    let (bin_path, is_agy) = match provider {
+        "claude" => (
+            which_binary(&cfg.providers.claude_bin)
+                .ok_or_else(|| anyhow!("CLI `{}` não encontrado no PATH.", cfg.providers.claude_bin))?,
+            false,
+        ),
+        "codex" => (
+            which_binary(&cfg.providers.codex_bin)
+                .ok_or_else(|| anyhow!("CLI `{}` não encontrado no PATH.", cfg.providers.codex_bin))?,
+            false,
+        ),
+        "gemini" => {
+            if let Some(p) = which_binary("agy") {
+                (p, true)
+            } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
+                (p, false)
+            } else {
+                return Err(anyhow!("CLI `agy`/`{}` não encontrado no PATH.", cfg.providers.gemini_bin));
+            }
+        }
+        other => return Err(anyhow!("Unsupported read-only review provider: {other}")),
+    };
+
+    let args_owned = build_readonly_review_cli_args(provider, is_agy, cwd)?;
+    let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+    let mut cmd = build_os_command(&bin_path, &arg_refs);
+    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
+        cmd.current_dir(dir);
+    }
+
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, timeout_secs.clamp(15, 180))
+        .await
+        .map_err(|e| anyhow!("Read-only reviewer `{provider}` falhou: {e}"))?;
+
+    if !ok {
+        return Err(anyhow!(
+            "Read-only reviewer `{provider}` retornou erro: {}",
+            if !stderr.is_empty() { stderr } else { stdout }
+        ));
+    }
+
+    Ok(if !stdout.is_empty() { stdout } else { stderr })
+}
+
 pub async fn ask_peer(
     db: &Db,
     cfg: &EquinoxConfig,

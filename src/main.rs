@@ -204,12 +204,30 @@ enum Commands {
         #[arg(long)]
         gpu: bool,
     },
-    /// Generate a 3-bullet Executive Review Card for uncommitted git diff (local GPU or peer AI)
+    /// Generate a 3-bullet Executive Review Card or a 2-peer Adversarial Council review for uncommitted git diff
     Review {
         #[arg(default_value = ".")]
         repo: String,
         #[arg(long, default_value = "local")]
         engine: String,
+        /// Run independent multi-provider read-only Adversarial Council review (excludes --author)
+        #[arg(long)]
+        council: bool,
+        /// Author provider to exclude from the Adversarial Council (claude | codex | gemini)
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Zero-friction onboarding: detect Claude/Codex/Gemini + GPU, preview changes, and connect MCP safely with backups
+    Onboard {
+        /// Apply MCP connections (default without --apply is a safe dry-run preview)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Cleanly remove Equinox MCP entries and optionally restore pre-Equinox config backups
+    Uninstall {
+        /// Restore original .equinox.bak backups where available
+        #[arg(long)]
+        restore: bool,
     },
     /// AI Economics & ROI ledger ($): API-equivalent cost vs. subscriptions, savings, and per-project spend
     Cost {
@@ -741,30 +759,77 @@ async fn main() -> Result<()> {
             let res = wiki::compile_project_wiki(&db, &cfg, &engine, &tx, &repo, gpu).await?;
             println!("{} ({} páginas em {})", res.message, res.pages_written.len(), res.wiki_dir);
         }
-        Commands::Review { repo, engine: rev_engine } => {
+        Commands::Review {
+            repo,
+            engine: rev_engine,
+            council,
+            author,
+        } => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let local_eng = LocalEngineManager::new(&cfg.local_engine);
             let (tx, _) = broadcast::channel::<String>(8);
-            let card = review::generate_review_card(
-                &db,
-                &cfg,
-                &local_eng,
-                &tx,
-                review::GenerateReviewReq {
-                    repo_path: repo,
-                    project: None,
-                    work_order_id: None,
-                    reviewer_engine: Some(rev_engine),
-                },
-            )
-            .await?;
-            println!("[{}] {}", card.verdict.to_uppercase(), card.headline_pt);
-            for c in &card.changes_pt {
-                println!("  • {c}");
+            if council {
+                let res = review::generate_adversarial_council_review(
+                    &db,
+                    &cfg,
+                    &local_eng,
+                    &tx,
+                    review::CouncilReviewReq {
+                        repo_path: repo,
+                        project: None,
+                        author_provider: author,
+                        work_order_id: None,
+                        reviewers: vec![],
+                        notify_author: true,
+                    },
+                )
+                .await?;
+                println!(
+                    "[COUNCIL: {}] {}",
+                    res.consensus.to_uppercase(),
+                    res.card.headline_pt
+                );
+                for v in &res.votes {
+                    println!("  - {} ({}, {}ms): {}", v.reviewer, v.verdict, v.duration_ms, v.headline_pt);
+                }
+                for r in &res.card.risks_pt {
+                    println!("  ! RISCO: {r}");
+                }
+                if res.notified_author {
+                    println!("  → Autor notificado na Equinox Inbox.");
+                }
+            } else {
+                let card = review::generate_review_card(
+                    &db,
+                    &cfg,
+                    &local_eng,
+                    &tx,
+                    review::GenerateReviewReq {
+                        repo_path: repo,
+                        project: None,
+                        work_order_id: None,
+                        reviewer_engine: Some(rev_engine),
+                    },
+                )
+                .await?;
+                println!("[{}] {}", card.verdict.to_uppercase(), card.headline_pt);
+                for c in &card.changes_pt {
+                    println!("  • {c}");
+                }
+                for r in &card.risks_pt {
+                    println!("  ! RISCO: {r}");
+                }
             }
-            for r in &card.risks_pt {
-                println!("  ! RISCO: {r}");
-            }
+        }
+        Commands::Onboard { apply } => {
+            let db = Db::open(&EquinoxConfig::db_path())?;
+            let (tx, _) = broadcast::channel::<String>(8);
+            let report = setup::run_onboard_cli(&db, &cfg, &tx, apply).await?;
+            println!("{report}");
+        }
+        Commands::Uninstall { restore } => {
+            let report = setup::run_uninstall_restore_cli(restore)?;
+            println!("{report}");
         }
         Commands::Cost { days } => {
             let db = Db::open(&EquinoxConfig::db_path())?;

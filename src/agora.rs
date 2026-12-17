@@ -23,10 +23,23 @@ pub struct AgoraBlocker {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderLanePulse {
+    /// "claude" | "codex" | "gemini" | "local"
+    pub provider: String,
+    pub label: String,
+    /// "attention" | "working" | "review" | "idle" | "none"
+    pub state: String,
+    pub session_count: usize,
+    pub status_pt: String,
+    pub detail_pt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectPulse {
     pub project: String,
     pub repo_path: Option<String>,
     pub providers: Vec<String>,
+    pub provider_lanes: Vec<ProviderLanePulse>,
     pub session_count: usize,
     /// "attention" | "working" | "handoff" | "calm"
     pub state: String,
@@ -116,13 +129,21 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
 
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    fn canonical_bucket_key(raw_name: &str, repo: Option<&str>) -> (String, String) {
+        let clean = normalize_project_name(raw_name, repo);
+        let key = repo
+            .map(|r| r.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| clean.to_ascii_lowercase());
+        (key, clean)
+    }
+
     fn ensure_bucket<'a>(
         buckets: &'a mut BTreeMap<String, Bucket>,
         raw_name: &str,
         repo: Option<String>,
     ) -> &'a mut Bucket {
-        let clean = normalize_project_name(raw_name, repo.as_deref());
-        let key = clean.to_ascii_lowercase();
+        let (key, clean) = canonical_bucket_key(raw_name, repo.as_deref());
         let entry = buckets.entry(key).or_insert_with(|| Bucket {
             display_name: clean,
             repo_path: repo.clone(),
@@ -167,7 +188,14 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             .to_string();
         let b = ensure_bucket(&mut buckets, &proj, Some(wo.repo_path.clone()));
         if b.deliveries.len() < 4 {
-            b.deliveries.push(wo);
+            // Strip heavy git_diff / spec / verify_output blobs so /api/agora stays lightweight (<20 KB)
+            let mut slim = wo;
+            slim.git_diff = None;
+            slim.verify_output = None;
+            if slim.spec.len() > 240 {
+                slim.spec = format!("{}…", slim.spec.chars().take(240).collect::<String>());
+            }
+            b.deliveries.push(slim);
         }
     }
 
@@ -255,10 +283,127 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             .map(wiki::wiki_exists)
             .unwrap_or(false);
 
+        // Build 4 deterministic parallel provider lanes (Claude | Codex | Antigravity | GPU Local)
+        let provider_lanes: Vec<ProviderLanePulse> = [
+            ("claude", "Claude"),
+            ("codex", "Codex"),
+            ("gemini", "Antigravity"),
+            ("local", "GPU Local"),
+        ]
+        .iter()
+        .map(|(pid, label)| {
+            if *pid == "local" {
+                let running = b.deliveries.iter().filter(|w| w.status == "running").count();
+                let ok_recent = b
+                    .deliveries
+                    .iter()
+                    .filter(|w| w.status == "succeeded" || w.status == "applied")
+                    .count();
+                if running > 0 {
+                    let title = b
+                        .deliveries
+                        .iter()
+                        .find(|w| w.status == "running")
+                        .map(|w| clean_short_line(&w.title, 48))
+                        .unwrap_or_else(|| "Executando fatia".into());
+                    ProviderLanePulse {
+                        provider: "local".into(),
+                        label: (*label).into(),
+                        state: "working".into(),
+                        session_count: running,
+                        status_pt: if running > 1 {
+                            format!("Rodando +{running}")
+                        } else {
+                            "Rodando".into()
+                        },
+                        detail_pt: title,
+                    }
+                } else if ok_recent > 0 {
+                    ProviderLanePulse {
+                        provider: "local".into(),
+                        label: (*label).into(),
+                        state: "idle".into(),
+                        session_count: ok_recent,
+                        status_pt: format!("{ok_recent} entregue(s)"),
+                        detail_pt: "Pronta ($0)".into(),
+                    }
+                } else {
+                    ProviderLanePulse {
+                        provider: "local".into(),
+                        label: (*label).into(),
+                        state: "none".into(),
+                        session_count: 0,
+                        status_pt: "—".into(),
+                        detail_pt: "Livre".into(),
+                    }
+                }
+            } else {
+                let matching: Vec<&AttentionAgentItem> = b
+                    .sessions
+                    .iter()
+                    .filter(|s| s.provider.eq_ignore_ascii_case(pid))
+                    .collect();
+                let count = matching.len();
+                if count == 0 {
+                    let is_reviewer = b
+                        .review
+                        .as_ref()
+                        .map(|r| !r.approved && r.reviewer_engine.contains(pid))
+                        .unwrap_or(false);
+                    if is_reviewer {
+                        ProviderLanePulse {
+                            provider: (*pid).into(),
+                            label: (*label).into(),
+                            state: "review".into(),
+                            session_count: 1,
+                            status_pt: "Revisou".into(),
+                            detail_pt: "Parecer pendente".into(),
+                        }
+                    } else {
+                        ProviderLanePulse {
+                            provider: (*pid).into(),
+                            label: (*label).into(),
+                            state: "none".into(),
+                            session_count: 0,
+                            status_pt: "—".into(),
+                            detail_pt: "".into(),
+                        }
+                    }
+                } else {
+                    let has_att = matching.iter().any(|s| s.state == "needs_attention");
+                    let has_work = matching.iter().any(|s| s.state == "working");
+                    let suffix = if count > 1 { format!(" +{count}") } else { String::new() };
+                    let (lane_state, status_pt) = if b.has_collision && (has_work || has_att) {
+                        ("attention", format!("Conflito{suffix}"))
+                    } else if has_att {
+                        ("attention", format!("Aguardando{suffix}"))
+                    } else if has_work {
+                        ("working", format!("Trabalhando{suffix}"))
+                    } else {
+                        ("idle", format!("Pronto{suffix}"))
+                    };
+                    let detail = matching
+                        .first()
+                        .map(|s| clean_short_line(&s.state_reason, 48))
+                        .unwrap_or_default();
+                    ProviderLanePulse {
+                        provider: (*pid).into(),
+                        label: (*label).into(),
+                        state: lane_state.into(),
+                        session_count: count,
+                        status_pt,
+                        detail_pt: detail,
+                    }
+                }
+            }
+        })
+        .collect();
+
         projects.push(ProjectPulse {
             project: b.display_name,
             repo_path: b.repo_path,
             providers,
+            provider_lanes,
             session_count: b.sessions.len(),
             state: state.to_string(),
             state_label_pt: state_label_pt.to_string(),
@@ -280,13 +425,13 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
 
     // Priority order: attention -> working -> handoff -> calm
+    // Compute blockers across ALL projects BEFORE any display slicing (zero hidden blockers!).
     projects.sort_by_key(|p| match p.state.as_str() {
         "attention" => 0,
         "working" => 1,
         "handoff" => 2,
         _ => 3,
     });
-    projects.truncate(8);
 
     // Build focused Actionable Blockers (ONLY genuine issues requiring human attention)
     let mut blockers: Vec<AgoraBlocker> = Vec::new();
@@ -345,6 +490,11 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             }
         }
     }
+
+    // Keep ALL active/attention/handoff projects, cap only deep idle tail at 24 total
+    let active_count = projects.iter().filter(|p| p.state != "calm").count();
+    let keep_limit = active_count.max(24);
+    projects.truncate(keep_limit);
 
     let working_projects = projects.iter().filter(|p| p.state == "working").count();
     let pulse_headline_pt = if !blockers.is_empty() {
