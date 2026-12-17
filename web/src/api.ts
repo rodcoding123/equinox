@@ -1,3 +1,5 @@
+import { getLocale } from './i18n';
+
 export interface GpuInfo {
   name: string;
   vram_total_mb: number;
@@ -1310,7 +1312,9 @@ export interface OmbroSnapshot {
   generated_at: string;
   mood: 'calm' | 'working' | 'attention' | string;
   headline_pt: string;
+  headline_en?: string;
   suggested_next_pt: string;
+  suggested_next_en?: string;
   needs_you_count: number;
   running_count: number;
   ready_count: number;
@@ -1386,7 +1390,9 @@ export interface AgoraBlocker {
   project: string;
   project_key?: string | null;
   title_pt: string;
+  title_en?: string;
   detail_pt: string;
+  detail_en?: string;
   action_label: string;
   repo_path: string | null;
   ref_id: string | null;
@@ -1435,12 +1441,14 @@ export interface ProjectPulse {
   state: 'attention' | 'working' | 'handoff' | 'calm' | string;
   state_label_pt: string;
   headline_pt: string;
+  headline_en?: string;
   status_pt: string;
   summarized_by_gpu: boolean;
   dirty_files_count: number;
   has_collision: boolean;
   has_obese_session: boolean;
   context_health_pct?: number;
+  peak_session_tokens?: number;
   wiki_exists: boolean;
   last_active_label: string;
   pending_handoff: SessionHandoff | null;
@@ -1459,6 +1467,7 @@ export interface AgoraSnapshot {
   projects: ProjectPulse[];
   quotas: QuotaRadarItem[];
   coolest_provider: string;
+  coolest_provider_id?: string;
   gateway_servers_count: number;
   gateway_recoverable_tokens: number;
   context_mode_blobs: number;
@@ -2810,16 +2819,18 @@ export function fmtMoney(
   usdToBrl: number = 5.8,
   opts?: { compact?: boolean; decimals?: number }
 ): string {
+  const loc = getLocale();
   const isBrl = currency.toUpperCase() === 'BRL';
   const val = (Number.isFinite(usd) ? usd : 0) * (isBrl ? usdToBrl : 1);
-  const sym = isBrl ? 'R$' : 'US$';
+  const sym = isBrl ? 'R$ ' : loc === 'en' ? '$' : 'US$ ';
   const abs = Math.abs(val);
   const sign = val < 0 ? '-' : '';
   if (opts?.compact && abs >= 1000) {
-    return `${sign}${sym} ${(abs / 1000).toFixed(1)}k`;
+    return `${sign}${sym}${(abs / 1000).toFixed(1)}k`;
   }
   const decimals = opts?.decimals ?? (abs >= 100 ? 0 : 2);
-  return `${sign}${sym} ${abs.toLocaleString('pt-BR', {
+  const numLocale = loc === 'en' ? 'en-US' : 'pt-BR';
+  return `${sign}${sym}${abs.toLocaleString(numLocale, {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   })}`;

@@ -27,7 +27,11 @@ pub struct OmbroSnapshot {
     /// "calm" | "working" | "attention"
     pub mood: String,
     pub headline_pt: String,
+    #[serde(default)]
+    pub headline_en: String,
     pub suggested_next_pt: String,
+    #[serde(default)]
+    pub suggested_next_en: String,
     pub needs_you_count: usize,
     pub running_count: usize,
     pub ready_count: usize,
@@ -93,6 +97,7 @@ pub async fn build_ombro_snapshot(
                 updated_at: Utc::now().to_rfc3339(),
                 items: vec![],
                 coolest_provider: "Codex".into(),
+                coolest_provider_id: "codex".into(),
                 advice_pt: String::new(),
             },
             vec![],
@@ -299,11 +304,47 @@ Responda ESTRITAMENTE em JSON válido:
         }
     }
 
+    let headline_en = if !radar.collisions.is_empty() {
+        let col = &radar.collisions[0];
+        if col.providers.len() > 1 {
+            format!("Heads up: {} AIs editing {} concurrently", col.providers.len(), col.project)
+        } else {
+            let who = col.providers.first().map(|p| provider_label(p)).unwrap_or("AI");
+            format!("Heads up: {} {} sessions editing {}", col.session_count.max(2), who, col.project)
+        }
+    } else if radar.needs_attention_count > 0 {
+        radar
+            .agents
+            .iter()
+            .find(|i| i.state == "needs_attention")
+            .map(|i| format!("{} waiting on you in {}", provider_label(&i.provider), i.project))
+            .unwrap_or_else(|| format!("{} agent(s) waiting for your confirmation", radar.needs_attention_count))
+    } else if radar.working_count > 0 {
+        format!("{} agent(s) working in parallel · all flowing", radar.working_count)
+    } else if !unread_msgs.is_empty() {
+        format!("{} unread cross-AI message(s) in Inbox", unread_msgs.len())
+    } else {
+        "All calm · your AIs and local GPU are ready".to_string()
+    };
+
+    let suggested_next_en = if !radar.collisions.is_empty() {
+        format!("Lease files in {} under Flow to prevent overwrites.", radar.collisions[0].project)
+    } else if radar.needs_attention_count > 0 {
+        "Open the flagged session below to approve or unblock the next step.".to_string()
+    } else {
+        format!(
+            "Coolest subscription right now: {} · local GPU ready at zero extra API cost.",
+            quota.coolest_provider
+        )
+    };
+
     OmbroSnapshot {
         generated_at: Utc::now().to_rfc3339(),
         mood: mood.to_string(),
         headline_pt,
+        headline_en,
         suggested_next_pt,
+        suggested_next_en,
         needs_you_count: radar.needs_attention_count,
         running_count: radar.working_count,
         ready_count: radar.ready_count,

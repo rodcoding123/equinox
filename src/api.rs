@@ -248,9 +248,10 @@ pub fn build_router(state: AppState) -> Router {
         // Embedded Web UI
         .fallback(serve_embedded_ui)
         .layer(middleware::from_fn_with_state(state.clone(), remote_auth_guard))
-        .layer(middleware::from_fn(security_headers_middleware))
         .layer(CompressionLayer::new())
         .layer(cors)
+        // Outermost middleware so EVERY response — including CORS OPTIONS preflight — gets nosniff + no-referrer
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 

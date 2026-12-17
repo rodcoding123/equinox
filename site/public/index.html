@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.15.6" />
+    <link rel="stylesheet" href="/styles.css?v=5.15.7" />
   </head>
   <body>
     <div class="ambient-grid" aria-hidden="true"></div>
@@ -61,7 +61,7 @@
             </div>
             <h1>
               Your frontier AIs in sync.<br />
-              <span class="accent-gradient">Your own GPU at <span class="num-crisp">$0</span>.</span>
+              <span class="accent-gradient">Your own GPU, <span class="num-crisp">$0</span> API fees.</span>
             </h1>
             <p class="hero-sub">
               Equinox is a single native Rust hub (~8 MB binary, ~30 MB RAM) that connects
@@ -298,7 +298,7 @@
             <div class="feature-card">
               <div class="feature-num">03</div>
               <h3>Zero-GPU CLI Output Filter</h3>
-              <p><code>equinox filter</code> strips repetitive build, git, cargo, pytest, and vitest noise in milliseconds before frontier models read it — keeping 100% of failure diagnostics.</p>
+              <p><code>equinox filter</code> strips repetitive build, git, cargo, pytest, and vitest noise in milliseconds before frontier models read it — preserving high-signal failure diagnostics (up to 140 focused lines per run).</p>
             </div>
             <div class="feature-card">
               <div class="feature-num">04</div>
@@ -307,8 +307,8 @@
             </div>
             <div class="feature-card">
               <div class="feature-num">05</div>
-              <h3>Shadow Copilot ($0 Idle)</h3>
-              <p>While frontier models work and your GPU sits idle, Equinox runs read-only diff pre-reviews and test blueprints without touching repository files.</p>
+              <h3>Shadow Copilot (Local GPU Idle)</h3>
+              <p>While frontier models work and your GPU sits idle, Equinox runs read-only diff pre-reviews and test blueprints with zero API token spend (estimated electricity cost is deducted transparently in Studio).</p>
             </div>
             <div class="feature-card">
               <div class="feature-num">06</div>
@@ -343,16 +343,16 @@
                 <strong id="sim-sub-spend">$60 / mo</strong>
               </div>
               <div class="sim-metric">
-                <span>Effective Quota Headroom Preserved</span>
-                <strong class="text-emerald" id="sim-headroom">+35% capacity</strong>
+                <span>Modeled Quota Headroom Offset</span>
+                <strong class="text-emerald" id="sim-headroom">~35% workload</strong>
               </div>
               <div class="sim-metric">
                 <span>Est. Equivalent API Spend Saved</span>
-                <strong class="text-amber" id="sim-api-saved">~$148 / mo</strong>
+                <strong class="text-amber" id="sim-api-saved">~$147 / mo (est.)</strong>
               </div>
               <div class="sim-metric">
                 <span>Est. offset vs Pro ($39/yr)</span>
-                <strong id="sim-payback">&lt; 8 days</strong>
+                <strong id="sim-payback">~8d (API-equiv.)</strong>
               </div>
             </div>
           </div>
@@ -618,6 +618,6 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.15.6" defer></script>
+    <script src="/app.js?v=5.15.7" defer></script>
   </body>
 </html>

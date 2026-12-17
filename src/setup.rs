@@ -1764,16 +1764,96 @@ fn pristine_absent_marker_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Atomic, verified write-once pristine backup + original-absence tracking.
-/// - If the file did NOT exist before Equinox's first install, writes `.equinox.absent` once so a 2nd install
-///   NEVER snapshots the Equinox-created file as a fake "original backup"!
-/// - Otherwise writes & fsyncs a temp file, verifies byte length == source, and commits via `hard_link`.
+/// Checks whether an existing JSON `mcpServers.equinox` entry is a standard Equinox-managed registration
+/// (only `command` containing `equinox` and `args == ["mcp"]`), or has user-owned customizations (e.g. extra `env`/flags).
+fn is_standard_equinox_json_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    if !obj.keys().all(|k| k == "command" || k == "args") {
+        return false;
+    }
+    let cmd_ok = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase().contains("equinox"))
+        .unwrap_or(false);
+    let args_ok = obj
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.len() == 1 && arr[0].as_str() == Some("mcp"))
+        .unwrap_or(false);
+    cmd_ok && args_ok
+}
+
+fn is_standard_equinox_toml_entry(item: &toml_edit::Item) -> bool {
+    let Some(tbl) = item.as_table_like() else {
+        return false;
+    };
+    if !tbl.iter().all(|(k, _)| k == "command" || k == "args") {
+        return false;
+    }
+    let cmd_ok = tbl
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase().contains("equinox"))
+        .unwrap_or(false);
+    let args_ok = tbl
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.len() == 1 && arr.get(0).and_then(|x| x.as_str()) == Some("mcp"))
+        .unwrap_or(false);
+    cmd_ok && args_ok
+}
+
+fn file_contains_equinox_registration(path: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+        if root
+            .get("mcpServers")
+            .and_then(|v| v.as_object())
+            .map(|m| m.contains_key("equinox"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        return raw.to_ascii_lowercase().contains("equinox") && raw.contains("hook ");
+    }
+    if let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() {
+        return doc
+            .get("mcp_servers")
+            .and_then(|v| v.as_table_like())
+            .map(|t| t.contains_key("equinox"))
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Retires sidecar lifecycle markers (`.equinox.absent` and `.equinox.orig.bak`) after a clean uninstall/restore
+/// so future independent user configurations are never suppressed or overwritten by stale markers.
+fn retire_lifecycle_markers(path: &std::path::Path) {
+    let _ = std::fs::remove_file(pristine_absent_marker_path(path));
+    let _ = std::fs::remove_file(pristine_backup_path(path));
+}
+
+/// Atomic, verified write-once pristine backup + generation-safe original-absence tracking.
+/// - If the file did NOT exist before Equinox's install, retires any stale `.equinox.orig.bak` from an older
+///   deleted config and writes `.equinox.absent` once so a 2nd install NEVER snapshots Equinox as original.
+/// - If `.equinox.absent` exists on a file that no longer contains Equinox (user created a new independent config),
+///   retires the stale marker and captures a fresh pristine backup.
 fn backup_pristine_once(path: &std::path::Path) -> Result<Option<PathBuf>> {
     let absent_marker = pristine_absent_marker_path(path);
-    if absent_marker.exists() {
-        return Ok(None);
-    }
+    let bak = pristine_backup_path(path);
     if !path.is_file() {
+        // File does not exist right now — never keep a stale pre-deletion backup that could resurrect old entries!
+        if bak.exists() {
+            let _ = std::fs::remove_file(&bak);
+        }
+        if absent_marker.exists() {
+            return Ok(None);
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1797,7 +1877,13 @@ fn backup_pristine_once(path: &std::path::Path) -> Result<Option<PathBuf>> {
         }
         return Ok(None);
     }
-    let bak = pristine_backup_path(path);
+    if absent_marker.exists() {
+        if file_contains_equinox_registration(path) {
+            return Ok(None);
+        }
+        // Stale absence marker on a user-created file with no Equinox registration — retire it and take fresh backup!
+        let _ = std::fs::remove_file(&absent_marker);
+    }
     if bak.exists() {
         return Ok(Some(bak));
     }
@@ -1897,7 +1983,12 @@ fn upsert_codex_mcp_toml(raw: &str, exe: &str) -> Result<String> {
     let servers = doc["mcp_servers"]
         .as_table_like_mut()
         .ok_or_else(|| anyhow!("`mcp_servers` em config.toml não é uma tabela válida — abortado."))?;
-    let mut eq = toml_edit::Table::new();
+    // Preserve any user-added custom keys inside `[mcp_servers.equinox]` (e.g. `env`, `startup_timeout_sec`)!
+    let mut eq = servers
+        .get("equinox")
+        .and_then(|i| i.as_table())
+        .cloned()
+        .unwrap_or_default();
     eq["command"] = toml_edit::value(exe);
     let mut args = toml_edit::Array::new();
     args.push("mcp");
@@ -1938,7 +2029,12 @@ fn remove_or_restore_codex_mcp_toml(
     }
 
     let removed = if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
-        servers.remove("equinox").is_some()
+        // Conflict protection: if user customized `[mcp_servers.equinox]` (added custom keys/env or non-Equinox command), preserve it!
+        match servers.get("equinox") {
+            Some(existing) if !is_standard_equinox_toml_entry(existing) => false,
+            Some(_) => servers.remove("equinox").is_some(),
+            None => false,
+        }
     } else {
         false
     };
@@ -1996,10 +2092,15 @@ fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
         }
         _ => {}
     }
-    root["mcpServers"]["equinox"] = json!({
-        "command": exe,
-        "args": ["mcp"]
-    });
+    // Merge into existing `mcpServers.equinox` object if present so user-added keys (e.g. `env`) are NEVER wiped!
+    let mut eq_obj = root["mcpServers"]
+        .get("equinox")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    eq_obj.insert("command".to_string(), json!(exe));
+    eq_obj.insert("args".to_string(), json!(["mcp"]));
+    root["mcpServers"]["equinox"] = Value::Object(eq_obj);
     atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
     Ok(())
 }
@@ -2009,6 +2110,7 @@ fn remove_or_restore_json_mcp_server(
     restore_preexisting: bool,
 ) -> Result<(bool, bool)> {
     if !path.is_file() {
+        retire_lifecycle_markers(path);
         return Ok((false, false));
     }
     let raw = std::fs::read_to_string(path)?;
@@ -2032,6 +2134,7 @@ fn remove_or_restore_json_mcp_server(
                     if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
                         servers.insert("equinox".to_string(), orig_eq);
                         atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+                        retire_lifecycle_markers(path);
                         return Ok((true, true));
                     }
                 }
@@ -2039,13 +2142,19 @@ fn remove_or_restore_json_mcp_server(
         }
     }
 
-    let removed = root
-        .get_mut("mcpServers")
-        .and_then(|v| v.as_object_mut())
-        .map(|s| s.remove("equinox").is_some())
-        .unwrap_or(false);
+    let removed = if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        // Conflict protection: preserve user-customized `mcpServers.equinox` (custom env/flags/command)
+        match servers.get("equinox") {
+            Some(existing) if !is_standard_equinox_json_entry(existing) => false,
+            Some(_) => servers.remove("equinox").is_some(),
+            None => false,
+        }
+    } else {
+        false
+    };
     if removed {
         atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+        retire_lifecycle_markers(path);
     }
     Ok((removed, false))
 }
@@ -2842,12 +2951,17 @@ pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
             remove_or_restore_codex_mcp_toml(&raw, bak_raw.as_deref())?;
         if changed {
             atomic_write_text(&codex_cfg, &cleaned)?;
+            retire_lifecycle_markers(&codex_cfg);
             if restored_orig {
                 actions.push("Codex: restored pre-existing [mcp_servers.equinox] from pristine backup (post-install edits preserved)".to_string());
             } else {
                 actions.push("Codex: removed [mcp_servers.equinox] via toml_edit (post-install edits preserved)".to_string());
             }
+        } else if raw.contains("[mcp_servers.equinox]") {
+            warnings.push("Codex: preserved user-customized [mcp_servers.equinox] registration".to_string());
         }
+    } else {
+        retire_lifecycle_markers(&codex_cfg);
     }
 
     // 2. JSON MCP configs: Antigravity, Gemini CLI, Claude Code, Claude Desktop
@@ -3086,7 +3200,7 @@ mod tests {
         assert!(restored.contains("/old/custom/equinox"));
         assert!(restored.contains("added_later"));
 
-        // 5. Initially absent config -> install x2 -> NEVER creates fake .orig.bak of Equinox itself!
+        // 5. Initially absent config -> install x2 -> uninstall retires absence marker cleanly!
         let absent_json = dir.join("initially_absent_mcp.json");
         assert!(!absent_json.exists());
         upsert_json_mcp_server(&absent_json, "D:/bin/equinox.exe").unwrap();
@@ -3098,6 +3212,46 @@ mod tests {
         let (removed_ok, restored_preexisting) = remove_or_restore_json_mcp_server(&absent_json, true).unwrap();
         assert!(removed_ok && !restored_preexisting);
         assert!(!std::fs::read_to_string(&absent_json).unwrap().contains("equinox"));
+        assert!(!pristine_absent_marker_path(&absent_json).exists(), "absence marker must retire after uninstall!");
+
+        // 6. Uninstall -> user creates independent registration -> reinstall -> restore brings back user's registration!
+        std::fs::write(
+            &absent_json,
+            r#"{"mcpServers":{"equinox":{"command":"/my/custom/server","args":["--serve"]}}}"#,
+        )
+        .unwrap();
+        upsert_json_mcp_server(&absent_json, "D:/bin/equinox.exe").unwrap();
+        assert!(pristine_backup_path(&absent_json).exists(), "fresh backup must capture user's independent registration");
+        let (ok2, was_orig2) = remove_or_restore_json_mcp_server(&absent_json, true).unwrap();
+        assert!(ok2 && was_orig2);
+        assert!(std::fs::read_to_string(&absent_json).unwrap().contains("/my/custom/server"));
+
+        // 7. User customizes Equinox registration (adds env) -> uninstall preserves customization instead of silently wiping!
+        let cust_json = dir.join("customized_eq.json");
+        std::fs::write(
+            &cust_json,
+            r#"{"mcpServers":{"equinox":{"command":"D:/bin/equinox.exe","args":["mcp"],"env":{"CUSTOM":"1"}}}}"#,
+        )
+        .unwrap();
+        let (removed_cust, _) = remove_or_restore_json_mcp_server(&cust_json, false).unwrap();
+        assert!(!removed_cust, "customized equinox entry must be preserved");
+        assert!(std::fs::read_to_string(&cust_json).unwrap().contains("CUSTOM"));
+
+        // 8. Old backup exists -> user deletes config -> reinstall -> restore MUST NOT resurrect obsolete backup!
+        let del_json = dir.join("deleted_reinstall.json");
+        std::fs::write(
+            &del_json,
+            r#"{"mcpServers":{"equinox":{"command":"/ancient/old","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        backup_pristine_once(&del_json).unwrap();
+        assert!(pristine_backup_path(&del_json).exists());
+        std::fs::remove_file(&del_json).unwrap();
+        upsert_json_mcp_server(&del_json, "D:/bin/equinox.exe").unwrap();
+        assert!(!pristine_backup_path(&del_json).exists(), "stale pre-deletion backup must be retired");
+        let (rem_del, res_del) = remove_or_restore_json_mcp_server(&del_json, true).unwrap();
+        assert!(rem_del && !res_del);
+        assert!(!std::fs::read_to_string(&del_json).unwrap().contains("/ancient/old"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

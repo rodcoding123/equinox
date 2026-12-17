@@ -296,23 +296,25 @@ pub fn normalize_provider(raw: &str) -> &'static str {
 }
 
 pub fn provider_economics(provider: &str) -> ProviderEconomics {
-    match normalize_provider(provider) {
+    let norm = normalize_provider(provider);
+    let saved_rate = crate::economics::blended_provider_usd_per_mtok(norm);
+    match norm {
         "claude" => ProviderEconomics {
             label: "Claude Code",
-            saved_usd_per_1m: 11.50,
-            review_usd_per_1m: 13.00,
+            saved_usd_per_1m: saved_rate,
+            review_usd_per_1m: saved_rate * 1.15,
             min_win_rate: 0.82,
         },
         "codex" => ProviderEconomics {
             label: "Codex",
-            saved_usd_per_1m: 4.50,
-            review_usd_per_1m: 5.00,
+            saved_usd_per_1m: saved_rate,
+            review_usd_per_1m: saved_rate * 1.15,
             min_win_rate: 0.74,
         },
         _ => ProviderEconomics {
             label: "Antigravity / Gemini",
-            saved_usd_per_1m: 5.20,
-            review_usd_per_1m: 5.60,
+            saved_usd_per_1m: saved_rate,
+            review_usd_per_1m: saved_rate * 1.15,
             min_win_rate: 0.78,
         },
     }

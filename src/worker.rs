@@ -1370,7 +1370,7 @@ Rules:
 
     let step_savings =
         wo.steps_taken.max(1) * (cfg.routing.estimated_frontier_tokens_per_step as i64);
-    wo.frontier_tokens_saved = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
+    let est_workload_tokens = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
 
     if wo.error.is_none() {
         let diff_str = wo.git_diff.as_deref().unwrap_or("");
@@ -1446,6 +1446,10 @@ Rules:
             });
         }
     }
+
+    // Authoritative realized-savings policy: failed or unverified work orders earn ZERO saved tokens!
+    wo.frontier_tokens_saved =
+        crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
 
     let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
     wo.diff_lines_added = added;
@@ -1728,6 +1732,13 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     let mut wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    if wo.status != "succeeded" || wo.verify_passed == Some(false) {
+        return Err(anyhow!(
+            "Recusado: Work Order `{wo_id}` não pode ser aplicado porque falhou ou não passou na verificação (status=`{}`, verify_passed={:?}). Corrija e re-verifique antes de aplicar.",
+            wo.status,
+            wo.verify_passed
+        ));
+    }
     let wt_str = wo
         .worktree_path
         .clone()
@@ -2925,19 +2936,25 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
             .unwrap_or(false);
         if !tracked {
             let full = dir.join(p);
-            if let Ok(content) = std::fs::read_to_string(&full) {
-                let lines: Vec<&str> = content.lines().collect();
+            if full.is_file() {
                 if !diff.is_empty() && !diff.ends_with('\n') {
                     diff.push('\n');
                 }
-                diff.push_str(&format!(
-                    "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                    lines.len()
-                ));
-                for line in lines {
-                    diff.push('+');
-                    diff.push_str(line);
-                    diff.push('\n');
+                if let Ok(content) = std::fs::read_to_string(&full) {
+                    let lines: Vec<&str> = content.lines().collect();
+                    diff.push_str(&format!(
+                        "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                        lines.len()
+                    ));
+                    for line in lines {
+                        diff.push('+');
+                        diff.push_str(line);
+                        diff.push('\n');
+                    }
+                } else {
+                    diff.push_str(&format!(
+                        "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
+                    ));
                 }
             }
         }

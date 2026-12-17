@@ -111,13 +111,21 @@ export function NowView({
   const [hfRepo, setHfRepo] = useState('');
   const [hfFrom, setHfFrom] = useState('claude');
   const [hfTo, setHfTo] = useState('codex');
+  const [hfSessionId, setHfSessionId] = useState<string | undefined>(undefined);
   const [hfDone, setHfDone] = useState('');
   const [hfNext, setHfNext] = useState('');
   const [savingHf, setSavingHf] = useState(false);
 
+  // Per-view request generation guards so superseded or invalidated fetches NEVER paint stale UI state!
+  const agoraGenRef = useRef(0);
+  const econGenRef = useRef(0);
+
   useEffect(() => {
+    const aGen = ++agoraGenRef.current;
+    const eGen = ++econGenRef.current;
     fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 25_000, force: refreshTick > 0 })
       .then((snap) => {
+        if (agoraGenRef.current !== aGen) return;
         setAgora(snap);
         if (snap.needs_gpu_summary && !autoSummarizedRef.current) {
           autoSummarizedRef.current = true;
@@ -125,6 +133,7 @@ export function NowView({
           api
             .agoraSummarize()
             .then((s) => {
+              if (agoraGenRef.current !== aGen) return;
               setCached('agora', s);
               setAgora(s);
             })
@@ -135,10 +144,12 @@ export function NowView({
       .catch(() => {});
     fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000, force: refreshTick > 0 })
       .then((rep) => {
+        if (econGenRef.current !== eGen) return;
         setEcon(rep);
         setEconStatus('ready');
       })
       .catch(() => {
+        if (econGenRef.current !== eGen) return;
         setEconStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
       });
   }, [refreshTick]);
@@ -374,6 +385,7 @@ export function NowView({
     setSavingHf(true);
     try {
       await api.handoffCapture({
+        live_session_id: hfSessionId,
         project: hfProj.trim(),
         repo_path: hfRepo.trim(),
         source_provider: hfFrom,
@@ -382,6 +394,7 @@ export function NowView({
         pending_next_steps: hfNext.trim() || 'Continuar próxima etapa',
       });
       setHandoffOpen(false);
+      setHfSessionId(undefined);
       setHfDone('');
       setHfNext('');
       onToast('Passagem de bastão salva para as outras IAs.');
@@ -405,15 +418,24 @@ export function NowView({
     setHfNext('');
     setHfProj(p.project);
     setHfRepo(p.repo_path || '');
-    // Pick the heaviest session (not arbitrarily sessions[0]) as the source provider to rotate off!
+    // Pick the heaviest session (not arbitrarily sessions[0]) as the source provider & session ID!
     const heaviest = p.sessions.reduce(
       (best, cur) => (!best || cur.billable_tokens > best.billable_tokens ? cur : best),
       p.sessions[0]
     );
+    setHfSessionId(heaviest?.id);
     const prov = heaviest?.provider?.toLowerCase();
     if (prov && ['claude', 'codex', 'gemini'].includes(prov)) {
       setHfFrom(prov);
-      const coolest = agora?.coolest_provider?.toLowerCase();
+      // Use canonical backend provider ID (`coolest_provider_id`) so "Antigravity / Gemini" resolves accurately to "gemini"!
+      const rawCoolest = (agora?.coolest_provider_id || agora?.coolest_provider || '').toLowerCase();
+      const coolest = rawCoolest.includes('gemini') || rawCoolest.includes('antigravity')
+        ? 'gemini'
+        : rawCoolest.includes('codex')
+          ? 'codex'
+          : rawCoolest.includes('claude')
+            ? 'claude'
+            : '';
       setHfTo(
         coolest && coolest !== prov && ['claude', 'codex', 'gemini'].includes(coolest)
           ? coolest
@@ -609,8 +631,8 @@ export function NowView({
                     <ShieldAlert size={15} />
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="st-row-title">{b.title_pt}</div>
-                    <div className="st-row-sub">{b.detail_pt}</div>
+                    <div className="st-row-title">{t(b.title_pt, b.title_en || b.title_pt)}</div>
+                    <div className="st-row-sub">{t(b.detail_pt, b.detail_en || b.detail_pt)}</div>
                   </div>
                 </div>
                 <button
@@ -665,7 +687,7 @@ export function NowView({
               : econStatus === 'error'
                 ? '—'
                 : potentialMoreUsd > 0
-                  ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}/mês`
+                  ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}${t('/mês', '/mo')}`
                   : t('No ponto ótimo', 'Optimized')}
           </span>
           <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
@@ -787,11 +809,15 @@ export function NowView({
                           }`}
                         />
                         <FolderGit2 size={13} color="var(--eq-ink-3)" style={{ flexShrink: 0 }} />
-                        <span className="eq-matrix-proj-name">{p.project}</span>
+                        <span className="eq-matrix-proj-name">
+                          {p.project === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : p.project}
+                        </span>
                       </button>
                       {p.dirty_files_count > 0 && (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
-                          {p.dirty_files_count} {t('arq.', 'files')}
+                          {p.dirty_files_count === 1
+                            ? t('1 arq.', '1 file')
+                            : t(`${p.dirty_files_count} arq.`, `${p.dirty_files_count} files`)}
                         </span>
                       )}
                       {(p.has_obese_session || (p.context_health_pct ?? 0) >= 60) && (
@@ -799,21 +825,21 @@ export function NowView({
                           type="button"
                           className="eq-ctx-pill"
                           title={t(
-                            'Sessão longa acumulada: clique para gerar um Bastão limpo e rotacionar sem perda de foco.',
-                            'Heavy accumulated session: click to start a clean Handoff and rotate without context rot.'
+                            'Alto volume acumulado nesta sessão: clique para gerar um Bastão limpo e rotacionar para outra IA.',
+                            'High accumulated token usage in this session: click to create a clean Handoff to the coolest AI.'
                           )}
                           onClick={() => openCleanHandoffForProject(p)}
                         >
-                          {t('Sessão longa · Bastão', 'Heavy session · Handoff')}
+                          {t('Uso alto · Bastão', 'High usage · Handoff')}
                         </button>
                       )}
                     </div>
                     <div
                       className="eq-matrix-proj-sub"
-                      title={p.headline_pt}
+                      title={t(p.headline_pt, p.headline_en || p.headline_pt)}
                       onClick={() => openProjectDrawer(p, 'summary')}
                     >
-                      {p.headline_pt}
+                      {t(p.headline_pt, p.headline_en || p.headline_pt)}
                     </div>
                   </div>
 

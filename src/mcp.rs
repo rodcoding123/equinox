@@ -313,8 +313,13 @@ async fn dispatch_tool_call(
                         "\n- **Mode:** Applied directly in-place inside your workspace (no extra apply step needed).".to_string()
                     };
 
+                    let realized_saved = crate::db::realized_work_order_tokens_saved(
+                        &completed.status,
+                        completed.verify_passed,
+                        completed.frontier_tokens_saved,
+                    );
                     let report = format!(
-                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Est. frontier tokens saved: {}{}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
+                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Realized frontier tokens saved: {}{}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
                         completed.id,
                         completed.status,
                         completed.assigned_engine,
@@ -324,7 +329,7 @@ async fn dispatch_tool_call(
                         completed.branch_name.as_deref().unwrap_or("none"),
                         completed.verify_passed,
                         completed.local_tokens_in + completed.local_tokens_out,
-                        completed.frontier_tokens_saved,
+                        realized_saved,
                         apply_hint,
                         completed
                             .summary
@@ -738,6 +743,10 @@ async fn dispatch_tool_call(
                     project: args.get("project").and_then(|v| v.as_str()).map(String::from),
                     work_order_id: args.get("work_order_id").and_then(|v| v.as_str()).map(String::from),
                     reviewer_engine: args.get("reviewer_engine").and_then(|v| v.as_str()).map(String::from),
+                    local_only: args
+                        .get("local_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 },
             )
             .await
@@ -1514,14 +1523,15 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_review_diff",
-            "description": "Driver-Reviewer Executive Card: have the free local GPU or a sibling AI (codex/claude/gemini) produce a 3-bullet human summary + risk verdict for uncommitted changes or a Work Order.",
+            "description": "Driver-Reviewer Executive Card: have the free local GPU or an isolated read-only sibling AI (codex/claude) produce a 3-bullet human summary + risk verdict for uncommitted changes or a Work Order.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo_path": { "type": "string" },
                     "project": { "type": "string" },
                     "work_order_id": { "type": "string" },
-                    "reviewer_engine": { "type": "string", "enum": ["local", "codex", "claude", "gemini"] }
+                    "reviewer_engine": { "type": "string", "enum": ["local", "codex", "claude"] },
+                    "local_only": { "type": "boolean", "description": "Keep review strictly on loopback local GPU ($0)" }
                 },
                 "required": ["repo_path"]
             }

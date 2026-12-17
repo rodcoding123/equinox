@@ -18,7 +18,11 @@ pub struct AgoraBlocker {
     #[serde(default)]
     pub project_key: Option<String>,
     pub title_pt: String,
+    #[serde(default)]
+    pub title_en: String,
     pub detail_pt: String,
+    #[serde(default)]
+    pub detail_en: String,
     pub action_label: String,
     pub repo_path: Option<String>,
     pub ref_id: Option<String>,
@@ -49,14 +53,19 @@ pub struct ProjectPulse {
     pub state: String,
     pub state_label_pt: String,
     pub headline_pt: String,
+    #[serde(default)]
+    pub headline_en: String,
     pub status_pt: String,
     pub summarized_by_gpu: bool,
     pub dirty_files_count: usize,
     pub has_collision: bool,
     pub has_obese_session: bool,
-    /// Estimated peak context fill percentage (0..=100) across active sessions (>60% flags Context-Rot warning!)
+    /// Estimated peak accumulated-usage intensity (0..=100) across active sessions; see `peak_session_tokens` for exact billable total.
     #[serde(default)]
     pub context_health_pct: u8,
+    /// Peak accumulated billable tokens across active sessions on this project (distinct from exact live context-window occupancy).
+    #[serde(default)]
+    pub peak_session_tokens: u64,
     pub wiki_exists: bool,
     pub last_active_label: String,
     pub raw_sig: String,
@@ -80,6 +89,8 @@ pub struct AgoraSnapshot {
     pub projects: Vec<ProjectPulse>,
     pub quotas: Vec<QuotaRadarItem>,
     pub coolest_provider: String,
+    #[serde(default)]
+    pub coolest_provider_id: String,
     pub gateway_servers_count: usize,
     pub gateway_recoverable_tokens: i64,
     pub context_mode_blobs: i64,
@@ -460,6 +471,34 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         })
         .collect();
 
+        let headline_en = {
+            let proj_en = if b.display_name == "Sessões gerais" {
+                "General sessions"
+            } else {
+                b.display_name.as_str()
+            };
+            if b.has_collision {
+                format!("Concurrent edits active on {proj_en}")
+            } else if has_unresolved_review {
+                format!("Pending adversarial review on {proj_en}")
+            } else if b.sessions.iter().any(|s| s.state == "needs_attention") {
+                format!("Waiting for your input on {proj_en}")
+            } else if is_working {
+                let active_n = b.sessions.iter().filter(|s| s.state == "working").count().max(1);
+                if active_n == 1 {
+                    format!("1 AI actively working on {proj_en}")
+                } else {
+                    format!("{active_n} AIs working in parallel on {proj_en}")
+                }
+            } else if has_handoff {
+                format!("Handoff ready to resume on {proj_en}")
+            } else if !b.deliveries.is_empty() {
+                format!("{} recent local GPU delivery on {proj_en}", b.deliveries.len())
+            } else {
+                format!("Synced and calm · {} recent session(s)", b.sessions.len().max(1))
+            }
+        };
+
         projects.push(ProjectPulse {
             project_key: key,
             project: b.display_name,
@@ -470,12 +509,14 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             state: state.to_string(),
             state_label_pt: state_label_pt.to_string(),
             headline_pt,
+            headline_en,
             status_pt,
             summarized_by_gpu,
             dirty_files_count,
             has_collision: b.has_collision,
             has_obese_session,
             context_health_pct,
+            peak_session_tokens,
             wiki_exists: has_wiki,
             last_active_label,
             raw_sig,
@@ -505,8 +546,19 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             let who = col.providers.first().map(|s| provider_label(s)).unwrap_or("IA");
             format!("{} sessões de {} ativas em {}", col.session_count.max(2), who, col.project)
         };
+        let title_en = if col.providers.len() > 1 {
+            format!("{} editing {} concurrently", col.providers.join(" and "), col.project)
+        } else {
+            let who = col.providers.first().map(|s| provider_label(s)).unwrap_or("AI");
+            format!("{} {} sessions active in {}", col.session_count.max(2), who, col.project)
+        };
         let preview = if col.dirty_files_preview.is_empty() {
             "alterações abertas no mesmo repositório".to_string()
+        } else {
+            col.dirty_files_preview.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        };
+        let preview_en = if col.dirty_files_preview.is_empty() {
+            "uncommitted changes in the same repository".to_string()
         } else {
             col.dirty_files_preview.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
         };
@@ -517,7 +569,9 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             project: col.project.clone(),
             project_key: Some(col_key),
             title_pt,
+            title_en,
             detail_pt: format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
+            detail_en: format!("Lease files to avoid conflicting overwrites ({preview_en})."),
             action_label: "Proteger arquivos".to_string(),
             repo_path: Some(col.repo_path.clone()),
             ref_id: None,
@@ -525,13 +579,16 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
     for p in &projects {
         for s in p.sessions.iter().filter(|s| s.state == "needs_attention") {
+            let reason_clean = clean_short_line(&s.state_reason, 110);
             blockers.push(AgoraBlocker {
                 id: format!("att:{}", s.id),
                 kind: "needs_you".to_string(),
                 project: p.project.clone(),
                 project_key: Some(p.project_key.clone()),
                 title_pt: format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
-                detail_pt: clean_short_line(&s.state_reason, 110),
+                title_en: format!("{} is waiting for your input in {}", provider_label(&s.provider), p.project),
+                detail_pt: reason_clean.clone(),
+                detail_en: reason_clean,
                 action_label: "Inspecionar".to_string(),
                 repo_path: p.repo_path.clone(),
                 ref_id: Some(s.id.clone()),
@@ -545,11 +602,16 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     project: p.project.clone(),
                     project_key: Some(p.project_key.clone()),
                     title_pt: format!("Revisão pendente em {}: {}", p.project, rv.headline_pt),
+                    title_en: format!("Pending review in {} ({} file(s), verdict: {})", p.project, rv.files_changed, rv.verdict),
                     detail_pt: rv
                         .risks_pt
                         .first()
                         .cloned()
                         .unwrap_or_else(|| "Verifique os pontos apontados antes de commitar.".into()),
+                    detail_en: format!(
+                        "{} flagged risk(s) to verify before committing.",
+                        rv.risks_pt.len().max(1)
+                    ),
                     action_label: "Revisar em 10s".to_string(),
                     repo_path: p.repo_path.clone(),
                     ref_id: Some(rv.id.clone()),
@@ -595,6 +657,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         projects,
         quotas: quota.items,
         coolest_provider: quota.coolest_provider,
+        coolest_provider_id: quota.coolest_provider_id,
         gateway_servers_count: gw.as_ref().map(|g| g.total_servers).unwrap_or(0),
         gateway_recoverable_tokens: gw.as_ref().map(|g| g.potential_additional_savings).unwrap_or(0),
         context_mode_blobs: ctx_blobs,

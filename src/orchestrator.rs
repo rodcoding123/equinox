@@ -1371,7 +1371,11 @@ pub async fn build_live_topology_snapshot(
                     status: wo.status.clone(),
                     duration_secs: ((wo.duration_ms as f32 / 1000.0) * 10.0).round() / 10.0,
                     quality_score: wo.quality_score,
-                    tokens_saved: wo.frontier_tokens_saved,
+                    tokens_saved: crate::db::realized_work_order_tokens_saved(
+                        &wo.status,
+                        wo.verify_passed,
+                        wo.frontier_tokens_saved,
+                    ),
                     finished_label: short_rel_age(&fin),
                 },
             ));

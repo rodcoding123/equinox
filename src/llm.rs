@@ -83,13 +83,55 @@ impl LocalEngineManager {
         }
     }
 
+    /// Returns true ONLY when `endpoint` strictly targets a loopback host (`127.x.x.x`, `::1`, or `localhost`).
+    /// Rejects non-loopback IPs, remote hostnames, userinfo smuggling (`127.0.0.1@evil.com`), and subdomain tricks (`127.0.0.1.evil.com`).
+    pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+        let trimmed = endpoint.trim();
+        let rest = match trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+        {
+            Some(r) => r,
+            None => return false,
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+            match after_bracket.split_once(']') {
+                Some((ipv6, tail)) if tail.is_empty() || tail.starts_with(':') => ipv6,
+                _ => return false,
+            }
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return ip.is_loopback();
+        }
+        false
+    }
+
     pub async fn probe_backends(&self, cfg: &LocalEngineConfig) -> Vec<DiscoveredBackend> {
-        let mut candidates = vec![
-            ("configured".to_string(), cfg.endpoint.trim_end_matches('/').to_string()),
-            ("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()),
-            ("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()),
-            ("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()),
-        ];
+        self.probe_backends_filtered(cfg, false).await
+    }
+
+    async fn probe_backends_filtered(
+        &self,
+        cfg: &LocalEngineConfig,
+        loopback_only: bool,
+    ) -> Vec<DiscoveredBackend> {
+        let mut candidates = Vec::new();
+        let configured = cfg.endpoint.trim_end_matches('/').to_string();
+        if !loopback_only || Self::is_loopback_endpoint(&configured) {
+            candidates.push(("configured".to_string(), configured));
+        }
+        candidates.push(("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()));
+        candidates.push(("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()));
+        candidates.push(("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()));
         // Deduplicate by endpoint keeping first label
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|(_, ep)| seen.insert(ep.clone()));
@@ -448,8 +490,23 @@ impl LocalEngineManager {
     }
 
     /// Resolves an active (endpoint, model) — auto-starting Ollama on :11434 or managed llama-server on demand.
+    #[allow(dead_code)]
     pub async fn ensure_ready(&self, cfg: &LocalEngineConfig) -> Result<(String, String)> {
-        let backends = self.probe_backends(cfg).await;
+        self.ensure_ready_scoped(cfg, false).await
+    }
+
+    async fn ensure_ready_scoped(
+        &self,
+        cfg: &LocalEngineConfig,
+        require_loopback: bool,
+    ) -> Result<(String, String)> {
+        if require_loopback && !Self::is_loopback_endpoint(&cfg.endpoint) {
+            return Err(anyhow!(
+                "Modo --local-only bloqueou inferência: endpoint configurado (`{}`) não é loopback (127.0.0.1 / ::1 / localhost).",
+                cfg.endpoint
+            ));
+        }
+        let backends = self.probe_backends_filtered(cfg, require_loopback).await;
         let wants_ollama = cfg.endpoint.contains(":11434") && cfg.mode != "managed_llama_server";
 
         // Prefer configured endpoint if online
@@ -524,9 +581,41 @@ impl LocalEngineManager {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<ChatCompletion> {
+        self.chat_scoped(cfg, messages, tools, temperature, max_tokens, false)
+            .await
+    }
+
+    /// Strict loopback-only inference for `--local-only` and sensitive-secret reviews:
+    /// fails closed if the resolved or configured endpoint is NOT a verified loopback host.
+    pub async fn chat_loopback_only(
+        &self,
+        cfg: &LocalEngineConfig,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<ChatCompletion> {
+        self.chat_scoped(cfg, messages, tools, temperature, max_tokens, true)
+            .await
+    }
+
+    async fn chat_scoped(
+        &self,
+        cfg: &LocalEngineConfig,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        temperature: f32,
+        max_tokens: u32,
+        require_loopback: bool,
+    ) -> Result<ChatCompletion> {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(self.in_flight.clone());
-        let (endpoint, model) = self.ensure_ready(cfg).await?;
+        let (endpoint, model) = self.ensure_ready_scoped(cfg, require_loopback).await?;
+        if require_loopback && !Self::is_loopback_endpoint(&endpoint) {
+            return Err(anyhow!(
+                "Modo --local-only bloqueou inferência: endpoint resolvido (`{endpoint}`) não é loopback."
+            ));
+        }
         let managed_llama_active = self.inner.read().await.managed.is_some();
         let is_ollama = endpoint.contains(":11434") && !managed_llama_active;
 
@@ -937,5 +1026,18 @@ mod tests {
         })];
         let norm = normalize_messages_for_ollama(&msgs);
         assert_eq!(norm[0]["tool_calls"][0]["function"]["arguments"]["path"], "a.rs");
+    }
+
+    #[test]
+    fn loopback_endpoint_validation_rejects_remote_and_spoofed_urls() {
+        assert!(LocalEngineManager::is_loopback_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(LocalEngineManager::is_loopback_endpoint("http://127.0.0.2:8080/v1"));
+        assert!(LocalEngineManager::is_loopback_endpoint("http://[::1]:11434/v1"));
+        assert!(LocalEngineManager::is_loopback_endpoint("http://localhost:1234/v1"));
+        assert!(!LocalEngineManager::is_loopback_endpoint("https://api.openai.com/v1"));
+        assert!(!LocalEngineManager::is_loopback_endpoint("http://192.168.1.50:11434/v1"));
+        assert!(!LocalEngineManager::is_loopback_endpoint("http://127.0.0.1.evil.com:11434/v1"));
+        assert!(!LocalEngineManager::is_loopback_endpoint("http://127.0.0.1@evil.com:11434/v1"));
+        assert!(!LocalEngineManager::is_loopback_endpoint("ftp://127.0.0.1:11434/v1"));
     }
 }

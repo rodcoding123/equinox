@@ -49,7 +49,10 @@
       const cfg = await resp.json();
       state.stripeMode = cfg.stripe_mode || 'unconfigured';
       const versionPill = document.getElementById('version-pill');
-      if (versionPill && cfg.version) versionPill.textContent = `v${cfg.version} · MIT`;
+      if (versionPill && cfg.version) {
+        const shortVer = String(cfg.version).split('.').slice(0, 2).join('.');
+        versionPill.textContent = `v${shortVer} · MIT`;
+      }
       const footerPub = document.getElementById('footer-pubkey');
       if (footerPub && cfg.pubkey_sha256_prefix) footerPub.textContent = cfg.pubkey_sha256_prefix;
       const modeNote = document.getElementById('stripe-mode-note');
@@ -163,7 +166,7 @@
 
     document.getElementById('offload-pct-label').textContent = `${pct}%`;
     document.getElementById('sim-sub-spend').textContent = `$${p.subUsd} / mo`;
-    document.getElementById('sim-headroom').textContent = `+${pct}% capacity`;
+    document.getElementById('sim-headroom').textContent = `~${pct}% workload`;
     document.getElementById('sim-api-saved').textContent = `~$${apiSaved.toLocaleString('en-US')} / mo (est.)`;
     document.getElementById('sim-payback').textContent =
       paybackDays <= 1 ? '< 24h (API-equiv.)' : `~${paybackDays}d (API-equiv.)`;

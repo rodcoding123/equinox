@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useLocale } from '../i18n';
 import {
   Activity,
   ChevronRight,
@@ -101,11 +102,15 @@ export function HealthView({
     }
   }, [requestedDrawer, onClearRequestedDrawer]);
 
+  const { t } = useLocale();
+  const loadGenRef = useRef(0);
+
   async function loadAll(force = false) {
     // Strictly <=3 requests on Eficiência mount: benchmarks, context_diet, AND filter_stats (so terminal switch is always accurate!)
     if (healthMode !== 'efficiency' && !drawer) {
       return;
     }
+    const gen = ++loadGenRef.current;
     const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
     if (cachedB) setBench(cachedB);
     const [b, d, f] = await Promise.all([
@@ -113,6 +118,7 @@ export function HealthView({
       fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
       fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
     ]);
+    if (loadGenRef.current !== gen) return;
     if (b) setBench(b);
     if (d) setDiet(d);
     if (f) setFilterStats(f);
@@ -431,8 +437,8 @@ export function HealthView({
                 className={`eq-switch ${filterStats?.cli_filter_enabled ? 'on' : ''}`}
                 disabled={!filterStats || busy === 'filter_toggle'}
                 onClick={() => filterStats && handleToggleFilter(!filterStats.cli_filter_enabled)}
-                aria-label="Alternar modo enxuto no terminal"
-                title={!filterStats ? 'Carregando estado do filtro…' : undefined}
+                aria-label={t('Alternar modo enxuto no terminal', 'Toggle lean terminal mode')}
+                title={!filterStats ? t('Carregando estado do filtro…', 'Loading filter state…') : undefined}
               />
               <ChevronRight size={15} color="var(--eq-ink-4)" onClick={() => setDrawer('filter')} />
             </div>

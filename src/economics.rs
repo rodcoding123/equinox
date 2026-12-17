@@ -8,6 +8,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
+/// Single shared blended USD-per-1M-tokens policy used identically across Economics, Benchmarks, and Adaptive ROI.
+pub fn blended_provider_usd_per_mtok(provider: &str) -> f64 {
+    let low = provider.trim().to_ascii_lowercase();
+    if low.contains("claude") {
+        7.50
+    } else if low.contains("codex") || low.contains("openai") || low.contains("gpt") {
+        5.50
+    } else if low.contains("gemini") || low.contains("antigravity") {
+        4.50
+    } else {
+        5.50
+    }
+}
+
 fn economics_cache() -> &'static Mutex<HashMap<u32, (Instant, EconomicsReport)>> {
     static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, EconomicsReport)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -229,7 +243,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let facets = insights::collect_session_facets(db, cutoff, five_hours_ago);
     let wos = db.list_work_orders_since(&cutoff_iso, 50_000).unwrap_or_default();
     let (_, filter_tok_saved) = db.filter_savings_stats(days).unwrap_or((0, 0));
-    let (_, ctx_tok_saved) = db.context_blob_stats_since(&cutoff_iso).unwrap_or((0, 0));
+    let (_, ctx_blob_tok_saved) = db.context_blob_stats_since(&cutoff_iso).unwrap_or((0, 0));
+    let (_, ctx_compress_tok_saved) = db.context_compress_savings_since(&cutoff_iso).unwrap_or((0, 0));
+    let ctx_tok_saved = ctx_blob_tok_saved + ctx_compress_tok_saved;
     let gw = mcp_gateway::get_gateway_overview(db).ok();
 
     let mut total_input_usd = 0.0;
@@ -332,21 +348,18 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         me.api_usd += row_usd;
     }
 
-    // Local GPU offload savings (ONLY succeeded/applied jobs!) & honest electricity cost (ALL local runs!)
+    // Local GPU offload savings (ONLY verified succeeded/applied jobs!) & honest electricity cost (ALL local runs!)
     let mut local_gpu_savings_usd = 0.0;
     let mut local_gpu_duration_ms = 0i64;
     for w in &wos {
         if w.assigned_engine == "local" {
             local_gpu_duration_ms += w.duration_ms.max(0);
         }
-        let is_realized_success = w.status == "succeeded" || w.status == "applied";
-        if is_realized_success && w.frontier_tokens_saved > 0 {
-            let blended_rate = match w.requested_by.to_ascii_lowercase().as_str() {
-                "claude" => 7.50,
-                "codex" => 5.50,
-                _ => 4.50,
-            };
-            let saved_u = (w.frontier_tokens_saved as f64 / 1_000_000.0) * blended_rate;
+        let realized_tok =
+            crate::db::realized_work_order_tokens_saved(&w.status, w.verify_passed, w.frontier_tokens_saved);
+        if realized_tok > 0 {
+            let blended_rate = blended_provider_usd_per_mtok(&w.requested_by);
+            let saved_u = (realized_tok as f64 / 1_000_000.0) * blended_rate;
             local_gpu_savings_usd += saved_u;
             let day = w.created_at.get(0..10).unwrap_or("");
             if let Some(dp) = daily_map.get_mut(day) {
@@ -562,57 +575,96 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         output_pct: round1((total_output_usd / safe_total) * 100.0),
     };
 
-    let mut projects: Vec<ProjectEconomics> = proj_map
-        .into_iter()
-        .map(|(project, acc)| {
-            let top_provider = acc
-                .by_provider
-                .into_iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| "claude".into());
-            ProjectEconomics {
-                project,
-                api_equivalent_usd: round2(acc.api_usd),
-                share_pct: round1((acc.api_usd / safe_total) * 100.0),
-                tasks_count: acc.tasks,
-                sessions_count: acc.sessions,
-                cost_per_task_usd: if acc.tasks > 0 {
-                    round2(acc.api_usd / acc.tasks as f64)
-                } else {
-                    0.0
-                },
-                top_provider,
-                local_savings_usd: round2(acc.local_saved_usd),
-            }
-        })
-        .collect();
-    projects.sort_by(|a, b| {
-        (b.api_equivalent_usd + b.local_savings_usd)
-            .total_cmp(&(a.api_equivalent_usd + a.local_savings_usd))
+    // Sort unrounded project accumulators BEFORE rounding so project totals & remainder reconcile to the EXACT cent!
+    let mut raw_projects: Vec<(String, ProjAcc)> = proj_map.into_iter().collect();
+    raw_projects.sort_by(|a, b| {
+        (b.1.api_usd + b.1.local_saved_usd)
+            .total_cmp(&(a.1.api_usd + a.1.local_saved_usd))
+            .then_with(|| a.0.cmp(&b.0))
     });
-    // Fold rows beyond top 12 into an explicit remainder row so project totals ALWAYS reconcile 100%!
-    if projects.len() > 12 {
-        let rest = projects.split_off(12);
-        let rest_count = rest.len();
-        let rest_api: f64 = rest.iter().map(|p| p.api_equivalent_usd).sum();
-        let rest_saved: f64 = rest.iter().map(|p| p.local_savings_usd).sum();
-        let rest_tasks: u64 = rest.iter().map(|p| p.tasks_count).sum();
-        let rest_sess: u64 = rest.iter().map(|p| p.sessions_count).sum();
+
+    let target_api_total = round2(api_equivalent_usd);
+    let target_saved_total = round2(local_gpu_savings_usd);
+
+    let mut projects: Vec<ProjectEconomics> = Vec::new();
+    let tail = if raw_projects.len() > 12 {
+        raw_projects.split_off(12)
+    } else {
+        Vec::new()
+    };
+
+    for (project, acc) in raw_projects {
+        let top_provider = acc
+            .by_provider
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| "local".into());
         projects.push(ProjectEconomics {
-            project: format!("Outros projetos ({rest_count})"),
-            api_equivalent_usd: round2(rest_api),
-            share_pct: round1((rest_api / safe_total) * 100.0),
-            tasks_count: rest_tasks,
-            sessions_count: rest_sess,
-            cost_per_task_usd: if rest_tasks > 0 {
-                round2(rest_api / rest_tasks as f64)
+            project,
+            api_equivalent_usd: round2(acc.api_usd),
+            share_pct: round1((acc.api_usd / safe_total) * 100.0),
+            tasks_count: acc.tasks,
+            sessions_count: acc.sessions,
+            cost_per_task_usd: if acc.tasks > 0 {
+                round2(acc.api_usd / acc.tasks as f64)
             } else {
                 0.0
             },
-            top_provider: "local".to_string(),
-            local_savings_usd: round2(rest_saved),
+            top_provider,
+            local_savings_usd: round2(acc.local_saved_usd),
         });
+    }
+
+    if !tail.is_empty() {
+        let rest_count = tail.len();
+        let mut rest_tasks = 0u64;
+        let mut rest_sess = 0u64;
+        let mut rest_by_prov: HashMap<String, f64> = HashMap::new();
+        for (_, acc) in tail {
+            rest_tasks += acc.tasks;
+            rest_sess += acc.sessions;
+            for (p, v) in acc.by_provider {
+                *rest_by_prov.entry(p).or_default() += v;
+            }
+        }
+        let top_sum_api: f64 = projects.iter().map(|p| p.api_equivalent_usd).sum();
+        let top_sum_saved: f64 = projects.iter().map(|p| p.local_savings_usd).sum();
+        let exact_rest_api = round2((target_api_total - top_sum_api).max(0.0));
+        let exact_rest_saved = round2((target_saved_total - top_sum_saved).max(0.0));
+        let rest_top_provider = rest_by_prov
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| "local".into());
+        projects.push(ProjectEconomics {
+            project: format!("Outros projetos ({rest_count})"),
+            api_equivalent_usd: exact_rest_api,
+            share_pct: round1((exact_rest_api / safe_total) * 100.0),
+            tasks_count: rest_tasks,
+            sessions_count: rest_sess,
+            cost_per_task_usd: if rest_tasks > 0 {
+                round2(exact_rest_api / rest_tasks as f64)
+            } else {
+                0.0
+            },
+            top_provider: rest_top_provider,
+            local_savings_usd: exact_rest_saved,
+        });
+    } else if !projects.is_empty() {
+        // Reconcile any 1-cent rounding residual deterministically onto the largest row
+        let sum_api: f64 = projects.iter().map(|p| p.api_equivalent_usd).sum();
+        let api_delta = round2(target_api_total - sum_api);
+        if api_delta.abs() >= 0.005 {
+            projects[0].api_equivalent_usd = round2((projects[0].api_equivalent_usd + api_delta).max(0.0));
+        }
+        let sum_saved: f64 = projects.iter().map(|p| p.local_savings_usd).sum();
+        let saved_delta = round2(target_saved_total - sum_saved);
+        if saved_delta.abs() >= 0.005 {
+            if let Some(row) = projects.iter_mut().max_by(|a, b| a.local_savings_usd.total_cmp(&b.local_savings_usd)) {
+                row.local_savings_usd = round2((row.local_savings_usd + saved_delta).max(0.0));
+            }
+        }
     }
 
     let mut models: Vec<ModelEconomics> = model_map

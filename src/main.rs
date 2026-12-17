@@ -220,6 +220,14 @@ enum Commands {
         #[arg(long)]
         local_only: bool,
     },
+    /// Zero-token deterministic pre-commit guard (<20ms): blocks secrets, destructive SQL, and test-weakening (.skip/.only/@ts-ignore)
+    Guard {
+        #[arg(default_value = ".")]
+        repo: String,
+        /// Check only staged changes (`git diff --cached`, ideal for git pre-commit hooks)
+        #[arg(long)]
+        staged: bool,
+    },
     /// Zero-friction onboarding: detect Claude/Codex/Gemini + GPU, preview changes, and connect MCP safely with backups
     Onboard {
         /// Apply MCP connections (default without --apply is a safe dry-run preview)
@@ -836,6 +844,7 @@ async fn main() -> Result<()> {
                         project: None,
                         work_order_id: None,
                         reviewer_engine: Some(effective_engine),
+                        local_only,
                     },
                 )
                 .await?;
@@ -846,6 +855,29 @@ async fn main() -> Result<()> {
                 for r in &card.risks_pt {
                     println!("  ! RISCO: {r}");
                 }
+            }
+        }
+        Commands::Guard { repo, staged } => {
+            let rep = review::run_guard_scan(&repo, staged)?;
+            if rep.passed {
+                println!(
+                    "[EQUINOX GUARD PASS] {} arquivo(s) escaneado(s) ({}) — 0 bloqueadores.",
+                    rep.files_scanned,
+                    if rep.staged_only { "staged" } else { "working tree" }
+                );
+                for r in &rep.risks {
+                    println!("  (aviso) {r}");
+                }
+            } else {
+                eprintln!(
+                    "[EQUINOX GUARD BLOCKED] {} risco(s) crítico(s) em {} arquivo(s):",
+                    rep.risks.len(),
+                    rep.files_scanned
+                );
+                for r in &rep.risks {
+                    eprintln!("  ! {r}");
+                }
+                std::process::exit(2);
             }
         }
         Commands::Onboard { apply } => {

@@ -183,6 +183,7 @@ fn build_readonly_review_cli_args(
         "claude" => {
             let mut args = vec![
                 "-p".into(),
+                "--safe-mode".into(),
                 "--setting-sources".into(),
                 String::new(),
                 "--tools".into(),
@@ -1125,6 +1126,7 @@ mod tests {
     #[test]
     fn readonly_review_cli_enforces_strict_isolation_and_fails_closed_for_gemini() {
         let claude = build_readonly_review_cli_args("claude", false, "/tmp/sandbox", Some("/tmp/empty.json")).unwrap();
+        assert!(claude.contains(&"--safe-mode".to_string()));
         assert!(claude.contains(&"--setting-sources".to_string()));
         assert!(!claude.contains(&"--bare".to_string()));
         assert!(claude.contains(&"--strict-mcp-config".to_string()));

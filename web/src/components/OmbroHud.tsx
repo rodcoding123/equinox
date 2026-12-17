@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Sparkles, X } from 'lucide-react';
 import { api, OmbroSnapshot } from '../api';
 import { useLocale } from '../i18n';
@@ -14,10 +14,25 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
   const [snap, setSnap] = useState<OmbroSnapshot | null>(null);
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const fabRef = useRef<HTMLButtonElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     api.ombroGet().then(setSnap).catch(() => {});
   }, [refreshTick]);
+
+  useEffect(() => {
+    if (!open) return;
+    closeBtnRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        fabRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
 
   async function handleGpuRefresh() {
     setRefreshing(true);
@@ -84,22 +99,27 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
                 <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
               </button>
               <button
+                ref={closeBtnRef}
                 className="st-icon-btn"
                 style={{ width: 28, height: 28 }}
-                onClick={() => setOpen(false)}
+                onClick={() => {
+                  setOpen(false);
+                  fabRef.current?.focus();
+                }}
                 title={t('Fechar', 'Close')}
+                aria-label={t('Fechar', 'Close')}
               >
                 <X size={13} />
               </button>
             </div>
           </div>
 
-          <div style={{ padding: '14px 16px' }}>
+          <div style={{ padding: '14px 16px', overflowY: 'auto' }}>
             <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--eq-ink-1)', lineHeight: 1.35 }}>
-              {snap.headline_pt}
+              {t(snap.headline_pt, snap.headline_en || snap.headline_pt)}
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginTop: 6, lineHeight: 1.45 }}>
-              {snap.suggested_next_pt}
+              {t(snap.suggested_next_pt, snap.suggested_next_en || snap.suggested_next_pt)}
             </div>
 
             {snap.items.length > 0 && (
@@ -184,10 +204,18 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
       )}
 
       <button
+        ref={fabRef}
         className="st-ombro-fab"
         onClick={() => setOpen((v) => !v)}
         title={`Ombro · ${shortLabel}`}
-        aria-label={`Ombro · ${shortLabel}`}
+        aria-label={
+          snap.unread_inbox_count > 0
+            ? t(
+                `Ombro · ${shortLabel} · ${snap.unread_inbox_count} recado(s) não lido(s)`,
+                `Ombro · ${shortLabel} · ${snap.unread_inbox_count} unread message(s)`
+              )
+            : `Ombro · ${shortLabel}`
+        }
         aria-expanded={open}
       >
         <span className={`eq-dot ${dotClass}`} />

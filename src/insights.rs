@@ -338,7 +338,7 @@ pub fn compute_benchmark_report(
             .collect()
     };
 
-    let all_wos = db.list_work_orders_since(&cutoff_iso, 500).unwrap_or_default();
+    let all_wos = db.list_work_orders_since(&cutoff_iso, 50_000).unwrap_or_default();
     let wos: Vec<WorkOrder> = if cat_filter == "all" {
         all_wos.clone()
     } else {
@@ -349,21 +349,48 @@ pub fn compute_benchmark_report(
             .collect()
     };
 
-    let savings_rows = db.provider_savings_since(&cutoff_iso).unwrap_or_default();
+    // Apply IDENTICAL category filter to numerator & denominator so filtered views never mix unfiltered savings!
     let mut savings_by_provider: HashMap<String, (u64, u64)> = HashMap::new();
-    for r in savings_rows {
-        let entry = savings_by_provider.entry(r.provider).or_insert((0, 0));
-        entry.0 += r.tokens_saved.max(0) as u64;
-        entry.1 += r.work_orders_offloaded.max(0) as u64;
+    if cat_filter == "all" {
+        let savings_rows = db.provider_savings_since(&cutoff_iso).unwrap_or_default();
+        for r in savings_rows {
+            let entry = savings_by_provider.entry(r.provider).or_insert((0, 0));
+            entry.0 += r.tokens_saved.max(0) as u64;
+            entry.1 += r.work_orders_offloaded.max(0) as u64;
+        }
+    } else {
+        for w in &wos {
+            let realized = crate::db::realized_work_order_tokens_saved(
+                &w.status,
+                w.verify_passed,
+                w.frontier_tokens_saved,
+            );
+            if realized > 0 {
+                let low = w.requested_by.trim().to_ascii_lowercase();
+                let pid = if low.contains("claude") {
+                    "claude"
+                } else if low.contains("codex") || low.contains("openai") {
+                    "codex"
+                } else if low.contains("gemini") || low.contains("antigravity") {
+                    "gemini"
+                } else {
+                    "local"
+                };
+                let entry = savings_by_provider.entry(pid.to_string()).or_insert((0, 0));
+                entry.0 += realized as u64;
+                entry.1 += 1;
+            }
+        }
     }
 
-    // Aggregate per Frontier Provider
+    // Aggregate per Frontier Provider using the SINGLE canonical pricing policy (`economics::blended_provider_usd_per_mtok`)
     let mut providers = Vec::new();
-    for (pid, label, usd_per_m_billable) in [
-        ("claude", "Claude", 7.50_f64),
-        ("codex", "Codex", 5.50_f64),
-        ("gemini", "Antigravity / Gemini", 3.50_f64),
+    for (pid, label) in [
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("gemini", "Antigravity / Gemini"),
     ] {
+        let usd_per_m_billable = crate::economics::blended_provider_usd_per_mtok(pid);
         let pf: Vec<&SessionFacet> = facets.iter().filter(|f| f.provider == pid).collect();
         let sessions_count = pf.len() as u64;
         let tasks_count: u64 = pf.iter().map(|f| f.real_tasks.max(1)).sum();
@@ -607,11 +634,13 @@ pub fn compute_benchmark_report(
     }
     for w in &wos {
         let day_key = w.created_at.chars().take(10).collect::<String>();
-        let is_realized = w.status == "succeeded" || w.status == "applied";
+        let realized = crate::db::realized_work_order_tokens_saved(
+            &w.status,
+            w.verify_passed,
+            w.frontier_tokens_saved,
+        );
         if let Some(e) = day_map.get_mut(&day_key) {
-            if is_realized {
-                e.3 += w.frontier_tokens_saved.max(0) as u64;
-            }
+            e.3 += realized as u64;
             e.5 += 1;
         }
     }
@@ -658,9 +687,11 @@ pub fn compute_benchmark_report(
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
         e.3 += 1;
-        if w.status == "succeeded" || w.status == "applied" {
-            e.4 += w.frontier_tokens_saved.max(0) as u64;
-        }
+        e.4 += crate::db::realized_work_order_tokens_saved(
+            &w.status,
+            w.verify_passed,
+            w.frontier_tokens_saved,
+        ) as u64;
     }
     let mut projects: Vec<ProjectBenchmark> = proj_map
         .into_iter()
@@ -2875,6 +2906,8 @@ pub struct QuotaRadarReport {
     pub updated_at: String,
     pub items: Vec<QuotaRadarItem>,
     pub coolest_provider: String,
+    #[serde(default)]
+    pub coolest_provider_id: String,
     pub advice_pt: String,
 }
 
@@ -2921,11 +2954,11 @@ pub fn compute_quota_radar(db: &Db, cfg: &EquinoxConfig) -> QuotaRadarReport {
         });
     }
 
-    let coolest = items
+    let (coolest_id, coolest) = items
         .iter()
         .min_by(|a, b| a.usage_pct.partial_cmp(&b.usage_pct).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|i| i.label.clone())
-        .unwrap_or_else(|| "Codex".into());
+        .map(|i| (i.provider.clone(), i.label.clone()))
+        .unwrap_or_else(|| ("codex".into(), "Codex".into()));
 
     for item in &mut items {
         if item.usage_pct >= 65.0 && item.label != coolest {
@@ -2955,6 +2988,7 @@ pub fn compute_quota_radar(db: &Db, cfg: &EquinoxConfig) -> QuotaRadarReport {
         updated_at: Utc::now().to_rfc3339(),
         items,
         coolest_provider: coolest,
+        coolest_provider_id: coolest_id,
         advice_pt,
     }
 }

@@ -330,24 +330,15 @@ pub struct RepoDna {
     pub sample_snippets: Vec<(String, String)>,
 }
 
-/// Redacts API keys, tokens, emails, and passwords before sending snippets or replay prompts anywhere.
+/// Redacts API keys, tokens, PEMs, DB URLs, credentials, and emails using the single centralized
+/// Equinox redaction boundary (`review::redact_secrets_in_diff`) plus email scrubbing.
 pub fn redact_secrets(input: &str) -> String {
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    let pats = PATTERNS.get_or_init(|| {
-        [
-            r"(?i)(sk-[a-z0-9_-]{16,})",
-            r"(?i)(ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})",
-            r"(?i)(AIza[0-9A-Za-z_-]{20,})",
-            r"(?i)(bearer\s+[a-z0-9._-]{16,})",
-            r"(?i)((api[_-]?key|password|secret|token)\s*[:=]\s*['\x22]?[^\s'\x22,;]{8,})",
-            r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    });
-    let mut out = input.to_string();
-    for re in pats {
+    static EMAIL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let mut out = crate::review::redact_secrets_in_diff(input)
+        .replace("[REDACTED_SECRET]", "[REDACTED]");
+    if let Some(re) = EMAIL_RE
+        .get_or_init(|| Regex::new(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})").ok())
+    {
         out = re.replace_all(&out, "[REDACTED]").into_owned();
     }
     out

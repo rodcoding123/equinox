@@ -38,6 +38,20 @@ pub struct NewMemory {
     pub pinned: bool,
 }
 
+/// Single authoritative realized-savings rule across ALL Equinox views, ledgers, MCP tools, and APIs:
+/// ONLY work orders with `status IN ('succeeded', 'applied')` AND `verify_passed != Some(false)` earn realized savings.
+pub fn realized_work_order_tokens_saved(
+    status: &str,
+    verify_passed: Option<bool>,
+    raw_tokens: i64,
+) -> i64 {
+    if (status == "succeeded" || status == "applied") && verify_passed != Some(false) {
+        raw_tokens.max(0)
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkOrder {
     pub id: String,
@@ -1742,10 +1756,10 @@ impl Db {
             conn.query_row(
                 "SELECT
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'escalated' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(local_tokens_in + local_tokens_out), 0),
-                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'applied') THEN frontier_tokens_saved ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN frontier_tokens_saved ELSE 0 END), 0)
                  FROM work_orders",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1757,7 +1771,7 @@ impl Db {
                     COALESCE(SUM(CASE WHEN tier_used IN ('t0_script', 't1_local') AND escalated = 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN tier_used IN ('t2_hybrid', 't3_frontier') OR escalated = 1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(local_tokens), 0),
-                    COALESCE(SUM(frontier_tokens_saved), 0)
+                    COALESCE(SUM(CASE WHEN status = 'succeeded' THEN frontier_tokens_saved ELSE 0 END), 0)
                  FROM task_runs",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1831,12 +1845,12 @@ impl Db {
             ensure_row(&mut map, p);
         }
 
-        // 1. Work Orders (authoritative rule: ONLY succeeded/applied jobs earn realized saved tokens!)
+        // 1. Work Orders (authoritative rule: ONLY verified succeeded/applied jobs earn realized saved tokens!)
         {
             let mut stmt = conn.prepare(
                 "SELECT requested_by, local_tokens_in + local_tokens_out,
-                        CASE WHEN status IN ('succeeded', 'applied') THEN frontier_tokens_saved ELSE 0 END,
-                        CASE WHEN status IN ('succeeded', 'applied') THEN 1 ELSE 0 END
+                        CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN frontier_tokens_saved ELSE 0 END,
+                        CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN 1 ELSE 0 END
                  FROM work_orders
                  WHERE created_at >= ?1",
             )?;
@@ -1901,7 +1915,8 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let (run_local, run_saved): (i64, i64) = conn.query_row(
-                "SELECT COALESCE(SUM(local_tokens), 0), COALESCE(SUM(frontier_tokens_saved), 0)
+                "SELECT COALESCE(SUM(local_tokens), 0),
+                        COALESCE(SUM(CASE WHEN status = 'succeeded' THEN frontier_tokens_saved ELSE 0 END), 0)
                  FROM task_runs
                  WHERE started_at >= ?1",
                 [since_iso],
@@ -3320,6 +3335,17 @@ impl Db {
         Ok((cnt, raw / 4))
     }
 
+    /// Actual realized tokens saved by the Local GPU Context Compressor (`events.kind = 'context_compress'`).
+    pub fn context_compress_savings_since(&self, since_iso: &str) -> Result<(i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let (cnt, saved): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(tokens_saved), 0) FROM events WHERE kind = 'context_compress' AND created_at >= ?1",
+            params![since_iso],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt, saved.max(0)))
+    }
+
     // ---------- INGESTED SESSIONS (PASSIVE AUTO-MEM / LLM WIKI) ----------
 
     pub fn is_session_ingested(&self, session_key: &str, last_active_at: &str) -> bool {
@@ -4004,6 +4030,10 @@ fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
 fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
     let files_raw: String = r.get(4)?;
     let files_hint: Vec<String> = serde_json::from_str(&files_raw).unwrap_or_default();
+    let status: String = r.get(12)?;
+    let raw_saved: i64 = r.get(17)?;
+    let verify_passed = r.get::<_, Option<i64>>(18)?.map(|v| v != 0);
+    let realized_saved = realized_work_order_tokens_saved(&status, verify_passed, raw_saved);
     Ok(WorkOrder {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -4017,13 +4047,13 @@ fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
         requested_by: r.get(9)?,
         assigned_engine: r.get(10)?,
         escalate_to: r.get(11)?,
-        status: r.get(12)?,
+        status,
         max_steps: r.get(13)?,
         steps_taken: r.get(14)?,
         local_tokens_in: r.get(15)?,
         local_tokens_out: r.get(16)?,
-        frontier_tokens_saved: r.get(17)?,
-        verify_passed: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
+        frontier_tokens_saved: realized_saved,
+        verify_passed,
         verify_output: r.get(19)?,
         git_diff: r.get(20)?,
         summary: r.get(21)?,

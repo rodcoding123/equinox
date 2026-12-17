@@ -5,6 +5,17 @@ interface Entry<T> {
   ts: number;
 }
 
+export class StaleRequestError extends Error {
+  constructor(key: string) {
+    super(`Stale superseded request: ${key}`);
+    this.name = 'StaleRequestError';
+  }
+}
+
+export function isStaleError(err: unknown): boolean {
+  return err instanceof StaleRequestError;
+}
+
 const store = new Map<string, Entry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
 const epochs = new Map<string, number>();
@@ -56,18 +67,26 @@ export async function fetchCached<T>(
     startEpoch += 1;
     epochs.set(key, startEpoch);
   }
-  const p: Promise<T> = fetcher()
+  let p!: Promise<T>;
+  p = fetcher()
     .then((data) => {
       if ((epochs.get(key) ?? 0) === startEpoch) {
         store.set(key, { data, ts: Date.now() });
         return data;
       }
+      // Request was superseded or invalidated mid-flight: NEVER return stale/invalidated payload!
       const active = inflight.get(key);
       if (active && active !== p) {
         return active as Promise<T>;
       }
-      const newer = store.get(key);
-      return newer ? (newer.data as T) : data;
+      throw new StaleRequestError(key);
+    })
+    .catch((err) => {
+      // On forced-refresh failure, evict stale ghost data so the next non-forced read retries cleanly!
+      if (opts?.force && (epochs.get(key) ?? 0) === startEpoch) {
+        store.delete(key);
+      }
+      throw err;
     })
     .finally(() => {
       if (inflight.get(key) === p) {
@@ -126,7 +145,7 @@ export function prefetchTab(tab: 'now' | 'flow' | 'health'): void {
     warm('topology', () => api.orchestratorTopology());
     warm('orch', () => api.orchestratorOverview());
   } else if (tab === 'health') {
-    // Keep Saúde strictly <=3 requests (no speculative sys_perf call on hover!)
-    warm('economics:30', () => api.economics(30));
+    // Keep Saúde strictly <=3 requests TOTAL (warm filter_stats which Eficiência mounts — not economics!)
+    warm('filter_stats', () => api.filterStats());
   }
 }
