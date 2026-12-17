@@ -972,6 +972,7 @@ Rules:
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
+    let mut nudged_empty_turn_count: u8 = 0;
     let mut nudged_completeness = false;
     let mut tool_errors_count: i64 = 0;
     let wo_started_at = Instant::now();
@@ -1063,6 +1064,47 @@ Rules:
                     || lower.starts_with("let me ")
                     || lower.starts_with("agora vou"));
             let unverified_edits = edited_since_verify && wo.verify_cmd.is_some();
+
+            // Recovery 1: Local model (e.g. granite4/qwen) produced an empty turn or dropped a malformed
+            // JSON tool call (eval_count > 0, content == "", tool_calls == []) before touching ANY file!
+            if touched_files.is_empty() && nudged_empty_turn_count < 2 && step < wo.max_steps {
+                nudged_empty_turn_count += 1;
+                let nudge_msg = if trimmed.is_empty() {
+                    format!(
+                        "Your previous turn produced no valid tool call (likely malformed JSON escaping inside write_file/patch_file arguments). Retry now: invoke `write_file` or `patch_file` with strictly valid JSON escaping (use \\n for newlines and \\\" for quotes) for target: {}.",
+                        files_hint_str
+                    )
+                } else {
+                    format!(
+                        "You replied in plain text without editing any file (0 files modified). Do NOT paste code in chat — invoke the `write_file` or `patch_file` tool directly right now for: {}.",
+                        files_hint_str
+                    )
+                };
+                if !trimmed.is_empty() {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": resp.content
+                    }));
+                }
+                messages.push(json!({
+                    "role": "user",
+                    "content": nudge_msg
+                }));
+                let _ = db.add_work_order_step(
+                    &wo.id,
+                    step,
+                    "guard",
+                    Some("empty_turn_retry"),
+                    "Recovered empty/no-tool turn",
+                    if trimmed.is_empty() {
+                        "Model emitted empty/unparsed tool turn (0 files touched) — nudged to retry with strict JSON escaping."
+                    } else {
+                        "Model replied in prose without tool calls (0 files touched) — nudged to invoke write_file/patch_file."
+                    },
+                    t0.elapsed().as_millis() as i64,
+                );
+                continue;
+            }
 
             if !nudged_premature_stop && step < wo.max_steps && (looks_mid_task || unverified_edits) {
                 nudged_premature_stop = true;

@@ -230,18 +230,31 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
     healed
 }
 
-/// Persists ONLY genuinely unanswered unread peer-to-peer messages (`codex`/`claude`/`gemini`/`dashboard`)
+/// Persists ONLY genuinely unanswered, recent unread peer-to-peer messages (`codex`/`claude`/`gemini`/`dashboard`)
 /// to `~/.equinox/urgent_inbox.json` so PreToolUse hooks can inject them mid-turn in <0.2ms.
+/// Stale broadcast messages (`to_provider == "all"` >45m old) and direct messages >4h old are skipped.
 pub fn sync_urgent_inbox_disk_cache(db: &Db) -> usize {
     let _ = sweep_replied_peer_messages(db);
     let msgs = match db.list_agent_messages(None, true, 40) {
         Ok(m) => m,
         Err(_) => return 0,
     };
+    let now = Utc::now();
     let entries: Vec<UrgentInboxEntry> = msgs
         .into_iter()
         .filter(|m| m.status == "unread" && is_peer_provider(&m.from_provider))
         .filter(|m| !m.from_provider.eq_ignore_ascii_case(&m.to_provider))
+        .filter(|m| {
+            let age = chrono::DateTime::parse_from_rfc3339(&m.created_at)
+                .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                .unwrap_or(0);
+            let max_age = if m.to_provider.eq_ignore_ascii_case("all") {
+                2700 // 45m max for broad "all" broadcasts
+            } else {
+                AUTO_WAKE_MAX_AGE_SECS // 4h max for direct peer messages
+            };
+            age <= max_age
+        })
         .take(20)
         .map(|m| UrgentInboxEntry {
             id: m.id,
@@ -1086,6 +1099,33 @@ mod tests {
             .unwrap();
         assert_eq!(acked, 1);
         assert!(db.list_agent_messages(None, true, 10).unwrap().is_empty());
+
+        // Stale broadcast (>45m) should be excluded from urgent inbox count while fresh direct stays included
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_stale_all".into(),
+            from_provider: "codex".into(),
+            to_provider: "all".into(),
+            project: "Hearthbar".into(),
+            subject: "Old broadcast".into(),
+            body: "Old info".into(),
+            thread_id: "thr_2".into(),
+            status: "unread".into(),
+            created_at: (Utc::now() - chrono::Duration::minutes(90)).to_rfc3339(),
+        })
+        .unwrap();
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_fresh_direct".into(),
+            from_provider: "codex".into(),
+            to_provider: "gemini".into(),
+            project: "Hearthbar".into(),
+            subject: "Fresh order".into(),
+            body: "Run Onda 2".into(),
+            thread_id: "thr_3".into(),
+            status: "unread".into(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(sync_urgent_inbox_disk_cache(&db), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

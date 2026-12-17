@@ -147,6 +147,26 @@ enum Commands {
         verify: Option<String>,
         #[arg(long, default_value = "cli")]
         by: String,
+        /// Wait up to 150s for the local GPU work order to finish and print final status + summary
+        #[arg(long)]
+        wait: bool,
+    },
+    /// CLI-First: Master Cross-Provider Session Spawner (launch Claude, Codex, Antigravity/Gemini, or Local GPU)
+    Spawn {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "cli")]
+        by: String,
+        #[arg(long)]
+        keep_listening: bool,
     },
     /// CLI-First: capture a structured cross-provider session handoff (git branch + diff-stat)
     Handoff {
@@ -436,18 +456,45 @@ async fn main() -> Result<()> {
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| ".".into())
                 });
-                let res = orchestrator::acquire_file_leases(
-                    &db,
-                    &tx,
-                    orchestrator::AcquireLeaseReq {
-                        repo_path,
-                        files,
-                        holder_provider: provider,
-                        holder_session: Some("cli".into()),
-                        reason: Some("CLI lease".into()),
-                        ttl_mins: Some(ttl),
-                    },
-                )?;
+                // Prefer live HTTP daemon first so Dashboard SSE & warm caches update instantaneously!
+                let http_url = format!("{}/api/orchestrator/leases", cfg.base_url());
+                let http_ok = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(2000))
+                    .build()
+                    .ok()
+                    .map(|c| {
+                        c.post(&http_url).json(&serde_json::json!({
+                            "repo_path": repo_path,
+                            "files": files,
+                            "holder_provider": provider,
+                            "holder_session": "cli",
+                            "reason": "CLI lease",
+                            "ttl_mins": ttl,
+                        }))
+                    });
+                let live_res = if let Some(req) = http_ok {
+                    match req.send().await {
+                        Ok(r) if r.status().is_success() => r.json::<orchestrator::LeaseAcquireResult>().await.ok(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let res = match live_res {
+                    Some(r) => r,
+                    None => orchestrator::acquire_file_leases(
+                        &db,
+                        &tx,
+                        orchestrator::AcquireLeaseReq {
+                            repo_path,
+                            files,
+                            holder_provider: provider,
+                            holder_session: Some("cli".into()),
+                            reason: Some("CLI lease".into()),
+                            ttl_mins: Some(ttl),
+                        },
+                    )?,
+                };
                 println!(
                     "Reservados: {} | Conflitos: {}",
                     res.acquired.len(),
@@ -471,18 +518,45 @@ async fn main() -> Result<()> {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let (tx, _) = broadcast::channel::<String>(8);
             if let (Some(target), Some(subj), Some(text)) = (to, subject, body) {
-                let msg = orchestrator::send_agent_message(
-                    &db,
-                    &tx,
-                    orchestrator::SendAgentMsgReq {
-                        from_provider: provider,
-                        to_provider: target,
-                        project: Some(project),
-                        subject: subj,
-                        body: text,
-                        thread_id: None,
-                    },
-                )?;
+                // Prefer live HTTP daemon first so Dashboard SSE & urgent inbox update instantaneously!
+                let http_url = format!("{}/api/orchestrator/messages", cfg.base_url());
+                let live_msg = if let Ok(c) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(2000))
+                    .build()
+                {
+                    match c
+                        .post(&http_url)
+                        .json(&serde_json::json!({
+                            "from_provider": provider,
+                            "to_provider": target,
+                            "project": project,
+                            "subject": subj,
+                            "body": text,
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r.json::<db::AgentMessage>().await.ok(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let msg = match live_msg {
+                    Some(m) => m,
+                    None => orchestrator::send_agent_message(
+                        &db,
+                        &tx,
+                        orchestrator::SendAgentMsgReq {
+                            from_provider: provider,
+                            to_provider: target,
+                            project: Some(project),
+                            subject: subj,
+                            body: text,
+                            thread_id: None,
+                        },
+                    )?,
+                };
                 println!("Enviado [{}] {} -> {}: {}", msg.id, msg.from_provider, msg.to_provider, msg.subject);
             } else {
                 let target = if provider == "all" { None } else { Some(provider.as_str()) };
@@ -506,10 +580,11 @@ async fn main() -> Result<()> {
             engine,
             verify,
             by,
+            wait,
         } => {
             let url = format!("{}/api/work-orders", cfg.base_url());
             let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(12))
+                .timeout(std::time::Duration::from_secs(15))
                 .build()?;
             let resp = client
                 .post(&url)
@@ -524,7 +599,62 @@ async fn main() -> Result<()> {
                 .send()
                 .await?;
             let text = resp.text().await?;
-            println!("{text}");
+            if !wait {
+                println!("{text}");
+            } else {
+                let created: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                let wo_id = created.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if wo_id.is_empty() {
+                    println!("{text}");
+                } else {
+                    let poll_url = format!("{}/api/work-orders/{wo_id}", cfg.base_url());
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+                    let mut final_body = text;
+                    while std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        if let Ok(r) = client.get(&poll_url).send().await {
+                            if let Ok(t) = r.text().await {
+                                final_body = t.clone();
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                                    let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                                    if matches!(st, "succeeded" | "applied" | "failed" | "cancelled") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    println!("{final_body}");
+                }
+            }
+        }
+        Commands::Spawn {
+            to,
+            repo,
+            title,
+            prompt,
+            model,
+            by,
+            keep_listening,
+        } => {
+            let url = format!("{}/api/orchestrator/sessions/spawn", cfg.base_url());
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?;
+            let resp = client
+                .post(&url)
+                .json(&serde_json::json!({
+                    "target_provider": to,
+                    "requested_by": by,
+                    "model": model,
+                    "repo_path": repo,
+                    "title": title,
+                    "prompt": prompt,
+                    "keep_listening": keep_listening,
+                }))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
         }
         Commands::Handoff {
             project,

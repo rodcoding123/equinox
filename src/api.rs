@@ -1854,9 +1854,31 @@ async fn get_orchestrator_overview(State(state): State<AppState>) -> impl IntoRe
 }
 
 async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(hit) = warm_cache::get("topology") {
+        if hit.stale && warm_cache::try_begin_refresh("topology") {
+            let db = state.db.clone();
+            let cfg_lock = state.cfg.clone();
+            let engine = state.engine.clone();
+            tokio::spawn(async move {
+                let cfg = cfg_lock.read().await.clone();
+                let snap = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
+                if let Ok(v) = serde_json::to_value(&snap) {
+                    warm_cache::put("topology", v, 15);
+                    return;
+                }
+                warm_cache::end_refresh("topology");
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
     let cfg = state.cfg.read().await.clone();
     let snap = orchestrator::build_live_topology_snapshot(&state.db, &cfg, &state.engine).await;
-    Json(snap)
+    if let Ok(v) = serde_json::to_value(&snap) {
+        warm_cache::put("topology", v.clone(), 15);
+        return (StatusCode::OK, Json(v)).into_response();
+    }
+    (StatusCode::OK, Json(snap)).into_response()
 }
 
 async fn acquire_orchestrator_leases(

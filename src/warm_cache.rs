@@ -5,6 +5,7 @@ use crate::economics;
 use crate::insights;
 use crate::kaizen;
 use crate::llm::LocalEngineManager;
+use crate::orchestrator;
 use crate::providers;
 use crate::setup::{self, InstallJobState};
 use crate::worker;
@@ -237,6 +238,12 @@ pub fn spawn_background_prewarmer(
                     if let Ok(v) = serde_json::to_value(&snap) {
                         put("agora", v, 30);
                     }
+                }
+
+                // 3b. Warm Live Flow Topology snapshot so /api/orchestrator/topology responds in <2ms!
+                let topo = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
+                if let Ok(v) = serde_json::to_value(&topo) {
+                    put("topology", v, 15);
                 }
 
                 // 4. Warm Benchmarks (7d & 30d), Economics (7d & 30d), Context Diet, Kaizen — ALL instant from warm facets!
