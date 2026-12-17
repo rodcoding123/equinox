@@ -32,7 +32,11 @@ pub async fn detect_providers(cfg: &EquinoxConfig) -> Vec<ProviderStatus> {
 
     let mut out = Vec::new();
     for (id, label, bin_name) in specs {
-        let path = which_binary(&bin_name);
+        let path = if id == "gemini" {
+            which_binary("agy").or_else(|| which_binary(&bin_name))
+        } else {
+            which_binary(&bin_name)
+        };
         let version = if let Some(ref p) = path {
             probe_cli_version(p).await
         } else {
@@ -64,41 +68,94 @@ async fn probe_cli_version(bin: &PathBuf) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Builds CLI arguments for `run_subscription_cli` WITHOUT embedding the prompt on the command line
+/// (the prompt is ALWAYS piped over `stdin` so Windows `cmd.exe`'s 8,191-char limit is never hit!).
+fn build_subscription_cli_args(
+    provider: &str,
+    is_agy: bool,
+    cwd: Option<&str>,
+) -> Result<Vec<String>> {
+    match provider {
+        "claude" => Ok(vec![
+            "-p".into(),
+            "--permission-mode".into(),
+            "acceptEdits".into(),
+            "--output-format".into(),
+            "text".into(),
+        ]),
+        "codex" => {
+            let mut args = vec![
+                "exec".into(),
+                "-s".into(),
+                "workspace-write".into(),
+                "--skip-git-repo-check".into(),
+            ];
+            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
+                args.push("-C".into());
+                args.push(dir.to_string());
+            }
+            args.push("-".into()); // Read full prompt from stdin (zero command-line length limit!)
+            Ok(args)
+        }
+        "gemini" => {
+            if is_agy {
+                Ok(vec!["-p".into(), "--mode".into(), "accept-edits".into()])
+            } else {
+                Ok(vec!["-p".into(), String::new()])
+            }
+        }
+        other => Err(anyhow!("Unsupported subscription CLI provider: {other}")),
+    }
+}
+
 pub async fn run_subscription_cli(
     cfg: &EquinoxConfig,
     provider: &str,
     prompt: &str,
     cwd: Option<&str>,
 ) -> Result<String> {
-    let (bin_name, args): (&str, Vec<&str>) = match provider {
-        "claude" => (&cfg.providers.claude_bin, vec!["-p", prompt, "--output-format", "text"]),
-        "codex" => (&cfg.providers.codex_bin, vec!["exec", prompt]),
-        "gemini" => (&cfg.providers.gemini_bin, vec!["-p", prompt]),
+    let (bin_path, is_agy) = match provider {
+        "claude" => (
+            which_binary(&cfg.providers.claude_bin).ok_or_else(|| {
+                anyhow!("Provider CLI `{}` not found on PATH. Install it or update ~/.equinox/config.toml.", cfg.providers.claude_bin)
+            })?,
+            false,
+        ),
+        "codex" => (
+            which_binary(&cfg.providers.codex_bin).ok_or_else(|| {
+                anyhow!("Provider CLI `{}` not found on PATH. Install it or update ~/.equinox/config.toml.", cfg.providers.codex_bin)
+            })?,
+            false,
+        ),
+        "gemini" => {
+            if let Some(p) = which_binary("agy") {
+                (p, true)
+            } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
+                (p, false)
+            } else {
+                return Err(anyhow!(
+                    "CLI `agy`/`{}` não encontrado no PATH. Para delegar ao Antigravity sem CLI, use `equinox_spawn_session(target_provider=\"gemini\")` (roteia via Relay Daemon do App) ou instale `agy`.",
+                    cfg.providers.gemini_bin
+                ));
+            }
+        }
         other => return Err(anyhow!("Unsupported subscription CLI provider: {other}")),
     };
 
-    let bin_path = which_binary(bin_name).ok_or_else(|| {
-        anyhow!("Provider CLI `{bin_name}` not found on PATH. Install it or update ~/.equinox/config.toml.")
-    })?;
-
-    let mut cmd = build_os_command(&bin_path, &args);
-    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+    let args_owned = build_subscription_cli_args(provider, is_agy, cwd)?;
+    let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+    let mut cmd = build_os_command(&bin_path, &arg_refs);
+    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
         cmd.current_dir(dir);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 360)
         .await
-        .map_err(|_| anyhow!("Provider `{provider}` timed out after 300s"))?
-        .with_context(|| format!("Failed spawning `{provider}` CLI"))?;
+        .map_err(|e| anyhow!("Provider `{provider}` falhou: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
+    if !ok {
         return Err(anyhow!(
-            "Provider `{provider}` exited with {:?}: {}",
-            output.status.code(),
+            "Provider `{provider}` exited with error: {}",
             if !stderr.is_empty() { stderr } else { stdout }
         ));
     }
@@ -908,5 +965,21 @@ mod tests {
         assert_eq!(x.input_tokens, 5000);
         assert_eq!(x.output_tokens, 40);
         assert!(x.est_cost_usd > 0.0);
+    }
+
+    #[test]
+    fn subscription_cli_args_pipe_prompt_via_stdin_without_cmd_length_limit() {
+        let codex_args = build_subscription_cli_args("codex", false, None).unwrap();
+        assert!(codex_args.contains(&"exec".to_string()));
+        assert!(codex_args.contains(&"workspace-write".to_string()));
+        assert_eq!(codex_args.last().map(String::as_str), Some("-"));
+
+        let claude_args = build_subscription_cli_args("claude", false, None).unwrap();
+        assert!(claude_args.contains(&"-p".to_string()));
+        assert!(claude_args.contains(&"acceptEdits".to_string()));
+
+        let agy_args = build_subscription_cli_args("gemini", true, None).unwrap();
+        assert!(agy_args.contains(&"--mode".to_string()));
+        assert!(agy_args.contains(&"accept-edits".to_string()));
     }
 }

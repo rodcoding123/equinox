@@ -492,6 +492,10 @@ pub struct LocalEngineConfig {
     pub mode: String,
     pub endpoint: String,
     pub model: String,
+    /// Optional dedicated heavier local coding model for Work Orders (`equinox_offload_task`),
+    /// while `model` stays fast & resident for context compression, Shadow Copilot, and triage.
+    #[serde(default)]
+    pub coder_model: Option<String>,
     pub api_key: Option<String>,
     pub idle_unload_secs: u64,
     pub llama_server_bin: Option<String>,
@@ -503,6 +507,21 @@ pub struct LocalEngineConfig {
     pub spec_mtp: bool,
     pub lazy_mode: String,
     pub extra_args: Vec<String>,
+}
+
+impl LocalEngineConfig {
+    /// Returns a cloned config targeting `coder_model` when configured (for Work Order code editing),
+    /// otherwise falls back cleanly to `self.model`.
+    pub fn for_coder_role(&self) -> Self {
+        let mut c = self.clone();
+        if let Some(ref cm) = self.coder_model {
+            let trimmed = cm.trim();
+            if !trimmed.is_empty() {
+                c.model = trimmed.to_string();
+            }
+        }
+        c
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +646,7 @@ impl Default for EquinoxConfig {
                 mode: "auto".to_string(),
                 endpoint: "http://127.0.0.1:8080/v1".to_string(),
                 model: "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string(),
+                coder_model: None,
                 api_key: None,
                 idle_unload_secs: 600,
                 llama_server_bin: Some("llama-server".to_string()),

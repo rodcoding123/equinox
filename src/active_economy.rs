@@ -100,6 +100,7 @@ struct ActiveEconomyInner {
     active_offers: HashMap<String, ActiveWorkOffer>,
     last_offer_sent_at: HashMap<String, Instant>,
     last_shadow_by_key: HashMap<(String, String), (String, Instant)>, // (repo, stage_kind) -> (content_hash, when)
+    completed_shadow_hashes: std::collections::HashSet<String>, // bounded per-file dedupe across cycles
     recent_shadows: VecDeque<ShadowReviewItem>,
     total_offers_sent: u64,
     total_shadow_runs: u64,
@@ -590,12 +591,88 @@ fn stage_already_fresh(repo_path: &str, stage_kind: &str, content_hash: &str, cd
 }
 
 fn stage_exact_hash_done(repo_path: &str, stage_kind: &str, content_hash: &str) -> bool {
-    let key = (normalize_repo_key(repo_path), stage_kind.to_string());
+    let norm = normalize_repo_key(repo_path);
+    let key = (norm.clone(), stage_kind.to_string());
+    let flat_key = format!("{norm}|{stage_kind}|{content_hash}");
     let g = state().lock().unwrap();
-    g.last_shadow_by_key
-        .get(&key)
-        .map(|(h, _)| h == content_hash)
-        .unwrap_or(false)
+    g.completed_shadow_hashes.contains(&flat_key)
+        || g.last_shadow_by_key
+            .get(&key)
+            .map(|(h, _)| h == content_hash)
+            .unwrap_or(false)
+}
+
+/// Maps a source file path to its exact (language, mandatory test framework, code fence)
+/// so small local models NEVER mix languages/frameworks (e.g. Python/Vitest on `.gd` Godot scripts).
+pub fn detect_lang_and_test_framework(rel_path: &str) -> (&'static str, &'static str, &'static str) {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "gd" => (
+            "GDScript (Godot 4)",
+            "script headless `extends SceneTree` com `assert(...)` e `quit(0)` — PROIBIDO Python, Vitest ou Jest",
+            "gdscript",
+        ),
+        "rs" => (
+            "Rust",
+            "`#[cfg(test)] mod tests` com `#[test]` e `assert_eq!` — PROIBIDO JS/Python",
+            "rust",
+        ),
+        "ts" | "tsx" => (
+            "TypeScript",
+            "Vitest (`import { describe, it, expect } from 'vitest'`)",
+            "ts",
+        ),
+        "js" | "jsx" | "mjs" | "cjs" => (
+            "JavaScript",
+            "Vitest ou `node:test` (`import test from 'node:test'; import assert from 'node:assert/strict'`)",
+            "js",
+        ),
+        "py" => ("Python", "pytest (`def test_...(): assert ...`)", "python"),
+        "go" => ("Go", "`testing` (`func TestXxx(t *testing.T)`)", "go"),
+        "php" => ("PHP", "PHPUnit (`public function test...(): void`)", "php"),
+        "vue" | "svelte" => (
+            "TypeScript / Component",
+            "Vitest (`import { describe, it, expect } from 'vitest'`)",
+            "ts",
+        ),
+        _ => ("código fonte", "testes unitários idiomáticos da linguagem do arquivo", "text"),
+    }
+}
+
+/// Strips binary diff notices (`Binary files ... differ`) and non-code asset hunks
+/// so Shadow Copilot never wastes GPU cycles reviewing `.ogg`/`.png`/`.exe` binaries.
+pub fn strip_binary_diff_lines(diff: &str) -> String {
+    let mut out = Vec::new();
+    let mut skip_section = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            let low = line.to_ascii_lowercase();
+            skip_section = [
+                ".ogg", ".wav", ".mp3", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov",
+                ".exe", ".dll", ".pck", ".so", ".dylib", ".ttf", ".otf", ".woff", ".woff2",
+                ".import", ".lock", "package-lock.json", "cargo.lock", "/.qa/",
+            ]
+            .iter()
+            .any(|ext| low.contains(ext));
+            if !skip_section {
+                out.push(line);
+            }
+            continue;
+        }
+        if skip_section {
+            continue;
+        }
+        let t = line.trim_start();
+        if t.starts_with("Binary files ") || t.starts_with("GIT binary patch") {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n").trim().to_string()
 }
 
 /// Picks the next uncompleted read-only Shadow Copilot stage for `repo_path` and executes it on the idle local GPU.
@@ -763,8 +840,14 @@ async fn run_next_shadow_stage_for_repo(
                 g.gpu_idle_mins = 0;
                 g.total_shadow_runs += 1;
                 g.total_tokens_saved += tokens_saved;
+                let norm_r = normalize_repo_key(repo_path);
+                if g.completed_shadow_hashes.len() >= 128 {
+                    g.completed_shadow_hashes.clear();
+                }
+                g.completed_shadow_hashes
+                    .insert(format!("{norm_r}|{}|{}", stage.kind, stage.content_hash));
                 g.last_shadow_by_key.insert(
-                    (normalize_repo_key(repo_path), stage.kind.to_string()),
+                    (norm_r, stage.kind.to_string()),
                     (stage.content_hash, Instant::now()),
                 );
                 g.recent_shadows.push_front(item);
@@ -839,8 +922,10 @@ fn plan_shadow_stage(
     let dirty_files = collect_dirty_code_paths(repo_path);
 
     // Stage 2: Autonomous Unit Test Blueprint for modified source files without companion test changes
-    if let Some((rel_path, snippet)) = find_untested_modified_source(repo_path, &dirty_files) {
-        let stage_hash = fnv1a_hex(&format!("test:{rel_path}\n{snippet}"));
+    // Advances automatically to the NEXT untested file whose hash hasn't been audited yet!
+    if let Some((rel_path, snippet, stage_hash)) =
+        find_next_untested_modified_source(repo_path, &dirty_files)
+    {
         let done_same = stage_exact_hash_done(repo_path, "shadow_test_draft", &stage_hash);
         if (!force_manual
             && !stage_already_fresh(repo_path, "shadow_test_draft", &stage_hash, shadow_cd))
@@ -850,15 +935,18 @@ fn plan_shadow_stage(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&rel_path);
+            let (lang_name, framework_rule, code_fence) = detect_lang_and_test_framework(&rel_path);
             let raw_tokens = (snippet.len() as i64 / 4).max(500);
             return Some(PlannedShadowStage {
                 kind: "shadow_test_draft",
                 kind_label_pt: "Blueprint Testes",
                 target_file: Some(rel_path.clone()),
                 content_hash: stage_hash,
-                action_pt: format!("Shadow Copilot criando blueprint de testes para {basename} ({project})…"),
-                system_prompt: "Você é o Equinox Shadow Copilot (GPU local $0, somente leitura). Escreva um blueprint enxuto e pronto para uso de 2–3 testes unitários cirúrgicos cobrindo edge cases do arquivo modificado. Use o framework idiomático da linguagem (Vitest/Jest para TS/JS, #[test] para Rust, GUT/assert para GDScript .gd, pytest para Python). Máximo 260 palavras + 1 bloco de código limpo pronto para colar ou passar ao `equinox_offload_task`.",
-                user_prompt: format!("Projeto: {project} (ativo em {provider_lbl})\nArquivo modificado sem teste acompanhando: `{rel_path}`\n\n=== TRECHO / DIFF ===\n{snippet}"),
+                action_pt: format!("Shadow Copilot criando blueprint de testes ({lang_name}) para {basename}…"),
+                system_prompt: "Você é o Equinox Shadow Copilot (GPU local $0, somente leitura). Escreva um blueprint enxuto e pronto para uso de 2–3 testes unitários cirúrgicos cobrindo edge cases do arquivo modificado. RESPEITE ESTRITAMENTE a Linguagem e o Framework obrigatórios informados no prompt do usuário — NUNCA misture sintaxe de outra linguagem. Máximo 240 palavras + 1 bloco de código limpo pronto para colar ou delegar via `equinox_offload_task`.",
+                user_prompt: format!(
+                    "Projeto: {project} (ativo em {provider_lbl})\nArquivo modificado sem teste acompanhando: `{rel_path}`\nLinguagem OBRIGATÓRIA: **{lang_name}**\nFramework OBRIGATÓRIO: {framework_rule}\nBloco de código OBRIGATÓRIO: ```{code_fence}\n\n=== TRECHO / DIFF ===\n{snippet}"
+                ),
                 max_tokens: 580,
                 est_tokens_saved: raw_tokens + 1700,
                 memory_title: format!("Blueprint de Testes ({model_name}): {project} / {basename}"),
@@ -867,11 +955,10 @@ fn plan_shadow_stage(
         }
     }
 
-    // Stage 3: Surgical Big-File Dossier for modified >420-line files (saves 8k-20k tokens on sibling AI reads!)
-    if let Some((rel_path, total_lines, file_bytes, digest_input)) =
-        find_large_modified_source(repo_path, &dirty_files)
+    // Stage 3: Surgical Big-File Dossier for modified >420-line files (advances to next unaudited large file!)
+    if let Some((rel_path, total_lines, file_bytes, digest_input, stage_hash)) =
+        find_next_large_modified_source(repo_path, &dirty_files)
     {
-        let stage_hash = fnv1a_hex(&format!("digest:{rel_path}:{total_lines}\n{digest_input}"));
         let done_same = stage_exact_hash_done(repo_path, "shadow_digest", &stage_hash);
         if (!force_manual
             && !stage_already_fresh(repo_path, "shadow_digest", &stage_hash, shadow_cd))
@@ -987,7 +1074,10 @@ fn pick_untested_sources_from_paths(dirty_paths: &[String]) -> Vec<String> {
     out
 }
 
-fn find_untested_modified_source(repo_path: &str, dirty_paths: &[String]) -> Option<(String, String)> {
+fn find_next_untested_modified_source(
+    repo_path: &str,
+    dirty_paths: &[String],
+) -> Option<(String, String, String)> {
     for rel in pick_untested_sources_from_paths(dirty_paths) {
         let full = Path::new(repo_path).join(&rel);
         let Ok(content) = std::fs::read_to_string(&full) else {
@@ -1009,7 +1099,11 @@ fn find_untested_modified_source(repo_path: &str, dirty_paths: &[String]) -> Opt
         } else if snippet.len() > MAX_STAGE_SNIPPET_CHARS {
             snippet = snippet.chars().take(MAX_STAGE_SNIPPET_CHARS).collect();
         }
-        return Some((rel, snippet));
+        let stage_hash = fnv1a_hex(&format!("test:{rel}\n{snippet}"));
+        if stage_exact_hash_done(repo_path, "shadow_test_draft", &stage_hash) {
+            continue;
+        }
+        return Some((rel, snippet, stage_hash));
     }
     None
 }
@@ -1043,11 +1137,11 @@ fn extract_symbol_outline(content: &str, max_lines: usize) -> String {
     out.join("\n")
 }
 
-fn find_large_modified_source(
+fn find_next_large_modified_source(
     repo_path: &str,
     dirty_paths: &[String],
-) -> Option<(String, usize, u64, String)> {
-    let mut best: Option<(String, usize, u64, String)> = None;
+) -> Option<(String, usize, u64, String, String)> {
+    let mut best: Option<(String, usize, u64, String, String)> = None;
     for rel in dirty_paths {
         if crate::hooks::is_test_file(rel) {
             continue;
@@ -1067,59 +1161,80 @@ fn find_large_modified_source(
         if lines < 420 {
             continue;
         }
+        let outline = extract_symbol_outline(&content, 38);
+        let head: String = content.chars().take(2400).collect();
+        let tail: String = content
+            .chars()
+            .rev()
+            .take(900)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let digest_input = format!(
+            "=== SÍMBOLOS DETECTADOS ===\n{outline}\n\n=== INÍCIO DO ARQUIVO ===\n{head}\n\n=== FINAL DO ARQUIVO ===\n{tail}"
+        );
+        let stage_hash = fnv1a_hex(&format!("digest:{rel}:{lines}\n{digest_input}"));
+        if stage_exact_hash_done(repo_path, "shadow_digest", &stage_hash) {
+            continue;
+        }
         let replace = best.as_ref().map(|b| lines > b.1).unwrap_or(true);
         if replace {
-            let outline = extract_symbol_outline(&content, 38);
-            let head: String = content.chars().take(2400).collect();
-            let tail: String = content
-                .chars()
-                .rev()
-                .take(900)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            let digest_input = format!(
-                "=== SÍMBOLOS DETECTADOS ===\n{outline}\n\n=== INÍCIO DO ARQUIVO ===\n{head}\n\n=== FINAL DO ARQUIVO ===\n{tail}"
-            );
-            best = Some((rel.clone(), lines, bytes, digest_input));
+            best = Some((rel.clone(), lines, bytes, digest_input, stage_hash));
         }
     }
     best
 }
 
+const SHADOW_DIFF_EXCLUDES: &[&str] = &[
+    "--",
+    ".",
+    ":(exclude)*.ogg",
+    ":(exclude)*.wav",
+    ":(exclude)*.mp3",
+    ":(exclude)*.png",
+    ":(exclude)*.jpg",
+    ":(exclude)*.jpeg",
+    ":(exclude)*.webp",
+    ":(exclude)*.mp4",
+    ":(exclude)*.exe",
+    ":(exclude)*.dll",
+    ":(exclude)*.pck",
+    ":(exclude)*.import",
+    ":(exclude)*.lock",
+    ":(exclude)package-lock.json",
+    ":(exclude)Cargo.lock",
+    ":(exclude).qa/**",
+];
+
 fn collect_readonly_git_diff(repo_path: &str) -> Option<(String, String)> {
-    let stat_out = Command::new("git")
-        .args(["-C", repo_path, "diff", "--stat"])
-        .output()
-        .ok()?;
+    let mut stat_args = vec!["-C", repo_path, "diff", "--stat"];
+    stat_args.extend_from_slice(SHADOW_DIFF_EXCLUDES);
+    let stat_out = Command::new("git").args(&stat_args).output().ok()?;
     let mut stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
 
-    let diff_out = Command::new("git")
-        .args(["-C", repo_path, "diff", "-U2", "--no-color"])
-        .output()
-        .ok()?;
-    let mut diff = String::from_utf8_lossy(&diff_out.stdout).trim().to_string();
+    let mut diff_args = vec!["-C", repo_path, "diff", "-U2", "--no-color"];
+    diff_args.extend_from_slice(SHADOW_DIFF_EXCLUDES);
+    let diff_out = Command::new("git").args(&diff_args).output().ok()?;
+    let mut diff = strip_binary_diff_lines(&String::from_utf8_lossy(&diff_out.stdout));
 
     // Fallback to staged diff if unstaged is empty
     if diff.is_empty() {
-        if let Ok(st_out) = Command::new("git")
-            .args(["-C", repo_path, "diff", "--cached", "-U2", "--no-color"])
-            .output()
-        {
-            diff = String::from_utf8_lossy(&st_out.stdout).trim().to_string();
+        let mut st_diff_args = vec!["-C", repo_path, "diff", "--cached", "-U2", "--no-color"];
+        st_diff_args.extend_from_slice(SHADOW_DIFF_EXCLUDES);
+        if let Ok(st_out) = Command::new("git").args(&st_diff_args).output() {
+            diff = strip_binary_diff_lines(&String::from_utf8_lossy(&st_out.stdout));
         }
         if stat.is_empty() {
-            if let Ok(st_stat) = Command::new("git")
-                .args(["-C", repo_path, "diff", "--cached", "--stat"])
-                .output()
-            {
+            let mut st_stat_args = vec!["-C", repo_path, "diff", "--cached", "--stat"];
+            st_stat_args.extend_from_slice(SHADOW_DIFF_EXCLUDES);
+            if let Ok(st_stat) = Command::new("git").args(&st_stat_args).output() {
                 stat = String::from_utf8_lossy(&st_stat.stdout).trim().to_string();
             }
         }
     }
 
-    if diff.len() < 40 {
+    if diff.len() < 60 {
         return None;
     }
     if stat.len() > 1200 {
@@ -1173,5 +1288,20 @@ mod tests {
         assert!(outline.contains("L1: class_name AudioBank"));
         assert!(outline.contains("L3: func play_sfx(name):"));
         assert!(outline.contains("L5: pub fn compute_roi() {}"));
+
+        // Exact language/framework detection prevents Vitest/Python hallucinations on GDScript
+        let (gd_lang, gd_fw, gd_fence) = detect_lang_and_test_framework("src/assets/AudioBank.gd");
+        assert!(gd_lang.contains("GDScript"));
+        assert!(gd_fw.contains("extends SceneTree"));
+        assert_eq!(gd_fence, "gdscript");
+        let (rs_lang, _, rs_fence) = detect_lang_and_test_framework("src/worker.rs");
+        assert_eq!(rs_lang, "Rust");
+        assert_eq!(rs_fence, "rust");
+
+        // Binary diff filtering strips .ogg/.png sections while keeping real source hunks
+        let mixed_diff = "diff --git a/assets/heavy_cannon_04.ogg b/assets/heavy_cannon_04.ogg\nBinary files a/assets/heavy_cannon_04.ogg and b/assets/heavy_cannon_04.ogg differ\ndiff --git a/src/worker.rs b/src/worker.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n";
+        let clean_diff = strip_binary_diff_lines(mixed_diff);
+        assert!(!clean_diff.contains("heavy_cannon_04.ogg"));
+        assert!(clean_diff.contains("src/worker.rs") && clean_diff.contains("+new"));
     }
 }

@@ -935,8 +935,8 @@ pub async fn execute_work_order(
 A frontier planner (or operator) has already designed the specification below. Your job is to execute it faithfully, cleanly, and with minimal wasted steps inside the workspace.
 
 Rules:
-1. Always inspect existing files with `read_file` or `search_text` before editing.
-2. Prefer `patch_file` (exact replacement) for modifying existing files and `write_file` for new files.
+1. Always inspect existing files with `read_file` or `search_text` before editing. Note that `read_file` prints 1-based line numbers (`42: code`).
+2. For modifying existing files, PREFER `replace_lines(path, start_line, end_line, new_text)` using the exact line numbers from `read_file` (never include line-number prefixes in `new_text`). You may also use `patch_file` for targeted snippet replacements, or `write_file` for creating new files (or rewriting small files <= 250 lines).
 3. Never touch files outside the workspace. Never invent tests or skip requirements.
 4. When a verification command is provided, run `run_verify` after your edits and fix any failures before calling `finish`.
 5. When done, call `finish` with a concise, accurate summary of what changed and verification status.
@@ -976,8 +976,9 @@ Rules:
     let mut nudged_completeness = false;
     let mut tool_errors_count: i64 = 0;
     let wo_started_at = Instant::now();
+    let coder_engine_cfg = cfg.local_engine.for_coder_role();
     if wo.local_model.trim().is_empty() {
-        wo.local_model = cfg.local_engine.model.clone();
+        wo.local_model = coder_engine_cfg.model.clone();
     }
     if wo.task_category.trim().is_empty() || wo.task_category == "other" {
         wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
@@ -1005,9 +1006,14 @@ Rules:
         }
         let remaining_sla = Duration::from_secs((LOCAL_HARD_SLA_SECS - elapsed_secs).max(15));
         let t0 = Instant::now();
+        let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
+            0.25
+        } else {
+            0.12
+        };
         let resp = match tokio::time::timeout(
             remaining_sla,
-            engine.chat(&cfg.local_engine, &messages, Some(&tools), 0.15, 6144),
+            engine.chat(&coder_engine_cfg, &messages, Some(&tools), step_temp, 6144),
         )
         .await
         {
@@ -1071,12 +1077,12 @@ Rules:
                 nudged_empty_turn_count += 1;
                 let nudge_msg = if trimmed.is_empty() {
                     format!(
-                        "Your previous turn produced no valid tool call (likely malformed JSON escaping inside write_file/patch_file arguments). Retry now: invoke `write_file` or `patch_file` with strictly valid JSON escaping (use \\n for newlines and \\\" for quotes) for target: {}.",
+                        "Your previous turn produced no valid tool call (likely malformed JSON escaping inside write_file/replace_lines/patch_file arguments). Retry now: invoke `replace_lines`, `write_file`, or `patch_file` with strictly valid JSON escaping (use \\n for newlines and \\\" for quotes) for target: {}.",
                         files_hint_str
                     )
                 } else {
                     format!(
-                        "You replied in plain text without editing any file (0 files modified). Do NOT paste code in chat — invoke the `write_file` or `patch_file` tool directly right now for: {}.",
+                        "You replied in plain text without editing any file (0 files modified). Do NOT paste code in chat — invoke `replace_lines` (for existing files), `write_file` (for new/small files), or `patch_file` directly right now for: {}.",
                         files_hint_str
                     )
                 };
@@ -1114,7 +1120,7 @@ Rules:
                 }));
                 messages.push(json!({
                     "role": "user",
-                    "content": "Do not stop mid-task. Finish your remaining patch_file/write_file edits and call run_verify now before writing your final summary."
+                    "content": "Do not stop mid-task. Finish your remaining replace_lines/patch_file/write_file edits and call run_verify now before writing your final summary."
                 }));
                 continue;
             }
@@ -1160,7 +1166,34 @@ Rules:
         }));
 
         let mut stop_loop = false;
-        for tc in &resp.tool_calls {
+        // When a model emits multiple `replace_lines` calls on the same file in a single turn,
+        // all line numbers refer to the file BEFORE that turn. Apply them in descending `start_line`
+        // order (bottom-to-top) so earlier edits never shift later line numbers!
+        let mut ordered_indices: Vec<usize> = (0..resp.tool_calls.len()).collect();
+        let has_multi_replace = resp
+            .tool_calls
+            .iter()
+            .filter(|tc| tc.name == "replace_lines")
+            .count()
+            > 1;
+        if has_multi_replace {
+            ordered_indices.sort_by(|&a, &b| {
+                let ta = &resp.tool_calls[a];
+                let tb = &resp.tool_calls[b];
+                if ta.name == "replace_lines" && tb.name == "replace_lines" {
+                    let pa = ta.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let pb = tb.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if pa == pb {
+                        let sa = ta.arguments.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let sb = tb.arguments.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0);
+                        return sb.cmp(&sa);
+                    }
+                }
+                a.cmp(&b)
+            });
+        }
+        for idx in ordered_indices {
+            let tc = &resp.tool_calls[idx];
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
             let (ok, output) = if tc.name == "run_verify" {
@@ -1188,7 +1221,7 @@ Rules:
             if !ok && tc.name != "run_verify" {
                 tool_errors_count += 1;
             }
-            if (tc.name == "write_file" || tc.name == "patch_file") && ok {
+            if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
                 edited_since_verify = true;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
                     let clean = p.trim().replace('\\', "/");
@@ -1278,7 +1311,7 @@ Rules:
             messages.push(json!({
                 "role": "user",
                 "content": format!(
-                    "FOCUS CHECK: You have spent {step} steps reading/searching without editing any file yet. Stop exploring unrelated files and immediately call `patch_file` or `write_file` on the target file(s) ({}), then call `run_verify` and `finish`.",
+                    "FOCUS CHECK: You have spent {step} steps reading/searching without editing any file yet. Stop exploring unrelated files and immediately call `replace_lines`, `patch_file`, or `write_file` on the target file(s) ({}), then call `run_verify` and `finish`.",
                     wo.files_hint.join(", ")
                 )
             }));
@@ -1291,7 +1324,7 @@ Rules:
             "role": "user",
             "content": "You reached the step limit. Do not call any tools. Provide a concise 2-4 sentence summary of what you inspected, changed, and verified."
         }));
-        if let Ok(wrap) = engine.chat(&cfg.local_engine, &messages, None, 0.15, 512).await {
+        if let Ok(wrap) = engine.chat(&coder_engine_cfg, &messages, None, 0.15, 512).await {
             wo.local_tokens_in += wrap.prompt_tokens;
             wo.local_tokens_out += wrap.completion_tokens;
             let cleaned = strip_tool_call_xml(wrap.content.trim());
@@ -2100,8 +2133,25 @@ fn worker_tool_schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "replace_lines",
+                "description": "Replace an inclusive 1-based line range [start_line..=end_line] in an existing file with new_text. Most reliable tool for editing existing files using line numbers returned by read_file. Do NOT include line-number prefixes in new_text.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer", "description": "1-based first line to replace (inclusive)"},
+                        "end_line": {"type": "integer", "description": "1-based last line to replace (inclusive)"},
+                        "new_text": {"type": "string", "description": "Replacement lines (without line-number prefixes)"}
+                    },
+                    "required": ["path", "start_line", "end_line", "new_text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "patch_file",
-                "description": "Replace an exact unique substring in an existing file.",
+                "description": "Replace a unique snippet in an existing file (supports exact and whitespace-tolerant line matching).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2288,6 +2338,92 @@ fn execute_worker_tool(
                 .collect();
             (true, out.join("\n"))
         }
+        "replace_lines" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let end_line = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(start_line as u64) as usize;
+            let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() || start_line == 0 || end_line + 1 < start_line {
+                return (
+                    false,
+                    "Invalid arguments: require non-empty `path` and 1-based `start_line` (use `end_line = start_line - 1` to insert without deleting)".to_string(),
+                );
+            }
+            let path = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
+                Ok(p) => p,
+                Err(e) => return (false, e.to_string()),
+            };
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => return (false, format!("Failed to read {rel}: {e}")),
+            };
+            let uses_crlf = content.contains("\r\n");
+            let ends_with_nl = content.ends_with('\n');
+            let norm_content = content.replace("\r\n", "\n");
+            let mut lines: Vec<String> = norm_content.lines().map(String::from).collect();
+            let total_before = lines.len();
+            if start_line > total_before + 1 {
+                return (
+                    false,
+                    format!("start_line {start_line} exceeds EOF+1 ({}) in {rel}", total_before + 1),
+                );
+            }
+            let cleaned_new = strip_read_file_line_prefixes(&new_text.replace("\r\n", "\n"));
+            let replacement_lines: Vec<String> = if cleaned_new.is_empty() {
+                Vec::new()
+            } else {
+                cleaned_new.lines().map(String::from).collect()
+            };
+            let rep_count = replacement_lines.len();
+            let (removed_count, range_label) = if start_line == total_before + 1 || end_line < start_line {
+                // Pure insert before `start_line` (or append at EOF when start_line == total_before + 1)
+                let insert_at = (start_line - 1).min(lines.len());
+                lines.splice(insert_at..insert_at, replacement_lines);
+                (0usize, format!("inserted at L{start_line}"))
+            } else {
+                let clamped_end = end_line.min(total_before);
+                lines.splice((start_line - 1)..clamped_end, replacement_lines);
+                (clamped_end - start_line + 1, format!("L{start_line}..=L{clamped_end}"))
+            };
+            let total_after = lines.len();
+            let mut updated = lines.join("\n");
+            if ends_with_nl && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            if uses_crlf {
+                updated = updated.replace('\n', "\r\n");
+            }
+            if updated == content {
+                return (
+                    false,
+                    format!(
+                        "NO-OP EDIT: `replace_lines` on {range_label} produced identical file content in {rel}. Inspect the actual error line and change the missing/broken lines (or use `write_file` if <= 250 lines)."
+                    ),
+                );
+            }
+            let preview_start = start_line.saturating_sub(3).max(1);
+            let preview_end = (start_line + rep_count + 2).min(total_after);
+            let preview: String = lines
+                .get((preview_start - 1)..preview_end)
+                .map(|slice| {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| format!("{}: {}", preview_start + i, l))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            match std::fs::write(&path, updated) {
+                Ok(_) => (
+                    true,
+                    format!(
+                        "Updated {range_label} ({removed_count} -> {rep_count} lines; total {total_after}L) in {rel}\n--- Resulting lines {preview_start}..={preview_end} ---\n{preview}"
+                    ),
+                ),
+                Err(e) => (false, format!("Failed to write {rel}: {e}")),
+            }
+        }
         "patch_file" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
@@ -2306,28 +2442,20 @@ fn execute_worker_tool(
                 Ok(c) => c,
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
-            // Normalize CRLF -> LF for matching so Windows git checkouts never break LF patches from LLMs
-            let uses_crlf = content.contains("\r\n");
-            let norm_content = content.replace("\r\n", "\n");
-            let norm_old = old_text.replace("\r\n", "\n");
-            let norm_new = new_text.replace("\r\n", "\n");
-            let count = norm_content.matches(&norm_old).count();
-            if count == 0 {
-                return (false, format!("old_text not found in {rel}"));
-            }
-            if count > 1 {
-                return (
-                    false,
-                    format!("old_text matched {count} times in {rel}; supply more context"),
-                );
-            }
-            let mut updated = norm_content.replacen(&norm_old, &norm_new, 1);
-            if uses_crlf {
-                updated = updated.replace('\n', "\r\n");
-            }
-            match std::fs::write(&path, updated) {
-                Ok(_) => (true, format!("Patched {rel} successfully")),
-                Err(e) => (false, format!("Failed to write {rel}: {e}")),
+            match apply_resilient_patch(&content, old_text, new_text, rel) {
+                Ok((updated, mode_note)) => {
+                    if updated == content {
+                        return (
+                            false,
+                            format!("NO-OP EDIT: `patch_file` produced identical content in {rel}. Supply different `new_text`."),
+                        );
+                    }
+                    match std::fs::write(&path, updated) {
+                        Ok(_) => (true, format!("Patched {rel} successfully ({mode_note})")),
+                        Err(e) => (false, format!("Failed to write {rel}: {e}")),
+                    }
+                }
+                Err(msg) => (false, msg),
             }
         }
         "write_file" => {
@@ -2982,4 +3110,271 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn replace_lines_and_resilient_patch_recover_whitespace_and_line_prefixes() {
+        let dir = std::env::temp_dir().join(format!("equinox_edit_resilient_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = "func foo():\n\tvar x = 1\n\tvar y = 2\n\treturn x + y\n";
+        std::fs::write(dir.join("game.gd"), sample).unwrap();
+
+        // 1. patch_file recovers when local LLM uses spaces instead of tabs (Tier 3 trimmed-line unique match)
+        let (ok, msg) = execute_worker_tool(
+            &dir,
+            &dir,
+            "patch_file",
+            &json!({
+                "path": "game.gd",
+                "old_text": "    var x = 1\n    var y = 2",
+                "new_text": "\tvar x = 10\n\tvar y = 20"
+            }),
+            None,
+        );
+        assert!(ok, "whitespace-tolerant patch should succeed: {msg}");
+        let after1 = std::fs::read_to_string(dir.join("game.gd")).unwrap();
+        assert!(after1.contains("\tvar x = 10\n\tvar y = 20"));
+
+        // 2. patch_file strips accidental `read_file` line-number prefixes (Tier 2)
+        let (ok2, msg2) = execute_worker_tool(
+            &dir,
+            &dir,
+            "patch_file",
+            &json!({
+                "path": "game.gd",
+                "old_text": "2: \tvar x = 10\n3: \tvar y = 20",
+                "new_text": "2: \tvar x = 100\n3: \tvar y = 200"
+            }),
+            None,
+        );
+        assert!(ok2, "line-prefix stripped patch should succeed: {msg2}");
+        let after2 = std::fs::read_to_string(dir.join("game.gd")).unwrap();
+        assert!(after2.contains("\tvar x = 100\n\tvar y = 200"));
+
+        // 3. replace_lines edits exact 1-based inclusive line range cleanly
+        let (ok3, msg3) = execute_worker_tool(
+            &dir,
+            &dir,
+            "replace_lines",
+            &json!({
+                "path": "game.gd",
+                "start_line": 4,
+                "end_line": 4,
+                "new_text": "\tvar sum = x + y\n\treturn sum"
+            }),
+            None,
+        );
+        assert!(ok3, "replace_lines should succeed: {msg3}");
+        assert!(msg3.contains("Resulting lines"), "replace_lines should include post-edit preview: {msg3}");
+        let after3 = std::fs::read_to_string(dir.join("game.gd")).unwrap();
+        assert!(after3.contains("\tvar sum = x + y\n\treturn sum"));
+
+        // 3a. No-op replace_lines must fail fast instead of looping
+        let (ok_noop, msg_noop) = execute_worker_tool(
+            &dir,
+            &dir,
+            "replace_lines",
+            &json!({
+                "path": "game.gd",
+                "start_line": 4,
+                "end_line": 5,
+                "new_text": "\tvar sum = x + y\n\treturn sum"
+            }),
+            None,
+        );
+        assert!(!ok_noop && msg_noop.contains("NO-OP"), "no-op edit must be rejected: {msg_noop}");
+
+        // 3b. replace_lines supports EOF append (`start_line == total+1, end_line == total`)
+        let total_l = after3.lines().count();
+        let (ok3b, msg3b) = execute_worker_tool(
+            &dir,
+            &dir,
+            "replace_lines",
+            &json!({
+                "path": "game.gd",
+                "start_line": total_l + 1,
+                "end_line": total_l,
+                "new_text": "\nfunc bar() -> int:\n\treturn 42"
+            }),
+            None,
+        );
+        assert!(ok3b, "EOF append via replace_lines should succeed: {msg3b}");
+        let after3b = std::fs::read_to_string(dir.join("game.gd")).unwrap();
+        assert!(after3b.contains("func bar() -> int:"));
+
+        // 4. Missing old_text returns actionable closest-line hint + replace_lines tip
+        let (ok4, err4) = execute_worker_tool(
+            &dir,
+            &dir,
+            "patch_file",
+            &json!({
+                "path": "game.gd",
+                "old_text": "var sum = x + y\nnonexistent_line()",
+                "new_text": "nope"
+            }),
+            None,
+        );
+        assert!(!ok4);
+        assert!(err4.contains("replace_lines") && err4.contains("L4"), "expected hint: {err4}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Strips accidental `read_file` line-number prefixes (`"42: code"`) ONLY when every
+/// non-empty line in `text` begins with `<digits>: `.
+fn strip_read_file_line_prefixes(text: &str) -> String {
+    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return text.to_string();
+    }
+    let all_prefixed = non_empty.iter().all(|l| {
+        let t = l.trim_start();
+        if let Some((num, _rest)) = t.split_once(": ") {
+            !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+        } else {
+            false
+        }
+    });
+    if !all_prefixed {
+        return text.to_string();
+    }
+    let trailing_nl = text.ends_with('\n');
+    let mut out = text
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if let Some((num, rest)) = t.split_once(": ") {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    return rest;
+                }
+            }
+            l
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+/// 3-tier resilient patcher for local models:
+/// - Tier 1: Exact LF-normalized match (unique).
+/// - Tier 2: Strip accidental `read_file` `"42: "` prefixes and retry exact match.
+/// - Tier 3: Indentation/whitespace-tolerant sliding-window line match (ONLY when unique!).
+/// Returns actionable error with closest line numbers + `replace_lines` tip on mismatch.
+fn apply_resilient_patch(
+    raw_content: &str,
+    old_text: &str,
+    new_text: &str,
+    rel: &str,
+) -> std::result::Result<(String, &'static str), String> {
+    let uses_crlf = raw_content.contains("\r\n");
+    let ends_with_nl = raw_content.ends_with('\n');
+    let norm_content = raw_content.replace("\r\n", "\n");
+    let norm_old_raw = old_text.replace("\r\n", "\n");
+    let norm_new_raw = new_text.replace("\r\n", "\n");
+
+    let finalize = |mut s: String| -> String {
+        if uses_crlf {
+            s = s.replace('\n', "\r\n");
+        }
+        s
+    };
+
+    // Tier 1: exact match
+    let c1 = norm_content.matches(&norm_old_raw).count();
+    if c1 == 1 {
+        return Ok((finalize(norm_content.replacen(&norm_old_raw, &norm_new_raw, 1)), "exact"));
+    }
+    if c1 > 1 {
+        return Err(format!(
+            "old_text matched {c1} times in {rel}; supply more context or use `replace_lines(path, start_line, end_line, new_text)`."
+        ));
+    }
+
+    // Tier 2: strip accidental `read_file` line-number prefixes
+    let stripped_old = strip_read_file_line_prefixes(&norm_old_raw);
+    let stripped_new = strip_read_file_line_prefixes(&norm_new_raw);
+    if stripped_old != norm_old_raw {
+        let c2 = norm_content.matches(&stripped_old).count();
+        if c2 == 1 {
+            return Ok((
+                finalize(norm_content.replacen(&stripped_old, &stripped_new, 1)),
+                "stripped-line-numbers",
+            ));
+        }
+        if c2 > 1 {
+            return Err(format!(
+                "old_text matched {c2} times in {rel}; supply more context or use `replace_lines`."
+            ));
+        }
+    }
+
+    // Tier 3: line-trimmed sliding-window unique match (recovers tab vs space indentation drift)
+    let file_lines: Vec<&str> = norm_content.lines().collect();
+    let old_lines: Vec<&str> = stripped_old.lines().collect();
+    if !old_lines.is_empty() && old_lines.len() <= file_lines.len() {
+        let trimmed_old: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
+        let mut match_starts: Vec<usize> = Vec::new();
+        for start in 0..=(file_lines.len() - old_lines.len()) {
+            let matches = trimmed_old
+                .iter()
+                .enumerate()
+                .all(|(k, ol)| file_lines[start + k].trim() == *ol);
+            if matches {
+                match_starts.push(start);
+            }
+        }
+        if match_starts.len() == 1 {
+            let start = match_starts[0];
+            let end = start + old_lines.len();
+            let mut out_lines: Vec<String> = file_lines.iter().map(|s| (*s).to_string()).collect();
+            let rep_lines: Vec<String> = if stripped_new.is_empty() {
+                Vec::new()
+            } else {
+                stripped_new.lines().map(String::from).collect()
+            };
+            out_lines.splice(start..end, rep_lines);
+            let mut updated = out_lines.join("\n");
+            if ends_with_nl && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            return Ok((finalize(updated), "whitespace-tolerant"));
+        }
+        if match_starts.len() > 1 {
+            let line_list: Vec<String> = match_starts.iter().take(4).map(|i| format!("L{}", i + 1)).collect();
+            return Err(format!(
+                "old_text matched {} places ({}) in {rel}; use `replace_lines(path, start_line, end_line, new_text)` with exact lines from `read_file`.",
+                match_starts.len(),
+                line_list.join(", ")
+            ));
+        }
+    }
+
+    // Actionable error with closest matching line hints
+    let first_anchor = stripped_old
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() >= 4)
+        .unwrap_or("");
+    let closest: Vec<String> = if first_anchor.is_empty() {
+        Vec::new()
+    } else {
+        file_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.trim().contains(first_anchor))
+            .take(4)
+            .map(|(i, _)| format!("L{}", i + 1))
+            .collect()
+    };
+    let hint = if closest.is_empty() {
+        String::new()
+    } else {
+        format!(" Closest lines matching anchor: {}.", closest.join(", "))
+    };
+    Err(format!(
+        "old_text not found in {rel}.{hint} Tip: call `read_file` and use `replace_lines(path, start_line, end_line, new_text)` (or `write_file` for small files <= 250 lines)."
+    ))
 }

@@ -28,6 +28,11 @@ async function main() {
   await check('/api/orchestrator/dispatch-queue?provider=gemini', (d) =>
     Array.isArray(d.items) ? `queued=${d.items.length}` : false
   );
+  await check('/api/active-economy', (d) =>
+    typeof d.enabled === 'boolean' && typeof d.shadow_copilot_enabled === 'boolean'
+      ? `enabled=${d.enabled}, shadow=${d.shadow_copilot_enabled}, runs=${d.total_shadow_runs ?? 0}`
+      : false
+  );
 }
 
 main().catch((err) => {
