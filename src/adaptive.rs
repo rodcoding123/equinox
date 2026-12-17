@@ -683,16 +683,33 @@ pub fn compute_trajectory_economics(
     let hours = (duration_ms.max(1000) as f64) / 3_600_000.0;
     let energy_cost_usd = hours * 0.22 * kwh_usd.max(0.0);
 
-    let g = round4(gross_saved_usd);
-    let rev = round4(spec_review_cost_usd);
-    let rew = round4(rework_cost_usd);
-    let en = round4(energy_cost_usd);
-    let net = round4(g - rev - rew - en);
-    (g, rev, rew, en, net)
+    // Canonical integer $0.0001 micro-unit arithmetic so gross - review - rework - energy == net EXACTLY
+    let g_u4 = to_u4(gross_saved_usd);
+    let rev_u4 = to_u4(spec_review_cost_usd);
+    let rew_u4 = to_u4(rework_cost_usd);
+    let en_u4 = to_u4(energy_cost_usd);
+    let net_u4 = g_u4 - rev_u4 - rew_u4 - en_u4;
+    (
+        from_u4(g_u4),
+        from_u4(rev_u4),
+        from_u4(rew_u4),
+        from_u4(en_u4),
+        from_u4(net_u4),
+    )
+}
+
+#[inline]
+fn to_u4(v: f64) -> i64 {
+    (v * 10_000.0).round() as i64
+}
+
+#[inline]
+fn from_u4(u: i64) -> f64 {
+    (u as f64) / 10_000.0
 }
 
 fn round4(v: f64) -> f64 {
-    (v * 10_000.0).round() / 10_000.0
+    from_u4(to_u4(v))
 }
 
 fn default_profile(provider: &str, local_model: &str) -> AdaptiveProfileRow {
@@ -1002,15 +1019,32 @@ fn normalize_trajectory_rows(
         } else if t.verify_passed != Some(true) {
             t.first_pass_ok = false;
             t.gross_saved_usd = 0.0;
-            t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
+            let rev_u4 = to_u4(t.spec_review_cost_usd);
+            let rew_u4 = to_u4(t.rework_cost_usd);
+            let en_u4 = to_u4(t.energy_cost_usd);
+            t.spec_review_cost_usd = from_u4(rev_u4);
+            t.rework_cost_usd = from_u4(rew_u4);
+            t.energy_cost_usd = from_u4(en_u4);
+            t.net_roi_usd = from_u4(-(rev_u4 + rew_u4 + en_u4));
+        } else {
+            let g_u4 = to_u4(t.gross_saved_usd);
+            let rev_u4 = to_u4(t.spec_review_cost_usd);
+            let rew_u4 = to_u4(t.rework_cost_usd);
+            let en_u4 = to_u4(t.energy_cost_usd);
+            t.gross_saved_usd = from_u4(g_u4);
+            t.spec_review_cost_usd = from_u4(rev_u4);
+            t.rework_cost_usd = from_u4(rew_u4);
+            t.energy_cost_usd = from_u4(en_u4);
+            t.net_roi_usd = from_u4(g_u4 - rev_u4 - rew_u4 - en_u4);
         }
     }
 }
 
 /// Persists canonical trajectory accounting (gross, review, rework, energy, net ROI, verify_passed, first_pass_ok)
-/// directly into SQLite on daemon startup so SQLite and runtime agree to $0.0000 on every single row!
+/// directly into SQLite on daemon startup across the ENTIRE lifetime ledger (zero row cap!) so SQLite and runtime
+/// agree to $0.0000 on every single row!
 pub fn reconcile_adaptive_trajectories_in_db(db: &Db, cfg: &EquinoxConfig) -> usize {
-    let Ok(orig) = db.list_adaptive_trajectory(10_000) else {
+    let Ok(orig) = db.list_all_adaptive_trajectory() else {
         return 0;
     };
     if orig.is_empty() {
@@ -1022,11 +1056,11 @@ pub fn reconcile_adaptive_trajectories_in_db(db: &Db, cfg: &EquinoxConfig) -> us
     for (before, after) in orig.iter().zip(normalized.iter()) {
         let changed = before.verify_passed != after.verify_passed
             || before.first_pass_ok != after.first_pass_ok
-            || (before.gross_saved_usd - after.gross_saved_usd).abs() > 0.00005
-            || (before.spec_review_cost_usd - after.spec_review_cost_usd).abs() > 0.00005
-            || (before.rework_cost_usd - after.rework_cost_usd).abs() > 0.00005
-            || (before.energy_cost_usd - after.energy_cost_usd).abs() > 0.00005
-            || (before.net_roi_usd - after.net_roi_usd).abs() > 0.00005;
+            || to_u4(before.gross_saved_usd) != to_u4(after.gross_saved_usd)
+            || to_u4(before.spec_review_cost_usd) != to_u4(after.spec_review_cost_usd)
+            || to_u4(before.rework_cost_usd) != to_u4(after.rework_cost_usd)
+            || to_u4(before.energy_cost_usd) != to_u4(after.energy_cost_usd)
+            || to_u4(before.net_roi_usd) != to_u4(after.net_roi_usd);
         if changed && db.upsert_adaptive_trajectory(after).is_ok() {
             updated += 1;
         }
@@ -2018,7 +2052,7 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
         cfg.local_engine.model.clone()
     };
 
-    let mut all_traj = db.list_adaptive_trajectory(250).unwrap_or_default();
+    let mut all_traj = db.list_all_adaptive_trajectory().unwrap_or_default();
     normalize_trajectory_rows(db, cfg, &mut all_traj);
     let stored_profiles = db.list_adaptive_profiles().unwrap_or_default();
 

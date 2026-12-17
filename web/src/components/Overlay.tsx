@@ -1,4 +1,5 @@
 import { CSSProperties, ReactNode, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 
 export interface OverlayProps {
@@ -11,10 +12,43 @@ export interface OverlayProps {
 }
 
 /**
+ * Reference-counted scroll lock & background inert manager (safe under nested & out-of-order dismissal!).
+ * Restores `document.body.style.overflow` and clears `#root` `inert`/`aria-hidden` ONLY when the final overlay closes.
+ */
+let activeOverlayLocks = 0;
+let savedBodyOverflow = '';
+
+function acquireOverlayLock() {
+  if (activeOverlayLocks === 0) {
+    savedBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const rootEl = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
+    if (rootEl) {
+      rootEl.inert = true;
+      rootEl.setAttribute('aria-hidden', 'true');
+    }
+  }
+  activeOverlayLocks += 1;
+}
+
+function releaseOverlayLock() {
+  activeOverlayLocks = Math.max(0, activeOverlayLocks - 1);
+  if (activeOverlayLocks === 0) {
+    document.body.style.overflow = savedBodyOverflow;
+    const rootEl = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
+    if (rootEl) {
+      rootEl.inert = false;
+      rootEl.removeAttribute('aria-hidden');
+    }
+  }
+}
+
+/**
  * Unified Apple/Linear Overlay primitive for EVERY modal & slide-over drawer in Equinox Studio:
+ * - Portals cleanly to `document.body` so `#root` becomes truly `inert` while any modal is open
  * - Enforces `role="dialog"` + `aria-modal="true"` + accessible label
  * - Stacked zero-steal focus trap (`useFocusTrap`) with Escape & Tab containment
- * - Clean backdrop click dismissal & scroll lock
+ * - Reference-counted scroll lock immune to out-of-order nested overlay dismissal
  */
 export function Overlay({
   open,
@@ -29,10 +63,9 @@ export function Overlay({
 
   useEffect(() => {
     if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    acquireOverlayLock();
     return () => {
-      document.body.style.overflow = prevOverflow;
+      releaseOverlayLock();
     };
   }, [open]);
 
@@ -45,7 +78,7 @@ export function Overlay({
       ? 'st-modal wide'
       : 'st-modal';
 
-  return (
+  return createPortal(
     <div
       className={isDrawer ? 'st-backdrop' : 'st-backdrop center'}
       onClick={onClose}
@@ -61,6 +94,7 @@ export function Overlay({
       >
         {children}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

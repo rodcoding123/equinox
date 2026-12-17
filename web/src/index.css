@@ -73,7 +73,7 @@
   --eq-btn-primary-hover: #ffffff;
   --eq-canvas-dot: rgba(255, 255, 255, 0.09);
   --eq-cable-muted: rgba(255, 255, 255, 0.16);
-  --eq-switch-off: #636372;
+  --eq-switch-off: #727282;
 
   --eq-ink: #f4f4f5;
   --eq-ink-1: #f4f4f5;
@@ -711,7 +711,7 @@ body,
   border-radius: var(--eq-r-lg);
   box-shadow: var(--eq-shadow-float);
   overflow: hidden;
-  animation: eqScaleIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: eqScaleIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* =========================================================
@@ -742,7 +742,7 @@ body,
   box-shadow: -14px 0 44px rgba(0, 0, 0, 0.16);
   display: flex;
   flex-direction: column;
-  animation: eqSlideInRight 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: eqSlideInRight 0.19s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .st-drawer-head {
@@ -778,7 +778,7 @@ body,
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: eqScaleIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: eqScaleIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .st-modal.wide {
@@ -1803,5 +1803,19 @@ body,
   .st-ombro-wrap {
     right: 12px;
     bottom: 14px;
+  }
+  .eq-seg {
+    max-width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .eq-seg::-webkit-scrollbar {
+    display: none;
+  }
+  .eq-seg-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 }

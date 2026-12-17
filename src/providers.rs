@@ -90,7 +90,10 @@ fn build_subscription_cli_args(
                 "workspace-write".into(),
                 "--skip-git-repo-check".into(),
             ];
-            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
+            if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+                if !std::path::Path::new(dir).is_dir() {
+                    return Err(anyhow!("Diretório de trabalho isolado não existe para Codex: `{dir}`"));
+                }
                 args.push("-C".into());
                 args.push(dir.to_string());
             }
@@ -145,8 +148,17 @@ pub async fn run_subscription_cli(
     let args_owned = build_subscription_cli_args(provider, is_agy, cwd)?;
     let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
     let mut cmd = build_os_command(&bin_path, &arg_refs);
-    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
-        cmd.current_dir(dir);
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        let p = std::path::Path::new(dir);
+        if !p.is_dir() {
+            return Err(anyhow!(
+                "Diretório de trabalho isolado ausente para `{provider}`: `{dir}` (abortado para não herdar CWD do daemon)."
+            ));
+        }
+        let canon = std::fs::canonicalize(p).map_err(|e| {
+            anyhow!("Falha ao canonicalizar diretório de trabalho `{dir}` para `{provider}`: {e}")
+        })?;
+        cmd.current_dir(canon);
     }
 
     let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 360)

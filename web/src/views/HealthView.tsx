@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { useFocusTrap } from '../hooks/useFocusTrap';
+import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
 import {
   Activity,
@@ -68,6 +68,7 @@ export function HealthView({
   const [days, setDays] = useState<7 | 30>(30);
   const [healthMode, setHealthMode] = useState<'efficiency' | 'economics' | 'adaptive'>('efficiency');
   const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
+  const userPickedChartRef = useRef(false);
   const [drawer, setDrawer] = useState<HealthDrawer>(null);
 
   const [bench, setBench] = useState<BenchmarkReport | null>(() => getCached(`benchmarks:${30}`));
@@ -111,9 +112,18 @@ export function HealthView({
 
   const { t, locale } = useLocale();
   const loadGenRef = useRef(0);
-  const drawerRef = useRef<HTMLDivElement>(null);
 
-  useFocusTrap(drawerRef, Boolean(drawer), () => setDrawer(null));
+  // Auto-select a populated chart tab on first load if weekly Kaizen history hasn't accumulated yet
+  useEffect(() => {
+    if (userPickedChartRef.current) return;
+    const hasWeeks = (kaizen?.weekly_trend?.length ?? 0) > 0;
+    const hasDaily = (bench?.daily_series?.length ?? 0) > 0;
+    const hasQuad = (bench?.quadrant_points?.length ?? 0) > 0;
+    if (chartTab === 'weekly' && !hasWeeks) {
+      if (hasDaily) setChartTab('daily');
+      else if (hasQuad) setChartTab('quadrant');
+    }
+  }, [kaizen, bench, chartTab]);
 
   function formatEnText(raw: string): string {
     if (locale !== 'en') return raw;
@@ -416,13 +426,13 @@ export function HealthView({
                   : t('Ritmo diário por assinatura', 'Daily burn by subscription')}
             </div>
             <div className="eq-seg">
-              <button className={`eq-seg-btn ${chartTab === 'weekly' ? 'active' : ''}`} onClick={() => setChartTab('weekly')}>
+              <button className={`eq-seg-btn ${chartTab === 'weekly' ? 'active' : ''}`} onClick={() => { userPickedChartRef.current = true; setChartTab('weekly'); }}>
                 {t('Semanal', 'Weekly')}
               </button>
-              <button className={`eq-seg-btn ${chartTab === 'quadrant' ? 'active' : ''}`} onClick={() => setChartTab('quadrant')}>
+              <button className={`eq-seg-btn ${chartTab === 'quadrant' ? 'active' : ''}`} onClick={() => { userPickedChartRef.current = true; setChartTab('quadrant'); }}>
                 {t('Qualidade × Custo', 'Quality × Cost')}
               </button>
-              <button className={`eq-seg-btn ${chartTab === 'daily' ? 'active' : ''}`} onClick={() => setChartTab('daily')}>
+              <button className={`eq-seg-btn ${chartTab === 'daily' ? 'active' : ''}`} onClick={() => { userPickedChartRef.current = true; setChartTab('daily'); }}>
                 {t('Diário', 'Daily')}
               </button>
             </div>
@@ -632,9 +642,12 @@ export function HealthView({
           ========================================================= */}
 
       {/* DRAWER 1: Gateway */}
-      {drawer === 'gateway' && (
-        <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Conexões leves sob demanda', 'On-demand lean connections')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={drawer === 'gateway'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Conexões leves sob demanda', 'On-demand lean connections')}
+      >
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title">{t('Conexões leves sob demanda', 'On-demand lean connections')}</h3>
@@ -700,14 +713,15 @@ export function HealthView({
                 </>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* DRAWER 2: Terminal Filter */}
-      {drawer === 'filter' && (
-        <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Modo enxuto no terminal', 'Lean terminal mode')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={drawer === 'filter'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Modo enxuto no terminal', 'Lean terminal mode')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Modo enxuto no terminal', 'Lean terminal mode')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -743,14 +757,15 @@ export function HealthView({
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* DRAWER 3: Waterfall X-Ray */}
-      {drawer === 'waterfall' && (
-        <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={drawer === 'waterfall'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -794,14 +809,15 @@ export function HealthView({
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* DRAWER 4: Kaizen + Distiller + Brain Hygiene */}
-      {drawer === 'kaizen' && (
-        <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={drawer === 'kaizen'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -894,14 +910,15 @@ export function HealthView({
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* DRAWER 5: Editorial Insights Report */}
-      {drawer === 'report' && (
-        <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Relatório completo da IA local', 'Full local-AI report')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={drawer === 'report'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Relatório completo da IA local', 'Full local-AI report')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Relatório completo da IA local', 'Full local-AI report')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -960,9 +977,7 @@ export function HealthView({
                 <div className="eq-empty">{t('Clique em "Gerar agora na GPU" para criar seu primeiro relatório.', 'Click "Generate on local GPU" to create your first report.')}</div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
     </div>
   );
 }

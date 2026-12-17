@@ -1,14 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Command, Globe, Keyboard, Moon, Settings, Sun, X } from 'lucide-react';
+import { Check, Command, Copy, Globe, Keyboard, Moon, Settings, Smartphone, Sun, X } from 'lucide-react';
 import {
   api,
   getRemoteToken,
   OverviewPayload,
+  RemoteStatus,
   setRemoteToken,
   SetupStatus,
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
 import { Overlay } from './components/Overlay';
+import { hasActiveFocusTrap } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
@@ -53,7 +55,24 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [qrStatus, setQrStatus] = useState<RemoteStatus | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrCopied, setQrCopied] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
+
+  const openQrPopover = useCallback(async () => {
+    setQrOpen(true);
+    setQrLoading(true);
+    try {
+      const st = await api.remoteStatus();
+      setQrStatus(st);
+    } catch {
+      setQrStatus(null);
+    } finally {
+      setQrLoading(false);
+    }
+  }, []);
 
   // Mobile Remote PIN Pairing Gate
   const [needsPairing, setNeedsPairing] = useState(false);
@@ -119,8 +138,9 @@ export default function App() {
         else if (settingsTab) setSettingsTab(null);
         return;
       }
-      // Single-key view navigation (1 = Now, 2 = Flow, 3 = Health) when not typing in an input
+      // M10-05: Suspend global single-key navigation (`1`/`2`/`3`/`?`) whenever ANY modal/drawer/palette holds focus!
       const tag = (e.target as HTMLElement | null)?.tagName;
+      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || hasActiveFocusTrap();
       if (
         e.metaKey ||
         e.ctrlKey ||
@@ -128,10 +148,16 @@ export default function App() {
         tag === 'INPUT' ||
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
-        (e.target as HTMLElement | null)?.isContentEditable ||
-        cmdOpen ||
-        settingsTab
+        (e.target as HTMLElement | null)?.isContentEditable
       ) {
+        return;
+      }
+      if (e.key === '?' && shortcutsOpen) {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        return;
+      }
+      if (modalActive) {
         return;
       }
       if (e.key === '1') setTab('now');
@@ -139,12 +165,12 @@ export default function App() {
       else if (e.key === '3') setTab('health');
       else if (e.key === '?') {
         e.preventDefault();
-        setShortcutsOpen((v) => !v);
+        setShortcutsOpen(true);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cmdOpen, settingsTab]);
+  }, [cmdOpen, settingsTab, qrOpen, shortcutsOpen]);
 
   useEffect(() => {
     loadCore(refreshTick > 0);
@@ -378,6 +404,15 @@ export default function App() {
             </button>
 
             <button
+              className="st-icon-btn st-qr-btn"
+              onClick={openQrPopover}
+              title={t('Parear celular via QR Code (Equinox Remote)', 'Pair mobile via QR Code (Equinox Remote)')}
+              aria-label={t('Parear celular via QR Code', 'Pair mobile via QR Code')}
+            >
+              <Smartphone size={14} />
+            </button>
+
+            <button
               className="st-icon-btn"
               onClick={() => setSettingsTab('connections')}
               title={t('Ajustes (Conexões, Celular QR, Memória, Regras)', 'Settings (Connections, Mobile QR, Memory, Rules)')}
@@ -470,6 +505,98 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      {/* 1-Click Topbar Mobile QR Pairing Popover */}
+      <Overlay
+        open={qrOpen}
+        onClose={() => setQrOpen(false)}
+        variant="modal"
+        ariaLabel={t('Parear celular via QR Code', 'Pair mobile via QR Code')}
+        style={{ maxWidth: 420 }}
+      >
+        <div className="st-drawer-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Smartphone size={15} />
+            <h3 className="st-drawer-title">{t('Equinox no celular', 'Equinox on mobile')}</h3>
+          </div>
+          <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setQrOpen(false)}>
+            <X size={14} />
+          </button>
+        </div>
+        <div style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {qrLoading && !qrStatus ? (
+            <div className="eq-skeleton" style={{ height: 180, width: '100%' }} />
+          ) : qrStatus ? (
+            <>
+              <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div
+                  style={{
+                    width: 152,
+                    height: 152,
+                    background: '#ffffff',
+                    borderRadius: 12,
+                    padding: 8,
+                    border: '1px solid var(--eq-line-strong)',
+                    display: 'grid',
+                    placeItems: 'center',
+                    flexShrink: 0,
+                  }}
+                  dangerouslySetInnerHTML={{ __html: qrStatus.qr_svg }}
+                />
+                <div style={{ flex: 1, minWidth: 160, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div>
+                    <div className="st-section-label">{t('PIN de pareamento', 'Pairing PIN')}</div>
+                    <div className="mono" style={{ fontSize: 24, fontWeight: 700, letterSpacing: '0.14em', marginTop: 2 }}>
+                      {qrStatus.pin}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--eq-ink-2)', wordBreak: 'break-all' }}>
+                    <span className="mono">{qrStatus.preferred_url}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      className="st-btn sm"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(qrStatus.pair_url || qrStatus.preferred_url);
+                        setQrCopied(true);
+                        showToast(t('Link de pareamento copiado!', 'Pairing link copied!'));
+                        setTimeout(() => setQrCopied(false), 2000);
+                      }}
+                    >
+                      {qrCopied ? <Check size={12} /> : <Copy size={12} />}
+                      {qrCopied ? t('Copiado', 'Copied') : t('Copiar link', 'Copy link')}
+                    </button>
+                    <button
+                      className="st-btn sm ghost"
+                      onClick={() => {
+                        setQrOpen(false);
+                        setSettingsTab('remote');
+                      }}
+                    >
+                      {t('Ajustes →', 'Settings →')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p style={{ margin: 0, fontSize: 12, color: 'var(--eq-ink-3)', lineHeight: 1.5 }}>
+                {qrStatus.enabled
+                  ? t(
+                      'Escaneie com a câmera do celular na mesma rede Wi-Fi ou Tailscale para acompanhar o Radar e aprovar entregas.',
+                      'Scan with your phone camera on the same Wi-Fi or Tailscale network to monitor Attention items and approve runs.'
+                    )
+                  : t(
+                      'Acesso remoto está pausado. Clique em Ajustes → para ativar o pareamento na rede local.',
+                      'Remote access is paused. Click Settings → to enable LAN / Tailscale pairing.'
+                    )}
+              </p>
+            </>
+          ) : (
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--eq-ink-3)' }}>
+              {t('Não foi possível ler o QR remoto agora.', 'Could not load remote QR status right now.')}
+            </p>
+          )}
+        </div>
+      </Overlay>
 
       {/* Keyboard Shortcuts Cheat Sheet (`?`) */}
       <Overlay

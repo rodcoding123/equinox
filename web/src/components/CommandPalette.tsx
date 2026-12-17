@@ -201,7 +201,7 @@ export function CommandPalette({
         >
           <Search size={15} color="var(--eq-ink-3)" aria-hidden="true" />
           <input
-            autoFocus
+            data-autofocus
             role="combobox"
             aria-expanded={filtered.length > 0}
             aria-controls="eq-cmd-listbox"

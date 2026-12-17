@@ -33,6 +33,7 @@ import {
   fmtTime,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
+import { useLocale } from '../i18n';
 
 interface Props {
   onRefresh: () => void;
@@ -117,18 +118,18 @@ function verifierLabel(v?: string): { text: string; tone: 'green' | 'blue' | 'am
   }
 }
 
-function curatedBadge(curatedBy?: string): { label: string; tone: 'blue' | 'green' | 'amber' | 'gray' } | null {
+function curatedBadge(curatedBy: string | undefined, tr: (pt: string, en: string) => string): { label: string; tone: 'blue' | 'green' | 'amber' | 'gray' } | null {
   const c = (curatedBy || '').trim().toLowerCase();
   if (!c || c === 'builtin') return null;
-  if (c === 'claude') return { label: 'Curado: Claude', tone: 'blue' };
-  if (c === 'codex') return { label: 'Curado: Codex', tone: 'blue' };
-  if (c === 'gemini' || c === 'antigravity') return { label: 'Curado: Gemini', tone: 'blue' };
-  if (c === 'local') return { label: 'Curado: GPU Local', tone: 'green' };
-  if (c === 'repo_dna') return { label: 'DNA do Repo', tone: 'green' };
-  if (c === 'prompt_replay' || c === 'replay') return { label: 'Replay real', tone: 'amber' };
-  if (c === 'profile' || c === 'onboarding') return { label: 'Perfil', tone: 'gray' };
+  if (c === 'claude') return { label: tr('Curado: Claude', 'Curated: Claude'), tone: 'blue' };
+  if (c === 'codex') return { label: tr('Curado: Codex', 'Curated: Codex'), tone: 'blue' };
+  if (c === 'gemini' || c === 'antigravity') return { label: tr('Curado: Gemini', 'Curated: Gemini'), tone: 'blue' };
+  if (c === 'local') return { label: tr('Curado: GPU Local', 'Curated: Local GPU'), tone: 'green' };
+  if (c === 'repo_dna') return { label: tr('DNA do Repo', 'Repo DNA'), tone: 'green' };
+  if (c === 'prompt_replay' || c === 'replay') return { label: tr('Replay real', 'Real replay'), tone: 'amber' };
+  if (c === 'profile' || c === 'onboarding') return { label: tr('Perfil', 'Profile'), tone: 'gray' };
   if (c === 'user') return { label: 'Custom', tone: 'gray' };
-  return { label: `Curado: ${c}`, tone: 'blue' };
+  return { label: tr(`Curado: ${c}`, `Curated: ${c}`), tone: 'blue' };
 }
 
 /** Deterministic unbiased A/B flip per (run_id, task_id) so Model A isn't always the same model. */
@@ -143,6 +144,7 @@ function isFlippedPair(runId: string, taskId: string): boolean {
 }
 
 export function ArenaPanel({ onRefresh, onToast }: Props) {
+  const { t: tr } = useLocale();
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   const [selectedModels, setSelectedModels] = useState<string[]>(() => {
@@ -512,7 +514,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       await loadArena(true);
       onToast('Tarefa removida.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao remover tarefa.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao remover tarefa.', 'Failed to delete task.'));
     }
   }
 
@@ -732,7 +734,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     );
                   }}
                 >
-                  {selectedModels.filter((m) => !isCloudModelId(m)).length === installedModels.length ? 'Limpar locais' : 'Todos locais'}
+                  {selectedModels.filter((m) => !isCloudModelId(m)).length === installedModels.length
+                    ? tr('Limpar locais', 'Clear local')
+                    : tr('Todos locais', 'All local')}
                 </button>
               )}
             </div>
@@ -1139,7 +1143,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   onClick={() => setBlindReveal((v) => !v)}
                 >
                   {blindReveal ? <EyeOff size={12} /> : <Eye size={12} />}
-                  {blindReveal ? 'Ocultar nomes' : 'Revelar nomes'}
+                  {blindReveal ? tr('Ocultar nomes', 'Hide names') : tr('Revelar nomes', 'Reveal names')}
                 </button>
               </div>
 
@@ -1641,7 +1645,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           </div>
         ) : (
           suiteTasks.map((t) => {
-            const badge = curatedBadge(t.curated_by);
+            const badge = curatedBadge(t.curated_by, tr);
             return (
               <div key={t.id} className="st-row" style={{ opacity: t.enabled ? 1 : 0.52 }}>
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, flex: 1, minWidth: 0 }}>
@@ -1672,7 +1676,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 {!t.is_builtin && (
                   <button
                     className="st-icon-btn"
-                    title="Remover tarefa"
+                    title={tr('Remover tarefa', 'Remove task')}
+                    aria-label={tr('Remover tarefa', 'Remove task')}
                     onClick={() => handleDeleteTask(t.id)}
                   >
                     <Trash2 size={13} />
@@ -1780,7 +1785,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   Cancelar
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busy === 'profile'}>
-                  <Sparkles size={12} /> {busy === 'profile' ? 'Gerando suite…' : 'Gerar minha suite'}
+                  <Sparkles size={12} /> {busy === 'profile' ? tr('Gerando suite…', 'Generating suite…') : tr('Gerar minha suite', 'Generate my suite')}
                 </button>
               </div>
             </form>

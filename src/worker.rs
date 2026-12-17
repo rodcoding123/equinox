@@ -870,10 +870,25 @@ pub async fn execute_work_order(
                     wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
                     wo.branch_name = Some(branch.clone());
                     db.update_work_order(&wo)?;
-                    let effective_ws = if repo_subpath.as_os_str().is_empty() {
+                    let candidate_ws = if repo_subpath.as_os_str().is_empty() {
                         wt_path.clone()
                     } else {
                         wt_path.join(&repo_subpath)
+                    };
+                    let effective_ws = match validate_isolated_workspace(&wt_path, &candidate_ws) {
+                        Ok(canon) => canon,
+                        Err(e) => {
+                            let msg = format!(
+                                "Subdiretório isolado indisponível na worktree (execução abortada para proteger o repositório principal): {e}"
+                            );
+                            wo.status = "failed".to_string();
+                            wo.verify_passed = Some(false);
+                            wo.error = Some(msg);
+                            wo.finished_at = Some(Utc::now().to_rfc3339());
+                            db.update_work_order(&wo)?;
+                            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                            return Ok(wo);
+                        }
                     };
                     let _ = db.add_work_order_step(
                         &wo.id,
@@ -1759,10 +1774,24 @@ async fn execute_peer_work_order(
                 wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
                 wo.branch_name = Some(branch);
                 db.update_work_order(&wo)?;
-                if repo_subpath.as_os_str().is_empty() {
-                    wt_path
+                let candidate = if repo_subpath.as_os_str().is_empty() {
+                    wt_path.clone()
                 } else {
                     wt_path.join(&repo_subpath)
+                };
+                match validate_isolated_workspace(&wt_path, &candidate) {
+                    Ok(canon_ws) => canon_ws,
+                    Err(e) => {
+                        wo.status = "failed".to_string();
+                        wo.verify_passed = Some(false);
+                        wo.error = Some(format!(
+                            "Subdiretório isolado indisponível na worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
+                        ));
+                        wo.finished_at = Some(Utc::now().to_rfc3339());
+                        db.update_work_order(&wo)?;
+                        emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                        return Ok(wo);
+                    }
                 }
             }
             Err(e) => {
@@ -1809,28 +1838,58 @@ async fn execute_peer_work_order(
                 &truncate(&answer, 800),
                 t0.elapsed().as_millis() as i64,
             );
-            if let Some(vcmd) = wo.verify_cmd.as_deref() {
+            let mut peer_verified_patch_sha: Option<String> = None;
+            if let Some(vcmd) = wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let _vguard = verify_gate().lock().await;
+                let pre_sha = if let Some(ref wt_str) = wo.worktree_path {
+                    match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                        Ok(b) => Some(Ok(sha256_bytes(&b))),
+                        Err(e) => Some(Err(e.to_string())),
+                    }
+                } else {
+                    None
+                };
                 let ws = workspace_dir.clone();
                 let rr = effective_repo_root.clone();
                 let vc = vcmd.to_string();
                 let vt0 = Instant::now();
-                let (ok, out) = tokio::task::spawn_blocking(move || {
+                let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
                     run_shell_in_dir_with_repo(&ws, Some(&rr), &vc)
                 })
                 .await
                 .unwrap_or_else(|e| (false, format!("verify thread error: {e}")));
-                wo.verify_passed = Some(ok);
-                wo.verify_output = Some(out.clone());
                 if ok {
                     if let Some(ref wt_str) = wo.worktree_path {
-                        if let Ok(raw_bytes) = capture_full_worktree_diff_bytes(Path::new(wt_str)) {
-                            if !raw_bytes.is_empty() {
-                                wo.verified_patch_sha256 = Some(sha256_bytes(&raw_bytes));
+                        match (pre_sha, capture_full_worktree_diff_bytes(Path::new(wt_str))) {
+                            (Some(Err(e)), _) => {
+                                ok = false;
+                                out = format!("Falha ao capturar snapshot pré-verificação da worktree do peer: {e}\n{out}");
+                            }
+                            (_, Err(e)) => {
+                                ok = false;
+                                out = format!("Falha ao capturar snapshot pós-verificação da worktree do peer: {e}\n{out}");
+                            }
+                            (Some(Ok(pre)), Ok(post_bytes)) => {
+                                let post_sha = sha256_bytes(&post_bytes);
+                                if pre != post_sha {
+                                    ok = false;
+                                    out = format!("TOCTOU rejeitado: a worktree do peer mudou durante a verificação final (pre != post).\n{out}");
+                                } else if post_bytes.is_empty() {
+                                    ok = false;
+                                    out = format!("Certificado rejeitado: nenhum patch verificável produzido na worktree do peer.\n{out}");
+                                } else {
+                                    peer_verified_patch_sha = Some(post_sha);
+                                }
+                            }
+                            (None, Ok(_)) => {
+                                ok = false;
+                                out = format!("Certificado ausente para worktree do peer.\n{out}");
                             }
                         }
                     }
                 }
+                wo.verify_passed = Some(ok);
+                wo.verify_output = Some(out.clone());
                 let _ = db.add_work_order_step(
                     &wo.id,
                     2,
@@ -1865,7 +1924,35 @@ async fn execute_peer_work_order(
             wo.diff_lines_added = added;
             wo.diff_lines_removed = removed;
             wo.duration_ms = t0.elapsed().as_millis() as i64;
-            let passed = wo.error.is_none() && wo.verify_passed.unwrap_or(true);
+            let mut passed = wo.error.is_none() && wo.verify_passed.unwrap_or(true);
+            // H10-01: Confirm final live worktree snapshot matches exact pre/post-verified SHA-256!
+            if passed && wo.verify_passed == Some(true) {
+                if let Some(ref wt_str) = wo.worktree_path {
+                    match (peer_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
+                        (Some(certified), Ok(live_bytes)) if !live_bytes.is_empty() && sha256_bytes(&live_bytes) == certified => {
+                            wo.verified_patch_sha256 = Some(certified.to_string());
+                        }
+                        (Some(_), Ok(_)) => {
+                            passed = false;
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            wo.error = Some("TOCTOU bloqueado: o diff na worktree do peer mudou após a verificação.".to_string());
+                        }
+                        (_, Err(e)) => {
+                            passed = false;
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            wo.error = Some(format!("Falha ao certificar snapshot final da worktree do peer: {e}"));
+                        }
+                        (None, Ok(_)) => {
+                            passed = false;
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            wo.error = Some("Peer Work Order sem certificado SHA-256 de verificação — re-verifique antes de aplicar.".to_string());
+                        }
+                    }
+                }
+            }
             wo.status = if passed { "succeeded".into() } else { "failed".into() };
             wo.quality_score = compute_work_order_quality_score(
                 &wo.status,
@@ -1910,6 +1997,28 @@ async fn execute_peer_work_order(
     Ok(wo)
 }
 
+fn validate_isolated_workspace(wt_root: &Path, candidate: &Path) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(wt_root)
+        .map_err(|e| anyhow!("worktree raiz inválida `{}`: {e}", wt_root.display()))?;
+    if !candidate.is_dir() {
+        return Err(anyhow!(
+            "diretório `{}` não existe dentro da worktree `{}`",
+            candidate.display(),
+            canon_root.display()
+        ));
+    }
+    let canon_ws = std::fs::canonicalize(candidate)
+        .map_err(|e| anyhow!("falha ao canonicalizar `{}`: {e}", candidate.display()))?;
+    if !canon_ws.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "caminho `{}` escapa da worktree isolada `{}`",
+            canon_ws.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(canon_ws)
+}
+
 pub async fn escalate_work_order(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -1921,11 +2030,23 @@ pub async fn escalate_work_order(
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
 
-    let target_dir = wo
-        .worktree_path
-        .as_deref()
-        .unwrap_or(&wo.repo_path)
-        .to_string();
+    // H10-02: Never fall back to the main repo on escalation when isolated worktree was requested!
+    let target_dir = if wo.use_worktree {
+        let wt = wo.worktree_path.as_deref().ok_or_else(|| {
+            anyhow!("Escalonamento bloqueado: Work Order `{wo_id}` exigiu worktree isolada, mas nenhuma worktree está ativa.")
+        })?;
+        let canon = validate_isolated_workspace(Path::new(wt), Path::new(wt))?;
+        canon.to_string_lossy().to_string()
+    } else {
+        let p = Path::new(&wo.repo_path);
+        if !p.is_dir() {
+            return Err(anyhow!("Repositório `{}` não encontrado para escalonamento.", wo.repo_path));
+        }
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    };
 
     let prompt = format!(
         "An Equinox local worker attempted this Work Order and needs frontier escalation.\n\n\

@@ -10,6 +10,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -76,6 +77,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [activeMissionId, setActiveMissionId] = useState<string | null>(null);
   const [inspectedProvider, setInspectedProvider] = useState<string | null>(null);
   const [gpuInspectorOpen, setGpuInspectorOpen] = useState(false);
+  const [selectedWo, setSelectedWo] = useState<WorkOrder | null>(null);
+  const [woBusy, setWoBusy] = useState<string | null>(null);
   const [refreshingTopo, setRefreshingTopo] = useState(false);
   const flowDebounceRef = useRef<number | null>(null);
   const lastRefreshTickRef = useRef(refreshTick);
@@ -143,6 +146,24 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       if (wos) setWorkOrders(wos.items);
     }
   }
+
+  // Warm tab counts in background after initial paint so Routines/Runs pills never display stale `(0)`!
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      if (workOrders.length === 0) {
+        fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 25_000 })
+          .then((wos) => setWorkOrders(wos.items))
+          .catch(() => {});
+      }
+      if (tasks.length === 0) {
+        fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 30_000 })
+          .then((tsk) => setTasks(tsk.tasks))
+          .catch(() => {});
+      }
+    }, 350);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (partiturasOpen && templates.length === 0) {
@@ -488,7 +509,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     disabled={busy === `wave_${activeMission.mission.id}`}
                     onClick={() => handleDispatchWave(activeMission.mission.id)}
                   >
-                    <Play size={12} /> Executar onda
+                    <Play size={12} /> {t('Executar onda', 'Run wave')}
                   </button>
                   <button
                     className="st-icon-btn"
@@ -536,8 +557,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         style={{
                           fontSize: 11.5,
                           gap: 5,
-                          borderColor: topology.local_gpu.active_economy.enabled ? 'rgba(21,128,61,0.35)' : undefined,
-                          color: topology.local_gpu.active_economy.enabled ? '#15803d' : undefined,
+                          borderColor: topology.local_gpu.active_economy.enabled ? 'var(--eq-green)' : undefined,
+                          color: topology.local_gpu.active_economy.enabled ? 'var(--eq-green)' : undefined,
                         }}
                         title={t(
                           'Quando ligada, a GPU ociosa pede trabalho proativamente às IAs ativas e roda Shadow Pre-Review grátis ($0)',
@@ -1211,7 +1232,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             </>
                           ) : gpu?.active_economy?.last_solicitation_pt ? (
                             <>
-                              <div style={{ fontSize: 10.5, fontWeight: 600, color: '#15803d' }}>
+                              <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--eq-green)' }}>
                                 ⚡ {gpu.active_economy.last_solicitation_pt}
                               </div>
                                 <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
@@ -1502,39 +1523,253 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
         </div>
       )}
 
-      {/* SUB 3: EXECUTION HISTORY */}
+      {/* SUB 3: EXECUTION HISTORY + VERIFICATION CERTIFICATE & DIFF DRAWER */}
       {sub === 'runs' && (
         <div className="st-panel">
           {workOrders.length === 0 ? (
             <div className="eq-empty">{t('Nenhuma execução registrada ainda.', 'No runs recorded yet.')}</div>
           ) : (
-            workOrders.slice(0, 20).map((wo) => (
-              <div key={wo.id} className="st-row">
-                <div style={{ minWidth: 0 }}>
-                  <div className="st-row-title">{wo.title}</div>
-                  <div className="st-row-sub">
-                    {wo.assigned_engine} · {fmtTime(wo.created_at)}
-                    {wo.frontier_tokens_saved > 0
-                      ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('tok poupados', 'tok saved')}`
-                      : ''}
+            workOrders.slice(0, 30).map((wo) => {
+              const certState =
+                wo.status === 'applied'
+                  ? { label: t('Aplicado', 'Applied'), tone: 'blue' }
+                  : wo.status === 'succeeded' && wo.verify_passed === true && (!wo.use_worktree || Boolean(wo.verified_patch_sha256))
+                    ? { label: t('Certificado · Pronto', 'Certified · Ready'), tone: 'green' }
+                    : wo.status === 'succeeded' && wo.use_worktree && !wo.verified_patch_sha256
+                      ? { label: t('Sem certificado', 'Missing cert'), tone: 'amber' }
+                      : wo.status === 'running' || wo.status === 'queued'
+                        ? { label: wo.status === 'running' ? t('Rodando', 'Running') : t('Na fila', 'Queued'), tone: 'blue' }
+                        : { label: t('Bloqueado / Falhou', 'Blocked / Failed'), tone: 'red' };
+              return (
+                <div
+                  key={wo.id}
+                  className="st-row clickable"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedWo(wo)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedWo(wo);
+                    }
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="st-row-title">{wo.title}</div>
+                    <div className="st-row-sub">
+                      {wo.assigned_engine}
+                      {wo.local_model ? ` · ${wo.local_model}` : ''}
+                      {' · '}
+                      {wo.use_worktree ? t('Worktree isolada', 'Isolated worktree') : t('In-place', 'In-place')}
+                      {' · '}
+                      {fmtTime(wo.created_at)}
+                      {wo.diff_lines_added + wo.diff_lines_removed > 0
+                        ? ` · +${wo.diff_lines_added}/-${wo.diff_lines_removed}`
+                        : ''}
+                      {wo.frontier_tokens_saved > 0
+                        ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('tok poupados', 'tok saved')}`
+                        : ''}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <span className={`eq-pill ${certState.tone}`}>
+                      <ShieldCheck size={11} /> {certState.label}
+                    </span>
                   </div>
                 </div>
-                <span
-                  className={`eq-pill ${
-                    wo.status === 'succeeded' || wo.status === 'applied'
-                      ? 'green'
-                      : wo.status === 'running'
-                        ? 'blue'
-                        : 'gray'
-                  }`}
-                >
-                  {wo.status}
-                </span>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
+
+      {/* DRAWER: Work Order Verification Certificate & Unified Diff Inspector */}
+      <Overlay
+        open={Boolean(selectedWo)}
+        onClose={() => setSelectedWo(null)}
+        variant="drawer"
+        ariaLabel={selectedWo ? `${t('Execução', 'Run')}: ${selectedWo.title}` : t('Detalhes da execução', 'Run details')}
+      >
+        {selectedWo && (() => {
+          const isCertified =
+            selectedWo.status === 'succeeded' &&
+            selectedWo.verify_passed === true &&
+            (!selectedWo.use_worktree || Boolean(selectedWo.verified_patch_sha256));
+          const isApplied = selectedWo.status === 'applied';
+          const certTone = isApplied ? 'blue' : isCertified ? 'green' : selectedWo.status === 'succeeded' ? 'amber' : 'red';
+          const certTitle = isApplied
+            ? t('Patch aplicado com segurança', 'Patch applied cleanly')
+            : isCertified
+              ? t('Verificado — pronto para aplicar', 'Verified — ready to apply')
+              : selectedWo.status === 'succeeded'
+                ? t('Reverificação necessária antes de aplicar', 'Reverification required before applying')
+                : t('Aplicação bloqueada — execução falhou ou não verificada', 'Application blocked — run failed or unverified');
+          const diffLines = (selectedWo.git_diff || '').split('\n');
+          return (
+            <>
+              <div className="st-drawer-head">
+                <div style={{ minWidth: 0 }}>
+                  <h3 className="st-drawer-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {selectedWo.title}
+                  </h3>
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                    {selectedWo.id} · {selectedWo.assigned_engine}
+                    {selectedWo.local_model ? ` (${selectedWo.local_model})` : ''} · {(selectedWo.duration_ms / 1000).toFixed(1)}s
+                  </div>
+                </div>
+                <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setSelectedWo(null)}>
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {/* Verification Certificate Card */}
+                <div
+                  className="st-panel-pad"
+                  style={{
+                    borderLeft: `3px solid var(--eq-${certTone === 'blue' ? 'blue' : certTone === 'green' ? 'green' : certTone === 'amber' ? 'amber' : 'red'})`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span className={`eq-pill ${certTone}`}>
+                      <ShieldCheck size={12} /> {certTitle}
+                    </span>
+                    <span className="eq-pill gray">
+                      {selectedWo.use_worktree ? t('Worktree isolada', 'Isolated worktree') : t('In-place', 'In-place')}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                    <span>
+                      {t('Verificação', 'Verify')}:{' '}
+                      {selectedWo.verify_passed === true ? 'PASS' : selectedWo.verify_passed === false ? 'FAIL' : 'N/A'}
+                    </span>
+                    <span>
+                      SHA-256: {selectedWo.verified_patch_sha256 ? selectedWo.verified_patch_sha256.slice(0, 12) : '—'}
+                    </span>
+                    <span>
+                      Diff: +{selectedWo.diff_lines_added} / -{selectedWo.diff_lines_removed}
+                    </span>
+                    {selectedWo.frontier_tokens_saved > 0 && (
+                      <span style={{ color: 'var(--eq-green)' }}>
+                        ~{fmtTokens(selectedWo.frontier_tokens_saved)} {t('tok poupados', 'tok saved')}
+                      </span>
+                    )}
+                  </div>
+                  {selectedWo.error && (
+                    <div style={{ fontSize: 12.5, color: 'var(--eq-red)', background: 'var(--eq-red-bg)', padding: '8px 10px', borderRadius: 8 }}>
+                      {selectedWo.error}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                    {isCertified && selectedWo.use_worktree && (
+                      <button
+                        className="eq-btn primary sm"
+                        disabled={woBusy === 'apply'}
+                        onClick={async () => {
+                          setWoBusy('apply');
+                          try {
+                            const updated = await api.workOrderApply(selectedWo.id);
+                            setSelectedWo(updated);
+                            setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+                            onToast(t('Patch aplicado com segurança no repositório!', 'Patch applied cleanly to repository!'));
+                            onRefresh();
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : t('Falha ao aplicar patch.', 'Failed to apply patch.'));
+                          } finally {
+                            setWoBusy(null);
+                          }
+                        }}
+                      >
+                        <Check size={12} /> {woBusy === 'apply' ? t('Aplicando…', 'Applying…') : t('Aplicar patch', 'Apply patch')}
+                      </button>
+                    )}
+                    {!isApplied && (
+                      <button
+                        className="eq-btn soft sm"
+                        disabled={woBusy === 'esc'}
+                        onClick={async () => {
+                          setWoBusy('esc');
+                          try {
+                            const target = selectedWo.escalate_to || 'claude';
+                            const updated = await api.workOrderEscalate(selectedWo.id, target);
+                            setSelectedWo(updated);
+                            setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+                            onToast(t(`Escalonado para ${target}.`, `Escalated to ${target}.`));
+                            onRefresh();
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : t('Falha ao escalonar execução.', 'Failed to escalate run.'));
+                          } finally {
+                            setWoBusy(null);
+                          }
+                        }}
+                      >
+                        <Sparkles size={12} /> {woBusy === 'esc' ? t('Escalonando…', 'Escalating…') : t('Escalonar p/ frontier', 'Escalate to frontier')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Summary */}
+                {selectedWo.summary && (
+                  <div className="st-panel-pad">
+                    <div className="st-section-label" style={{ marginBottom: 6 }}>{t('Resumo da entrega', 'Delivery summary')}</div>
+                    <div style={{ fontSize: 13, color: 'var(--eq-ink-2)', whiteSpace: 'pre-wrap', lineHeight: 1.5 }}>
+                      {selectedWo.summary}
+                    </div>
+                  </div>
+                )}
+
+                {/* Unified Diff Preview */}
+                <div>
+                  <div className="st-section-label" style={{ marginBottom: 6 }}>
+                    {t('Diff unificado', 'Unified diff')} ({selectedWo.repo_path})
+                  </div>
+                  {selectedWo.git_diff && selectedWo.git_diff.trim().length > 0 ? (
+                    <pre className="eq-code-box" style={{ maxHeight: 340, fontSize: 11.5, lineHeight: 1.48 }}>
+                      {diffLines.slice(0, 320).map((ln, idx) => {
+                        const color = ln.startsWith('+') && !ln.startsWith('+++')
+                          ? 'var(--eq-green)'
+                          : ln.startsWith('-') && !ln.startsWith('---')
+                            ? 'var(--eq-red)'
+                            : ln.startsWith('@@')
+                              ? 'var(--eq-blue)'
+                              : undefined;
+                        return (
+                          <div key={idx} style={{ color }}>
+                            {ln}
+                          </div>
+                        );
+                      })}
+                      {diffLines.length > 320 && (
+                        <div style={{ color: 'var(--eq-ink-3)', marginTop: 6 }}>
+                          {t(`… +${diffLines.length - 320} linhas omitidas no preview`, `… +${diffLines.length - 320} lines omitted in preview`)}
+                        </div>
+                      )}
+                    </pre>
+                  ) : (
+                    <div className="eq-empty">{t('Nenhum diff salvo para esta execução.', 'No diff stored for this run.')}</div>
+                  )}
+                </div>
+
+                {/* Verification Output */}
+                {selectedWo.verify_output && (
+                  <div>
+                    <div className="st-section-label" style={{ marginBottom: 6 }}>
+                      {t('Saída da verificação', 'Verification output')}
+                      {selectedWo.verify_cmd ? ` (${selectedWo.verify_cmd})` : ''}
+                    </div>
+                    <pre className="eq-code-box" style={{ maxHeight: 200, fontSize: 11.5 }}>
+                      {selectedWo.verify_output}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
+      </Overlay>
 
       {/* MODAL: PARTITURAS (Reusable Squad Blueprints) */}
       <Overlay
@@ -1597,19 +1832,19 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   }}
                 >
                   <div style={{ fontSize: 13, fontWeight: 600 }}>
-                    Iniciar "{selectedTpl.name}"
+                    {t(`Iniciar "${selectedTpl.name}"`, `Launch "${selectedTpl.name}"`)}
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 8 }}>
                     <input
                       className="eq-input mono"
-                      placeholder="Pasta do projeto (ex: D:\Dev\outfight\Equinox)"
+                      placeholder={t('Pasta do projeto (ex: D:\\Dev\\outfight\\Equinox)', 'Project folder (e.g. D:\\Dev\\outfight\\Equinox)')}
                       value={tplRepo}
                       onChange={(e) => setTplRepo(e.target.value)}
                       required
                     />
                     <input
                       className="eq-input"
-                      placeholder="Objetivo (ex: Exportar relatório em CSV com testes)"
+                      placeholder={t('Objetivo (ex: Exportar relatório em CSV com testes)', 'Goal (e.g. Export CSV report with unit tests)')}
                       value={tplGoal}
                       onChange={(e) => setTplGoal(e.target.value)}
                       required
@@ -1617,10 +1852,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                     <button type="button" className="eq-btn soft" onClick={() => setSelectedTpl(null)}>
-                      Cancelar
+                      {t('Cancelar', 'Cancel')}
                     </button>
                     <button type="submit" className="eq-btn primary" disabled={busy === 'tpl'}>
-                      <Sparkles size={13} /> {busy === 'tpl' ? 'Montando…' : 'Abrir no canvas'}
+                      <Sparkles size={13} /> {busy === 'tpl' ? t('Montando…', 'Building…') : t('Abrir no canvas', 'Open on canvas')}
                     </button>
                   </div>
                 </form>
@@ -2092,7 +2327,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   <div className="st-panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
-                        <Zap size={13} color="#15803d" />
+                        <Zap size={13} color="var(--eq-green)" />
                         {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
                       </div>
                       <button

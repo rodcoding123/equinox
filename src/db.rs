@@ -1066,7 +1066,7 @@ impl Db {
               );
 
             UPDATE adaptive_trajectory
-            SET gross_saved_usd = ROUND(
+            SET gross_saved_usd = CAST(ROUND(
                   (
                     SELECT (MAX(0, w.frontier_tokens_saved) / 1000000.0) *
                       CASE
@@ -1076,22 +1076,8 @@ impl Db {
                       END
                     FROM work_orders w
                     WHERE w.id = adaptive_trajectory.work_order_id
-                  ),
-                  4
-                ),
-                net_roi_usd = ROUND(
-                  (
-                    SELECT (MAX(0, w.frontier_tokens_saved) / 1000000.0) *
-                      CASE
-                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%claude%' THEN 7.50
-                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%gemini%' OR LOWER(adaptive_trajectory.provider) LIKE '%antigravity%' THEN 4.50
-                        ELSE 5.50
-                      END
-                    FROM work_orders w
-                    WHERE w.id = adaptive_trajectory.work_order_id
-                  ) - spec_review_cost_usd - rework_cost_usd - energy_cost_usd,
-                  4
-                )
+                  ) * 10000.0
+                ) AS INTEGER) / 10000.0
             WHERE verify_passed = 1
               AND EXISTS (
               SELECT 1 FROM work_orders w
@@ -1099,6 +1085,14 @@ impl Db {
                 AND w.status IN ('succeeded', 'applied')
                 AND w.verify_passed = 1
             );
+
+            UPDATE adaptive_trajectory
+            SET net_roi_usd = (
+                CAST(ROUND(gross_saved_usd * 10000.0) AS INTEGER)
+                - CAST(ROUND(spec_review_cost_usd * 10000.0) AS INTEGER)
+                - CAST(ROUND(rework_cost_usd * 10000.0) AS INTEGER)
+                - CAST(ROUND(energy_cost_usd * 10000.0) AS INTEGER)
+            ) / 10000.0;
             "#,
         );
         Ok(())
@@ -4025,6 +4019,24 @@ impl Db {
         )?;
         let rows = stmt
             .query_map([limit as i64], map_adaptive_trajectory_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Returns the full lifetime adaptive trajectory ledger without truncation so reconciliation
+    /// and aggregate dashboard totals never drift as the ledger grows past 250 / 10,000 rows.
+    pub fn list_all_adaptive_trajectory(&self) -> Result<Vec<AdaptiveTrajectoryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, work_order_id, provider, local_model, level, task_category, repo_path,
+                    files_json, files_count, spec_chars, duration_ms, quality_score, verify_passed,
+                    applied, first_pass_ok, rework_detected, rework_reason,
+                    gross_saved_usd, spec_review_cost_usd, rework_cost_usd, energy_cost_usd,
+                    net_roi_usd, system_load_level, gpu_util_pct, ram_used_pct, cpu_load_pct, created_at
+             FROM adaptive_trajectory ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_adaptive_trajectory_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }

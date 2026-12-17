@@ -128,23 +128,6 @@ export function NowView({
   const [hfNext, setHfNext] = useState('');
   const [savingHf, setSavingHf] = useState(false);
 
-  // Close open slide-over drawer or modals with Escape
-  useEffect(() => {
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (handoffOpen) {
-        setHandoffOpen(false);
-        setHfSessionId(undefined);
-      } else if (askOpen) {
-        setAskOpen(false);
-      } else if (selectedProjKey) {
-        setSelectedProjKey(null);
-      }
-    };
-    window.addEventListener('keydown', onEsc);
-    return () => window.removeEventListener('keydown', onEsc);
-  }, [handoffOpen, askOpen, selectedProjKey]);
-
   // Per-view request generation guards so superseded or invalidated fetches NEVER paint stale UI state!
   const agoraGenRef = useRef(0);
   const econGenRef = useRef(0);
@@ -220,6 +203,9 @@ export function NowView({
     setCodeMap(null);
     setSymHits([]);
     setSymQuery('');
+    // M10-04: Reset Wiki pages immediately on project switch so Project A's Wiki never bleeds into Project B!
+    setWikiPages([]);
+    setActiveWikiPage('index.md');
     setGuardStatus(null);
     setGuardReport(null);
     setGuardBusy(false);
@@ -239,17 +225,17 @@ export function NowView({
     } else {
       guardStatusGenRef.current += 1;
       setGuardStatusState('idle');
-      setWikiPages([]);
     }
   }
 
   async function handleToggleGuardHook() {
-    if (!selectedProject?.repo_path || guardBusy || guardStatusState === 'checking') return;
+    // M10-03: Require confirmed Guard status before allowing install/remove mutation, and own busy-state cleanup directly!
+    if (!selectedProject?.repo_path || guardBusy || guardStatusState !== 'ready' || !guardStatus) return;
     const reqKey = projKey(selectedProject);
     const sGen = ++guardStatusGenRef.current;
     setGuardBusy(true);
     try {
-      const installing = !(guardStatus?.installed && guardStatus?.reachable);
+      const installing = !(guardStatus.installed && guardStatus.reachable);
       const res = installing
         ? await api.guardInstall(selectedProject.repo_path)
         : await api.guardUninstall(selectedProject.repo_path);
@@ -275,7 +261,7 @@ export function NowView({
       setGuardStatusState('error');
       onToast(err instanceof Error ? err.message : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.'));
     } finally {
-      if (guardStatusGenRef.current === sGen) {
+      if (activeProjKeyRef.current === reqKey) {
         setGuardBusy(false);
       }
     }
@@ -498,10 +484,10 @@ export function NowView({
     setBusyDrawer('req_fix');
     try {
       await api.reviewRequestFix(cardId, { to_provider: target });
-      onToast(`Pedido de correção enviado para a Inbox de ${target}.`);
+      onToast(t(`Pedido de correção enviado para a Inbox de ${target}.`, `Fix request delivered to ${target}'s Inbox.`));
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao enviar pedido de correção.');
+      onToast(err instanceof Error ? err.message : t('Erro ao enviar pedido de correção.', 'Failed to send fix request.'));
     } finally {
       setBusyDrawer(null);
     }
@@ -509,30 +495,46 @@ export function NowView({
 
   async function handleCompileWiki() {
     if (!selectedProject?.repo_path) return;
+    const reqKey = projKey(selectedProject);
+    const repoPath = selectedProject.repo_path;
+    const wGen = ++wikiReqGenRef.current;
     setBusyDrawer('wiki');
     try {
-      const r = await api.wikiCompile(selectedProject.repo_path, true);
+      const r = await api.wikiCompile(repoPath, true);
+      if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
       onToast(r.message);
-      const list = await api.wikiList(selectedProject.repo_path);
+      const list = await api.wikiList(repoPath);
+      if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
       setWikiPages(list.pages);
       setActiveWikiPage(list.pages[0]?.name ?? 'index.md');
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao compilar Wiki.');
+      if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
+      onToast(err instanceof Error ? err.message : t('Erro ao compilar Wiki.', 'Failed to compile Wiki.'));
     } finally {
-      setBusyDrawer(null);
+      if (activeProjKeyRef.current === reqKey) {
+        setBusyDrawer(null);
+      }
     }
   }
 
   async function handleBuildCodeMap() {
     if (!selectedProject?.repo_path) return;
+    const reqKey = projKey(selectedProject);
     setBusyDrawer('map');
     try {
       const sum = await api.codemapBuild(selectedProject.repo_path);
+      if (activeProjKeyRef.current !== reqKey) return;
       setCodeMap(sum);
-      onToast(`Mapa indexado: ${sum.symbols_indexed} símbolos em ${sum.duration_ms}ms.`);
+      onToast(
+        t(
+          `Mapa indexado: ${sum.symbols_indexed} símbolos em ${sum.duration_ms}ms.`,
+          `Code map indexed: ${sum.symbols_indexed} symbols in ${sum.duration_ms}ms.`
+        )
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao mapear código.');
+      if (activeProjKeyRef.current !== reqKey) return;
+      onToast(err instanceof Error ? err.message : t('Erro ao mapear código.', 'Failed to build code map.'));
     } finally {
       setBusyDrawer(null);
     }
@@ -1350,6 +1352,7 @@ export function NowView({
                       <button
                         type="button"
                         className="eq-btn ghost sm"
+                        disabled={guardBusy}
                         onClick={() => fetchGuardStatusForRepo(projKey(selectedProject), selectedProject.repo_path!)}
                       >
                         {t('Tentar de novo', 'Retry')}
@@ -1366,7 +1369,7 @@ export function NowView({
                     <button
                       type="button"
                       className={`eq-btn sm ${guardStatus?.installed && guardStatus?.reachable ? 'soft' : 'primary'}`}
-                      disabled={guardBusy || guardStatusState === 'checking'}
+                      disabled={guardBusy || guardStatusState !== 'ready' || !guardStatus}
                       onClick={handleToggleGuardHook}
                     >
                       {guardStatus?.installed && guardStatus?.reachable
@@ -1526,39 +1529,47 @@ export function NowView({
                         disabled={busyDrawer === 'rev_council'}
                         onClick={() => handleRunCouncil(selectedProject, false)}
                       >
-                        <ShieldCheck size={13} /> {busyDrawer === 'rev_council' ? 'Consultando pares…' : 'Conselho Adversarial (2 IAs)'}
+                        <ShieldCheck size={13} />{' '}
+                        {busyDrawer === 'rev_council'
+                          ? t('Consultando pares…', 'Consulting peers…')
+                          : t('Conselho Adversarial (2 IAs)', 'Adversarial Council (2 AIs)')}
                       </button>
                       <button
                         className="eq-btn soft sm"
                         disabled={busyDrawer === 'rev_local'}
                         onClick={() => handleGenerateReview('local')}
                       >
-                        {busyDrawer === 'rev_local' ? 'Revisando…' : 'GPU local ($0)'}
+                        {busyDrawer === 'rev_local' ? t('Revisando…', 'Reviewing…') : t('GPU local ($0)', 'Local GPU ($0)')}
                       </button>
                       <button
                         className="eq-btn soft sm"
                         disabled={busyDrawer === 'rev_codex'}
                         onClick={() => handleGenerateReview('codex')}
                       >
-                        {busyDrawer === 'rev_codex' ? 'Rodando…' : 'Só Codex'}
+                        {busyDrawer === 'rev_codex' ? t('Rodando…', 'Running…') : t('Só Codex', 'Codex only')}
                       </button>
                     </div>
                   ) : (
-                    <div className="eq-empty">Caminho do repositório indisponível para este card.</div>
+                    <div className="eq-empty">
+                      {t('Caminho do repositório indisponível para este card.', 'Repository path unavailable for this card.')}
+                    </div>
                   )}
 
                   {councilResult && (
                     <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className="st-section-label">
-                          Votos isolados (somente leitura) · {councilResult.coverage_pct ?? 100}% do diff
+                          {t(
+                            `Votos isolados (somente leitura) · ${councilResult.coverage_pct ?? 100}% do diff`,
+                            `Isolated votes (read-only) · ${councilResult.coverage_pct ?? 100}% of diff`
+                          )}
                         </span>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                           {councilResult.deduplicated && (
-                            <span className="eq-pill gray">Cache 10m ($0)</span>
+                            <span className="eq-pill gray">{t('Cache 10m ($0)', '10m Cache ($0)')}</span>
                           )}
                           {councilResult.notified_author && (
-                            <span className="eq-pill blue">Autor avisado na Inbox</span>
+                            <span className="eq-pill blue">{t('Autor avisado na Inbox', 'Author notified in Inbox')}</span>
                           )}
                         </div>
                       </div>
@@ -1590,13 +1601,13 @@ export function NowView({
                           }`}
                         >
                           {liveReview.verdict === 'safe'
-                            ? 'Seguro para avançar'
+                            ? t('Seguro para avançar', 'Safe to ship')
                             : liveReview.verdict === 'blocker'
-                              ? 'Bloqueador detectado'
-                              : 'Conferir riscos'}
+                              ? t('Bloqueador detectado', 'Blocker detected')
+                              : t('Conferir riscos', 'Check risks')}
                         </span>
                         <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                          {liveReview.files_changed} arq. · +{liveReview.lines_added}/-{liveReview.lines_removed}
+                          {liveReview.files_changed} {t('arq.', 'files')} · +{liveReview.lines_added}/-{liveReview.lines_removed}
                         </span>
                       </div>
 
@@ -1604,7 +1615,9 @@ export function NowView({
 
                       {liveReview.changes_pt.length > 0 && (
                         <div>
-                          <div className="st-section-label" style={{ marginBottom: 6 }}>O que mudou</div>
+                          <div className="st-section-label" style={{ marginBottom: 6 }}>
+                            {t('O que mudou', 'What changed')}
+                          </div>
                           {liveReview.changes_pt.map((c, i) => (
                             <div key={i} style={{ fontSize: 13, marginBottom: 4 }}>• {c}</div>
                           ))}
@@ -1614,7 +1627,7 @@ export function NowView({
                       {liveReview.risks_pt.length > 0 && (
                         <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--eq-amber-bg)' }}>
                           <div className="st-section-label" style={{ color: 'var(--eq-amber)', marginBottom: 4 }}>
-                            Pontos de atenção
+                            {t('Pontos de atenção', 'Watchpoints')}
                           </div>
                           {liveReview.risks_pt.map((r, i) => (
                             <div key={i} style={{ fontSize: 12.5, color: 'var(--eq-ink-1)', marginBottom: 3 }}>! {r}</div>
@@ -1629,21 +1642,27 @@ export function NowView({
                             disabled={busyDrawer === 'req_fix'}
                             onClick={() => handleRequestFix(liveReview.id)}
                           >
-                            <Send size={12} /> {busyDrawer === 'req_fix' ? 'Enviando…' : 'Pedir correção ao autor'}
+                            <Send size={12} />{' '}
+                            {busyDrawer === 'req_fix'
+                              ? t('Enviando…', 'Sending…')
+                              : t('Pedir correção ao autor', 'Request fix from author')}
                           </button>
                         )}
                         {liveReview.approved ? (
-                          <span className="eq-pill green"><Check size={12} /> Aprovado</span>
+                          <span className="eq-pill green"><Check size={12} /> {t('Aprovado', 'Approved')}</span>
                         ) : (
                           <button className="eq-btn primary sm" onClick={() => handleApproveReview(liveReview.id)}>
-                            <Check size={12} /> Aprovar entrega
+                            <Check size={12} /> {t('Aprovar entrega', 'Approve delivery')}
                           </button>
                         )}
                       </div>
                     </div>
                   ) : (
                     <div className="eq-empty">
-                      Clique em "Conselho Adversarial (2 IAs)" para obter uma revisão independente e isolada (somente leitura) antes de commitar.
+                      {t(
+                        'Clique em "Conselho Adversarial (2 IAs)" para obter uma revisão independente e isolada (somente leitura) antes de commitar.',
+                        'Click "Adversarial Council (2 AIs)" for an independent, read-only peer review before committing.'
+                      )}
                     </div>
                   )}
                 </>
@@ -1654,7 +1673,8 @@ export function NowView({
                 <>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
-                      Wiki viva em <span className="mono">.equinox/wiki/</span> mantida pela GPU local para todas as IAs.
+                      {t('Wiki viva em', 'Living wiki in')} <span className="mono">.equinox/wiki/</span>{' '}
+                      {t('mantida pela GPU local para todas as IAs.', 'maintained by your local GPU for all AIs.')}
                     </span>
                     {selectedProject.repo_path && (
                       <button
@@ -1662,7 +1682,7 @@ export function NowView({
                         disabled={busyDrawer === 'wiki'}
                         onClick={handleCompileWiki}
                       >
-                        <BookOpen size={12} /> {busyDrawer === 'wiki' ? 'Compilando…' : 'Compilar Wiki'}
+                        <BookOpen size={12} /> {busyDrawer === 'wiki' ? t('Compilando…', 'Compiling…') : t('Compilar Wiki', 'Compile Wiki')}
                       </button>
                     )}
                   </div>
@@ -1686,7 +1706,10 @@ export function NowView({
                     </>
                   ) : (
                     <div className="eq-empty">
-                      Este projeto ainda não tem LLM Wiki compilada. Clique em "Compilar Wiki" para gerar `index.md`, `architecture.md`, `decisions.md`, `gotchas.md` e `log.md`.
+                      {t(
+                        'Este projeto ainda não tem LLM Wiki compilada. Clique em "Compilar Wiki" para gerar `index.md`, `architecture.md`, `decisions.md`, `gotchas.md` e `log.md`.',
+                        'This project has no compiled LLM Wiki yet. Click "Compile Wiki" to generate `index.md`, `architecture.md`, `decisions.md`, `gotchas.md`, and `log.md`.'
+                      )}
                     </div>
                   )}
                 </>
@@ -1701,16 +1724,16 @@ export function NowView({
                         <form onSubmit={handleSearchSymbol} style={{ display: 'flex', gap: 8, flex: 1 }}>
                           <input
                             className="eq-input mono"
-                            placeholder="Buscar função, struct ou rota (ex: compute_)"
+                            placeholder={t('Buscar função, struct ou rota (ex: compute_)', 'Search function, struct, or route (e.g. compute_)')}
                             value={symQuery}
                             onChange={(e) => setSymQuery(e.target.value)}
                           />
                           <button className="eq-btn primary sm" type="submit" disabled={busyDrawer === 'sym'}>
-                            <Search size={12} /> Buscar
+                            <Search size={12} /> {t('Buscar', 'Search')}
                           </button>
                         </form>
                         <button className="eq-btn soft sm" onClick={handleBuildCodeMap} disabled={busyDrawer === 'map'}>
-                          <Code2 size={12} /> {busyDrawer === 'map' ? '…' : 'Gerar map.md'}
+                          <Code2 size={12} /> {busyDrawer === 'map' ? '…' : t('Gerar map.md', 'Generate map.md')}
                         </button>
                       </div>
 
@@ -1731,14 +1754,16 @@ export function NowView({
                       {codeMap && (
                         <div className="st-panel-pad">
                           <div style={{ fontSize: 12.5, color: 'var(--eq-green)', marginBottom: 8 }}>
-                            Salvo em <span className="mono">{codeMap.map_path}</span> ({codeMap.files_scanned} arq. · {codeMap.symbols_indexed} símbolos · {codeMap.duration_ms}ms)
+                            {t('Salvo em', 'Saved to')} <span className="mono">{codeMap.map_path}</span> ({codeMap.files_scanned} {t('arq.', 'files')} · {codeMap.symbols_indexed} {t('símbolos', 'symbols')} · {codeMap.duration_ms}ms)
                           </div>
                           <pre className="eq-code-box" style={{ maxHeight: 320 }}>{codeMap.markdown_preview}</pre>
                         </div>
                       )}
                     </>
                   ) : (
-                    <div className="eq-empty">Caminho do repositório não disponível.</div>
+                    <div className="eq-empty">
+                      {t('Caminho do repositório não disponível.', 'Repository path unavailable.')}
+                    </div>
                   )}
                 </>
               )}
@@ -1815,7 +1840,7 @@ export function NowView({
                   placeholder={t('Peça uma explicação, revisão ou ideia… (⌘↵ envia)', 'Ask for an explanation, review, or idea… (⌘↵ sends)')}
                   value={askPrompt}
                   onChange={(e) => setAskPrompt(e.target.value)}
-                  autoFocus
+                  data-autofocus
                 />
                 <button className="eq-btn primary" type="submit" disabled={asking}>
                   <Send size={13} /> {asking ? '…' : t('Enviar', 'Send')}

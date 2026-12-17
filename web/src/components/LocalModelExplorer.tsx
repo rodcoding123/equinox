@@ -31,6 +31,7 @@ import {
   SetupStatus,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
+import { useLocale } from '../i18n';
 import { ArenaPanel } from './ArenaPanel';
 
 type UseCaseTab = 'for_you' | 'coding' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
@@ -133,6 +134,7 @@ function AxisBar({ label, value }: { label: string; value: number }) {
 }
 
 export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
+  const { t } = useLocale();
   const [section, setSection] = useState<'catalog' | 'arena'>('catalog');
   const [useCase, setUseCase] = useState<UseCaseTab>('for_you');
   const [onlyFitsGpu, setOnlyFitsGpu] = useState(true);
@@ -287,7 +289,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       onRefresh();
       await loadCatalog(useCase, true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao remover modelo.');
+      onToast(err instanceof Error ? err.message : t('Erro ao remover modelo.', 'Failed to remove model.'));
     } finally {
       setBusy(null);
     }
@@ -298,10 +300,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     try {
       const r = await api.autoresearchRun();
       setAutoRun(r);
-      onToast(`Vencedor na sua GPU: ${r.winner_model || 'concluído'}.`);
+      onToast(t(`Vencedor na sua GPU: ${r.winner_model || 'concluído'}.`, `Winner on your GPU: ${r.winner_model || 'done'}.`));
       await loadCatalog(useCase, false);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro no torneio local.');
+      onToast(err instanceof Error ? err.message : t('Erro no torneio local.', 'Local tournament failed.'));
     } finally {
       setBusy(null);
     }
@@ -582,13 +584,13 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
             <div className="eq-seg" style={{ flexWrap: 'wrap' }}>
               {(
                 [
-                  ['for_you', 'Para você'],
-                  ['coding', 'Código'],
-                  ['gems', 'Joias escondidas'],
-                  ['reasoning', 'Raciocínio'],
-                  ['fast', 'Leve (0 spill)'],
-                  ['balanced', 'Geral'],
-                  ['hf_radar', 'Radar HF'],
+                  ['for_you', t('Para você', 'For you')],
+                  ['coding', t('Código', 'Coding')],
+                  ['gems', t('Joias escondidas', 'Hidden gems')],
+                  ['reasoning', t('Raciocínio', 'Reasoning')],
+                  ['fast', t('Leve (0 spill)', 'Fast (0 spill)')],
+                  ['balanced', t('Geral', 'Balanced')],
+                  ['hf_radar', t('Radar HF', 'HF Radar')],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -607,11 +609,14 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               <button
                 className={`eq-btn sm ${onlyFitsGpu ? 'soft' : 'ghost'}`}
                 onClick={() => setOnlyFitsGpu((v) => !v)}
-                title="Oculta modelos que excedem sua VRAM para manter o catálogo limpo"
+                title={t('Oculta modelos que excedem sua VRAM para manter o catálogo limpo', 'Hides models exceeding your VRAM to keep the catalog clean')}
               >
                 {onlyFitsGpu
-                  ? `Só o que cabe${hiddenCount > 0 ? ` (+${hiddenCount} maiores)` : ''}`
-                  : 'Mostrando todos'}
+                  ? t(
+                      `Só o que cabe${hiddenCount > 0 ? ` (+${hiddenCount} maiores)` : ''}`,
+                      `Fits my GPU${hiddenCount > 0 ? ` (+${hiddenCount} larger)` : ''}`
+                    )
+                  : t('Mostrando todos', 'Showing all')}
               </button>
             )}
           </div>
@@ -703,7 +708,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   </span>
                 </div>
                 <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  {squadOpen ? 'Ocultar' : 'Ver guia'}
+                  {squadOpen ? t('Ocultar', 'Hide') : t('Ver guia', 'View guide')}
                   {squadOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 </span>
               </div>
@@ -764,8 +769,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                   Match {m.profile_match}%
                                 </span>
                               )}
-                              {m.active && <span className="eq-pill green">Ativo</span>}
-                              {m.recommended && !m.active && <span className="eq-pill blue">Melhor para você</span>}
+                              {m.active && <span className="eq-pill green">{t('Ativo', 'Active')}</span>}
+                              {m.recommended && !m.active && <span className="eq-pill blue">{t('Melhor para você', 'Best for you')}</span>}
                               {m.tier === 'hidden_gem' && (
                                 <span
                                   className="eq-pill"
@@ -859,7 +864,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           {m.already_installed && (
                             <button
                               className="st-icon-btn"
-                              title="Remover modelo do disco"
+                              title={t('Remover modelo do disco', 'Remove model from disk')}
+                              aria-label={t('Remover modelo do disco', 'Remove model from disk')}
                               disabled={busy === `del_${m.id}`}
                               onClick={() => handleUninstall(m.id)}
                             >

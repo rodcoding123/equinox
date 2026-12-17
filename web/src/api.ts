@@ -122,6 +122,7 @@ export interface WorkOrder {
   tool_errors: number;
   quality_score: number;
   audit_report: string | null;
+  verified_patch_sha256?: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;

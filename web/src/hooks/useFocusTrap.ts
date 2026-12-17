@@ -1,4 +1,4 @@
-import { RefObject, useEffect, useRef } from 'react';
+import { RefObject, useLayoutEffect, useRef } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -12,11 +12,19 @@ const FOCUSABLE_SELECTOR = [
 const trapStack: symbol[] = [];
 
 /**
+ * Returns true while any modal, drawer, or command palette holds an active focus trap,
+ * allowing global single-key shortcuts (`1`/`2`/`3`/`?`) to suspend automatically.
+ */
+export function hasActiveFocusTrap(): boolean {
+  return trapStack.length > 0;
+}
+
+/**
  * WCAG 2.4.3 / 2.1.2 zero-dependency focus trap for modals & slide-over drawers:
- * - Saves trigger focus on open and restores it cleanly on close
- * - Focuses the first focusable descendant (or container) when opened
+ * - Saves trigger focus synchronously (`useLayoutEffect`) before paint and restores it cleanly on close
+ * - Focuses the first `[data-autofocus]` or focusable descendant (or container) when opened
  * - Traps Tab / Shift+Tab inside the dialog container so focus never escapes behind the backdrop
- * - Optionally closes on Escape
+ * - Supports nested LIFO stacks so only the topmost overlay handles Escape / Tab
  */
 export function useFocusTrap(
   containerRef: RefObject<HTMLElement | null>,
@@ -26,12 +34,13 @@ export function useFocusTrap(
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     const container = containerRef.current;
     if (!container) return;
 
-    const prevFocused = document.activeElement as HTMLElement | null;
+    const rawActive = document.activeElement as HTMLElement | null;
+    const prevFocused = rawActive && !container.contains(rawActive) ? rawActive : null;
 
     const getFocusable = (): HTMLElement[] =>
       Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
@@ -39,8 +48,11 @@ export function useFocusTrap(
       );
 
     if (!container.contains(document.activeElement)) {
+      const preferred = container.querySelector<HTMLElement>('[data-autofocus]:not([disabled])');
       const items = getFocusable();
-      if (items.length > 0) {
+      if (preferred && preferred.offsetParent !== null) {
+        preferred.focus({ preventScroll: true });
+      } else if (items.length > 0) {
         items[0].focus({ preventScroll: true });
       } else {
         if (!container.hasAttribute('tabindex')) {
@@ -86,7 +98,8 @@ export function useFocusTrap(
 
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
-      trapStack.splice(trapStack.indexOf(trapId), 1);
+      const idx = trapStack.indexOf(trapId);
+      if (idx !== -1) trapStack.splice(idx, 1);
       document.removeEventListener('keydown', onKeyDown, true);
       if (prevFocused && typeof prevFocused.focus === 'function' && document.contains(prevFocused)) {
         prevFocused.focus({ preventScroll: true });

@@ -773,8 +773,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
     }
 
-    // Reconcile provider cards against exact daily integer-cent sums so Provider cards, Daily stacked bars,
-    // AND aggregate total ALL reconcile to $0.00 simultaneously!
+    // Reconcile provider cards against exact daily integer-cent sums AND allocate each card's billing components
+    // (`input_usd + cache_read_usd + output_usd == api_equivalent_usd`) + dependent metrics (`projected_30d_api_usd`,
+    // `roi_multiplier`, `cost_per_task_usd`) from the SAME canonical integer cents so every single view matches to $0.00!
     if !daily.is_empty() {
         for p in providers.iter_mut() {
             let exact_cents = match p.provider.as_str() {
@@ -784,7 +785,17 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 _ => None,
             };
             if let Some(c) = exact_cents {
+                let comp_cents = allocate_exact_cents(&[p.input_usd, p.cache_read_usd, p.output_usd], c);
+                p.input_usd = round2(comp_cents[0] as f64 / 100.0);
+                p.cache_read_usd = round2(comp_cents[1] as f64 / 100.0);
+                p.output_usd = round2(comp_cents[2] as f64 / 100.0);
                 p.api_equivalent_usd = round2(c as f64 / 100.0);
+                p.projected_30d_api_usd = round2(p.api_equivalent_usd * (30.0 / days as f64));
+                p.roi_multiplier = if p.window_plan_usd > 0.01 {
+                    round1(p.api_equivalent_usd / p.window_plan_usd)
+                } else {
+                    0.0
+                };
                 if p.tasks_count > 0 {
                     p.cost_per_task_usd = round2(p.api_equivalent_usd / p.tasks_count as f64);
                 }

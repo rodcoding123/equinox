@@ -191,17 +191,26 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     }
     let (pa, wa) = strip_wildcard_prefix(&ka);
     let (pb, wb) = strip_wildcard_prefix(&kb);
+    // H10-04 + L10-02: Evaluate provably disjoint LITERAL trailing suffixes (no `?` wildcards) BEFORE the
+    // empty-prefix fallback so `*.rs` vs `*.ts` returns `false`, while `src/foo*.?s` vs `src/foo*.t?`
+    // stays conservative (`true`) because `?` wildcards can still intersect!
+    if wa && wb {
+        let suf_a = ka.rsplit('*').next().unwrap_or("");
+        let suf_b = kb.rsplit('*').next().unwrap_or("");
+        if !suf_a.is_empty()
+            && !suf_b.is_empty()
+            && !suf_a.contains('?')
+            && !suf_b.contains('?')
+            && !suf_a.ends_with(suf_b)
+            && !suf_b.ends_with(suf_a)
+        {
+            return false;
+        }
+    }
     if (wa && pa.is_empty()) || (wb && pb.is_empty()) {
         return true;
     }
     if wa && wb {
-        // If both globs specify concrete non-empty trailing suffixes after the last `*` (e.g. `.rs` vs `.ts`),
-        // disjoint extensions can never match the same file!
-        let suf_a = ka.rsplit('*').next().unwrap_or("");
-        let suf_b = kb.rsplit('*').next().unwrap_or("");
-        if !suf_a.is_empty() && !suf_b.is_empty() && !suf_a.ends_with(suf_b) && !suf_b.ends_with(suf_a) {
-            return false;
-        }
         return pa == pb
             || is_path_within(&pb, &pa)
             || is_path_within(&pa, &pb)
@@ -1831,6 +1840,9 @@ mod lease_wildcard_tests {
         assert!(patterns_overlap("src/foobar.rs", "src/foo*.rs"));
         assert!(!patterns_overlap("src/foo*.rs", "src/barfoo.rs"));
         assert!(!patterns_overlap("src/foo*.rs", "src/foo*.ts"));
+        // Codex H10-04 + L10-02 Cycle 11:
+        assert!(!patterns_overlap("*.rs", "*.ts"));
+        assert!(patterns_overlap("src/foo*.?s", "src/foo*.t?"));
         // Exact files respect boundaries (no prefix false-positive on `app.ts` vs `app.ts.bak`)
         assert!(patterns_overlap("src/app.ts", "./src/app.ts"));
         assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));

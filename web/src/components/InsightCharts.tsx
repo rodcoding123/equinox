@@ -649,7 +649,7 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           const barH = Math.max(2, (t.cumulative_context / maxCtx) * plotH);
           const x = padL + i * step + (step - bw) / 2;
           const y = padT + plotH - barH;
-          const fill = t.is_spike ? '#c92a2a' : t.cumulative_context >= 120_000 ? '#b25900' : '#0071e3';
+          const fill = t.is_spike ? 'var(--eq-red)' : t.cumulative_context >= 120_000 ? 'var(--eq-amber)' : 'var(--eq-blue)';
           return (
             <g
               key={t.turn_no}
@@ -658,7 +658,7 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
               onMouseLeave={() => setHoverIdx(null)}
             >
               <rect x={x} y={y} width={bw} height={barH} rx={2.5} fill={fill} fillOpacity={hoverIdx === i ? 1 : 0.82} />
-              {t.had_error && <circle cx={x + bw / 2} cy={Math.max(padT + 4, y - 5)} r={3} fill="#c92a2a" />}
+              {t.had_error && <circle cx={x + bw / 2} cy={Math.max(padT + 4, y - 5)} r={3} fill="var(--eq-red)" />}
             </g>
           );
         })}

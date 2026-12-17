@@ -106,6 +106,7 @@ struct ExtractedDiff {
     untracked_files: Vec<String>,
     omitted_files: Vec<String>,
     has_omitted_content: bool,
+    context_unverified: bool,
     fingerprint: String,
 }
 
@@ -182,9 +183,9 @@ fn redact_regexes() -> &'static RedactRegexes {
         // Unified credential keyword core + assignment operator (supports JS/TS/Rust/Python type annotations
         // like `const token: string = // rotated\n "..."` AND multiline assignments including unified diff `+` continuations!).
         const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
-        const CMT: &str = r"(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?";
-        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/)[ \t]*)?)+))"#;
-        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|/\*[^*\r\n]*\*/)[ \t]*)?)+))";
+        const CMT: &str = r"(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^\r\n]*))?";
+        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|(?s:/\*.*?\*/)[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|(?s:/\*.*?\*/))[ \t]*)?)+|(?:[ \t]*(?s:/\*.*?\*/)[ \t]*)+))"#;
+        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|(?s:/\*.*?\*/)[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|(?s:/\*.*?\*/))[ \t]*)?)+|(?:[ \t]*(?s:/\*.*?\*/)[ \t]*)+))";
 
         let url_pw = Regex::new(
             r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
@@ -287,12 +288,14 @@ fn redact_regexes() -> &'static RedactRegexes {
 }
 
 /// Stateful hunk-aware redactor for multiline credentials where the declaration is unchanged context
-/// (` const token =`) and BOTH the removed (`-`) and replacement (`+`) value lines follow below it!
+/// (` const token =`) and BOTH the removed (`-`) and replacement (`+`) value lines follow below it,
+/// including across multiline `/* ... */` block comments with unprefixed interior lines!
 fn redact_hunk_multiline_credentials(diff: &str) -> String {
     let re = redact_regexes();
     let had_trailing_nl = diff.ends_with('\n');
     let mut out_lines: Vec<String> = Vec::new();
     let mut pending_decl = false;
+    let mut in_block_comment = false;
     for line in diff.lines() {
         if line.starts_with("diff --git ")
             || line.starts_with("@@")
@@ -300,6 +303,7 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
             || line.starts_with("---")
         {
             pending_decl = false;
+            in_block_comment = false;
             out_lines.push(line.to_string());
             continue;
         }
@@ -308,13 +312,38 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
             .or_else(|| line.strip_prefix('-'))
             .or_else(|| line.strip_prefix(' '))
             .unwrap_or(line);
+        let trimmed_body = body.trim();
+        if in_block_comment {
+            if let Some(end_idx) = trimmed_body.find("*/") {
+                in_block_comment = false;
+                let rest = trimmed_body[end_idx + 2..].trim();
+                if rest.is_empty() || is_comment_only_line(rest) {
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+            } else {
+                out_lines.push(line.to_string());
+                continue;
+            }
+        }
         if re.decl_pending.is_match(body) {
             pending_decl = true;
+            if let Some(open_idx) = trimmed_body.find("/*") {
+                if !trimmed_body[open_idx + 2..].contains("*/") {
+                    in_block_comment = true;
+                }
+            }
             out_lines.push(line.to_string());
             continue;
         }
         if pending_decl {
-            let trimmed_body = body.trim();
+            if trimmed_body.starts_with("/*") {
+                if !trimmed_body[2..].contains("*/") {
+                    in_block_comment = true;
+                }
+                out_lines.push(line.to_string());
+                continue;
+            }
             if trimmed_body.is_empty() || is_comment_only_line(trimmed_body) {
                 out_lines.push(line.to_string());
                 continue;
@@ -344,6 +373,124 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+/// C10-01: Looks back above unified diff hunk start lines in the actual file (working tree / index / HEAD)
+/// so declarations separated from modified values by long comment blocks (outside Git's 3-line `-U3` context)
+/// are still reconstructed and redacted for BOTH Guard and external reviews!
+/// Returns `(enriched_diff, context_unverified)` — if a changed file cannot be read to verify preceding context,
+/// `context_unverified` is `true` so external review fails closed.
+fn enrich_diff_with_out_of_hunk_secret_decls(
+    repo_root: &str,
+    diff: &str,
+    staged_only: bool,
+) -> (String, bool) {
+    let re = redact_regexes();
+    let had_trailing_nl = diff.ends_with('\n');
+    let mut out: Vec<String> = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut file_lines_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+        std::collections::HashMap::new();
+    let mut context_unverified = false;
+
+    let load_file_lines = |rel: &str,
+                           cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
+                           unverified: &mut bool|
+     -> Option<Vec<String>> {
+        if let Some(entry) = cache.get(rel) {
+            return entry.clone();
+        }
+        let text_opt = if staged_only {
+            run_git_checked_str(repo_root, &["show", &format!(":{rel}")]).ok()
+        } else {
+            read_bounded_regular_file(Path::new(repo_root), rel, 1_048_576)
+                .ok()
+                .and_then(|(bytes, _, _, _)| {
+                    if bytes.contains(&0) {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
+                    }
+                })
+                .or_else(|| run_git_checked_str(repo_root, &["show", &format!("HEAD:{rel}")]).ok())
+        };
+        let lines = text_opt.map(|s| s.lines().map(|l| l.to_string()).collect::<Vec<_>>());
+        if lines.is_none() {
+            *unverified = true;
+        }
+        cache.insert(rel.to_string(), lines.clone());
+        lines
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            current_file = Some(rest.trim().to_string());
+            out.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("+++ /dev/null") {
+            current_file = None;
+            out.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            out.push(line.to_string());
+            // Parse `@@ -old_start,... +new_start,... @@`
+            if let Some(rel) = current_file.as_deref() {
+                if let Some(plus_part) = line.split('+').nth(1) {
+                    let start_str = plus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                    if let Ok(new_start) = start_str.parse::<usize>() {
+                        if new_start > 1 {
+                            if let Some(lines) =
+                                load_file_lines(rel, &mut file_lines_cache, &mut context_unverified)
+                            {
+                                // Walk backward up to 60 lines above `new_start`, skipping blank lines & single/block comments
+                                let mut idx = (new_start - 1).min(lines.len());
+                                let lower_bound = idx.saturating_sub(60);
+                                let mut in_rev_block = false;
+                                while idx > lower_bound {
+                                    idx -= 1;
+                                    let candidate = lines[idx].trim();
+                                    if in_rev_block {
+                                        if let Some(open_pos) = candidate.find("/*") {
+                                            in_rev_block = false;
+                                            let before = candidate[..open_pos].trim();
+                                            if before.is_empty() || is_comment_only_line(before) {
+                                                continue;
+                                            }
+                                            if re.decl_pending.is_match(before) {
+                                                out.push(format!(" {}", lines[idx]));
+                                            }
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if candidate.is_empty() || is_comment_only_line(candidate) {
+                                        continue;
+                                    }
+                                    if candidate.ends_with("*/") && !candidate.contains("/*") {
+                                        in_rev_block = true;
+                                        continue;
+                                    }
+                                    if re.decl_pending.is_match(&lines[idx]) {
+                                        out.push(format!(" {}", lines[idx]));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    let mut joined = out.join("\n");
+    if had_trailing_nl {
+        joined.push('\n');
+    }
+    (joined, context_unverified)
 }
 
 /// Reconstructs either the old side (` ` + `-`) or new side (` ` + `+`) of a unified diff
@@ -619,11 +766,18 @@ fn extract_diff(
         if has_wo_binary {
             omitted.push("work_order_binary_diff".to_string());
         }
+        let wo_ctx_root = wo
+            .worktree_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_dir())
+            .unwrap_or(&wo.repo_path);
+        let (enriched_wo_diff, wo_ctx_unverified) =
+            enrich_diff_with_out_of_hunk_secret_decls(wo_ctx_root, &d, false);
         return Ok(ExtractedDiff {
             source_kind: "work_order".to_string(),
             source_ref: format!("wo:{}:{}", wo.id, &fp[..10]),
             canonical_repo: canonicalize_repo_path(&wo.repo_path),
-            diff_text: d,
+            diff_text: enriched_wo_diff,
             stat_text: wo.title,
             files_changed: fc.max(if has_wo_binary { 1 } else { 0 }),
             lines_added: add,
@@ -632,6 +786,7 @@ fn extract_diff(
             untracked_files: vec![],
             omitted_files: omitted,
             has_omitted_content: has_wo_trunc || has_wo_binary,
+            context_unverified: wo_ctx_unverified,
             fingerprint: fp,
         });
     }
@@ -666,6 +821,9 @@ fn extract_diff(
         let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--cached"])?;
         (st, ns, df)
     };
+    let (enriched_diff, ctx_unverified) =
+        enrich_diff_with_out_of_hunk_secret_decls(&canonical_repo, &diff, !has_head);
+    diff = enriched_diff;
 
     // Machine-readable NUL-delimited status (`-z`): zero filename quoting bugs, deduplicated!
     let porcelain_z = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-z", "-uall"])?;
@@ -789,6 +947,7 @@ fn extract_diff(
         untracked_files,
         omitted_files,
         has_omitted_content,
+        context_unverified: ctx_unverified,
         fingerprint: fp,
     })
 }
@@ -1150,12 +1309,13 @@ pub async fn generate_review_card(
     let redacted_stat = redact_secrets_in_diff(&extracted.stat_text);
     let safe_project = redact_secrets_in_diff(&project);
     let sensitive_block = raw_had_pem
+        || extracted.context_unverified
         || has_unresolved_secret_marker(&redacted_diff)
         || has_unresolved_secret_marker(&redacted_stat);
     let require_loopback = req.local_only || sensitive_block;
     if sensitive_block {
         reviewer = "local".to_string();
-        static_risks.push("Material sensível detectado — envio externo bloqueado (mantido só em loopback local).".into());
+        static_risks.push("Material sensível ou contexto não verificável detectado — envio externo bloqueado (mantido só em loopback local).".into());
     }
 
     let (diff_clip, coverage_pct, files_covered) = compute_diff_coverage(
@@ -1309,12 +1469,13 @@ pub async fn generate_adversarial_council_review(
     let safe_project = redact_secrets_in_diff(&project);
 
     let sensitive_block = raw_had_pem
+        || extracted.context_unverified
         || has_unresolved_secret_marker(&redacted_diff)
         || has_unresolved_secret_marker(&redacted_stat);
     let force_local_only = req.local_only || sensitive_block;
     if sensitive_block {
         static_risks.push(
-            "Material sensível detectado — envio externo bloqueado (mantido só na GPU local)."
+            "Material sensível ou contexto não verificável detectado — envio externo bloqueado (mantido só na GPU local)."
                 .into(),
         );
     }
@@ -1647,6 +1808,7 @@ fn extract_added_diff_lines(diff: &str) -> String {
     let re = redact_regexes();
     let mut out = String::new();
     let mut pending_ctx_decl: Option<&str> = None;
+    let mut in_block_comment = false;
     for line in diff.lines() {
         if line.starts_with("diff --git ")
             || line.starts_with("@@")
@@ -1654,12 +1816,32 @@ fn extract_added_diff_lines(diff: &str) -> String {
             || line.starts_with("---")
         {
             pending_ctx_decl = None;
+            in_block_comment = false;
             continue;
         }
         if let Some(ctx) = line.strip_prefix(' ') {
             let ctx_trim = ctx.trim();
+            if in_block_comment {
+                if let Some(end_idx) = ctx_trim.find("*/") {
+                    in_block_comment = false;
+                    let rest = ctx_trim[end_idx + 2..].trim();
+                    if !rest.is_empty() && !is_comment_only_line(rest) && !re.decl_pending.is_match(rest) {
+                        pending_ctx_decl = None;
+                    }
+                }
+                continue;
+            }
             if re.decl_pending.is_match(ctx) {
                 pending_ctx_decl = Some(line);
+                if let Some(open_idx) = ctx_trim.find("/*") {
+                    if !ctx_trim[open_idx + 2..].contains("*/") {
+                        in_block_comment = true;
+                    }
+                }
+            } else if ctx_trim.starts_with("/*") {
+                if !ctx_trim[2..].contains("*/") {
+                    in_block_comment = true;
+                }
             } else if !ctx_trim.is_empty() && !is_comment_only_line(ctx_trim) {
                 pending_ctx_decl = None;
             }
@@ -1671,6 +1853,29 @@ fn extract_added_diff_lines(diff: &str) -> String {
         }
         if line.starts_with('+') && !line.starts_with("+++") {
             let add_trim = line[1..].trim();
+            if in_block_comment {
+                if let Some(end_idx) = add_trim.find("*/") {
+                    in_block_comment = false;
+                    let rest = add_trim[end_idx + 2..].trim();
+                    if rest.is_empty() || is_comment_only_line(rest) {
+                        out.push_str(line);
+                        out.push('\n');
+                        continue;
+                    }
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            if pending_ctx_decl.is_some() && add_trim.starts_with("/*") {
+                if !add_trim[2..].contains("*/") {
+                    in_block_comment = true;
+                }
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
             if pending_ctx_decl.is_some() && (add_trim.is_empty() || is_comment_only_line(add_trim)) {
                 // Keep pending declaration alive across intervening added comment/blank lines!
                 out.push_str(line);
@@ -1678,7 +1883,18 @@ fn extract_added_diff_lines(diff: &str) -> String {
                 continue;
             }
             if let Some(decl_line) = pending_ctx_decl.take() {
-                out.push_str(decl_line);
+                // Strip any trailing unclosed `/*...` that opened an already-closed intervening block comment
+                // so downstream redaction sees the declaration immediately preceding the added value line!
+                let clean_decl = if let Some(open_pos) = decl_line.find("/*") {
+                    if !decl_line[open_pos + 2..].contains("*/") {
+                        decl_line[..open_pos].trim_end()
+                    } else {
+                        decl_line
+                    }
+                } else {
+                    decl_line
+                };
+                out.push_str(clean_decl);
                 out.push('\n');
             }
             out.push_str(line);
@@ -1737,11 +1953,17 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
         }
     };
 
+    let (enriched_guard_diff, guard_ctx_unverified) =
+        enrich_diff_with_out_of_hunk_secret_decls(&canonical_repo, &diff, staged_only);
+    diff = enriched_guard_diff;
     let (numstat_files, _, _, tracked_paths, tracked_binaries) = parse_numstat(&numstat_raw);
     let tracked_set: std::collections::HashSet<String> = tracked_paths.into_iter().collect();
     let (tracked_text_files_scanned, _, _, _) = parse_diff_metrics(&diff);
     let mut warnings: Vec<String> = Vec::new();
-    let mut incomplete_coverage = false;
+    let mut incomplete_coverage = guard_ctx_unverified;
+    if guard_ctx_unverified {
+        warnings.push("Contexto de arquivo indisponível para um ou mais hunks (verificação conservadora ativada).".into());
+    }
 
     if !tracked_binaries.is_empty() {
         incomplete_coverage = true;
@@ -2169,79 +2391,113 @@ fn shell_line_has_early_exit(line: &str) -> bool {
     false
 }
 
-/// Replaces single-quoted SQL literals (`'...'`), double-quoted identifiers (`"..."`), and single/multiline
-/// PostgreSQL dollar-quoted blocks (`$$...$$`, `$tag$...$tag$`) with `''` so quoted words like `$$where$$`
-/// or `"where"` can NEVER disguise an unguarded `UPDATE` / `DELETE` statement!
-fn strip_sql_quoted_tokens(line: &str, active_dollar_tag: &mut Option<String>) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    while i < bytes.len() {
-        if let Some(ref tag) = active_dollar_tag.clone() {
-            if bytes[i..].starts_with(tag.as_bytes()) {
-                i += tag.len();
-                *active_dollar_tag = None;
-                out.push_str("''");
+/// H10-03: Unified stateful SQL lexer carrying single-quoted strings (`'...'`), double-quoted identifiers (`"..."`),
+/// PostgreSQL dollar-quoted blocks (`$$...$$`, `$tag$...$tag$`), `--` line comments, and `/* ... */` block comments
+/// across lines in STRICT left-to-right lexical order!
+#[derive(Default)]
+struct SqlLexState {
+    in_sq: bool,
+    in_dq: bool,
+    in_block_comment: bool,
+    dollar_tag: Option<String>,
+}
+
+impl SqlLexState {
+    fn reset(&mut self) {
+        self.in_sq = false;
+        self.in_dq = false;
+        self.in_block_comment = false;
+        self.dollar_tag = None;
+    }
+
+    fn lex_line(&mut self, line: &str) -> String {
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.in_block_comment {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    self.in_block_comment = false;
+                    i += 2;
+                    out.push(' ');
+                    continue;
+                }
+                i += 1;
                 continue;
             }
-            i += 1;
-            continue;
-        }
-        let b = bytes[i];
-        if in_sq {
-            if b == b'\\' && i + 1 < bytes.len() {
+            if let Some(ref tag) = self.dollar_tag.clone() {
+                if bytes[i..].starts_with(tag.as_bytes()) {
+                    i += tag.len();
+                    self.dollar_tag = None;
+                    out.push_str("''");
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            let b = bytes[i];
+            if self.in_sq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_sq = false;
+                    out.push_str("''");
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_dq {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_dq = false;
+                    out.push_str("\"\"");
+                }
+                i += 1;
+                continue;
+            }
+            // Outside quotes & block comments: recognize `--` and `/*` BEFORE quote/dollar delimiters!
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                self.in_block_comment = true;
                 i += 2;
+                out.push(' ');
                 continue;
             }
             if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-                out.push_str("''");
-            }
-            i += 1;
-            continue;
-        }
-        if in_dq {
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_dq = false;
-                out.push_str("\"\"");
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_sq = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_dq = true;
-            i += 1;
-            continue;
-        }
-        if b == b'$' {
-            if let Some(end) = parse_dollar_tag(bytes, i) {
-                let tag = String::from_utf8_lossy(&bytes[i..end]).to_string();
-                *active_dollar_tag = Some(tag);
-                i = end;
+                self.in_sq = true;
+                i += 1;
                 continue;
             }
+            if b == b'"' {
+                self.in_dq = true;
+                i += 1;
+                continue;
+            }
+            if b == b'$' {
+                if let Some(end) = parse_dollar_tag(bytes, i) {
+                    let tag = String::from_utf8_lossy(&bytes[i..end]).to_string();
+                    self.dollar_tag = Some(tag);
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        // Safe UTF-8 char copy
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out
     }
-    out
 }
 
 /// Helper to parse a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `bytes[idx] == b'$'`.
@@ -2478,14 +2734,10 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
         if buf.is_empty() {
             return;
         }
-        // Strip single-quoted literals, double-quoted identifiers (`"where"`), AND dollar-quoted blocks (`$$where$$`)
-        // BEFORE checking `\bwhere\b` so NO quoted string or column name can disguise a missing WHERE!
-        let mut d_tag: Option<String> = None;
-        let stripped = strip_sql_quoted_tokens(buf, &mut d_tag);
-        let is_delete = re.sql_from.is_match(&stripped);
-        let is_update = stripped.to_ascii_lowercase().contains("update ")
-            && re.sql_set.is_match(&stripped);
-        let has_where = re.sql_where.is_match(&stripped);
+        // Buffer was already sanitized line-by-line by the stateful `SqlLexState` lexer!
+        let is_delete = re.sql_from.is_match(buf);
+        let is_update = buf.to_ascii_lowercase().contains("update ") && re.sql_set.is_match(buf);
+        let has_where = re.sql_where.is_match(buf);
         if (is_delete || is_update) && !has_where {
             *unsafe_flag = true;
         }
@@ -2493,7 +2745,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     };
 
     let mut sql_buf = String::new();
-    let mut sql_dollar_tag: Option<String> = None;
+    let mut sql_lex = SqlLexState::default();
     let mut hunk_has_sql_dml = false;
     let mut hunk_removed_where = false;
     let mut hunk_added_where = false;
@@ -2510,7 +2762,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     for line in diff.lines() {
         if line.starts_with("diff --git ") || line.starts_with("@@") {
             flush_sql(&mut sql_buf, &mut has_unsafe_sql);
-            sql_dollar_tag = None;
+            sql_lex.reset();
             flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
             continue;
         }
@@ -2555,6 +2807,11 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
         }
 
         if is_comment_only_line(trimmed) {
+            // Still advance SQL lexer when inside a multiline string/dollar/block-comment so line-level comments
+            // inside strings never get skipped silently!
+            if sql_lex.in_sq || sql_lex.in_dq || sql_lex.in_block_comment || sql_lex.dollar_tag.is_some() {
+                let _ = sql_lex.lex_line(added);
+            }
             continue;
         }
 
@@ -2570,13 +2827,12 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_console_log = true;
         }
 
-        // Statement-by-statement multiline SQL hazard tracking (honors single quotes, double quotes, and multiline dollar-quotes!)
-        let sanitized_sql_line = strip_sql_quoted_tokens(trimmed, &mut sql_dollar_tag);
-        let sql_code = strip_sql_inline_comment(&sanitized_sql_line);
-        if re.sql_drop.is_match(sql_code) {
+        // H10-03: Unified stateful SQL lexer honors `'...'`, `"..."`, `$$...$$`, `--`, and `/*...*/` across lines in strict lexical order!
+        let sql_code = sql_lex.lex_line(added);
+        if re.sql_drop.is_match(&sql_code) {
             has_unsafe_sql = true;
         }
-        for seg in split_sql_statements_outside_quotes(sql_code) {
+        for seg in split_sql_statements_outside_quotes(&sql_code) {
             let seg_trimmed = seg.trim();
             if seg_trimmed.is_empty() {
                 continue;
@@ -3074,6 +3330,44 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("SQL destrutiva")),
             "Double-quoted \"where\" identifier must NOT satisfy WHERE check"
+        );
+    }
+
+    #[test]
+    fn cycle11_block_comment_secret_decl_and_multiline_sql_lexer() {
+        // C10-01: Multiline /* ... */ block comment with unprefixed interior line MUST NOT clear pending_decl
+        let hunk = "@@ -1,6 +1,6 @@\n const api_secret = /*\n unprefixed plain comment line\n still inside comment\n */\n-  \"old_block_secret_1111\"\n+  \"new_block_secret_2222\"\n";
+        let red = redact_secrets_in_diff(hunk);
+        assert!(!red.contains("old_block_secret_1111"), "Leaked old value across block comment:\n{red}");
+        assert!(!red.contains("new_block_secret_2222"), "Leaked new value across block comment:\n{red}");
+        let added = extract_added_diff_lines(hunk);
+        assert_ne!(redact_secrets_in_diff(&added), added, "Guard must detect secret across multiline block comment");
+
+        // C10-01: Out-of-hunk reduced-context declaration reconstructed from full file
+        let tmp = std::env::temp_dir().join(format!("eq_c1001_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file_content = "const api_secret =\n// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n  \"new_far_secret_9999\";\n";
+        std::fs::write(tmp.join("cfg.ts"), file_content).unwrap();
+        let reduced_hunk = "diff --git a/cfg.ts b/cfg.ts\n--- a/cfg.ts\n+++ b/cfg.ts\n@@ -6,2 +6,2 @@\n // line 5\n-  \"old_far_secret_8888\";\n+  \"new_far_secret_9999\";\n";
+        let (enriched, unverified) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), reduced_hunk, false);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!unverified);
+        let red_far = redact_secrets_in_diff(&enriched);
+        assert!(!red_far.contains("new_far_secret_9999"), "Out-of-hunk declaration failed to redact:\n{red_far}");
+
+        // H10-03: Multiline ordinary single-quoted SQL string containing WHERE must NOT satisfy WHERE check,
+        // and `-- $$` inside a comment must NOT open a dollar-quoted block that suppresses the next DELETE!
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE users SET bio = 'hello\n+WHERE id = 1\n+world';\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Multiline single-quoted SQL literal containing WHERE must NOT disguise unguarded UPDATE"
+        );
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+SELECT 1; -- $$\n+DELETE FROM sessions;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Inline comment `-- $$` must NOT corrupt dollar-quote state and suppress DELETE"
         );
     }
 }
