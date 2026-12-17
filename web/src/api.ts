@@ -809,6 +809,47 @@ export interface LiveTopologySnapshot {
   local_gpu: LocalGpuTopologyNode;
 }
 
+export interface SpawnedSession {
+  id: string;
+  target_provider: 'claude' | 'codex' | 'gemini' | 'local' | string;
+  requested_by: string;
+  model: string | null;
+  repo_path: string;
+  project: string;
+  title: string;
+  prompt: string;
+  mode: string;
+  status: string;
+  external_session_id: string | null;
+  output_summary: string | null;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface MasterChannelsStatus {
+  claude_cli: boolean;
+  codex_cli: boolean;
+  agy_cli: boolean;
+  gemini_cli: boolean;
+  antigravity_relay_seen_at: string | null;
+  antigravity_relay_online: boolean;
+}
+
+export interface MasterRelayStatus {
+  auto_wake_enabled: boolean;
+  channels: MasterChannelsStatus;
+  last_patrol_at: string | null;
+  auto_wakes_triggered: number;
+  expired_leases_cleaned: number;
+  urgent_unread_peer_messages: number;
+  pending_dispatch_count: number;
+  recent_sessions: SpawnedSession[];
+  last_action_pt: string | null;
+  antigravity_relay_prompt: string;
+}
+
 export interface OrchestratorOverview {
   leases: AgentFileLease[];
   messages: AgentMessage[];
@@ -2592,6 +2633,32 @@ export const api = {
     }),
   // v5.9.0: Economia Ativa (Proactive Work Solicitation + Autonomous Shadow Copilot)
   activeEconomyStatus: () => req<ActiveEconomyStatus>('/api/active-economy'),
+  // v5.14.0: Master Cross-Provider Orchestrator & Proactive Watchdog
+  masterRelayStatus: () => req<MasterRelayStatus>('/api/orchestrator/master'),
+  masterSpawnSession: (body: {
+    target_provider: 'claude' | 'codex' | 'gemini' | 'local';
+    requested_by?: string;
+    model?: string;
+    repo_path: string;
+    project?: string;
+    title: string;
+    prompt: string;
+    keep_listening?: boolean;
+  }) =>
+    req<SpawnedSession>('/api/orchestrator/sessions/spawn', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  masterToggleWatchdog: (auto_wake_enabled: boolean) =>
+    req<MasterRelayStatus>('/api/orchestrator/watchdog', {
+      method: 'POST',
+      body: JSON.stringify({ auto_wake_enabled }),
+    }),
+  masterTriggerPatrol: () =>
+    req<MasterRelayStatus>('/api/orchestrator/watchdog/patrol', {
+      method: 'POST',
+      body: '{}',
+    }),
   activeEconomyConfig: (body: {
     enabled?: boolean;
     shadow_copilot_enabled?: boolean;

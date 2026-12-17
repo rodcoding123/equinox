@@ -138,6 +138,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/orchestrator/templates/{id}", delete(delete_mission_template))
         .route("/api/orchestrator/notes", get(list_project_notes).post(save_project_note))
         .route("/api/orchestrator/notes/{name}", delete(delete_project_note))
+        .route("/api/orchestrator/master", get(get_master_relay_status))
+        .route("/api/orchestrator/sessions/spawn", post(spawn_master_session))
+        .route("/api/orchestrator/dispatch-queue", get(get_master_dispatch_queue))
+        .route("/api/orchestrator/sessions/{id}/ack", post(ack_master_session))
+        .route("/api/orchestrator/watchdog", post(toggle_master_watchdog))
+        .route("/api/orchestrator/watchdog/patrol", post(trigger_master_watchdog_patrol))
         .route("/api/remote/status", get(get_remote_status))
         .route("/api/remote/config", post(update_remote_config))
         .route("/api/remote/rotate", post(rotate_remote_credentials))
@@ -1895,9 +1901,86 @@ async fn ack_orchestrator_message(
 ) -> impl IntoResponse {
     let st = body.status.as_deref().unwrap_or("ack");
     match state.db.mark_agent_message_status(&id, st) {
-        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Ok(ok) => {
+            crate::master_relay::sync_urgent_inbox_disk_cache(&state.db);
+            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_master_relay_status(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    Json(crate::master_relay::get_status(&state.db, &cfg))
+}
+
+async fn spawn_master_session(
+    State(state): State<AppState>,
+    Json(req): Json<crate::master_relay::SpawnSessionReq>,
+) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    match crate::master_relay::spawn_provider_session(
+        state.db.clone(),
+        cfg,
+        state.engine.clone(),
+        state.tx.clone(),
+        req,
+    )
+    .await
+    {
+        Ok(sess) => (StatusCode::ACCEPTED, Json(sess)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DispatchQueueQuery {
+    provider: Option<String>,
+}
+
+async fn get_master_dispatch_queue(
+    State(state): State<AppState>,
+    Query(q): Query<DispatchQueueQuery>,
+) -> impl IntoResponse {
+    if q.provider
+        .as_deref()
+        .map(|p| p.eq_ignore_ascii_case("gemini") || p.eq_ignore_ascii_case("antigravity"))
+        .unwrap_or(false)
+    {
+        crate::master_relay::record_antigravity_relay_heartbeat();
+    }
+    let items = state
+        .db
+        .list_queued_dispatches(q.provider.as_deref(), 20)
+        .unwrap_or_default();
+    Json(json!({ "items": items, "count": items.len() }))
+}
+
+async fn ack_master_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::master_relay::AckSpawnedSessionReq>,
+) -> impl IntoResponse {
+    match crate::master_relay::ack_spawned_session(&state.db, &state.tx, &id, req) {
+        Ok(sess) => (StatusCode::OK, Json(sess)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn toggle_master_watchdog(
+    State(state): State<AppState>,
+    Json(req): Json<crate::master_relay::ToggleWatchdogReq>,
+) -> impl IntoResponse {
+    let enabled = crate::master_relay::set_auto_wake_enabled(req.auto_wake_enabled);
+    let _ = state.tx.send(json!({"type": "master_relay_updated", "auto_wake": enabled}).to_string());
+    let cfg = state.cfg.read().await.clone();
+    Json(crate::master_relay::get_status(&state.db, &cfg))
+}
+
+async fn trigger_master_watchdog_patrol(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.cfg.read().await.clone();
+    crate::master_relay::run_watchdog_patrol_once(&state.db, &cfg, &state.engine, &state.tx).await;
+    Json(crate::master_relay::get_status(&state.db, &cfg))
 }
 
 async fn create_orchestrator_mission(

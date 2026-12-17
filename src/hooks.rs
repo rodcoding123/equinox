@@ -162,6 +162,10 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
 
     let inspection = parse_tool_inspection(provider, payload);
     if !inspection.is_edit_tool {
+        // 0) Highest priority (<0.2ms): Active Inbox mid-turn injection when a sibling AI (Codex/Claude/Gemini) sent an unread mission or file lock!
+        if let Some(urgent) = crate::master_relay::pop_urgent_inbox_whisper(provider.id()) {
+            return emit_allow_with_whisper(provider, &urgent);
+        }
         // 1) Contextual non-blocking local-GPU hint on Claude Read (large files >450L) or paid Agent spawns
         if let Some(hint) = maybe_pop_smart_tool_whisper(cfg, provider, payload) {
             return emit_allow_with_whisper(provider, &hint);
@@ -290,8 +294,9 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
     if prompt_text.trim().len() < 16 {
         return 0;
     }
+    let urgent = crate::master_relay::pop_urgent_inbox_whisper(provider.id());
     let whisper = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id());
-    if cfg.routing.offload_mode != "maximum" && whisper.is_none() {
+    if cfg.routing.offload_mode != "maximum" && whisper.is_none() && urgent.is_none() {
         return 0;
     }
     let adaptive_line = Db::open(&EquinoxConfig::db_path())
@@ -300,11 +305,12 @@ fn handle_user_prompt(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Va
         .unwrap_or_else(|| {
             "Para micro-fatias (1–2 arquivos <=450 linhas, testes/i18n/helpers), delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`).".to_string()
         });
+    let urgent_prefix = urgent.map(|u| format!("{u}\n\n")).unwrap_or_default();
     let whisper_suffix = whisper
         .map(|w| format!("\n{w}"))
         .unwrap_or_default();
     let msg = format!(
-        "[Equinox Hub — Economia Adaptativa] {adaptive_line} Delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`); NUNCA empilhe workers nem agende timers.{whisper_suffix}"
+        "{urgent_prefix}[Equinox Hub — Economia Adaptativa] {adaptive_line} Delegue 1 por vez via `equinox_offload_task(wait=true)` (omita `use_worktree`); NUNCA empilhe workers nem agende timers.{whisper_suffix}"
     );
     match provider {
         HookProvider::Gemini => {

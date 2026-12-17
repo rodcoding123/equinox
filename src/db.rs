@@ -206,6 +206,26 @@ pub struct AgentMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnedSession {
+    pub id: String,
+    pub target_provider: String, // "claude" | "codex" | "gemini" | "local"
+    pub requested_by: String,    // "dashboard" | "codex" | "claude" | "gemini" | "watchdog"
+    pub model: Option<String>,
+    pub repo_path: String,
+    pub project: String,
+    pub title: String,
+    pub prompt: String,
+    pub mode: String,            // "cli_autonomous" | "antigravity_queue" | "local_worker"
+    pub status: String,          // "queued" | "running" | "dispatched_to_app" | "succeeded" | "failed"
+    pub external_session_id: Option<String>,
+    pub output_summary: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mission {
     pub id: String,
     pub title: String,
@@ -442,20 +462,37 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("Failed to open SQLite DB {}", path.display()))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-            ",
-        )?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
-        Ok(db)
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match Connection::open(path)
+                .with_context(|| format!("Failed to open SQLite DB {}", path.display()))
+                .and_then(|conn| {
+                    // CRITICAL: set busy_timeout FIRST before journal_mode=WAL so concurrent
+                    // MCP/hook launches on Windows never fail with immediate SQLITE_BUSY!
+                    conn.execute_batch(
+                        "
+                        PRAGMA busy_timeout = 10000;
+                        PRAGMA journal_mode = WAL;
+                        PRAGMA synchronous = NORMAL;
+                        PRAGMA foreign_keys = ON;
+                        ",
+                    )?;
+                    let db = Self {
+                        conn: Arc::new(Mutex::new(conn)),
+                    };
+                    db.migrate()?;
+                    Ok(db)
+                }) {
+                Ok(db) => return Ok(db),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(120 * (attempt + 1) as u64));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap())
     }
 
     fn migrate(&self) -> Result<()> {
@@ -734,6 +771,25 @@ impl Db {
                 thread_id TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'unread',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS spawned_sessions (
+                id TEXT PRIMARY KEY,
+                target_provider TEXT NOT NULL,
+                requested_by TEXT NOT NULL,
+                model TEXT,
+                repo_path TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT 'global',
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'cli_autonomous',
+                status TEXT NOT NULL DEFAULT 'queued',
+                external_session_id TEXT,
+                output_summary TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -2747,6 +2803,167 @@ impl Db {
             "UPDATE agent_messages SET status = ?2 WHERE id = ?1",
             params![id, status],
         )? > 0)
+    }
+
+    /// Auto-acknowledges older unread peer messages from `recipient` -> `replier` on the same
+    /// project (case-insensitive) whenever `replier` sends a reply, eliminating ghost unreads.
+    pub fn ack_replied_peer_messages(
+        &self,
+        replier: &str,
+        recipient: &str,
+        project: &str,
+    ) -> Result<usize> {
+        let r_from = replier.trim().to_ascii_lowercase();
+        let r_to = recipient.trim().to_ascii_lowercase();
+        let proj = project.trim().to_ascii_lowercase();
+        if r_from.is_empty()
+            || r_to.is_empty()
+            || r_from == r_to
+            || r_from == "local_gpu"
+            || r_to == "all"
+        {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE agent_messages
+             SET status = 'read'
+             WHERE status = 'unread'
+               AND LOWER(from_provider) = ?1
+               AND (LOWER(to_provider) = ?2 OR LOWER(to_provider) = 'all')
+               AND (LOWER(project) = ?3 OR ?3 = 'global')",
+            params![r_to, r_from, proj],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn insert_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO spawned_sessions (
+                id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                mode, status, external_session_id, output_summary, error,
+                created_at, started_at, finished_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            params![
+                s.id,
+                s.target_provider,
+                s.requested_by,
+                s.model,
+                s.repo_path,
+                s.project,
+                s.title,
+                s.prompt,
+                s.mode,
+                s.status,
+                s.external_session_id,
+                s.output_summary,
+                s.error,
+                s.created_at,
+                s.started_at,
+                s.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE spawned_sessions
+             SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                 started_at = ?6, finished_at = ?7
+             WHERE id = ?1",
+            params![
+                s.id,
+                s.status,
+                s.external_session_id,
+                s.output_summary,
+                s.error,
+                s.started_at,
+                s.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_spawned_session(&self, id: &str) -> Result<Option<SpawnedSession>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                    mode, status, external_session_id, output_summary, error,
+                    created_at, started_at, finished_at
+             FROM spawned_sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |r| {
+            Ok(SpawnedSession {
+                id: r.get(0)?,
+                target_provider: r.get(1)?,
+                requested_by: r.get(2)?,
+                model: r.get(3)?,
+                repo_path: r.get(4)?,
+                project: r.get(5)?,
+                title: r.get(6)?,
+                prompt: r.get(7)?,
+                mode: r.get(8)?,
+                status: r.get(9)?,
+                external_session_id: r.get(10)?,
+                output_summary: r.get(11)?,
+                error: r.get(12)?,
+                created_at: r.get(13)?,
+                started_at: r.get(14)?,
+                finished_at: r.get(15)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn list_spawned_sessions(&self, limit: usize) -> Result<Vec<SpawnedSession>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                    mode, status, external_session_id, output_summary, error,
+                    created_at, started_at, finished_at
+             FROM spawned_sessions ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(SpawnedSession {
+                    id: r.get(0)?,
+                    target_provider: r.get(1)?,
+                    requested_by: r.get(2)?,
+                    model: r.get(3)?,
+                    repo_path: r.get(4)?,
+                    project: r.get(5)?,
+                    title: r.get(6)?,
+                    prompt: r.get(7)?,
+                    mode: r.get(8)?,
+                    status: r.get(9)?,
+                    external_session_id: r.get(10)?,
+                    output_summary: r.get(11)?,
+                    error: r.get(12)?,
+                    created_at: r.get(13)?,
+                    started_at: r.get(14)?,
+                    finished_at: r.get(15)?,
+                })
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn list_queued_dispatches(&self, provider: Option<&str>, limit: usize) -> Result<Vec<SpawnedSession>> {
+        let all = self.list_spawned_sessions(limit.max(40))?;
+        let pf = provider.map(|s| s.trim().to_ascii_lowercase());
+        Ok(all
+            .into_iter()
+            .filter(|s| s.status == "queued")
+            .filter(|s| match pf.as_deref() {
+                None | Some("all") => true,
+                Some(p) => s.target_provider.eq_ignore_ascii_case(p),
+            })
+            .take(limit)
+            .collect())
     }
 
     pub fn insert_mission(&self, m: &Mission) -> Result<()> {

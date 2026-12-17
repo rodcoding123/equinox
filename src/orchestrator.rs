@@ -212,6 +212,8 @@ pub fn send_agent_message(
         created_at: Utc::now().to_rfc3339(),
     };
     db.insert_agent_message(&msg)?;
+    // Auto-ack older unread messages from the peer we just replied to (prevents ghost unreads & watchdog loops)
+    let _ = db.ack_replied_peer_messages(&msg.from_provider, &msg.to_provider, &msg.project);
     let _ = db.log_event(
         "agent_mail",
         &msg.from_provider,
@@ -221,6 +223,7 @@ pub fn send_agent_message(
         0,
     );
     let _ = tx.send(json!({"type": "orchestrator_updated", "data": {"message_id": msg.id}}).to_string());
+    crate::master_relay::sync_urgent_inbox_disk_cache(db);
     Ok(msg)
 }
 

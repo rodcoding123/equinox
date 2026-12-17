@@ -32,6 +32,7 @@ import {
   WorkOrder,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
+import { MasterRelayPanel } from '../components/MasterRelayPanel';
 
 interface Props {
   refreshTick: number;
@@ -1146,6 +1147,20 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               )}
             </div>
           </div>
+
+          {/* v5.14.0: Master Cross-Provider Orchestrator & Proactive Watchdog */}
+          <MasterRelayPanel
+            refreshTick={refreshTick}
+            defaultRepos={Array.from(
+              new Map(
+                (topology?.providers ?? [])
+                  .flatMap((p) => p.sessions)
+                  .filter((s) => s.repo_path)
+                  .map((s) => [s.repo_path!, { name: s.project, path: s.repo_path! }])
+              ).values()
+            )}
+            onToast={onToast}
+          />
 
           {/* Quiet 2-column Dock: Active File Locks + AI Inbox (ZERO exposed forms!) */}
           <div className="eq-grid-2">

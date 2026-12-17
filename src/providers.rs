@@ -299,7 +299,8 @@ fn read_claude_opus_label() -> String {
 pub fn discover_cloud_benchmark_targets(cfg: &EquinoxConfig) -> Vec<CloudBenchmarkTarget> {
     let has_claude = which_binary(&cfg.providers.claude_bin).is_some();
     let has_codex = which_binary(&cfg.providers.codex_bin).is_some();
-    let has_gemini = which_binary(&cfg.providers.gemini_bin).is_some();
+    let has_agy = which_binary("agy").is_some();
+    let has_gemini = has_agy || which_binary(&cfg.providers.gemini_bin).is_some();
 
     let codex_default = read_codex_configured_model().unwrap_or_else(|| "gpt-5.4".to_string());
     let opus_label = read_claude_opus_label();
@@ -371,31 +372,35 @@ pub fn discover_cloud_benchmark_targets(cfg: &EquinoxConfig) -> Vec<CloudBenchma
     }
 
     out.push(CloudBenchmarkTarget {
-        id: "gemini/gemini-2.5-flash".into(),
+        id: if has_agy { "gemini/gemini-4-hydrogen".into() } else { "gemini/gemini-2.5-flash".into() },
         provider: "gemini".into(),
-        provider_label: "Gemini CLI".into(),
-        model: "gemini-2.5-flash".into(),
-        display_label: "Gemini 2.5 Flash".into(),
+        provider_label: if has_agy { "Antigravity CLI (agy)".into() } else { "Gemini CLI".into() },
+        model: if has_agy { "gemini-4-hydrogen".into() } else { "gemini-2.5-flash".into() },
+        display_label: if has_agy { "Antigravity Hydrogen".into() } else { "Gemini 2.5 Flash".into() },
         installed: has_gemini,
         reasoning_effort: None,
-        note_pt: if has_gemini {
+        note_pt: if has_agy {
+            "Rápido via Antigravity CLI (`agy`) conectado".into()
+        } else if has_gemini {
             "Rápido via Gemini CLI conectado".into()
         } else {
-            "Instale `npm i -g @google/gemini-cli` para medir Gemini na Arena".into()
+            "Instale `agy` (`irm https://antigravity.google/cli/install.ps1 | iex`) para medir Antigravity/Gemini na Arena".into()
         },
     });
     out.push(CloudBenchmarkTarget {
-        id: "gemini/gemini-2.5-pro".into(),
+        id: if has_agy { "gemini/gemini-4-neon-xhigh".into() } else { "gemini/gemini-2.5-pro".into() },
         provider: "gemini".into(),
-        provider_label: "Gemini CLI".into(),
-        model: "gemini-2.5-pro".into(),
-        display_label: "Gemini 2.5 Pro".into(),
+        provider_label: if has_agy { "Antigravity CLI (agy)".into() } else { "Gemini CLI".into() },
+        model: if has_agy { "gemini-4-neon-xhigh".into() } else { "gemini-2.5-pro".into() },
+        display_label: if has_agy { "Antigravity Neon XHigh".into() } else { "Gemini 2.5 Pro".into() },
         installed: has_gemini,
         reasoning_effort: None,
-        note_pt: if has_gemini {
+        note_pt: if has_agy {
+            "Máxima inteligência via Antigravity CLI (`agy`) conectado".into()
+        } else if has_gemini {
             "Máxima precisão via Gemini CLI conectado".into()
         } else {
-            "Instale `npm i -g @google/gemini-cli` para medir Gemini na Arena".into()
+            "Instale `agy` (`irm https://antigravity.google/cli/install.ps1 | iex`) para medir Antigravity/Gemini na Arena".into()
         },
     });
 
@@ -701,12 +706,21 @@ async fn run_gemini_arena_prompt(
     model: &str,
     prompt: &str,
 ) -> Result<CloudPromptResult> {
-    let bin_path = which_binary(&cfg.providers.gemini_bin)
-        .ok_or_else(|| anyhow!("Gemini CLI (`{}`) não encontrado no PATH. Instale com `npm i -g @google/gemini-cli`.", cfg.providers.gemini_bin))?;
+    // Prefer official Antigravity CLI (`agy`) if installed; fallback to `gemini` CLI.
+    let (bin_path, is_agy) = if let Some(p) = which_binary("agy") {
+        (p, true)
+    } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
+        (p, false)
+    } else {
+        return Err(anyhow!(
+            "Nenhum CLI Antigravity/Gemini (`agy` ou `{}`) encontrado no PATH. Instale com `irm https://antigravity.google/cli/install.ps1 | iex`.",
+            cfg.providers.gemini_bin
+        ));
+    };
 
-    let mut args = vec!["-p", ""];
+    let mut args = if is_agy { vec!["-p"] } else { vec!["-p", ""] };
     if !model.is_empty() && model != "default" {
-        args.push("-m");
+        args.push(if is_agy { "--model" } else { "-m" });
         args.push(model);
     }
 
@@ -719,14 +733,14 @@ async fn run_gemini_arena_prompt(
     let wall_ms = t0.elapsed().as_millis().max(1) as u64;
     if !ok && stdout.is_empty() {
         return Err(anyhow!(
-            "Gemini CLI falhou: {}",
+            "Antigravity/Gemini CLI falhou: {}",
             stderr.chars().take(240).collect::<String>()
         ));
     }
 
     let input_tokens = (full_prompt.len() as u64 / 4).max(1);
     let output_tokens = (stdout.len() as u64 / 4).max(1);
-    let is_flash = model.to_ascii_lowercase().contains("flash");
+    let is_flash = model.to_ascii_lowercase().contains("flash") || model.to_ascii_lowercase().contains("hydrogen");
     let (in_rate, out_rate) = if is_flash { (0.30, 2.50) } else { (1.25, 10.0) };
     let est_cost_usd =
         (input_tokens as f64 / 1_000_000.0) * in_rate + (output_tokens as f64 / 1_000_000.0) * out_rate;
@@ -741,6 +755,119 @@ async fn run_gemini_arena_prompt(
         est_cost_usd,
         resolved_model: if model.is_empty() { None } else { Some(model.to_string()) },
     })
+}
+
+/// Runs a full autonomous coding/orchestration turn on Claude, Codex, AGY, or Gemini CLI inside `repo_path`.
+/// Uses stdin piping (zero Windows quote escaping issues) and bounded timeout (20 minutes for deep autonomous work).
+pub async fn run_autonomous_provider_session(
+    cfg: &EquinoxConfig,
+    provider: &str,
+    model: Option<&str>,
+    repo_path: &str,
+    prompt: &str,
+) -> Result<(String, Option<String>)> {
+    match provider {
+        "claude" => {
+            let bin = which_binary(&cfg.providers.claude_bin)
+                .ok_or_else(|| anyhow!("Claude CLI não encontrado no PATH."))?;
+            let mut args = vec!["-p", "--permission-mode", "acceptEdits", "--output-format", "json"];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty() && *s != "default") {
+                args.push("--model");
+                args.push(m);
+            }
+            let mut cmd = build_os_command(&bin, &args);
+            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
+                cmd.current_dir(repo_path);
+            }
+            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
+            if let Ok(parsed) = parse_claude_json_output(&stdout, 1000) {
+                let sid = serde_json::from_str::<serde_json::Value>(&stdout)
+                    .ok()
+                    .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
+                return Ok((parsed.content, sid));
+            }
+            if !ok && stdout.is_empty() {
+                return Err(anyhow!("Claude falhou: {}", stderr.chars().take(300).collect::<String>()));
+            }
+            Ok((stdout, None))
+        }
+        "codex" => {
+            let bin = which_binary(&cfg.providers.codex_bin)
+                .ok_or_else(|| anyhow!("Codex CLI não encontrado no PATH."))?;
+            let out_tmp = std::env::temp_dir().join(format!("eq_codex_sess_{}.txt", Uuid::new_v4().simple()));
+            let out_tmp_s = out_tmp.to_string_lossy().to_string();
+            let mut args = vec!["exec", "--full-auto", "--skip-git-repo-check", "--json", "-o", &out_tmp_s];
+            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
+                args.push("-C");
+                args.push(repo_path);
+            }
+            let mut model_clean = String::new();
+            let mut eff_cfg = String::new();
+            if let Some(m) = model.filter(|s| !s.trim().is_empty() && *s != "default") {
+                if let Some((mc, eff)) = m.rsplit_once(':') {
+                    if matches!(eff, "low" | "medium" | "high" | "xhigh") {
+                        model_clean = mc.to_string();
+                        eff_cfg = format!("model_reasoning_effort={eff}");
+                    } else {
+                        model_clean = m.to_string();
+                    }
+                } else {
+                    model_clean = m.to_string();
+                }
+            }
+            if !model_clean.is_empty() {
+                args.push("-m");
+                args.push(&model_clean);
+            }
+            if !eff_cfg.is_empty() {
+                args.push("-c");
+                args.push(&eff_cfg);
+            }
+            args.push("-");
+            let cmd = build_os_command(&bin, &args);
+            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
+            let file_msg = std::fs::read_to_string(&out_tmp).ok();
+            let _ = std::fs::remove_file(&out_tmp);
+            let parsed = parse_codex_jsonl_output(&stdout, file_msg.as_deref(), &model_clean, 1000);
+            let tid = stdout.lines().find_map(|l| {
+                serde_json::from_str::<serde_json::Value>(l.trim())
+                    .ok()
+                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
+            });
+            if !ok && parsed.content.trim().is_empty() {
+                return Err(anyhow!("Codex falhou: {}", stderr.chars().take(300).collect::<String>()));
+            }
+            Ok((parsed.content, tid))
+        }
+        "gemini" => {
+            let (bin, is_agy) = if let Some(p) = which_binary("agy") {
+                (p, true)
+            } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
+                (p, false)
+            } else {
+                return Err(anyhow!("CLI `agy`/`gemini` não encontrado no PATH."));
+            };
+            let mut args = if is_agy {
+                vec!["-p", "--mode", "accept-edits"]
+            } else {
+                vec!["-p", ""]
+            };
+            if let Some(m) = model.filter(|s| !s.trim().is_empty() && *s != "default") {
+                args.push(if is_agy { "--model" } else { "-m" });
+                args.push(m);
+            }
+            let mut cmd = build_os_command(&bin, &args);
+            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
+                cmd.current_dir(repo_path);
+            }
+            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
+            if !ok && stdout.is_empty() {
+                return Err(anyhow!("AGY/Gemini falhou: {}", stderr.chars().take(300).collect::<String>()));
+            }
+            Ok((stdout, None))
+        }
+        other => Err(anyhow!("Provedor `{other}` não suportado para sessão autônoma.")),
+    }
 }
 
 #[cfg(test)]

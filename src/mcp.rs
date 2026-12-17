@@ -695,9 +695,16 @@ async fn dispatch_tool_call(
         "equinox_agent_inbox" => {
             let provider = args.get("provider").and_then(|v| v.as_str());
             let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mark_read = args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(false);
             let msgs = db
                 .list_agent_messages(provider, unread_only, 20)
                 .map_err(|e| (-32000, e.to_string()))?;
+            if mark_read {
+                for m in &msgs {
+                    let _ = db.mark_agent_message_status(&m.id, "read");
+                }
+                crate::master_relay::sync_urgent_inbox_disk_cache(db);
+            }
             Ok(tool_text_ok(&serde_json::to_string_pretty(&msgs).unwrap()))
         }
         "equinox_search_output" => {
@@ -1097,6 +1104,69 @@ async fn dispatch_tool_call(
                     .map(|v| format!("~US$ {v:.0}/sem"))
                     .unwrap_or_else(|| "calibrando".to_string())
             )))
+        }
+        "equinox_spawn_session" => {
+            let req = crate::master_relay::SpawnSessionReq {
+                target_provider: args
+                    .get("target_provider")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `target_provider` (claude|codex|gemini|local)".to_string()))?
+                    .to_string(),
+                requested_by: args
+                    .get("requested_by")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("frontier")
+                    .to_string(),
+                model: args.get("model").and_then(|v| v.as_str()).map(String::from),
+                repo_path: args
+                    .get("repo_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `repo_path`".to_string()))?
+                    .to_string(),
+                project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `title`".to_string()))?
+                    .to_string(),
+                prompt: args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing `prompt`".to_string()))?
+                    .to_string(),
+                keep_listening: args.get("keep_listening").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let sess = crate::master_relay::spawn_provider_session(
+                db.clone(),
+                cfg,
+                engine.clone(),
+                tx.clone(),
+                req,
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+            Ok(tool_text_ok(&format!(
+                "Sessão Master `{}` despachada para **{}** (modo: `{}`, status: **{}**, projeto: `{}`).\n- Resumo: {}\n- Acompanhe via `equinox_session_status(session_id=\"{}\")` ou na aba Fluxo do Dashboard.",
+                sess.id,
+                sess.target_provider,
+                sess.mode,
+                sess.status,
+                sess.project,
+                sess.output_summary.as_deref().unwrap_or("Iniciada."),
+                sess.id
+            )))
+        }
+        "equinox_session_status" => {
+            if let Some(sid) = args.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let sess = db
+                    .get_spawned_session(sid)
+                    .map_err(|e| (-32000, e.to_string()))?
+                    .ok_or((-32000, format!("Sessão `{sid}` não encontrada.")))?;
+                Ok(tool_text_ok(&serde_json::to_string_pretty(&sess).unwrap()))
+            } else {
+                let st = crate::master_relay::get_status(db, &cfg);
+                Ok(tool_text_ok(&serde_json::to_string_pretty(&st).unwrap()))
+            }
         }
         other => Err((-32601, format!("Unknown tool: {other}"))),
     }
@@ -1507,6 +1577,34 @@ fn mcp_tool_definitions() -> Value {
                     "note": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "equinox_spawn_session",
+            "description": "Master Cross-Provider Session Launcher: directly open/spawn an autonomous session on a sibling provider (`claude`, `codex`, `gemini`/Antigravity, or `local` GPU) in `repo_path` with a mission prompt. Replies automatically back into Equinox Inbox on completion so multi-provider workflows never stall.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_provider", "repo_path", "title", "prompt"],
+                "properties": {
+                    "target_provider": { "type": "string", "enum": ["claude", "codex", "gemini", "local"] },
+                    "requested_by": { "type": "string", "description": "Your provider name (claude|codex|gemini)" },
+                    "model": { "type": "string", "description": "Optional model override (e.g. sonnet, opus, gpt-6.3-astra:high, gemini-4-neon-xhigh)" },
+                    "repo_path": { "type": "string" },
+                    "project": { "type": "string" },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "keep_listening": { "type": "boolean", "description": "Set true for overnight / multi-wave runs so the spawned agent keeps monitoring Equinox Inbox." }
+                }
+            }
+        },
+        {
+            "name": "equinox_session_status",
+            "description": "Check the live status and output of a session spawned via `equinox_spawn_session`, or omit `session_id` to inspect the Master Relay channels, active Watchdog status, and pending dispatch queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -1554,9 +1652,9 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
         };
 
         // Try live daemon first so all providers share one global GPU FIFO queue and Dashboard SSE stays in sync.
-        // Retry once after 350ms on transient connect failure (e.g. during hot daemon reload).
+        // Retry twice on transient connect/reset failures (covers hot zero-downtime daemon reloads seamlessly).
         let mut forwarded = None;
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             match http_client.post(&http_url).json(&req).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let text = resp.text().await.unwrap_or_default();
@@ -1567,8 +1665,8 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
                     };
                     break;
                 }
-                Err(e) if attempt == 0 && e.is_connect() => {
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                Err(_) if attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1) as u64)).await;
                 }
                 _ => break,
             }

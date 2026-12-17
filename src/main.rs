@@ -18,6 +18,7 @@ mod hooks;
 mod insights;
 mod kaizen;
 mod llm;
+mod master_relay;
 mod mcp;
 mod mcp_gateway;
 mod model_intel;
@@ -272,6 +273,13 @@ async fn main() -> Result<()> {
             );
 
             active_economy::spawn_active_economy_loop(
+                db.clone(),
+                cfg_lock.clone(),
+                engine.clone(),
+                tx.clone(),
+            );
+
+            master_relay::spawn_watchdog_loop(
                 db.clone(),
                 cfg_lock.clone(),
                 engine.clone(),
