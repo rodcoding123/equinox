@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Copy, Play, Radio, RefreshCw, Send, ShieldCheck, X } from 'lucide-react';
-import { api, fmtTime, MasterRelayStatus, SpawnedSession } from '../api';
+import { Copy, Gauge, Play, Radio, RefreshCw, Send, ShieldCheck, X } from 'lucide-react';
+import { ActiveEconomyStatus, api, fmtTime, MasterRelayStatus, SpawnedSession } from '../api';
 
 interface Props {
   refreshTick: number;
@@ -42,6 +42,7 @@ function sessLabel(st: string): string {
 
 export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) {
   const [status, setStatus] = useState<MasterRelayStatus | null>(null);
+  const [economy, setEconomy] = useState<ActiveEconomyStatus | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -55,8 +56,12 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
 
   async function load() {
     try {
-      const s = await api.masterRelayStatus();
+      const [s, ae] = await Promise.all([
+        api.masterRelayStatus(),
+        api.activeEconomyStatus().catch(() => null),
+      ]);
       setStatus(s);
+      if (ae) setEconomy(ae);
     } catch {
       /* ignore transient */
     }
@@ -85,6 +90,33 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
       );
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Erro ao alternar Watchdog.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleToggleBenchmarkQuiet() {
+    if (!status) return;
+    const enteringQuiet = status.auto_wake_enabled || Boolean(economy?.shadow_copilot_enabled || economy?.enabled);
+    setBusy('benchmark');
+    try {
+      const [nextMaster] = await Promise.all([
+        api.masterToggleWatchdog(!enteringQuiet),
+        api.activeEconomyConfig({
+          enabled: !enteringQuiet,
+          shadow_copilot_enabled: !enteringQuiet,
+        }),
+      ]);
+      setStatus(nextMaster);
+      const nextAe = await api.activeEconomyStatus().catch(() => null);
+      if (nextAe) setEconomy(nextAe);
+      onToast(
+        enteringQuiet
+          ? 'Modo Benchmark ativado — GPU local (Shadow Copilot) e Auto-Wake silenciados para medição limpa.'
+          : 'Modo Benchmark encerrado — Shadow Copilot e Watchdog Proativo reativados.'
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Erro ao alternar Modo Benchmark.');
     } finally {
       setBusy(null);
     }
@@ -143,20 +175,32 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
   }
 
   const ch = status?.channels;
+  const benchmarkQuiet =
+    status !== null &&
+    !status.auto_wake_enabled &&
+    economy !== null &&
+    !economy.enabled &&
+    !economy.shadow_copilot_enabled;
 
   return (
     <div className="st-panel">
       <div className="st-row" style={{ flexWrap: 'wrap', gap: 10 }}>
         <div className="st-row-left" style={{ minWidth: 220, flex: 1 }}>
           <div className="st-row-icon">
-            <Radio size={14} color={status?.auto_wake_enabled ? '#15803d' : undefined} />
+            <Radio size={14} color={benchmarkQuiet ? '#b45309' : status?.auto_wake_enabled ? '#15803d' : undefined} />
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
               <span>Orquestrador Master &amp; Watchdog Proativo</span>
-              <span className={`eq-pill ${status?.auto_wake_enabled ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
-                {status?.auto_wake_enabled ? 'Auto-Wake ativo (45s)' : 'Pausado'}
-              </span>
+              {benchmarkQuiet ? (
+                <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
+                  Modo Benchmark (GPU + Watchdog silenciados)
+                </span>
+              ) : (
+                <span className={`eq-pill ${status?.auto_wake_enabled ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
+                  {status?.auto_wake_enabled ? 'Auto-Wake ativo (45s)' : 'Pausado'}
+                </span>
+              )}
               {(status?.pending_dispatch_count ?? 0) > 0 && (
                 <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
                   {status?.pending_dispatch_count} na fila Relay
@@ -185,6 +229,15 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
             title="Rodar verificação proativa agora (travas + inbox + auto-wake)"
           >
             <RefreshCw size={12} /> Checar agora
+          </button>
+          <button
+            type="button"
+            className="eq-btn soft sm"
+            disabled={busy !== null}
+            onClick={handleToggleBenchmarkQuiet}
+            title="Silencia GPU local (Shadow Copilot) + Watchdog Auto-Wake em 1 clique para benchmarks de FPS ou builds exclusivos"
+          >
+            <Gauge size={12} /> {benchmarkQuiet ? 'Sair do Benchmark' : 'Modo Benchmark'}
           </button>
           <button
             type="button"

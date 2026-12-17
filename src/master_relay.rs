@@ -231,9 +231,28 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
     healed
 }
 
-/// Persists ONLY genuinely unanswered, recent unread peer-to-peer messages (`codex`/`claude`/`gemini`/`dashboard`)
+/// Returns `true` for receipt/status/telemetry subjects that should NOT trigger
+/// mid-turn urgent whispers, urgent-inbox counters, or Watchdog auto-wake spawns.
+pub fn is_non_actionable_subject(subject: &str) -> bool {
+    let trimmed = subject.trim();
+    let subj_l = trimmed.to_ascii_lowercase();
+    trimmed.starts_with("[Spawn ")
+        || trimmed.contains("[Auto-Wake]")
+        || subj_l.starts_with("[falha ")
+        || subj_l.starts_with("[concluído ")
+        || subj_l.starts_with("[concluido ")
+        || subj_l.starts_with("[overwatch]")
+        || subj_l == "ack"
+        || subj_l.starts_with("ack ")
+        || subj_l.starts_with("ack:")
+        || subj_l.contains("] ack ")
+        || subj_l.contains("| ack ")
+        || subj_l.contains("· ack ")
+}
+
+/// Persists ONLY genuinely unanswered, recent, actionable unread peer-to-peer messages (`codex`/`claude`/`gemini`/`dashboard`)
 /// to `~/.equinox/urgent_inbox.json` so PreToolUse hooks can inject them mid-turn in <0.2ms.
-/// Stale broadcast messages (`to_provider == "all"` >45m old) and direct messages >4h old are skipped.
+/// Stale broadcast messages (`to_provider == "all"` >45m old), direct messages >4h old, and ACK/status receipts are skipped.
 pub fn sync_urgent_inbox_disk_cache(db: &Db) -> usize {
     let _ = sweep_replied_peer_messages(db);
     let msgs = match db.list_agent_messages(None, true, 40) {
@@ -245,6 +264,7 @@ pub fn sync_urgent_inbox_disk_cache(db: &Db) -> usize {
         .into_iter()
         .filter(|m| m.status == "unread" && is_peer_provider(&m.from_provider))
         .filter(|m| !m.from_provider.eq_ignore_ascii_case(&m.to_provider))
+        .filter(|m| !is_non_actionable_subject(&m.subject))
         .filter(|m| {
             let age = chrono::DateTime::parse_from_rfc3339(&m.created_at)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
@@ -382,6 +402,7 @@ pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
             msgs.into_iter()
                 .filter(|m| m.status == "unread" && is_peer_provider(&m.from_provider))
                 .filter(|m| !m.from_provider.eq_ignore_ascii_case(&m.to_provider))
+                .filter(|m| !is_non_actionable_subject(&m.subject))
                 .filter(|m| {
                     let age = chrono::DateTime::parse_from_rfc3339(&m.created_at)
                         .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
@@ -928,17 +949,7 @@ pub async fn run_watchdog_patrol_once(
         if m.status != "unread" || !is_peer_provider(&m.from_provider) {
             continue;
         }
-        let subj_l = m.subject.trim().to_ascii_lowercase();
-        if m.subject.starts_with("[Spawn ")
-            || m.subject.contains("[Auto-Wake]")
-            || subj_l.starts_with("[falha ")
-            || subj_l.starts_with("[concluído ")
-            || subj_l.starts_with("[overwatch]")
-            || subj_l.starts_with("ack ")
-            || subj_l.starts_with("ack:")
-            || subj_l.contains("] ack ")
-            || subj_l.contains("| ack ")
-        {
+        if is_non_actionable_subject(&m.subject) {
             // Never auto-spawn a duplicate CLI process just for an ACK or status receipt!
             continue;
         }
@@ -1191,6 +1202,40 @@ mod tests {
             subject: "Fresh order".into(),
             body: "Run Onda 2".into(),
             thread_id: "thr_3".into(),
+            status: "unread".into(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(sync_urgent_inbox_disk_cache(&db), 1);
+
+        // Non-actionable ACK receipts must never inflate urgent inbox or mid-turn whispers
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_ack_receipt".into(),
+            from_provider: "gemini".into(),
+            to_provider: "codex".into(),
+            project: "Hearthbar".into(),
+            subject: "[Lote K] ACK Onda 9 — 4 frentes iniciadas".into(),
+            body: "Recebido".into(),
+            thread_id: "thr_4".into(),
+            status: "unread".into(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert!(is_non_actionable_subject("[Lote K] ACK Onda 9 — 4 frentes"));
+        assert!(is_non_actionable_subject("[Overwatch] 4 travas expiram"));
+        assert!(!is_non_actionable_subject("[Lote K] Onda 9 concluída"));
+        // gemini's ACK replies to msg_fresh_direct (auto-ACKing it) AND is itself non-actionable -> 0 urgent!
+        assert_eq!(sync_urgent_inbox_disk_cache(&db), 0);
+
+        // An independent actionable peer mission remains urgent (count == 1)
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_actionable_other".into(),
+            from_provider: "codex".into(),
+            to_provider: "claude".into(),
+            project: "Equinox".into(),
+            subject: "[Lote K] Revisão final pronta".into(),
+            body: "Pode revisar".into(),
+            thread_id: "thr_5".into(),
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
