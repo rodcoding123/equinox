@@ -1,415 +1,549 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-mode="equinox">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Equinox — Local Rust Hub for Claude, Codex, Gemini & Your GPU</title>
+    <title>Equinox — One local hub for Claude Code, Codex, Gemini &amp; your GPU</title>
     <meta
       name="description"
-      content="One ~17 MB local Rust hub connecting Claude Code, Codex, and Gemini with zero-GPU log filtering and your own GPU at zero extra API fees. MIT source, offline Ed25519 commercial binaries, live GPU benchmark leaderboard."
+      content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, no telemetry."
     />
+    <script src="/mode.js?v=5.16.0"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
       rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=Instrument+Sans:wdth,wght@75..100,400..700&family=M+PLUS+1+Code:wght@400..700&display=swap"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.15.13" />
+    <link rel="stylesheet" href="/styles.css?v=5.16.0" />
   </head>
   <body>
-    <div class="ambient-grid" aria-hidden="true"></div>
-    <div class="ambient-glow" aria-hidden="true"></div>
-
     <header class="topbar">
-      <div class="container topbar-inner">
-        <a class="brand" href="/">
-          <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-            <circle cx="18" cy="18" r="15" stroke="currentColor" stroke-width="1.8" />
-            <path d="M18 3 A15 15 0 0 0 18 33 Z" fill="#f59e0b" />
-            <circle cx="24.5" cy="13.5" r="2.2" fill="#34d399" />
+      <div class="topbar-side topbar-day" data-tone="day">
+        <a class="brand" href="/" aria-label="Equinox home">
+          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+            <path d="M12 1.5a10.5 10.5 0 0 0 0 21z" fill="currentColor" />
           </svg>
           <span class="brand-name">Equinox</span>
-          <span class="brand-pill" id="version-pill">v5.15 · MIT</span>
         </a>
+        <span class="brand-ver" id="version-pill">v5.15 · MIT</span>
+        <nav class="nav nav-day" aria-label="Primary">
+          <a href="#proof">Proof</a>
+          <a href="#architecture">Capabilities</a>
+        </nav>
+      </div>
 
-        <nav class="nav-links" aria-label="Primary">
-          <a href="#architecture">Architecture</a>
-          <a href="#proof">Measured Proof</a>
-          <a href="#leaderboard">GPU Leaderboard</a>
+      <fieldset class="mswitch">
+        <legend class="sr-only">Theme</legend>
+        <label class="ms-opt" title="Day">
+          <input type="radio" name="eq-mode" value="day" />
+          <span class="sr-only">Day</span>
+        </label>
+        <label class="ms-opt" title="Equinox">
+          <input type="radio" name="eq-mode" value="equinox" checked />
+          <span class="sr-only">Equinox</span>
+        </label>
+        <label class="ms-opt" title="Night">
+          <input type="radio" name="eq-mode" value="night" />
+          <span class="sr-only">Night</span>
+        </label>
+        <span class="ms-thumb" aria-hidden="true"></span>
+      </fieldset>
+
+      <div class="topbar-side topbar-night" data-tone="night">
+        <nav class="nav" aria-label="Secondary">
+          <a href="#leaderboard">Leaderboard</a>
           <a href="#pricing">Pricing</a>
           <a href="#faq">FAQ</a>
         </nav>
-
-        <div class="topbar-actions">
-          <a class="btn btn-ghost" href="https://github.com/outfight-studio/equinox" target="_blank" rel="noopener noreferrer">
-            GitHub MIT
-          </a>
-          <a class="btn btn-primary" href="#pricing">Get Equinox</a>
-        </div>
+        <a class="nav-gh" href="https://github.com/outfight-studio/equinox" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-sm" href="#onboard">Get Equinox</a>
       </div>
     </header>
 
     <main>
-      <!-- HERO -->
-      <section class="hero">
-        <div class="container hero-grid">
-          <div class="hero-copy">
-            <div class="eyebrow">
-              <span class="pulse-dot" aria-hidden="true"></span>
-              <span>LOCAL-FIRST RUST DAEMON · 127.0.0.1:7420 · ZERO CLOUD LOCK-IN</span>
-            </div>
-            <h1>
-              Your frontier AIs in sync.<br />
-              <span class="accent-gradient">Your local GPU, <span class="num-crisp">$0</span>&nbsp;API&nbsp;fees.</span>
+      <!-- HERO: SPLIT MERIDIAN + TRANSIT + 1-PROMPT PLINTH -->
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-half hero-day" data-tone="day">
+          <p class="eyebrow" data-rise>Local hub for Claude Code · Codex · Gemini</p>
+          <div class="hl-box" data-rise>
+            <h1 class="hero-line" id="hero-title">
+              <span>Three AIs.</span>
+              <span>One memory.</span>
+              <span class="sr-only"> Your machine. $0 API fees.</span>
             </h1>
-            <p class="hero-sub">
-              Equinox is a single native Rust hub (~17 MB binary, ~30 MB RAM) that connects
-              <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Gemini</strong> over a shared SQLite brain
-              with file leases &amp; handoffs — strips noisy CLI logs with zero-GPU deterministic filtering, and routes compression and atomic code slices straight to your local GPU.
-            </p>
-
-            <div class="hero-cta-row">
-              <a class="btn btn-primary btn-lg" href="#pricing">
-                Commercial Binary — US$ 39/yr
-              </a>
-              <a class="btn btn-secondary btn-lg" href="#quickstart">
-                Build From MIT Source ($0)
-              </a>
-            </div>
-
-            <div class="onboard-box" role="region" aria-label="Zero-friction onboarding">
-              <div class="onboard-tabs" role="tablist" aria-label="Install method">
-                <button id="tab-prompt" class="onboard-tab active" type="button" role="tab" aria-selected="true" aria-controls="onboard-panel" tabindex="0" data-onboard-tab="prompt">
-                  1-Prompt Setup (No Installer)
-                </button>
-                <button id="tab-source" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="source">
-                  Build From MIT Source
-                </button>
-                <button id="tab-undo" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="undo">
-                  1-Command Undo
-                </button>
-              </div>
-              <div id="onboard-panel" role="tabpanel" aria-labelledby="tab-prompt">
-                <div class="install-bar">
-                  <code id="hero-cmd">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</code>
-                  <button class="copy-btn" type="button" data-copy-target="hero-cmd">Copy Prompt</button>
-                </div>
-                <div class="onboard-note" id="onboard-note">
-                  Paste straight into <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Antigravity</strong> — zero manual JSON editing, SHA-256 verified, immutable <code>.equinox.orig.bak</code> backups.
-                </div>
-              </div>
-            </div>
-
-            <div class="hero-trust-strip">
-              <span><strong>MIT</strong> source forever</span>
-              <span class="sep">·</span>
-              <span><strong>Offline Ed25519</strong> keys</span>
-              <span class="sep">·</span>
-              <span><strong>Perpetual fallback</strong> included</span>
-              <span class="sep">·</span>
-              <span id="stripe-mode-note">Stripe Checkout</span>
-            </div>
           </div>
-
-          <!-- LIVE TOPOLOGY INSTRUMENT -->
-          <div class="hero-visual">
-            <div class="instrument-card">
-              <div class="instrument-header">
-                <div class="instrument-title">
-                  <span class="dot-emerald"></span>
-                  <span>Live Routing Topology · 127.0.0.1:7420</span>
-                </div>
-                <span class="mono-tag">RTX 4080 SUPER · 9.3 / 16 GB VRAM</span>
-              </div>
-
-              <svg class="topology-svg" viewBox="0 0 600 364" fill="none" role="img" aria-label="Equinox multi-provider topology connecting Claude, Codex, and Gemini to local GPU models and shared SQLite brain">
-                <!-- Animated routing wires -->
-                <path class="wire wire-frontier" d="M168 62 C206 62, 206 164, 240 172" />
-                <path class="wire wire-frontier wire-delay-1" d="M168 180 L240 180" />
-                <path class="wire wire-frontier wire-delay-2" d="M168 298 C206 298, 206 196, 240 188" />
-                <path class="wire wire-local" d="M360 166 C388 158, 388 78, 414 78" />
-                <path class="wire wire-local wire-delay-1" d="M360 180 L414 180" />
-                <path class="wire wire-brain wire-delay-2" d="M360 194 C388 204, 388 282, 414 282" />
-
-                <!-- Left: Frontier Providers -->
-                <g transform="translate(12, 24)">
-                  <rect width="156" height="76" rx="12" class="node-box" />
-                  <circle cx="18" cy="22" r="4" fill="#f97316" />
-                  <text x="30" y="26" class="node-label">Claude Code</text>
-                  <text x="14" y="46" class="node-meta">Architecture &amp; review</text>
-                  <text x="14" y="63" class="node-metric">MCP + PreToolUse hook</text>
-                </g>
-
-                <g transform="translate(12, 142)">
-                  <rect width="156" height="76" rx="12" class="node-box" />
-                  <circle cx="18" cy="22" r="4" fill="#34d399" />
-                  <text x="30" y="26" class="node-label">OpenAI Codex</text>
-                  <text x="14" y="46" class="node-meta">Surgical edits &amp; tests</text>
-                  <text x="14" y="63" class="node-metric">CLI + advisory leases</text>
-                </g>
-
-                <g transform="translate(12, 260)">
-                  <rect width="156" height="76" rx="12" class="node-box" />
-                  <circle cx="18" cy="22" r="4" fill="#38bdf8" />
-                  <text x="30" y="26" class="node-label">Gemini / AGY</text>
-                  <text x="14" y="46" class="node-meta">Long context &amp; UI</text>
-                  <text x="14" y="63" class="node-metric">Peer inbox + handoffs</text>
-                </g>
-
-                <!-- Center: Equinox Hub -->
-                <g transform="translate(240, 122)">
-                  <rect width="120" height="116" rx="16" class="hub-box" />
-                  <circle cx="60" cy="34" r="14" stroke="#f59e0b" stroke-width="2" />
-                  <path d="M60 20 A14 14 0 0 0 60 48 Z" fill="#f2f0ea" />
-                  <text x="60" y="69" text-anchor="middle" class="hub-title">EQUINOX</text>
-                  <text x="60" y="85" text-anchor="middle" class="hub-sub">Rust Hub</text>
-                  <text x="60" y="102" text-anchor="middle" class="hub-tag">-60..90% noise</text>
-                </g>
-
-                <!-- Right: Dual Local GPU + Shared Brain -->
-                <g transform="translate(414, 34)">
-                  <rect width="174" height="84" rx="12" class="node-box node-amber" />
-                  <text x="14" y="24" class="node-badge-amber">FAST COMPRESS · $0</text>
-                  <text x="14" y="45" class="node-label">granite4:tiny-h</text>
-                  <text x="14" y="62" class="node-meta">4.2 GB · 79 tok/s</text>
-                  <text x="14" y="76" class="node-metric">Context + Shadow diff</text>
-                </g>
-
-                <g transform="translate(414, 138)">
-                  <rect width="174" height="84" rx="12" class="node-box node-emerald" />
-                  <text x="14" y="24" class="node-badge-emerald">ATOMIC CODER · $0</text>
-                  <text x="14" y="45" class="node-label">rnj-1:latest</text>
-                  <text x="14" y="62" class="node-meta">5.1 GB · 2/2 smoke</text>
-                  <text x="14" y="76" class="node-metric">replace_lines + verify</text>
-                </g>
-
-                <g transform="translate(414, 242)">
-                  <rect width="174" height="84" rx="12" class="node-box" />
-                  <text x="14" y="24" class="node-badge-slate">SHARED BRAIN</text>
-                  <text x="14" y="45" class="node-label">SQLite + FTS5</text>
-                  <text x="14" y="62" class="node-meta">Leases · Handoffs</text>
-                  <text x="14" y="76" class="node-metric">0 collisions · local DB</text>
-                </g>
-              </svg>
-
-              <div class="instrument-footer">
-                <div><span>Filter Latency</span><strong style="white-space: nowrap">&lt;5 ms · 0 GPU</strong></div>
-                <div><span>Dual-Role Fit</span><strong>9.3 GB VRAM</strong></div>
-                <div><span>Phone-Home</span><strong>Zero</strong></div>
-              </div>
-            </div>
-          </div>
+          <p class="hero-sub" data-rise>Shared memory, file leases and handoffs when a weekly limit hits.</p>
+          <button class="btn hero-cta" type="button" data-copy-target="prompt-static" data-rise>
+            Install with one prompt
+          </button>
         </div>
-      </section>
 
-      <!-- MEASURED PROOF BAND -->
-      <section class="section" id="proof">
-        <div class="container">
-          <div class="section-head">
-            <span class="kicker">MEASURED PRODUCTION PROOF</span>
-            <h2>Built under real overnight load, not synthetic prompt slides.</h2>
-            <p>
-              Every number below comes from our own production Godot 4 simulation sprint and RTX 4080 SUPER verification harness.
-              We publish the failures too — including why one local model is never enough.
+        <div class="hero-half hero-night" data-tone="night">
+          <p class="eyebrow" data-rise><i class="led" aria-hidden="true"></i>127.0.0.1:7420 · no account · no telemetry</p>
+          <div class="hl-box" data-rise>
+            <p class="hero-line" aria-hidden="true">
+              <span>Your machine.</span>
+              <span><em class="lume">$0</em> API fees.</span>
             </p>
           </div>
+          <p class="hero-sub" data-rise>No GPU required. An idle one takes the unit tests.</p>
+          <a class="btn hero-cta" href="#quickstart" data-rise>Build from MIT source — $0</a>
+        </div>
 
-          <div class="proof-bento">
-            <article class="bento-card bento-featured">
-              <div class="bento-top">
-                <span class="tag tag-emerald">7-Hour Autonomous Multi-Provider Sprint</span>
-                <span class="mono-muted">23:54 → 07:03 · Godot 4 Sim</span>
-              </div>
-              <div class="big-stat-row">
-                <div>
-                  <div class="big-stat">0.4× <span class="arrow">→</span> 1.000×</div>
-                  <div class="stat-caption">Real-time simulation speed recovered across 369 vehicles, 412 pedestrians &amp; 38 formations</div>
-                </div>
-                <div class="mini-stat-stack">
-                  <div><strong>119.94 FPS</strong><span>Sustained EXE target</span></div>
-                  <div><strong>108 ticks</strong><span>Continuous overwatch</span></div>
-                  <div><strong>0 conflicts</strong><span>Advisory file leases</span></div>
-                </div>
-              </div>
-              <p class="bento-body">
-                Codex handled simulation profiling and physics bottlenecks while Gemini worked in parallel on audio, shaders, and UI —
-                coordinating exclusively through Equinox leases, inbox threads, and structured handoffs while local GPU ran read-only pre-reviews at $0.
-              </p>
-            </article>
+        <!-- Static prompt text copied by hero & closing CTAs (keeps #hero-cmd owned by onboard tabs) -->
+        <span id="prompt-static" class="hidden">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</span>
 
-            <article class="bento-card">
-              <span class="tag tag-amber">Why Dual-Role Local Routing Matters</span>
-              <h3>Splitting compression from editing unlocked real $0 output.</h3>
-              <div class="dual-compare">
-                <div class="compare-row">
-                  <div>
-                    <code>granite4:tiny-h</code>
-                    <small>4.2 GB · Fast compressor &amp; Shadow Copilot</small>
-                  </div>
-                  <span class="pill-warn">0/2 edits · 79 tok/s</span>
-                </div>
-                <div class="compare-row">
-                  <div>
-                    <code>rnj-1:latest</code>
-                    <small>5.1 GB · Atomic coder (<code>replace_lines</code>)</small>
-                  </div>
-                  <span class="pill-ok">2/2 edits · 54 tok/s</span>
-                </div>
-              </div>
-              <p class="bento-body">
-                Small models fail when asked to do everything. Equinox assigns a blazing 4.2 GB model to compress logs and run Shadow pre-reviews,
-                and routes atomic 1–2 file slices to a dedicated 5.1 GB coder — 9.3 GB total inside 16 GB VRAM.
-              </p>
-            </article>
+        <!-- EQUINOX TRANSIT EQ-7420 -->
+        <section class="tx" id="transit" aria-label="Equinox Transit: scripted routing replay">
+          <div class="tx-face">
+            <div class="tx-engrave" data-tone="day" data-tone-lock>
+              <i class="tx-screw" aria-hidden="true"></i>
+              <b>Equinox Transit</b>
+              <span>EQ-7420</span>
+            </div>
+            <div class="tx-keys" role="tablist" aria-label="Scenario">
+              <button class="tx-key" role="tab" id="tx-k-relay" data-sc="relay" aria-controls="tx-panel" aria-selected="true" tabindex="0" data-tone="day" data-tone-lock>
+                <i aria-hidden="true"></i><span>01</span>Quota Relay
+              </button>
+              <button class="tx-key" role="tab" id="tx-k-guard" data-sc="guard" aria-controls="tx-panel" aria-selected="false" tabindex="-1" data-tone="day" data-tone-lock>
+                <i aria-hidden="true"></i><span>02</span>Collision Guard
+              </button>
+              <button class="tx-key" role="tab" id="tx-k-strip" data-sc="strip" aria-controls="tx-panel" aria-selected="false" tabindex="-1" data-tone="night" data-tone-lock>
+                <i aria-hidden="true"></i><span>03</span>Noise Stripper
+              </button>
+              <button class="tx-key" role="tab" id="tx-k-offload" data-sc="offload" aria-controls="tx-panel" aria-selected="false" tabindex="-1" data-tone="night" data-tone-lock>
+                <i aria-hidden="true"></i><span>04</span>$0 Offload
+              </button>
+            </div>
+            <div class="tx-transport" data-tone="night" data-tone-m="day" data-tone-lock>
+              <span class="tx-engrave">SN 844033D1</span>
+              <button class="tx-btn" id="tx-play" type="button" aria-label="Pause replay">
+                <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 0h3v10H1zM6 0h3v10H6z" /></svg>
+              </button>
+            </div>
+          </div>
 
-            <article class="bento-card">
-              <span class="tag tag-slate">Honest Guardrails</span>
-              <h3>Net ROI tracked per model × difficulty tier.</h3>
-              <ul class="guardrail-list">
-                <li><strong>L0–L2 atomic slices (≤2 files, ≤450 lines):</strong> Local GPU wins cleanly on unit tests, mocks, i18n, and surgical helpers.</li>
-                <li><strong>L3–L4 multi-file architecture:</strong> Automatically stays on frontier models so review overhead never wipes out savings.</li>
-                <li><strong>Zero silent queue freezes:</strong> Hard local SLA + automatic RAM spill guard keeps your workstation responsive.</li>
+          <div class="tx-rule" aria-hidden="true">
+            <div class="tx-rule-h" data-tone="day" data-tone-lock><i></i></div>
+            <div class="tx-rule-h" data-tone="night" data-tone-lock><i></i></div>
+          </div>
+
+          <div class="tx-stage" role="tabpanel" id="tx-panel" aria-labelledby="tx-k-relay">
+            <div class="tx-pane" data-tone="day" data-tone-lock>
+              <div class="tx-pane-head"><b>Frontier · metered</b><span data-head="day"></span></div>
+              <ul class="tx-chs">
+                <li class="tx-ch" data-ch="claude"><i class="tx-ch-led"></i><span class="tx-ch-name"><span>01 </span>CLAUDE</span><span class="tx-ch-st" data-st>idle</span><span class="tx-meter"></span><span class="tx-ch-q" data-q>74%</span></li>
+                <li class="tx-ch" data-ch="codex"><i class="tx-ch-led"></i><span class="tx-ch-name"><span>02 </span>CODEX</span><span class="tx-ch-st" data-st>idle</span><span class="tx-meter"></span><span class="tx-ch-q" data-q>38%</span></li>
+                <li class="tx-ch" data-ch="gemini"><i class="tx-ch-led"></i><span class="tx-ch-name"><span>03 </span>GEMINI</span><span class="tx-ch-st" data-st>idle</span><span class="tx-meter"></span><span class="tx-ch-q" data-q>64%</span></li>
               </ul>
-            </article>
+              <div class="tx-screen" data-screen="day"></div>
+              <div class="tx-ros">
+                <div class="tx-ro"><span class="tx-ro-l"></span><output class="tx-ro-v"></output></div>
+                <div class="tx-ro"><span class="tx-ro-l"></span><output class="tx-ro-v"></output></div>
+              </div>
+            </div>
+
+            <div class="tx-hub" aria-hidden="true">
+              <svg class="tx-disc" viewBox="0 0 36 36">
+                <path d="M18 1.5a16.5 16.5 0 0 0 0 33z" fill="#0A0B0C" />
+                <path d="M18 1.5a16.5 16.5 0 0 1 0 33z" fill="#F5F6F4" />
+                <circle cx="18" cy="18" r="16.5" fill="none" stroke="#7D8083" />
+              </svg>
+              <i class="tx-pkt"></i>
+            </div>
+
+            <div class="tx-pane" data-tone="night" data-tone-lock>
+              <div class="tx-pane-head"><b>Local · $0</b><span data-head="night"></span></div>
+              <ul class="tx-chs">
+                <li class="tx-ch" data-ch="local"><i class="tx-ch-led"></i><span class="tx-ch-name"><span>04 </span>GPU</span><span class="tx-ch-st" data-st>idle</span><span class="tx-meter"></span><span class="tx-ch-q" data-q>GPU</span></li>
+                <li class="tx-ch" data-ch="brain"><i class="tx-ch-led"></i><span class="tx-ch-name"><span>◐ </span>BRAIN</span><span class="tx-ch-st" data-st>sqlite + fts5</span><span class="tx-meter"></span><span class="tx-ch-q" data-q></span></li>
+              </ul>
+              <div class="tx-screen" data-screen="night"></div>
+              <div class="tx-ros">
+                <div class="tx-ro"><span class="tx-ro-l"></span><output class="tx-ro-v"></output></div>
+                <div class="tx-ro"><span class="tx-ro-l"></span><output class="tx-ro-v"></output></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="tx-cap">
+          <p data-tone="day" data-tone-m="night" id="tx-caption"></p>
+          <p data-tone="night">Scripted replay, not live telemetry. Measured numbers are in Proof.</p>
+        </div>
+
+        <!-- 1-PROMPT PLINTH -->
+        <div class="plinth" id="onboard" role="region" aria-label="Zero-friction onboarding">
+          <div class="plinth-head">
+            <div class="onboard-tabs" role="tablist" aria-label="Install method" data-tone="day" data-tone-m="night">
+              <button id="tab-prompt" class="onboard-tab active" type="button" role="tab" aria-selected="true" aria-controls="onboard-panel" tabindex="0" data-onboard-tab="prompt">
+                1-Prompt Setup
+              </button>
+              <button id="tab-source" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="source">
+                Build From MIT Source
+              </button>
+              <button id="tab-undo" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="undo">
+                1-Command Undo
+              </button>
+            </div>
+            <p id="hero-copy-status" class="hero-copy-status" role="status" aria-live="polite" data-tone="night"></p>
+          </div>
+
+          <div id="onboard-panel" role="tabpanel" aria-labelledby="tab-prompt">
+            <div class="install-bar">
+              <span class="install-prompt" aria-hidden="true">&gt;</span>
+              <code id="hero-cmd" class="cc-ink">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</code>
+              <button class="copy-btn" type="button" data-copy-target="hero-cmd" data-tone="night">Copy Prompt</button>
+            </div>
+            <div class="onboard-notes">
+              <p class="onboard-note" id="onboard-note" data-tone="day" data-tone-m="night">Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, immutable .equinox.orig.bak backups.</p>
+              <p class="onboard-safety" data-tone="night">Dry run first · SHA-256 checked · undo removes everything <code>onboard --apply</code> wrote · <a href="/prompt">Read the protocol</a> · Free for personal use; official builds for paid work are <a href="#pricing">US$&nbsp;39/yr</a>.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="trust">
+          <p data-tone="day" data-tone-m="night">MIT source · 18 MB binary · 30–40 MB RAM</p>
+          <p data-tone="night">No account · no telemetry · Ed25519 key verified offline</p>
+        </div>
+      </section>
+
+      <!-- 01 PROOF (NIGHT) -->
+      <section class="sec" id="proof" data-tone="night">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>01</b>Measured Proof</p>
+            <h2 class="d1">What we measured. What we won't claim.</h2>
+            <p class="lede">
+              These numbers come from our own ledger: one RTX 4080 SUPER, three subscriptions, real work, exported December 17, 2026. It is a small sample from one machine, and the misses are in it.
+            </p>
+          </div>
+
+          <!-- Real sanitized equinox onboard dry-run output -->
+          <div class="dryrun-sheet" data-reveal>
+            <div class="dryrun-head">
+              <span>$ equinox onboard</span>
+              <b>Real dry-run output · zero files written before --apply</b>
+            </div>
+            <pre class="dryrun-pre"><code><span class="t-hi">=== EQUINOX ZERO-FRICTION ONBOARD (DRY-RUN READ-ONLY) ===</span>
+Hardware : NVIDIA GeForce RTX 4080 SUPER (31904 MB RAM)
+Detected : Claude=yes | Codex=yes | Antigravity=yes | GeminiCLI=no
+Mode     : DRY-RUN PREVIEW (ZERO files created or modified — not even ~/.equinox/)
+
+Planned surgical edits on `equinox onboard --apply`:
+  • Claude Code    : add MCP `equinox` in ~/.claude.json (immutable backup -&gt; *.equinox.orig.bak)
+  • Claude Desktop : upsert `mcpServers.equinox` in ~/AppData/Roaming/Claude/claude_desktop_config.json
+  • Codex          : upsert `[mcp_servers.equinox]` via toml_edit in ~/.codex/config.toml (preserves comments/other tables)
+  • Antigravity    : upsert `mcpServers.equinox` in ~/.gemini/antigravity/mcp_config.json (strict JSON + atomic rename)
+
+<span class="t-ok">Next     : Run `equinox onboard --apply` to apply safely with immutable `.equinox.orig.bak` backups.</span>
+Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox while preserving post-install edits.</code></pre>
+          </div>
+
+          <!-- Honest 4-stat ledger -->
+          <div class="stat-ledger" data-reveal>
+            <div class="stat-cell">
+              <span class="stat-num is-lume">9.91M</span>
+              <p class="stat-label">Tokens kept out of paid frontier context (ledger estimate, 4 chars/tok)</p>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-num">84.7%</span>
+              <p class="stat-label">First-pass rate on small slices (59 runs, <code>qwen3.5:9b</code>, export 2026-12-17)</p>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-num">0 of 6</span>
+              <p class="stat-label">Architecture-tier multi-file tasks passed locally — those stay on frontier</p>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-num">108</span>
+              <p class="stat-label">Check-ins and 0 file collisions (one overnight run, 23:54–07:03, our own project)</p>
+            </div>
+          </div>
+
+          <!-- 108-tick overnight coordination timeline -->
+          <div class="timeline" data-reveal>
+            <div class="timeline-head">
+              <b>One overnight run · 23:54 → 07:03 · our own project</b>
+              <span>108 check-ins · 0 file collisions</span>
+            </div>
+            <div class="timeline-ticks" aria-hidden="true"></div>
+            <div class="timeline-lanes">
+              <div class="tl-lane">
+                <span>Codex</span>
+                <div class="tl-bar is-codex"></div>
+                <span class="tl-meta">parallel branch</span>
+              </div>
+              <div class="tl-lane">
+                <span>Gemini</span>
+                <div class="tl-bar is-gemini"></div>
+                <span class="tl-meta">parallel branch</span>
+              </div>
+              <div class="tl-lane">
+                <span>Equinox</span>
+                <div class="tl-bar is-leases"></div>
+                <span class="tl-meta">leases + inbox</span>
+              </div>
+            </div>
+            <p class="timeline-note">
+              Codex and Gemini worked in parallel on our own repo from 23:54 to 07:03 using only Equinox file leases, inbox messages, and handoffs. One run on one project: an anecdote with timestamps, not a benchmark.
+            </p>
+          </div>
+
+          <!-- Proven vs Not Claimed -->
+          <div class="honesty-grid" data-reveal>
+            <div class="honesty-col is-proven">
+              <h3>Proven in our ledger</h3>
+              <ul class="honesty-list">
+                <li><strong>Small, checkable jobs work locally.</strong> 84.7% first-pass on 59 small slices, 75% on 28 larger ones, and 110 of 188 total local work orders succeeded (the other 78 failed and are counted).</li>
+                <li><strong>Three AIs can share one repo.</strong> 223 agent-to-agent messages, 43 file leases, 4 cross-provider handoffs, and 472 shared memories in SQLite.</li>
+                <li><strong>The filter pays its way with zero GPU.</strong> 81 filtered commands removed roughly 138,000 tokens — about 1,700 per run.</li>
+                <li><strong>Local means $0 in API fees.</strong> 8.48M tokens ran on our own card.</li>
+              </ul>
+            </div>
+
+            <div class="honesty-col">
+              <h3>Not claimed</h3>
+              <ul class="honesty-list">
+                <li><strong>That local models replace frontier models.</strong> On multi-file architecture work we went 0 for 6, so Equinox keeps that work on Claude, Codex, or Gemini.</li>
+                <li><strong>That one small model does everything.</strong> <code>granite4:tiny-h</code> went 0 for 11 on edits. It compresses logs; it does not write code.</li>
+                <li><strong>That "$0" means free.</strong> Your GPU draws power and a frontier model still reviews the diff. Net of both, 147 tracked local runs returned about $22 in API-equivalent value. The quota headroom you keep is the point.</li>
+                <li><strong>That it is fast.</strong> The average local work order took 136.5 seconds.</li>
+                <li><strong>That two tasks prove a model.</strong> Most leaderboard rows are a 2-task smoke test, and filter savings are estimated at four characters per token.</li>
+              </ul>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- ARCHITECTURE + SAVINGS SIMULATOR -->
-      <section class="section section-alt" id="architecture">
-        <div class="container">
-          <div class="section-head">
-            <span class="kicker">HOW EQUINOX WORKS</span>
-            <h2>Six primitives that turn three separate subscriptions into one team.</h2>
+      <!-- 02 CAPABILITIES (SPLIT DAY | NIGHT) -->
+      <section class="sec-split" id="architecture" aria-label="Capabilities">
+        <div class="split-half split-day" data-tone="day">
+          <div class="split-head" data-reveal>
+            <p class="sec-idx"><b>02</b>How Equinox Works</p>
+            <h2 class="d1">Three primitives keep your frontier AIs in sync.</h2>
           </div>
+          <ol class="prim">
+            <li data-reveal>
+              <span class="prim-n">01</span>
+              <div>
+                <h3>Shared memory &amp; handoffs</h3>
+                <p>
+                  Decisions, repo facts, and session handoffs live in one local SQLite database with FTS5 search. When a weekly cap hits, capture branch, dirty files, diff-stat, and next step so another AI picks up mid-task.
+                </p>
+                <code class="prim-cmd">equinox handoff</code>
+              </div>
+            </li>
+            <li data-reveal>
+              <span class="prim-n">02</span>
+              <div>
+                <h3>Advisory file leases</h3>
+                <p>
+                  Agents claim files or globs before editing. Acquisition is atomic in SQLite and TTLs expire on their own. Advisory by design: it coordinates cooperating agents without kernel locks.
+                </p>
+                <code class="prim-cmd">equinox lease --files "src/billing/**" --ttl 30</code>
+              </div>
+            </li>
+            <li data-reveal>
+              <span class="prim-n">03</span>
+              <div>
+                <h3>Quota radar &amp; peer review</h3>
+                <p>
+                  Tracks staggered weekly reset days across subscriptions and runs cross-AI pre-merge reviews via sibling CLIs. Redaction is best-effort; <code>--local-only</code> keeps the diff on your GPU.
+                </p>
+                <code class="prim-cmd">equinox review --council --author claude</code>
+              </div>
+            </li>
+          </ol>
+        </div>
 
-          <div class="feature-grid">
-            <div class="feature-card">
-              <div class="feature-num">01</div>
-              <h3>Shared Brain + Handoffs</h3>
-              <p>SQLite + FTS5 memory shared across Claude, Codex, and Gemini. Hit a weekly quota cap? Capture a structured handoff with branch &amp; diff-stat and resume on another provider in seconds.</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-num">02</div>
-              <h3>Advisory File Leases</h3>
-              <p>Before editing, agents claim TTL-backed file leases. Parallel workers never silently stomp each other's changes across overlapping refactors.</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-num">03</div>
-              <h3>Zero-GPU CLI Output Filter</h3>
-              <p><code>equinox filter</code> strips repetitive build, git, cargo, pytest, and vitest noise in milliseconds before frontier models read it — preserving high-signal failure diagnostics (up to 140 focused lines per run).</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-num">04</div>
-              <h3>Harness² Atomic Offload</h3>
-              <p>Dispatches scoped work orders to your local GPU with line-accurate <code>replace_lines</code>, resilient patching, optional git worktree isolation, and automated test verification.</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-num">05</div>
-              <h3>Shadow Copilot (Local GPU Idle)</h3>
-              <p>While frontier models work and your GPU sits idle, Equinox runs read-only diff pre-reviews and test blueprints with zero API token spend (estimated electricity cost is deducted transparently in Studio).</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-num">06</div>
-              <h3>Staggered Weekly Quota Radar</h3>
-              <p>Tracks API-equivalent value and staggered weekly reset days across your subscriptions so you route work to whichever provider has fresh headroom.</p>
-            </div>
+        <div class="split-half split-night" data-tone="night">
+          <div class="split-head" data-reveal>
+            <p class="sec-idx"><b>$0</b>On Your Own Machine</p>
+            <h2 class="d1">Three that run on your machine for $0.</h2>
           </div>
+          <ol class="prim">
+            <li data-reveal>
+              <span class="prim-n">04</span>
+              <div>
+                <h3>Zero-GPU CLI output filter</h3>
+                <p>
+                  A deterministic filter drops <code>Compiling…</code> lines, progress bars, passing tests, and vendor stack frames from git, cargo, vitest, pytest, tsc, and eslint — typically 60–90% smaller, saving the full raw error log on disk.
+                </p>
+                <code class="prim-cmd">equinox filter -- cargo test</code>
+              </div>
+            </li>
+            <li data-reveal>
+              <span class="prim-n">05</span>
+              <div>
+                <h3>Small-slice local GPU offload</h3>
+                <p>
+                  Unit tests, mocks, i18n JSON, and small helpers (1–2 files, ≤450 lines) run on Ollama, LM Studio, or llama-server inside a separate git worktree; nothing applies until your check passes and the diff hash matches.
+                </p>
+                <code class="prim-cmd">equinox offload --verify "npm test" --wait</code>
+              </div>
+            </li>
+            <li data-reveal>
+              <span class="prim-n">06</span>
+              <div>
+                <h3>Offline pre-commit guard</h3>
+                <p>
+                  Adds a fenced block to your git pre-commit hook that stops added secrets, <code>DROP TABLE</code>, <code>DELETE</code> without <code>WHERE</code>, <code>rm -rf</code>, and tests quietly switched to <code>.skip</code> or <code>.only</code>. Offline, zero tokens, zero GPU.
+                </p>
+                <code class="prim-cmd">equinox guard install</code>
+              </div>
+            </li>
+          </ol>
+        </div>
 
-          <!-- INTERACTIVE QUOTA SIMULATOR -->
-          <div class="sim-panel">
-            <div class="sim-left">
-              <span class="kicker">SUBSCRIPTION HEADROOM ESTIMATOR</span>
-              <h3>See how much frontier quota you preserve every month.</h3>
-              <p>Model your current stack (illustrative calculation based on measured 60–90% CLI filter reduction and L0–L2 offload share).</p>
-
-              <div class="preset-row" role="group" aria-label="Subscription preset">
-                <button class="preset-btn active" type="button" data-preset="smart">Trio Smart (3×$20 = $60/mo)</button>
-                <button class="preset-btn" type="button" data-preset="hybrid">Hybrid ($140/mo)</button>
-                <button class="preset-btn" type="button" data-preset="ultra">Trio Ultra (3×$200 = $600/mo)</button>
-              </div>
-
-              <label class="slider-label" for="offload-range">
-                <span>Atomic tasks &amp; noisy log volume routed via Equinox</span>
-                <strong id="offload-pct-label">35%</strong>
-              </label>
-              <input id="offload-range" type="range" min="15" max="65" step="5" value="35" />
-            </div>
-
-            <div class="sim-right">
-              <div class="sim-metric">
-                <span>Monthly Subscriptions</span>
-                <strong id="sim-sub-spend">$60 / mo</strong>
-              </div>
-              <div class="sim-metric">
-                <span>Modeled Quota Headroom Offset</span>
-                <strong class="text-emerald" id="sim-headroom">~35% workload</strong>
-              </div>
-              <div class="sim-metric">
-                <span>Est. Equivalent API Spend Saved</span>
-                <strong class="text-amber" id="sim-api-saved">~$147 / mo (est.)</strong>
-              </div>
-              <div class="sim-metric">
-                <span>Est. offset vs Pro ($39/yr)</span>
-                <strong id="sim-payback">~8d (API-equiv.)</strong>
-              </div>
-            </div>
-          </div>
+        <div class="spec-strip">
+          <p data-tone="day" data-tone-m="night">18 MB binary · 30–40 MB RAM · Dashboard built in · No Docker</p>
+          <p data-tone="night">Windows, macOS, Linux · MCP or plain CLI · Ollama, LM Studio, llama-server</p>
         </div>
       </section>
 
-      <!-- LIVE COMMUNITY GPU BENCHMARK LEADERBOARD -->
-      <section class="section" id="leaderboard">
-        <div class="container">
-          <div class="section-head section-head-split">
-            <div>
-              <span class="kicker">LIVE COMMUNITY GPU × MODEL LEADERBOARD</span>
-              <h2>Real editing pass rates &amp; tok/s on developer GPUs.</h2>
-              <p>
-                Backed live by SQLite on this server. Official baselines are measured on our RTX 4080 SUPER; community rows are self-reported opt-in hardware &amp; score telemetry only (no source code, paths, or URLs accepted).
-              </p>
+      <!-- 03 ESTIMATOR (DAY) -->
+      <section class="sec" id="estimate" data-tone="day">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>03</b>What-if estimator · not a measurement</p>
+            <h2 class="d1">Drag the terminator. See what stays on your subscription.</h2>
+            <p class="lede">
+              Pick your stack and drag the share of mechanical work — log reading, unit tests, mocks, i18n. The numbers below are an illustrative model, not a promise.
+            </p>
+          </div>
+
+          <div class="preset-row" role="group" aria-label="Subscription preset" data-reveal>
+            <button class="preset-btn active" type="button" data-preset="smart">Trio Smart · 3×$20 ($60/mo)</button>
+            <button class="preset-btn" type="button" data-preset="hybrid">Hybrid · $140/mo</button>
+            <button class="preset-btn" type="button" data-preset="ultra">Trio Ultra · 3×$200 ($600/mo)</button>
+          </div>
+
+          <div class="bal" id="bal" data-reveal>
+            <div class="bal-day">
+              <span class="bal-label">Stays on frontier</span>
+              <b id="bal-rest">65%</b>
             </div>
-            <div class="leaderboard-kpis" id="lb-kpis">
-              <div class="kpi-chip"><span id="kpi-runs">—</span><small>Runs</small></div>
-              <div class="kpi-chip"><span id="kpi-gpus">—</span><small>GPUs</small></div>
-              <div class="kpi-chip"><span id="kpi-models">—</span><small>Models</small></div>
+            <div class="bal-night inverse">
+              <span class="bal-label">Routed through Equinox</span>
+              <b id="offload-pct-label">35%</b>
+            </div>
+            <span class="bal-handle" aria-hidden="true"></span>
+            <input
+              id="offload-range"
+              type="range"
+              min="15"
+              max="65"
+              step="5"
+              value="35"
+              aria-label="Share of mechanical work routed through Equinox"
+            />
+          </div>
+
+          <div class="sim-ledger" data-reveal>
+            <div class="sim-cell">
+              <span class="sim-cell-k">Modeled quota headroom</span>
+              <strong id="sim-headroom">~35% workload</strong>
+              <span class="sim-cell-sub">Room kept under your weekly cap before switching providers.</span>
+            </div>
+            <div class="sim-cell">
+              <span class="sim-cell-k">Monthly subscriptions</span>
+              <strong id="sim-sub-spend">$60 / mo</strong>
+              <span class="sim-cell-sub">Your flat plan spend stays unchanged.</span>
+            </div>
+            <div class="sim-cell">
+              <span class="sim-cell-k">Est. API-equivalent value</span>
+              <strong id="sim-api-saved">~$147 / mo (est.)</strong>
+              <span class="sim-cell-sub">On a flat plan this is headroom, not a refund.</span>
             </div>
           </div>
 
-          <div class="lb-controls">
+          <details class="assumptions" data-reveal>
+            <summary>Assumptions, payback formula &amp; real measurement command</summary>
+            <div class="assumptions-body">
+              <div>
+                <p>
+                  <strong>How it is calculated:</strong> We assume each preset's monthly usage would cost $420, $960, or $3,600 at pay-per-token API rates, then multiply by the slider share. That is the entire formula.
+                </p>
+                <p>
+                  <strong>What we measured ourselves:</strong> Local jobs succeeded 59% of the time overall (110 of 188) and 84.7% on small L1 slices (59 runs). Set the slider conservatively.
+                </p>
+              </div>
+              <div class="assumptions-meta">
+                <div class="payback-row">
+                  <span>Est. offset vs Pro ($39/yr)</span>
+                  <strong id="sim-payback">~8d (API-equiv.)</strong>
+                </div>
+                <div>
+                  <p>Measure your own real numbers locally:</p>
+                  <div class="cost-cmd-row">
+                    <code id="cmd-cost">equinox cost --days 7</code>
+                    <button class="copy-btn" type="button" data-copy-target="cmd-cost">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- 04 GPU LEADERBOARD (NIGHT) -->
+      <section class="sec" id="leaderboard" data-tone="night">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>04</b>Community GPU × Model Leaderboard</p>
+            <h2 class="d1">See which local models hold up on a GPU like yours.</h2>
+            <div class="kpis">
+              <div class="kpi"><span id="kpi-runs">—</span><small>Runs</small></div>
+              <div class="kpi"><span id="kpi-models">—</span><small>Models</small></div>
+            </div>
+            <p class="lb-lede">
+              Edit pass rates and tokens per second from developer machines. Official baselines are measured on one RTX 4080 SUPER; community rows are self-reported opt-in telemetry only and are not independently verified.
+            </p>
+          </div>
+
+          <div class="lb-controls" data-reveal>
             <div class="filter-pills" role="group" aria-label="Filter by role">
               <button class="filter-pill active" type="button" data-role="">All Roles</button>
-              <button class="filter-pill" type="button" data-role="coder">Atomic Coder</button>
-              <button class="filter-pill" type="button" data-role="compressor">Fast Compressor</button>
-              <button class="filter-pill" type="button" data-role="dual">Dual-Role Pair</button>
+              <button class="filter-pill" type="button" data-role="coder">Coder</button>
+              <button class="filter-pill" type="button" data-role="compressor">Compressor</button>
+              <button class="filter-pill" type="button" data-role="dual">Dual-Role</button>
             </div>
             <div class="lb-right-controls">
-              <input id="lb-search" class="input-field" type="search" placeholder="Filter GPU, model, OS…" aria-label="Filter leaderboard" />
-              <select id="lb-sort" class="input-field" aria-label="Sort leaderboard">
+              <input id="lb-search" class="under-field" type="search" placeholder="Filter GPU, model, OS…" aria-label="Filter leaderboard" />
+              <select id="lb-sort" class="under-field" aria-label="Sort leaderboard">
                 <option value="pass">Sort: Pass Rate</option>
                 <option value="speed">Sort: tok/s</option>
                 <option value="recent">Sort: Most Recent</option>
               </select>
-              <button class="btn btn-secondary" type="button" id="toggle-submit-btn">+ Submit Your GPU</button>
+              <button class="btn btn-sm btn-line" type="button" id="toggle-submit-btn">+ Submit your GPU</button>
             </div>
           </div>
 
-          <!-- OPT-IN SUBMISSION DRAWER -->
           <div class="submit-drawer hidden" id="submit-drawer">
             <div class="submit-drawer-head">
               <div>
-                <h3>Submit Verified Local GPU Benchmark (Opt-In)</h3>
-                <p>Run <code>node scripts/gtm/benchmark-card.mjs --submit https://equinox.outfight.studio/api/benchmarks</code> automatically, or submit verified measurements below.</p>
+                <h3>Put your GPU on the board</h3>
+                <p>Run the benchmark script with <code>--dry-run</code> first to inspect the payload, or submit your measured numbers below.</p>
               </div>
-              <button class="btn btn-ghost" type="button" id="close-submit-btn">Close</button>
+              <button class="copy-btn" type="button" id="close-submit-btn">Close</button>
             </div>
+            <div class="submit-cli">
+              <code id="cmd-bench">node scripts/gtm/benchmark-card.mjs --model qwen3.5:9b --submit https://equinox.outfight.studio/api/benchmarks</code>
+              <button class="copy-btn" type="button" data-copy-target="cmd-bench">Copy</button>
+            </div>
+            <p class="submit-privacy">
+              We accept hardware, a model tag, and scores only. Anything containing a URL, file path, or email address is rejected. No account, no source code.
+            </p>
             <form id="bench-form" class="bench-form">
               <label>GPU Model <input name="gpu_name" required minlength="3" maxlength="72" placeholder="e.g. Apple M3 Max / RTX 4090" /></label>
               <label>VRAM (GB) <input name="vram_gb" type="number" step="0.5" min="4" max="512" required placeholder="24" /></label>
               <label>OS <input name="os" required minlength="3" maxlength="48" placeholder="macOS 15 / Windows 11 / Linux" /></label>
-              <label>Model Tag <input name="model_tag" required minlength="2" maxlength="72" placeholder="rnj-1:latest" /></label>
-              <label>Role
+              <label>Model Tag <input name="model_tag" required minlength="2" maxlength="72" placeholder="qwen3.5:9b" /></label>
+              <label>
+                Role
                 <select name="role" required>
                   <option value="coder">Atomic Coder</option>
                   <option value="compressor">Fast Compressor</option>
@@ -418,18 +552,18 @@
               </label>
               <label>Tasks Passed <input name="edit_tasks_passed" type="number" min="0" max="100" required value="2" /></label>
               <label>Tasks Total <input name="edit_tasks_total" type="number" min="1" max="100" required value="2" /></label>
-              <label>Speed (tok/s) <input name="tok_per_sec" type="number" step="0.1" min="1" max="1000" required placeholder="62.4" /></label>
+              <label>Speed (tok/s) <input name="tok_per_sec" type="number" step="0.1" min="1" max="1000" required placeholder="52.0" /></label>
               <label>Avg Latency (ms) <input name="latency_ms" type="number" min="50" max="600000" required value="7500" /></label>
-              <label>VRAM Used (GB) <input name="vram_used_gb" type="number" step="0.1" min="0.5" max="512" required placeholder="5.1" /></label>
-              <label class="span-2">Notes (optional, no paths/URLs/PII) <input name="notes" maxlength="220" placeholder="Quantization, driver, or dual-role observation" /></label>
+              <label>VRAM Used (GB) <input name="vram_used_gb" type="number" step="0.1" min="0.5" max="512" required placeholder="6.4" /></label>
+              <label class="span-2">Notes (optional, 220 chars, no paths/URLs/PII) <input name="notes" maxlength="220" placeholder="Quantization, driver version, anything odd" /></label>
               <div class="form-actions span-2">
-                <button class="btn btn-primary" type="submit" id="bench-submit-btn">Publish to Leaderboard</button>
+                <button class="btn btn-sm" type="submit" id="bench-submit-btn">Publish to board</button>
                 <span class="form-msg" id="bench-form-msg" role="status" aria-live="polite"></span>
               </div>
             </form>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap" data-reveal>
             <table class="lb-table">
               <thead>
                 <tr>
@@ -443,76 +577,94 @@
                 </tr>
               </thead>
               <tbody id="lb-tbody">
-                <tr><td colspan="7" class="empty-cell">Loading live GPU benchmark leaderboard…</td></tr>
+                <tr><td colspan="7" class="empty-cell">Loading GPU benchmark leaderboard…</td></tr>
               </tbody>
             </table>
           </div>
+          <p class="lb-footnote">
+            Most rows are a 2-task smoke test. It tells you a model can make a surgical edit, not that it always will.
+          </p>
         </div>
       </section>
 
-      <!-- PRICING (YAAK MODEL) -->
-      <section class="section section-alt" id="pricing">
-        <div class="container">
-          <div class="section-head">
-            <span class="kicker">SUSTAINABLE OPEN SOURCE · YAAK MODEL</span>
-            <h2>MIT source forever. Pay only for official commercial binaries.</h2>
-            <p>
-              Zero feature paywalls. Zero cloud accounts. Every commercial license includes 12 months of official updates,
-              a <strong>perpetual fallback guarantee</strong>, and an <strong>offline Ed25519 license key</strong>.
+      <!-- 05 PRICING (DAY) -->
+      <section class="sec" id="pricing" data-tone="day">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>05</b>Sustainable Open Source · Yaak Model</p>
+            <h2 class="d1">The source is free. The official build is $39 a year.</h2>
+            <p class="lede">
+              Equinox is MIT. Build it yourself and use it anywhere, for nothing, forever. Every tier has every feature — a license covers our official pre-built binaries for commercial work and funds maintenance.
             </p>
-            <div class="sandbox-banner hidden" id="sandbox-banner">
-              <strong>Stripe Sandbox Mode Active:</strong> Checkout runs against Stripe Test Mode so you can test the full payment and offline Ed25519 key delivery flow end-to-end without real charges (test card <code>4242 4242 4242 4242</code>).
-            </div>
           </div>
 
-          <div class="pricing-grid">
-            <!-- FREE MIT -->
+          <div class="sandbox-banner hidden" id="sandbox-banner" role="note">
+            <strong>Stripe test mode active:</strong> Checkout runs against Stripe Sandbox so you can test the full payment, offline Ed25519 key issuance, and activation flow with card <code>4242 4242 4242 4242</code> without a real charge. Test keys report as <code>SandboxTest</code> and do not count as a production license.
+          </div>
+
+          <div class="pricing-grid" data-reveal>
+            <!-- COMMUNITY ($0) -->
             <article class="price-card">
-              <div class="price-tier">Community &amp; MIT Source</div>
-              <div class="price-amount">$0 <span>forever</span></div>
-              <p class="price-desc">Compile from source for any use (including commercial) under MIT, or use pre-built binaries for non-commercial personal, hobby, student &amp; OSS work.</p>
+              <div class="price-tier">Community · MIT Source</div>
+              <div class="price-amount"><em class="lume">$0</em><span class="price-per">forever</span></div>
+              <p class="price-desc">
+                Compile from MIT source for any use (including commercial), or use official binaries for personal, student, academic, and open-source work.
+              </p>
               <ul class="price-list">
-                <li>100% MIT source code — zero locked features</li>
-                <li>Claude, Codex, Gemini MCP + CLI-first hub</li>
-                <li>Dual-role Ollama / LM Studio / llama-server routing</li>
-                <li>Shared SQLite brain, file leases &amp; CLI output filter</li>
-                <li>Zero telemetry enabled by default</li>
+                <li>Every feature — zero open-core paywalls</li>
+                <li>Claude Code, Codex, and Gemini MCP + CLI hub</li>
+                <li>Shared SQLite brain, file leases, and zero-GPU filter</li>
+                <li>Ollama, LM Studio, and llama-server local offload</li>
+                <li>No account. No telemetry.</li>
               </ul>
-              <a class="btn btn-secondary btn-full" href="#quickstart">Build From Source / Download Free</a>
+              <a class="btn btn-line btn-full" href="#quickstart">Build from source</a>
             </article>
 
-            <!-- INDIVIDUAL PRO -->
-            <article class="price-card price-card-featured">
-              <div class="featured-ribbon">Most Popular for Solo Devs</div>
-              <div class="price-tier">Individual Pro Binary</div>
-              <div class="price-amount">US$ 39 <span>/ year</span></div>
-              <p class="price-desc">Official pre-built binaries for 1 developer using Equinox in commercial or paid engineering work.</p>
+            <!-- INDIVIDUAL PRO ($39/yr) -->
+            <article class="price-card price-card-featured inverse">
+              <div class="price-tier"><i class="led" aria-hidden="true"></i>Individual Pro · For paid solo work</div>
+              <div class="price-amount"><span class="price-cur">US$</span>39<span class="price-per">/ year</span></div>
+              <p class="price-desc">
+                Our official pre-built binaries for one developer using Equinox in commercial or paid engineering work.
+              </p>
+              <div class="fallback" aria-label="12 months of releases, then perpetual fallback">
+                <span>12 months of releases</span>
+                <span>Perpetual fallback →</span>
+              </div>
               <ul class="price-list">
-                <li>Official Windows, macOS (ARM/Intel) &amp; Linux builds</li>
-                <li>12 months of official updates (no surprise auto-renewal)</li>
-                <li><strong>Perpetual fallback</strong> on all versions released ≤ expiry</li>
-                <li>Instant offline Ed25519 key (zero phone-home)</li>
-                <li>Receipt &amp; invoice via Stripe Checkout</li>
+                <li>Pre-built for Windows, macOS (Apple Silicon &amp; Intel), and Linux</li>
+                <li>12 months of official releases — one payment, no auto-renewal</li>
+                <li><strong>Perpetual fallback:</strong> every release through your date runs forever</li>
+                <li>Ed25519-signed key verified 100% offline (no license server)</li>
+                <li>Receipt and invoice from Stripe Checkout</li>
               </ul>
-              <button class="btn btn-primary btn-full checkout-btn" type="button" data-tier="individual">
+              <p class="price-preclick">
+                One-time payment, nothing renews. Your key appears once in this browser and is never emailed — save <code>equinox.key</code> and run <code>equinox license activate --file ./equinox.key</code>.
+              </p>
+              <button class="btn btn-full checkout-btn" type="button" data-tier="individual">
                 Buy Individual Pro — US$ 39
               </button>
+              <p class="sandbox-btn-cue">Test checkout, no charge</p>
               <div class="checkout-feedback" id="feedback-individual" role="status" aria-live="polite"></div>
             </article>
 
-            <!-- COMPANY -->
+            <!-- COMPANY ($99/seat/yr) -->
             <article class="price-card">
-              <div class="price-tier">Company Binary License</div>
-              <div class="price-amount">US$ 99 <span>/ seat / year</span></div>
-              <p class="price-desc">Commercial binary license for engineering teams with corporate invoices, tax IDs, and one multi-seat offline Ed25519 license key.</p>
+              <div class="price-tier">Company · For teams that need invoices</div>
+              <div class="price-amount"><span class="price-cur">US$</span>99<span class="price-per">/ seat / year</span></div>
+              <p class="price-desc">
+                Official binaries for engineering teams on one multi-seat offline key, with corporate Stripe invoices and tax IDs.
+              </p>
               <ul class="price-list">
-                <li>Official pre-built binaries for commercial teams</li>
+                <li>One multi-seat offline Ed25519 key for the whole team</li>
                 <li>Corporate Stripe invoices + VAT / Tax ID collection</li>
-                <li>12 months of official updates + <strong>perpetual fallback</strong></li>
-                <li>Single multi-seat offline Ed25519 team key (zero cloud lock-in)</li>
+                <li>12 months of official releases + <strong>perpetual fallback</strong> per seat</li>
+                <li>1 to 500 seats at checkout (20+ seats: licensing@outfight.studio)</li>
                 <li>Direct license support via licensing@outfight.studio</li>
               </ul>
-
+              <p class="price-preclick">
+                Pay once, no auto-renewal. Save <code>equinox.key</code> directly from the confirmation screen (never emailed).
+              </p>
               <div class="seat-picker">
                 <label for="company-seats">Seats</label>
                 <div class="seat-stepper">
@@ -522,102 +674,226 @@
                 </div>
                 <strong id="company-total">US$ 297</strong>
               </div>
-
-              <button class="btn btn-secondary btn-full checkout-btn" type="button" data-tier="company" id="company-checkout-btn">
+              <button class="btn btn-line btn-full checkout-btn" type="button" data-tier="company" id="company-checkout-btn">
                 <span id="company-btn-label">Buy Company License (US$ 297)</span>
               </button>
+              <p class="sandbox-btn-cue">Test checkout, no charge</p>
               <div class="checkout-feedback" id="feedback-company" role="status" aria-live="polite"></div>
             </article>
           </div>
+
+          <p class="stripe-mode-note" id="stripe-mode-note"></p>
+
+          <div class="pricing-foot" data-reveal>
+            <div>
+              <strong>What the money buys</strong>
+              A build you did not have to compile and commercial rights to run it. The key gates nothing; every feature works with or without it.
+            </div>
+            <div>
+              <strong>Offline Ed25519 verification</strong>
+              Keys use <code>EQX1.&lt;payload&gt;.&lt;sig&gt;</code> checked against the embedded public key (<code>844033d16afb817b</code>). No license server exists.
+            </div>
+            <div>
+              <strong>What is not there yet</strong>
+              Release archives ship with <code>SHA256SUMS.txt</code> checksums. Binaries are not OS code-signed or notarized yet.
+            </div>
+          </div>
         </div>
       </section>
 
-      <!-- QUICKSTART & DOWNLOAD -->
-      <section class="section" id="quickstart">
-        <div class="container quickstart-grid">
-          <div>
-            <span class="kicker">GET STARTED IN 60 SECONDS</span>
-            <h2>Zero Docker required on your dev machine.</h2>
-            <p>Equinox compiles into one native executable with the dashboard embedded inside it. No background containers, no cloud login, no API proxy keys required.</p>
-            <div class="platform-pills">
-              <span>Windows x64 (.zip)</span>
-              <span>macOS Apple Silicon (.tar.gz)</span>
-              <span>macOS Intel (.tar.gz)</span>
-              <span>Linux x64 &amp; ARM64 (.tar.gz)</span>
-            </div>
-            <p class="small-note">Every release archive bundles <code>LICENSE</code>, <code>LICENSE-COMMERCIAL.md</code>, <code>TRADEMARK.md</code>, and is published alongside <code>SHA256SUMS.txt</code>.</p>
+      <!-- 06 QUICKSTART (NIGHT) -->
+      <section class="sec" id="quickstart" data-tone="night">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>06</b>Build or Activate</p>
+            <h2 class="d1">One 18 MB binary. Zero Docker.</h2>
+            <p class="lede">
+              The dashboard is embedded inside the Rust executable. No containers, no cloud login, no API proxy keys.
+            </p>
           </div>
 
-          <div class="code-stack">
-            <div class="code-card">
-              <div class="code-card-head">
-                <span>1. Build from MIT source (free forever)</span>
-                <button class="copy-btn" type="button" data-copy-target="cmd-build">Copy</button>
-              </div>
-              <pre><code id="cmd-build">git clone https://github.com/outfight-studio/equinox.git
+          <div class="qs-grid" data-reveal>
+            <div class="qs-left">
+              <p>
+                Requires Rust stable and Node.js 24 to compile from source. <code>equinox onboard</code> runs a read-only preview first; add <code>--apply</code> only after reading the planned edits.
+              </p>
+              <ul class="plat-ledger">
+                <li><b>Windows x64</b><span>.zip + SHA256SUMS.txt</span></li>
+                <li><b>macOS Apple Silicon</b><span>.tar.gz + SHA256SUMS.txt</span></li>
+                <li><b>macOS Intel</b><span>.tar.gz + SHA256SUMS.txt</span></li>
+                <li><b>Linux x64 &amp; ARM64</b><span>.tar.gz + SHA256SUMS.txt</span></li>
+              </ul>
+              <p class="small-note">
+                Every archive bundles <code>LICENSE</code>, <code>LICENSE-COMMERCIAL.md</code>, and <code>TRADEMARK.md</code> alongside <code>SHA256SUMS.txt</code>.
+              </p>
+            </div>
+
+            <div class="code-sheet">
+              <div class="code-block">
+                <div class="code-head">
+                  <span>1. Build from MIT source (free forever)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-build">Copy</button>
+                </div>
+                <pre><code id="cmd-build">git clone https://github.com/outfight-studio/equinox.git
 cd equinox
 npm --prefix web ci &amp;&amp; npm --prefix web run build
 cargo build --release --locked
-./target/release/equinox serve --open</code></pre>
-            </div>
-
-            <div class="code-card">
-              <div class="code-card-head">
-                <span>2. Activate an offline commercial key (optional)</span>
-                <button class="copy-btn" type="button" data-copy-target="cmd-license">Copy</button>
+./target/release/equinox onboard</code></pre>
               </div>
-              <pre><code id="cmd-license">equinox license activate --file ./equinox.key
+
+              <div class="code-block">
+                <div class="code-head">
+                  <span>2. Activate an offline commercial key (optional)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-license">Copy</button>
+                </div>
+                <pre><code id="cmd-license">equinox license activate --file ./equinox.key
 equinox license status</code></pre>
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- FAQ -->
-      <section class="section section-alt" id="faq">
-        <div class="container">
-          <div class="section-head">
-            <span class="kicker">DEVELOPER FAQ</span>
-            <h2>Straight answers, zero marketing fog.</h2>
+      <!-- 07 FAQ (DAY) -->
+      <section class="sec" id="faq" data-tone="day">
+        <div class="wrap">
+          <div class="sec-head" data-reveal>
+            <p class="sec-idx"><b>07</b>Developer FAQ</p>
+            <h2 class="d1">The questions we'd ask, too.</h2>
+            <p class="lede">Straight answers checked directly against the codebase.</p>
           </div>
 
-          <div class="faq-grid">
-            <details open>
-              <summary>Does Equinox proxy or store my code in the cloud?</summary>
-              <p>Never. Equinox binds to <code>127.0.0.1:7420</code> on your machine, stores context in a local SQLite database at <code>~/.equinox/equinox.db</code>, and talks directly to your local Ollama / llama-server runtime. Nothing leaves your workstation unless you explicitly run an opt-in GPU benchmark submission.</p>
-            </details>
-            <details>
-              <summary>Why MIT source + paid binaries instead of open-core feature gating?</summary>
-              <p>Following the Yaak / Ghostty playbook: developers trust tools they can inspect and compile themselves. Paying US$ 39/yr (or US$ 99/seat/yr for companies) buys official pre-built binaries, corporate invoices, and funds full-time maintenance without ever handicapping the open-source codebase.</p>
-            </details>
-            <details>
-              <summary>What happens if I don't renew after 12 months?</summary>
-              <p>Nothing breaks. Your offline Ed25519 key permanently covers every official Equinox binary released on or before your <code>updates_until</code> date (perpetual fallback). There is no license server that can deactivate your copy.</p>
-            </details>
-            <details>
-              <summary>How much GPU VRAM do I need?</summary>
-              <p>8 GB VRAM works cleanly for single-role fast compression (<code>granite4:tiny-h</code>, 4.2 GB) or atomic editing (<code>rnj-1:latest</code>, 5.1 GB). With 16 GB+ VRAM (or Apple Silicon 24 GB+ Unified Memory), both roles stay resident simultaneously at 9.3 GB with zero swap stall.</p>
-            </details>
+          <div class="faq-grid" data-reveal>
+            <div class="faq-left">
+              <p class="faq-skeptic">
+                Still skeptical? Good. <a href="https://github.com/outfight-studio/equinox" target="_blank" rel="noopener noreferrer">Read the source on GitHub</a> or inspect the <a href="/prompt">plain-text setup protocol</a>.
+              </p>
+            </div>
+
+            <div class="faq-list">
+              <details class="faq-item" open>
+                <summary>Does my code pass through your servers?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  There are no Equinox servers for your code to pass through. Equinox binds to <code>127.0.0.1:7420</code> and stores memory in SQLite at <code>~/.equinox/equinox.db</code>. No account, no telemetry, no online license check. Three opt-in features touch the network on your terms: peer review sends a diff to the CLIs you already pay for (redaction is best-effort; <code>--local-only</code> keeps it on your GPU), the model catalog fetches public leaderboards, and phone remote access stays off until you enable it.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>The source is MIT. Why would I pay?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  You do not have to. Clone it, compile it, and use it at work under MIT — we will not hobble the source. Paying US$&nbsp;39/year (or US$&nbsp;99/seat/year for teams) covers our official pre-built binaries in commercial work and funds maintenance. Nothing enforces it: the key gates zero features and <code>equinox license status</code> simply verifies your receipt offline. It follows the Yaak model.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>What happens when my 12 months end?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  Nothing switches off. Your Ed25519 key embeds an <code>updates_until</code> date, and every official release published on or before that date keeps verifying forever (perpetual fallback). No license server exists to revoke it, and payments never auto-renew.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>Can a local model really write code I'd merge?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  Small code, yes. Large code, no. In our ledger <code>qwen3.5:9b</code> passed first time on 84.7% of small L1 jobs (59 runs) and on 0 of 6 architecture-tier tasks. Equinox routes strictly by size: 1–2 files, ≤450 lines, with a verify command inside a separate git worktree. Everything else stays on your frontier model. Plan on 8 GB VRAM for one role, or 16 GB to keep a compressor and coder resident together.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>Will the filter hide the one line I needed?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  It is built not to. It drops only patterns it recognizes (<code>Compiling…</code> lines, progress bars, passing suites, <code>node_modules</code> frames) while preserving failures, your stack frames, and the summary. Whenever it trims a failing command, it writes the full raw log to <code>~/.equinox/filter_logs/</code> and prints the path. It is deterministic — no model guessing.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>What does setup change on my machine, and can I back out?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  <code>equinox onboard</code> is a read-only dry run that writes nothing — not even <code>~/.equinox/</code>. Running <code>--apply</code> adds one MCP entry per detected client (<code>~/.claude.json</code>, <code>~/.codex/config.toml</code>, Antigravity's <code>mcp_config.json</code>, Gemini CLI's <code>settings.json</code>) and saves write-once <code>.equinox.orig.bak</code> backups. <code>equinox uninstall --restore</code> removes only what Equinox added while preserving edits you made afterwards.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary>Is this one more MCP server eating my context window?<i class="faq-plus" aria-hidden="true"></i></summary>
+                <p>
+                  Only if you want it to be. Every core action is also a plain CLI command (<code>equinox context</code>, <code>lease</code>, <code>inbox</code>, <code>offload</code>, <code>filter</code>) with zero tool-schema cost. When using MCP, Equinox can also front your other MCP servers behind three lookup tools so their schemas load on demand instead of at turn zero.
+                </p>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLOSING BAND (NIGHT) -->
+      <section class="closing" data-tone="night">
+        <div class="wrap closing-inner" data-reveal>
+          <h2 class="d1">Paste one prompt. Read the dry run. Then decide.</h2>
+          <div class="closing-right">
+            <p>
+              Equinox prints every file it plans to touch before touching one. Don't like the preview? Close the terminal — nothing was written.
+            </p>
+            <div class="closing-actions">
+              <button class="btn" type="button" data-copy-target="prompt-static">Copy the setup prompt</button>
+              <a class="closing-link" href="https://github.com/outfight-studio/equinox" target="_blank" rel="noopener noreferrer">Read the source on GitHub →</a>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
-    <footer class="footer">
-      <div class="container footer-inner">
-        <div>
-          <div class="brand-footer">Equinox · Outfight Studio</div>
-          <p class="footer-note">MIT source code · Official commercial binaries · Offline Ed25519 verification (<code id="footer-pubkey">844033d16afb817b</code>)</p>
+    <!-- COUNTERCHANGED FOOTER WORDMARK -->
+    <div class="foot-word" aria-hidden="true">
+      <span class="fw-l">Equi</span>
+      <span class="fw-r">nox</span>
+    </div>
+
+    <footer class="footer" data-tone="night">
+      <div class="wrap">
+        <div class="footer-top">
+          <div>
+            <p class="footer-brand">Equinox · Balance the load.</p>
+            <p class="footer-note">
+              Made by Outfight Studio. MIT source + official binaries verified offline against Ed25519 public key <code id="footer-pubkey">844033d16afb817b</code>.
+            </p>
+          </div>
+          <div class="footer-col">
+            <h4>Product</h4>
+            <ul>
+              <li><a href="#proof">Proof</a></li>
+              <li><a href="#architecture">Capabilities</a></li>
+              <li><a href="#estimate">Estimator</a></li>
+              <li><a href="#leaderboard">Leaderboard</a></li>
+              <li><a href="#pricing">Pricing</a></li>
+              <li><a href="#faq">FAQ</a></li>
+            </ul>
+          </div>
+          <div class="footer-col">
+            <h4>Source &amp; Terms</h4>
+            <ul>
+              <li><a href="https://github.com/outfight-studio/equinox" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+              <li><a href="https://github.com/outfight-studio/equinox/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></li>
+              <li><a href="https://github.com/outfight-studio/equinox/blob/master/LICENSE-COMMERCIAL.md" target="_blank" rel="noopener noreferrer">Commercial Terms</a></li>
+              <li><a href="https://github.com/outfight-studio/equinox/blob/master/TRADEMARK.md" target="_blank" rel="noopener noreferrer">Trademark Policy</a></li>
+            </ul>
+          </div>
+          <div class="footer-col">
+            <h4>For Machines &amp; Contact</h4>
+            <ul>
+              <li><a href="/prompt">Setup Prompt</a></li>
+              <li><a href="/llms.txt">llms.txt</a></li>
+              <li><a href="/api/health">Health JSON</a></li>
+              <li><a href="/api/benchmarks">Leaderboard API</a></li>
+              <li><a href="mailto:licensing@outfight.studio">licensing@outfight.studio</a></li>
+            </ul>
+          </div>
         </div>
-        <div class="footer-links">
-          <a href="https://github.com/outfight-studio/equinox/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
-          <a href="https://github.com/outfight-studio/equinox/blob/master/LICENSE-COMMERCIAL.md" target="_blank" rel="noopener noreferrer">Commercial Terms</a>
-          <a href="https://github.com/outfight-studio/equinox/blob/master/TRADEMARK.md" target="_blank" rel="noopener noreferrer">Trademark</a>
-          <a href="/api/health">Health JSON</a>
-        </div>
+        <p class="footer-legal">
+          © 2026 Outfight Studio. Equinox is a trademark of Outfight Studio. Claude, Codex, and Gemini are trademarks of their respective owners. Equinox is independent and not affiliated with Anthropic, OpenAI, or Google.
+        </p>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.15.13" defer></script>
+    <script src="/app.js?v=5.16.0" defer></script>
+    <script src="/transit.js?v=5.16.0" defer></script>
   </body>
 </html>
