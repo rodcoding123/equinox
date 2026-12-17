@@ -1,4 +1,4 @@
-import { RefObject, useEffect } from 'react';
+import { RefObject, useEffect, useRef } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -8,6 +8,8 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
+
+const trapStack: symbol[] = [];
 
 /**
  * WCAG 2.4.3 / 2.1.2 zero-dependency focus trap for modals & slide-over drawers:
@@ -21,6 +23,9 @@ export function useFocusTrap(
   active: boolean,
   onEscape?: () => void
 ): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active) return;
     const container = containerRef.current;
@@ -45,11 +50,16 @@ export function useFocusTrap(
       }
     }
 
+    const trapId = Symbol('focus-trap');
+    trapStack.push(trapId);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && onEscape) {
+      if (trapStack[trapStack.length - 1] !== trapId) return;
+
+      if (e.key === 'Escape' && onEscapeRef.current) {
         e.preventDefault();
         e.stopPropagation();
-        onEscape();
+        onEscapeRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -76,10 +86,11 @@ export function useFocusTrap(
 
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
+      trapStack.splice(trapStack.indexOf(trapId), 1);
       document.removeEventListener('keydown', onKeyDown, true);
       if (prevFocused && typeof prevFocused.focus === 'function' && document.contains(prevFocused)) {
         prevFocused.focus({ preventScroll: true });
       }
     };
-  }, [containerRef, active, onEscape]);
+  }, [containerRef, active]);
 }

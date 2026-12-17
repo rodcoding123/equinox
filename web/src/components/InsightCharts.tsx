@@ -323,7 +323,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
         viewBox={`0 0 ${w} ${h}`}
         style={{ width: '100%', height: 'auto', display: 'block' }}
         role="img"
-        aria-label="Consumo diário por provedor e economia local"
+        aria-label={t('Consumo diário por provedor e economia local', 'Daily burn by provider and local GPU savings')}
       >
         {[0, 0.5, 1].map((frac) => {
           const y = padT + (1 - frac) * plotH;
@@ -626,9 +626,9 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           const y120 = padT + (1 - 120_000 / maxCtx) * plotH;
           return (
             <g>
-              <line x1={padL} y1={y120} x2={w - padR} y2={y120} stroke="#c92a2a" strokeDasharray="4 3" strokeOpacity={0.55} />
-              <rect x={w - padR - 126} y={y120 - 15} width={126} height={14} rx={4} fill="var(--eq-card)" fillOpacity={0.92} />
-              <text x={w - padR - 4} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="#c92a2a" fontWeight="600">
+              <line x1={padL} y1={y120} x2={w - padR} y2={y120} stroke="var(--eq-red)" strokeDasharray="4 3" strokeOpacity={0.65} />
+              <rect x={w - padR - 126} y={y120 - 15} width={126} height={14} rx={4} fill="var(--eq-card)" fillOpacity={0.94} />
+              <text x={w - padR - 4} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="var(--eq-red)" fontWeight="600">
                 {t('120k (limite saudável)', '120k (healthy limit)')}
               </text>
             </g>
@@ -808,7 +808,7 @@ export function DailyCostChart({
         viewBox={`0 0 ${w} ${h}`}
         style={{ width: '100%', height: 'auto', display: 'block' }}
         role="img"
-        aria-label="Custo diário equivalente em API por assinatura versus economia Equinox"
+        aria-label={t('Custo diário equivalente em API por assinatura versus economia Equinox', 'Daily API-equivalent cost by subscription versus Equinox savings')}
       >
         {[0, 0.5, 1].map((frac) => {
           const y = padT + (1 - frac) * plotH;

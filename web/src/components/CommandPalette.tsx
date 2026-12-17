@@ -4,6 +4,7 @@ import {
   Brain,
   Coins,
   Cpu,
+  Keyboard,
   Layers,
   Moon,
   Search,
@@ -26,6 +27,7 @@ interface Props {
   onNavigate: (tab: 'now' | 'flow' | 'health') => void;
   onOpenHealthDrawer: (d: Exclude<HealthDrawer, null>) => void;
   onOpenSettings: (s: SettingsTab) => void;
+  onOpenShortcuts?: () => void;
 }
 
 export function CommandPalette({
@@ -34,6 +36,7 @@ export function CommandPalette({
   onNavigate,
   onOpenHealthDrawer,
   onOpenSettings,
+  onOpenShortcuts,
 }: Props) {
   const { t } = useLocale();
   const { isDark, toggle: toggleTheme } = useTheme();
@@ -155,6 +158,17 @@ export function CommandPalette({
       icon: Settings,
       run: () => onOpenSettings('connections'),
     },
+    ...(onOpenShortcuts
+      ? [
+          {
+            id: 'shortcuts',
+            label: t('Ver atalhos de teclado', 'View keyboard shortcuts'),
+            hint: '?',
+            icon: Keyboard,
+            run: () => onOpenShortcuts(),
+          },
+        ]
+      : []),
   ];
 
   const q = query.trim().toLowerCase();
@@ -189,7 +203,7 @@ export function CommandPalette({
           <input
             autoFocus
             role="combobox"
-            aria-expanded="true"
+            aria-expanded={filtered.length > 0}
             aria-controls="eq-cmd-listbox"
             aria-autocomplete="list"
             aria-activedescendant={activeOptionId}
@@ -261,7 +275,7 @@ export function CommandPalette({
             );
           })}
           {filtered.length === 0 && (
-            <div className="eq-empty" style={{ padding: 24 }}>
+            <div className="eq-empty" role="status" aria-live="polite" style={{ padding: 24 }}>
               {t('Nenhum comando encontrado.', 'No matching actions.')}
             </div>
           )}

@@ -2053,10 +2053,27 @@ fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<()> {
             ));
         }
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    let mut last_err = None;
+    for attempt in 0..3u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) if attempt < 2 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(35 * (attempt + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!(
-            "Falha ao substituir atomicamente {} (nenhum overwrite parcial foi feito): {e}",
+            "Falha ao substituir atomicamente {} (feche o arquivo se estiver aberto em outro editor; nenhum overwrite parcial foi feito): {e}",
             path.display()
         ));
     }

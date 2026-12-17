@@ -12,6 +12,7 @@
   --eq-btn-primary-hover: #27272a;
   --eq-canvas-dot: rgba(15, 23, 42, 0.11);
   --eq-cable-muted: rgba(17, 17, 19, 0.18);
+  --eq-switch-off: #8b8b96;
 
   /* 4-Level Ink Hierarchy (WCAG AA >= 4.5:1 on card/canvas) */
   --eq-ink: #111113;
@@ -72,6 +73,7 @@
   --eq-btn-primary-hover: #ffffff;
   --eq-canvas-dot: rgba(255, 255, 255, 0.09);
   --eq-cable-muted: rgba(255, 255, 255, 0.16);
+  --eq-switch-off: #636372;
 
   --eq-ink: #f4f4f5;
   --eq-ink-1: #f4f4f5;
@@ -973,7 +975,7 @@ body,
   height: 22px;
   border-radius: var(--eq-r-pill);
   border: none;
-  background: var(--eq-line-strong);
+  background: var(--eq-switch-off);
   cursor: pointer;
   padding: 0;
   transition: background 0.18s ease;

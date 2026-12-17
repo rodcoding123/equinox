@@ -159,9 +159,9 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\ndiff --git |$)",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
             // C2: Run FULL-VALUE Bearer & Basic redaction FIRST (before provider/JWT patterns!) so inner patterns
-            // can NEVER slice a Bearer/Basic token mid-stream and leave an unredacted suffix!
+            // can NEVER slice a Bearer/Basic token (including `Basic eyJ...`) mid-stream and leave an unredacted suffix!
             r#"(?i)\bBearer\s+[^\s"'`<>\\;,\[\]]{6,}"#,
-            r"(?i)\bBasic\s+[A-Za-z0-9+/=_\-]{12,}",
+            r#"(?i)\bBasic\s+[^\s"'`<>\\;,\[\]]{12,}"#,
             // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack / JWT tokens
             r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
             r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
@@ -183,8 +183,8 @@ fn redact_regexes() -> &'static RedactRegexes {
         // like `const token: string = // rotated\n "..."` AND multiline assignments including unified diff `+` continuations!).
         const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
         const CMT: &str = r"(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?";
-        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*)+))"#;
-        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*)+))";
+        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/)[ \t]*)?)+))"#;
+        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|/\*[^*\r\n]*\*/)[ \t]*)?)+))";
 
         let url_pw = Regex::new(
             r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
@@ -228,12 +228,19 @@ fn redact_regexes() -> &'static RedactRegexes {
         )
         .expect("env_unquoted");
         let unresolved_markers = [
+            r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
+            r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
+            r"\bsk-[A-Za-z0-9_\-]{20,}\b",
+            r"(?i)\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b",
+            r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
+            r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b",
+            r"\bAIza[0-9A-Za-z\-_]{20,}\b",
             r"\bnpm_[A-Za-z0-9]{16,}\b",
             r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b",
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
             r#"(?i)\bBearer\s+[^\s"'`<>\\;,\[\]]{6,}"#,
-            r"(?i)\bBasic\s+[A-Za-z0-9+/=_\-]{12,}",
+            r#"(?i)\bBasic\s+[^\s"'`<>\\;,\[\]]{12,}"#,
         ]
         .iter()
         .map(|p| Regex::new(p).expect("unresolved marker"))
@@ -307,7 +314,8 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
             continue;
         }
         if pending_decl {
-            if body.trim().is_empty() {
+            let trimmed_body = body.trim();
+            if trimmed_body.is_empty() || is_comment_only_line(trimmed_body) {
                 out_lines.push(line.to_string());
                 continue;
             }
@@ -1649,9 +1657,10 @@ fn extract_added_diff_lines(diff: &str) -> String {
             continue;
         }
         if let Some(ctx) = line.strip_prefix(' ') {
+            let ctx_trim = ctx.trim();
             if re.decl_pending.is_match(ctx) {
                 pending_ctx_decl = Some(line);
-            } else if !ctx.trim().is_empty() {
+            } else if !ctx_trim.is_empty() && !is_comment_only_line(ctx_trim) {
                 pending_ctx_decl = None;
             }
             continue;
@@ -1661,6 +1670,13 @@ fn extract_added_diff_lines(diff: &str) -> String {
             continue;
         }
         if line.starts_with('+') && !line.starts_with("+++") {
+            let add_trim = line[1..].trim();
+            if pending_ctx_decl.is_some() && (add_trim.is_empty() || is_comment_only_line(add_trim)) {
+                // Keep pending declaration alive across intervening added comment/blank lines!
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
             if let Some(decl_line) = pending_ctx_decl.take() {
                 out.push_str(decl_line);
                 out.push('\n');
@@ -1900,18 +1916,24 @@ pub fn guard_hook_status(repo_path: &str) -> Result<GuardHookStatus> {
                         continue;
                     }
                     let code = strip_shell_comment(t);
-                    if code.contains(" guard ") && code.contains("--staged") {
-                        // Reject disabled compound lines like `false && equinox guard --staged` or `exit 0; equinox guard --staged`
-                        if shell_line_has_early_exit(code) || code.trim_start().starts_with("false") {
-                            continue;
+                    if let Some(g_idx) = code.find(" guard ") {
+                        if code.contains("--staged") {
+                            // H4: Check ONLY the prefix BEFORE `guard` for early exit/disable — NEVER reject the normal
+                            // trailing failure handler `"equinox" guard --staged "." || exit $?` that install_guard_hook writes!
+                            let prefix_before = &code[..g_idx];
+                            if shell_line_has_early_exit(prefix_before)
+                                || prefix_before.trim_start().starts_with("false")
+                            {
+                                continue;
+                            }
+                            has_guard_invocation = true;
+                            if let Some(rest) = code.trim_start().strip_prefix('"') {
+                                bin = rest.split('"').next().map(|s| s.to_string());
+                            } else if let Some(first) = code.split_whitespace().next() {
+                                bin = Some(first.to_string());
+                            }
+                            break;
                         }
-                        has_guard_invocation = true;
-                        if let Some(rest) = code.trim_start().strip_prefix('"') {
-                            bin = rest.split('"').next().map(|s| s.to_string());
-                        } else if let Some(first) = code.split_whitespace().next() {
-                            bin = Some(first.to_string());
-                        }
-                        break;
                     }
                 }
                 let bin_ok = bin
@@ -2113,20 +2135,113 @@ fn strip_shell_comment(line: &str) -> &str {
     line
 }
 
-/// Detects `exit` or `exec` commands at the start of a POSIX shell line OR inside compound commands
-/// (`foo && exit 0`, `bar; exit`, `baz || exec other`), ignoring `#` comments.
+/// Detects `exit` or `exec` commands at the start of a POSIX shell line, inside compound commands
+/// (`foo && exit 0`, `bar; exit`, `baz || exec other`), OR after shell flow keywords (`then exit 0`, `do exit`, `else exit`),
+/// ignoring `#` comments.
 fn shell_line_has_early_exit(line: &str) -> bool {
     let code = strip_shell_comment(line).trim();
     if code.is_empty() {
         return false;
     }
     for segment in code.split(&[';', '&', '|', '{', '}', '(', ')'][..]) {
-        let seg = segment.trim();
-        if seg == "exit" || seg.starts_with("exit ") || seg.starts_with("exit\t") || seg.starts_with("exec ") || seg.starts_with("exec\t") {
+        let mut seg = segment.trim();
+        loop {
+            let stripped = seg
+                .strip_prefix("then")
+                .or_else(|| seg.strip_prefix("else"))
+                .or_else(|| seg.strip_prefix("do"))
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+            if let Some(rest) = stripped {
+                seg = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+        if seg == "exit"
+            || seg.starts_with("exit ")
+            || seg.starts_with("exit\t")
+            || seg.starts_with("exec ")
+            || seg.starts_with("exec\t")
+        {
             return true;
         }
     }
     false
+}
+
+/// Replaces single-quoted SQL literals (`'...'`), double-quoted identifiers (`"..."`), and single/multiline
+/// PostgreSQL dollar-quoted blocks (`$$...$$`, `$tag$...$tag$`) with `''` so quoted words like `$$where$$`
+/// or `"where"` can NEVER disguise an unguarded `UPDATE` / `DELETE` statement!
+fn strip_sql_quoted_tokens(line: &str, active_dollar_tag: &mut Option<String>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        if let Some(ref tag) = active_dollar_tag.clone() {
+            if bytes[i..].starts_with(tag.as_bytes()) {
+                i += tag.len();
+                *active_dollar_tag = None;
+                out.push_str("''");
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+                out.push_str("''");
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_dq = false;
+                out.push_str("\"\"");
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' {
+            if let Some(end) = parse_dollar_tag(bytes, i) {
+                let tag = String::from_utf8_lossy(&bytes[i..end]).to_string();
+                *active_dollar_tag = Some(tag);
+                i = end;
+                continue;
+            }
+        }
+        // Safe UTF-8 char copy
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Helper to parse a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `bytes[idx] == b'$'`.
@@ -2363,8 +2478,10 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
         if buf.is_empty() {
             return;
         }
-        // Strip SQL string literals (`'where are you'`) BEFORE checking `\bwhere\b` so a string literal can never disguise a missing WHERE!
-        let stripped = re.sql_single_str.replace_all(buf, "''");
+        // Strip single-quoted literals, double-quoted identifiers (`"where"`), AND dollar-quoted blocks (`$$where$$`)
+        // BEFORE checking `\bwhere\b` so NO quoted string or column name can disguise a missing WHERE!
+        let mut d_tag: Option<String> = None;
+        let stripped = strip_sql_quoted_tokens(buf, &mut d_tag);
         let is_delete = re.sql_from.is_match(&stripped);
         let is_update = stripped.to_ascii_lowercase().contains("update ")
             && re.sql_set.is_match(&stripped);
@@ -2376,6 +2493,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     };
 
     let mut sql_buf = String::new();
+    let mut sql_dollar_tag: Option<String> = None;
     let mut hunk_has_sql_dml = false;
     let mut hunk_removed_where = false;
     let mut hunk_added_where = false;
@@ -2392,6 +2510,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     for line in diff.lines() {
         if line.starts_with("diff --git ") || line.starts_with("@@") {
             flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+            sql_dollar_tag = None;
             flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
             continue;
         }
@@ -2451,9 +2570,9 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_console_log = true;
         }
 
-        // Statement-by-statement multiline SQL hazard tracking (splits on `;` OUTSIDE single-quoted literals
-        // so `DELETE FROM a WHERE id=1; DELETE FROM b;` NEVER lets the first WHERE mask the second statement!)
-        let sql_code = strip_sql_inline_comment(trimmed);
+        // Statement-by-statement multiline SQL hazard tracking (honors single quotes, double quotes, and multiline dollar-quotes!)
+        let sanitized_sql_line = strip_sql_quoted_tokens(trimmed, &mut sql_dollar_tag);
+        let sql_code = strip_sql_inline_comment(&sanitized_sql_line);
         if re.sql_drop.is_match(sql_code) {
             has_unsafe_sql = true;
         }
@@ -2462,8 +2581,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             if seg_trimmed.is_empty() {
                 continue;
             }
-            let stripped_seg = re.sql_single_str.replace_all(seg_trimmed, "''");
-            if re.sql_where.is_match(&stripped_seg) {
+            if re.sql_where.is_match(seg_trimmed) {
                 hunk_added_where = true;
             }
             let ends_stmt = seg_trimmed.ends_with(';');
@@ -2473,7 +2591,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
                 if ends_stmt {
                     flush_sql(&mut sql_buf, &mut has_unsafe_sql);
                 }
-            } else if re.sql_start.is_match(&stripped_seg) {
+            } else if re.sql_start.is_match(seg_trimmed) {
                 hunk_has_sql_dml = true;
                 sql_buf.push_str(seg_trimmed);
                 if ends_stmt {
@@ -2912,5 +3030,50 @@ mod tests {
                 .any(|r| r.contains("SQL destrutiva"))
         );
         assert_eq!(strip_js_inline_comment("const u = 'foo // bar'; // real"), "const u = 'foo // bar'; ");
+    }
+
+    #[test]
+    fn cycle10_multi_comment_decl_basic_jwt_guard_self_hook_and_sql_where_quotes() {
+        // 1. Codex C1: Extra comment line between unchanged declaration and replacement value
+        let hunk = "@@ -1,4 +1,4 @@\n const token: string = // rotated\n // second comment line\n-  \"old_secret_cccc\"\n+  \"new_secret_dddd\"\n";
+        let red = redact_secrets_in_diff(hunk);
+        assert!(!red.contains("old_secret_cccc"), "Leaked old value across 2 comment lines:\n{red}");
+        assert!(!red.contains("new_secret_dddd"), "Leaked new value across 2 comment lines:\n{red}");
+        assert!(!has_unresolved_secret_marker(&red));
+        assert!(has_unresolved_secret_marker(hunk));
+        let added = extract_added_diff_lines(hunk);
+        assert_ne!(redact_secrets_in_diff(&added), added);
+
+        // 2. Codex C2: Basic + JWT dot-delimited overlap redacts COMPLETE token with zero suffix leak
+        let basic_jwt = "Authorization: Basic eyJabcdefghij.abcdefghij.mnopqrst";
+        let red_bj = redact_secrets_in_diff(basic_jwt);
+        assert!(!red_bj.contains("abcdefghij"), "Basic+JWT leaked suffix:\n{red_bj}");
+        assert!(!red_bj.contains("mnopqrst"), "Basic+JWT leaked tail:\n{red_bj}");
+        assert!(!has_unresolved_secret_marker(&red_bj));
+        assert!(has_unresolved_secret_marker("sk-ant-secret1234567890abcd"), "Provider prefix detector parity");
+
+        // 3. Codex H4 + Claude #9: Guard self-installed hook `|| exit $?` MUST be reachable, while `then exit 0` is shadowed!
+        assert!(shell_line_has_early_exit("if true; then exit 0; fi"));
+        let tmp = std::env::temp_dir().join(format!("eq_guard_self_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _ = std::process::Command::new("git").arg("-C").arg(&tmp).arg("init").output();
+        install_guard_hook(tmp.to_str().unwrap()).unwrap();
+        let st = guard_hook_status(tmp.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(st.installed && st.reachable, "Freshly installed Guard hook MUST report reachable=true! got: {:?}", st);
+
+        // 4. Codex M6: Dollar-quoted `$$where$$` & double-quoted `"where"` MUST NOT disguise unguarded UPDATE/DELETE!
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE t SET note = $$where$$;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Dollar-quoted $$where$$ must NOT satisfy WHERE check"
+        );
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE t SET \"where\" = 1;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Double-quoted \"where\" identifier must NOT satisfy WHERE check"
+        );
     }
 }

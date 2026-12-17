@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useFocusTrap } from '../hooks/useFocusTrap';
+import { Overlay } from '../components/Overlay';
 import {
   ArrowRight,
   BookOpen,
@@ -104,10 +104,9 @@ export function NowView({
   const [guardStatusState, setGuardStatusState] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [guardReport, setGuardReport] = useState<GuardReport | null>(null);
   const [guardBusy, setGuardBusy] = useState(false);
-  const guardReqGenRef = useRef(0);
-  const drawerRef = useRef<HTMLDivElement>(null);
-  const askModalRef = useRef<HTMLDivElement>(null);
-  const handoffModalRef = useRef<HTMLDivElement>(null);
+  const wikiReqGenRef = useRef(0);
+  const guardStatusGenRef = useRef(0);
+  const guardScanGenRef = useRef(0);
   const [projFilter, setProjFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'attention'>('all');
   const [showIdleProjects, setShowIdleProjects] = useState(false);
@@ -192,16 +191,27 @@ export function NowView({
   const selectedProject: ProjectPulse | null =
     agora?.projects.find((p) => projKey(p) === selectedProjKey) ?? null;
 
-  useFocusTrap(drawerRef, Boolean(selectedProject) && !askOpen && !handoffOpen, () => setSelectedProjKey(null));
-  useFocusTrap(askModalRef, askOpen, () => setAskOpen(false));
-  useFocusTrap(handoffModalRef, handoffOpen, () => {
-    setHandoffOpen(false);
-    setHfSessionId(undefined);
-  });
+  function fetchGuardStatusForRepo(reqKey: string, repoPath: string) {
+    const sGen = ++guardStatusGenRef.current;
+    setGuardStatusState('checking');
+    api
+      .guardStatus(repoPath)
+      .then((st) => {
+        if (guardStatusGenRef.current !== sGen || activeProjKeyRef.current !== reqKey) return;
+        setGuardStatus(st);
+        setGuardStatusState('ready');
+      })
+      .catch(() => {
+        if (guardStatusGenRef.current !== sGen || activeProjKeyRef.current !== reqKey) return;
+        setGuardStatus(null);
+        setGuardStatusState('error');
+      });
+  }
 
   function openProjectDrawer(proj: ProjectPulse, initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary') {
     const reqKey = projKey(proj);
-    const gGen = ++guardReqGenRef.current;
+    const wGen = ++wikiReqGenRef.current;
+    guardScanGenRef.current += 1;
     activeProjKeyRef.current = reqKey;
     setSelectedProjKey(reqKey);
     setDrawerTab(initialTab);
@@ -214,47 +224,36 @@ export function NowView({
     setGuardReport(null);
     setGuardBusy(false);
     if (proj.repo_path) {
-      setGuardStatusState('checking');
       api
         .wikiList(proj.repo_path)
         .then((r) => {
-          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+          if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
           setWikiPages(r.pages);
           setActiveWikiPage(r.pages[0]?.name ?? 'index.md');
         })
         .catch(() => {
-          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+          if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
           setWikiPages([]);
         });
-      api
-        .guardStatus(proj.repo_path)
-        .then((st) => {
-          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
-          setGuardStatus(st);
-          setGuardStatusState('ready');
-        })
-        .catch(() => {
-          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
-          setGuardStatus(null);
-          setGuardStatusState('error');
-        });
+      fetchGuardStatusForRepo(reqKey, proj.repo_path);
     } else {
+      guardStatusGenRef.current += 1;
       setGuardStatusState('idle');
       setWikiPages([]);
     }
   }
 
   async function handleToggleGuardHook() {
-    if (!selectedProject?.repo_path || guardBusy) return;
+    if (!selectedProject?.repo_path || guardBusy || guardStatusState === 'checking') return;
     const reqKey = projKey(selectedProject);
-    const gGen = ++guardReqGenRef.current;
+    const sGen = ++guardStatusGenRef.current;
     setGuardBusy(true);
     try {
       const installing = !(guardStatus?.installed && guardStatus?.reachable);
       const res = installing
         ? await api.guardInstall(selectedProject.repo_path)
         : await api.guardUninstall(selectedProject.repo_path);
-      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+      if (guardStatusGenRef.current !== sGen || activeProjKeyRef.current !== reqKey) return;
       setGuardStatus(res.status);
       setGuardStatusState('ready');
       if (installing) {
@@ -272,11 +271,11 @@ export function NowView({
         onToast(t('Pre-commit Guard removido (demais hooks preservados).', 'Pre-commit Guard removed (other hooks preserved).'));
       }
     } catch (err) {
-      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+      if (guardStatusGenRef.current !== sGen || activeProjKeyRef.current !== reqKey) return;
       setGuardStatusState('error');
       onToast(err instanceof Error ? err.message : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.'));
     } finally {
-      if (guardReqGenRef.current === gGen) {
+      if (guardStatusGenRef.current === sGen) {
         setGuardBusy(false);
       }
     }
@@ -285,11 +284,11 @@ export function NowView({
   async function handleQuickGuardScan() {
     if (!selectedProject?.repo_path || guardBusy) return;
     const reqKey = projKey(selectedProject);
-    const gGen = ++guardReqGenRef.current;
+    const scanGen = ++guardScanGenRef.current;
     setGuardBusy(true);
     try {
       const rep = await api.guardScan(selectedProject.repo_path, false);
-      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+      if (guardScanGenRef.current !== scanGen || activeProjKeyRef.current !== reqKey) return;
       setGuardReport(rep);
       const cov = rep.coverage_complete
         ? t('cobertura completa', 'complete coverage')
@@ -310,10 +309,10 @@ export function NowView({
         );
       }
     } catch (err) {
-      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+      if (guardScanGenRef.current !== scanGen || activeProjKeyRef.current !== reqKey) return;
       onToast(err instanceof Error ? err.message : t('Falha ao rodar scan do Guard.', 'Failed to run Guard scan.'));
     } finally {
-      if (guardReqGenRef.current === gGen) {
+      if (guardScanGenRef.current === scanGen) {
         setGuardBusy(false);
       }
     }
@@ -434,7 +433,7 @@ export function NowView({
 
   async function handleRunCouncil(proj: ProjectPulse, openDrawerAfter = true) {
     if (!proj.repo_path) {
-      onToast('Este projeto não tem caminho Git local detectado.');
+      onToast(t('Este projeto não tem caminho Git local detectado.', 'This project has no local Git repository path detected.'));
       return;
     }
     const primaryAuthor = proj.sessions[0]?.provider?.toLowerCase();
@@ -1251,9 +1250,14 @@ export function NowView({
       {/* =========================================================
           SLIDE-OVER EXECUTIVE PROJECT DRAWER (All technical depth lives cleanly here!)
           ========================================================= */}
-      {selectedProject && (
-        <div className="st-backdrop" onClick={() => setSelectedProjKey(null)}>
-          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={Boolean(selectedProject)}
+        onClose={() => setSelectedProjKey(null)}
+        variant="drawer"
+        ariaLabel={selectedProject?.project || t('Detalhes do projeto', 'Project details')}
+      >
+        {selectedProject && (
+          <>
             <div className="st-drawer-head">
               <div style={{ minWidth: 0 }}>
                 <h3 className="st-drawer-title">
@@ -1342,6 +1346,15 @@ export function NowView({
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                    {guardStatusState === 'error' && selectedProject.repo_path && (
+                      <button
+                        type="button"
+                        className="eq-btn ghost sm"
+                        onClick={() => fetchGuardStatusForRepo(projKey(selectedProject), selectedProject.repo_path!)}
+                      >
+                        {t('Tentar de novo', 'Retry')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="eq-btn ghost sm"
@@ -1353,7 +1366,7 @@ export function NowView({
                     <button
                       type="button"
                       className={`eq-btn sm ${guardStatus?.installed && guardStatus?.reachable ? 'soft' : 'primary'}`}
-                      disabled={guardBusy}
+                      disabled={guardBusy || guardStatusState === 'checking'}
                       onClick={handleToggleGuardHook}
                     >
                       {guardStatus?.installed && guardStatus?.reachable
@@ -1730,14 +1743,17 @@ export function NowView({
                 </>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Overlay>
 
       {/* MODAL: Ask All AIs */}
-      {askOpen && (
-        <div className="st-backdrop center" onClick={() => setAskOpen(false)}>
-          <div ref={askModalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Perguntar às suas IAs', 'Ask your AIs')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={askOpen}
+        onClose={() => setAskOpen(false)}
+        variant="modal"
+        ariaLabel={t('Perguntar às suas IAs', 'Ask your AIs')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Perguntar às suas IAs', 'Ask your AIs')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setAskOpen(false)}>
@@ -1784,10 +1800,19 @@ export function NowView({
                   ))}
                 </div>
               )}
-              <form onSubmit={handleAsk} style={{ display: 'flex', gap: 8 }}>
+              <form
+                onSubmit={handleAsk}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !asking && askPrompt.trim()) {
+                    e.preventDefault();
+                    e.currentTarget.requestSubmit();
+                  }
+                }}
+                style={{ display: 'flex', gap: 8 }}
+              >
                 <input
                   className="eq-input"
-                  placeholder={t('Peça uma explicação, revisão ou ideia…', 'Ask for an explanation, review, or idea…')}
+                  placeholder={t('Peça uma explicação, revisão ou ideia… (⌘↵ envia)', 'Ask for an explanation, review, or idea… (⌘↵ sends)')}
                   value={askPrompt}
                   onChange={(e) => setAskPrompt(e.target.value)}
                   autoFocus
@@ -1797,21 +1822,31 @@ export function NowView({
                 </button>
               </form>
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL: Capture Session Handoff */}
-      {handoffOpen && (
-        <div className="st-backdrop center" onClick={closeHandoffModal}>
-          <div ref={handoffModalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Passar o bastão', 'Hand off session')} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={handoffOpen}
+        onClose={closeHandoffModal}
+        variant="modal"
+        ariaLabel={t('Passar o bastão', 'Hand off session')}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Passar o bastão para outra IA', 'Hand off session to another AI')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={closeHandoffModal}>
                 <X size={14} />
               </button>
             </div>
-            <form onSubmit={handleSaveHandoff} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <form
+              onSubmit={handleSaveHandoff}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !savingHf) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <input
                   className="eq-input"
@@ -1871,13 +1906,11 @@ export function NowView({
                   {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={savingHf}>
-                  <Check size={13} /> {savingHf ? t('Salvando…', 'Saving…') : t('Salvar bastão', 'Save handoff')}
+                  <Check size={13} /> {savingHf ? t('Salvando…', 'Saving…') : t('Salvar bastão (⌘↵)', 'Save handoff (⌘↵)')}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Sparkles, X } from 'lucide-react';
 import { api, OmbroSnapshot } from '../api';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 
 interface Props {
@@ -15,24 +16,14 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const fabRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useFocusTrap(popoverRef, open, () => setOpen(false));
 
   useEffect(() => {
     api.ombroGet().then(setSnap).catch(() => {});
   }, [refreshTick]);
-
-  useEffect(() => {
-    if (!open) return;
-    closeBtnRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setOpen(false);
-        fabRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
 
   async function handleGpuRefresh() {
     setRefreshing(true);
@@ -69,7 +60,7 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
   return (
     <div className="st-ombro-wrap">
       {open && (
-        <div className="st-ombro-popover" role="dialog" aria-label="Equinox Ombro">
+        <div ref={popoverRef} className="st-ombro-popover" role="dialog" aria-modal="true" aria-label="Equinox Ombro">
           <div
             style={{
               display: 'flex',

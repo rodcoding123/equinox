@@ -683,14 +683,12 @@ pub fn compute_trajectory_economics(
     let hours = (duration_ms.max(1000) as f64) / 3_600_000.0;
     let energy_cost_usd = hours * 0.22 * kwh_usd.max(0.0);
 
-    let net_roi_usd = gross_saved_usd - spec_review_cost_usd - rework_cost_usd - energy_cost_usd;
-    (
-        round4(gross_saved_usd),
-        round4(spec_review_cost_usd),
-        round4(rework_cost_usd),
-        round4(energy_cost_usd),
-        round4(net_roi_usd),
-    )
+    let g = round4(gross_saved_usd);
+    let rev = round4(spec_review_cost_usd);
+    let rew = round4(rework_cost_usd);
+    let en = round4(energy_cost_usd);
+    let net = round4(g - rev - rew - en);
+    (g, rev, rew, en, net)
 }
 
 fn round4(v: f64) -> f64 {

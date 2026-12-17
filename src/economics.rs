@@ -755,16 +755,41 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let target_api_cents = (round2(api_equivalent_usd) * 100.0).round() as i64;
     let alloc_daily_total = allocate_exact_cents(&raw_daily_total, target_api_cents);
 
+    let mut sum_claude_cents: i64 = 0;
+    let mut sum_codex_cents: i64 = 0;
+    let mut sum_gemini_cents: i64 = 0;
     for (i, d) in daily.iter_mut().enumerate() {
         // M2: Allocate each day's exact total cents across its 3 provider components via Hamilton largest-remainder
         // so `claude_usd + codex_usd + gemini_usd == total_usd` to $0.00 on EVERY SINGLE DAY!
         let day_total_cents = alloc_daily_total[i];
         let prov_cents = allocate_exact_cents(&[d.claude_usd, d.codex_usd, d.gemini_usd], day_total_cents);
+        sum_claude_cents += prov_cents[0];
+        sum_codex_cents += prov_cents[1];
+        sum_gemini_cents += prov_cents[2];
         d.claude_usd = round2(prov_cents[0] as f64 / 100.0);
         d.codex_usd = round2(prov_cents[1] as f64 / 100.0);
         d.gemini_usd = round2(prov_cents[2] as f64 / 100.0);
         d.total_usd = round2(day_total_cents as f64 / 100.0);
         d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
+    }
+
+    // Reconcile provider cards against exact daily integer-cent sums so Provider cards, Daily stacked bars,
+    // AND aggregate total ALL reconcile to $0.00 simultaneously!
+    if !daily.is_empty() {
+        for p in providers.iter_mut() {
+            let exact_cents = match p.provider.as_str() {
+                "claude" => Some(sum_claude_cents),
+                "codex" => Some(sum_codex_cents),
+                "gemini" => Some(sum_gemini_cents),
+                _ => None,
+            };
+            if let Some(c) = exact_cents {
+                p.api_equivalent_usd = round2(c as f64 / 100.0);
+                if p.tasks_count > 0 {
+                    p.cost_per_task_usd = round2(p.api_equivalent_usd / p.tasks_count as f64);
+                }
+            }
+        }
     }
 
     EconomicsReport {

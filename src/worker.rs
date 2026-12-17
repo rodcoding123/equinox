@@ -909,7 +909,17 @@ pub async fn execute_work_order(
                 }
             }
         } else {
-            repo.clone()
+            let msg = format!(
+                "Worktree isolado solicitado, mas `{}` não é um repositório Git válido (execução abortada para proteger os arquivos ao vivo).",
+                repo.display()
+            );
+            wo.status = "failed".to_string();
+            wo.verify_passed = Some(false);
+            wo.error = Some(msg);
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
         }
     } else {
         if let Some(ref root) = git_root {
@@ -1723,7 +1733,59 @@ async fn execute_peer_work_order(
 
     let git_root = git_toplevel(&repo);
     let is_git = git_root.is_some();
-    let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
+    let repo_subpath = git_root
+        .as_ref()
+        .and_then(|root| {
+            let c_root = std::fs::canonicalize(root).ok()?;
+            let c_repo = std::fs::canonicalize(&repo).ok()?;
+            c_repo.strip_prefix(&c_root).ok().map(PathBuf::from)
+        })
+        .unwrap_or_default();
+    let workspace_dir = if wo.use_worktree {
+        let Some(ref root) = git_root else {
+            wo.status = "failed".to_string();
+            wo.verify_passed = Some(false);
+            wo.error = Some(format!(
+                "Peer Work Order solicitou isolamento em worktree, mas `{}` não é um repositório Git válido.",
+                repo.display()
+            ));
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
+        };
+        match create_git_worktree(root, &wo.id) {
+            Ok((wt_path, branch)) => {
+                wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
+                wo.branch_name = Some(branch);
+                db.update_work_order(&wo)?;
+                if repo_subpath.as_os_str().is_empty() {
+                    wt_path
+                } else {
+                    wt_path.join(&repo_subpath)
+                }
+            }
+            Err(e) => {
+                wo.status = "failed".to_string();
+                wo.verify_passed = Some(false);
+                wo.error = Some(format!(
+                    "Falha ao isolar worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
+                ));
+                wo.finished_at = Some(Utc::now().to_rfc3339());
+                db.update_work_order(&wo)?;
+                emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                return Ok(wo);
+            }
+        }
+    } else {
+        repo.clone()
+    };
+    let effective_repo_root = wo
+        .worktree_path
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| git_root.clone())
+        .unwrap_or_else(|| workspace_dir.clone());
     let prompt = format!(
         "You are executing an Equinox Peer Work Order delegated by `{}`.\n\n## Title\n{}\n\n## Target Files\n{}\n\n## Specification\n{}\n\n## Verification Command\n{}\n\nApply all required edits directly inside the current directory, verify them, and finish with a concise summary.",
         wo.requested_by,
@@ -1733,7 +1795,7 @@ async fn execute_peer_work_order(
         wo.verify_cmd.as_deref().unwrap_or("None")
     );
 
-    let cwd_str = repo.to_string_lossy().to_string();
+    let cwd_str = workspace_dir.to_string_lossy().to_string();
     match providers::run_subscription_cli(&cfg, &provider, &prompt, Some(&cwd_str)).await {
         Ok(answer) => {
             wo.steps_taken = 1;
@@ -1749,7 +1811,7 @@ async fn execute_peer_work_order(
             );
             if let Some(vcmd) = wo.verify_cmd.as_deref() {
                 let _vguard = verify_gate().lock().await;
-                let ws = repo.clone();
+                let ws = workspace_dir.clone();
                 let rr = effective_repo_root.clone();
                 let vc = vcmd.to_string();
                 let vt0 = Instant::now();
@@ -1760,6 +1822,15 @@ async fn execute_peer_work_order(
                 .unwrap_or_else(|e| (false, format!("verify thread error: {e}")));
                 wo.verify_passed = Some(ok);
                 wo.verify_output = Some(out.clone());
+                if ok {
+                    if let Some(ref wt_str) = wo.worktree_path {
+                        if let Ok(raw_bytes) = capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                            if !raw_bytes.is_empty() {
+                                wo.verified_patch_sha256 = Some(sha256_bytes(&raw_bytes));
+                            }
+                        }
+                    }
+                }
                 let _ = db.add_work_order_step(
                     &wo.id,
                     2,
@@ -1771,11 +1842,15 @@ async fn execute_peer_work_order(
                 );
             }
             if is_git {
-                let touched: HashSet<String> = wo.files_hint.iter().cloned().collect();
-                let cap_res = if touched.is_empty() {
-                    capture_git_diff(&repo)
+                let cap_res = if let Some(ref wt_str) = wo.worktree_path {
+                    capture_git_diff(Path::new(wt_str))
                 } else {
-                    capture_scoped_in_place_diff(&repo, &touched)
+                    let touched: HashSet<String> = wo.files_hint.iter().cloned().collect();
+                    if touched.is_empty() {
+                        capture_git_diff(&workspace_dir)
+                    } else {
+                        capture_scoped_in_place_diff(&workspace_dir, &touched)
+                    }
                 };
                 match cap_res {
                     Ok(d) => wo.git_diff = Some(d),
@@ -3219,30 +3294,27 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
                 if !diff.is_empty() && !diff.ends_with('\n') {
                     diff.push('\n');
                 }
-                if let Ok(bytes) = std::fs::read(&full) {
-                    if !bytes.contains(&0) {
-                        if let Ok(content) = String::from_utf8(bytes) {
-                            let lines: Vec<&str> = content.lines().collect();
-                            diff.push_str(&format!(
-                                "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                                lines.len()
-                            ));
-                            for line in lines {
-                                diff.push('+');
-                                diff.push_str(line);
-                                diff.push('\n');
-                            }
-                            continue;
+                let bytes = std::fs::read(&full).map_err(|e| {
+                    anyhow!("Falha ao ler arquivo não rastreado `{p}` para captura de diff: {e}")
+                })?;
+                if !bytes.contains(&0) {
+                    if let Ok(content) = String::from_utf8(bytes) {
+                        let lines: Vec<&str> = content.lines().collect();
+                        diff.push_str(&format!(
+                            "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                            lines.len()
+                        ));
+                        for line in lines {
+                            diff.push('+');
+                            diff.push_str(line);
+                            diff.push('\n');
                         }
+                        continue;
                     }
-                    diff.push_str(&format!(
-                        "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
-                    ));
-                } else {
-                    diff.push_str(&format!(
-                        "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
-                    ));
                 }
+                diff.push_str(&format!(
+                    "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
+                ));
             }
         }
     }

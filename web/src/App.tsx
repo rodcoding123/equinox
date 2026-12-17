@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Command, Globe, Moon, Settings, Sun } from 'lucide-react';
+import { Command, Globe, Keyboard, Moon, Settings, Sun, X } from 'lucide-react';
 import {
   api,
   getRemoteToken,
@@ -8,6 +8,7 @@ import {
   SetupStatus,
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
+import { Overlay } from './components/Overlay';
 import { useLocale } from './i18n';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
@@ -51,6 +52,7 @@ export default function App() {
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
 
   // Mobile Remote PIN Pairing Gate
@@ -135,6 +137,10 @@ export default function App() {
       if (e.key === '1') setTab('now');
       else if (e.key === '2') setTab('flow');
       else if (e.key === '3') setTab('health');
+      else if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -256,19 +262,28 @@ export default function App() {
   if (needsPairing) {
     return (
       <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 20 }}>
-        <div className="st-modal" style={{ maxWidth: 380 }}>
+        <div
+          className="st-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Equinox Remote"
+          style={{ maxWidth: 380 }}
+        >
           <div className="st-drawer-head">
             <div className="st-brand">
-              <div className="st-brand-mark" />
+              <div className="st-brand-mark" aria-hidden="true" />
               <span className="st-brand-name">Equinox Remote</span>
             </div>
           </div>
           <form onSubmit={handlePairSubmit} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)' }}>
-              Digite o PIN de 6 dígitos exibido em <strong>Ajustes → Celular (QR)</strong> no seu computador.
+              {t('Digite o PIN de 6 dígitos exibido em ', 'Enter the 6-digit PIN shown in ')}
+              <strong>{t('Ajustes → Celular (QR)', 'Settings → Mobile (QR)')}</strong>
+              {t(' no seu computador.', ' on your computer.')}
             </div>
             <input
               className="eq-input mono"
+              aria-label={t('PIN de pareamento de 6 dígitos', '6-digit pairing PIN')}
               style={{ fontSize: 22, textAlign: 'center', letterSpacing: '0.2em' }}
               placeholder="000000"
               maxLength={6}
@@ -277,7 +292,7 @@ export default function App() {
               autoFocus
             />
             {pairErr && <div style={{ fontSize: 12.5, color: 'var(--eq-red)' }}>{pairErr}</div>}
-            <button className="eq-btn primary" type="submit">Conectar celular</button>
+            <button className="eq-btn primary" type="submit">{t('Conectar celular', 'Connect mobile')}</button>
           </form>
         </div>
       </div>
@@ -451,9 +466,45 @@ export default function App() {
             onNavigate={setTab}
             onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
             onOpenSettings={(s) => setSettingsTab(s)}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
           />
         </Suspense>
       )}
+
+      {/* Keyboard Shortcuts Cheat Sheet (`?`) */}
+      <Overlay
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        variant="modal"
+        ariaLabel={t('Atalhos de teclado', 'Keyboard shortcuts')}
+        style={{ maxWidth: 420 }}
+      >
+        <div className="st-drawer-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Keyboard size={15} />
+            <h3 className="st-drawer-title">{t('Atalhos de teclado', 'Keyboard shortcuts')}</h3>
+          </div>
+          <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setShortcutsOpen(false)}>
+            <X size={14} />
+          </button>
+        </div>
+        <div style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {[
+            ['⌘K / Ctrl+K', t('Abrir paleta de comandos', 'Open command palette')],
+            ['1 · 2 · 3', t('Alternar Agora · Fluxo · Saúde', 'Switch Now · Flow · Health')],
+            ['⌘↵ / Ctrl+↵', t('Enviar formulário (Perguntar, Bastão, Missão)', 'Submit form (Ask, Handoff, Dispatch)')],
+            ['Esc', t('Fechar modal ou gaveta ativa', 'Close topmost modal or drawer')],
+            ['?', t('Mostrar / ocultar estes atalhos', 'Toggle this cheat sheet')],
+          ].map(([k, desc]) => (
+            <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '6px 0', borderBottom: '1px solid var(--eq-line)' }}>
+              <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>{desc}</span>
+              <kbd className="mono" style={{ fontSize: 11.5, padding: '2px 7px', borderRadius: 6, background: 'var(--eq-subtle)', border: '1px solid var(--eq-line-strong)', color: 'var(--eq-ink-1)', whiteSpace: 'nowrap' }}>
+                {k}
+              </kbd>
+            </div>
+          ))}
+        </div>
+      </Overlay>
 
       {toast && <div className="st-toast">{toast}</div>}
     </div>

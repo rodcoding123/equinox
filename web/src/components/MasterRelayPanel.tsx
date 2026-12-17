@@ -225,10 +225,19 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
               )}
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
-              {t(
-                status?.last_action_pt || 'Injeta recados urgentes no meio do turno (hooks), limpa travas expiradas e acorda IAs ociosas automaticamente.',
-                'Injects urgent cross-AI messages mid-turn via hooks, clears expired locks, and auto-wakes idle AIs.'
-              )}
+              {status?.last_action_pt
+                ? isEn
+                  ? status.last_action_pt
+                      .replace(/Patrulha concluída/gi, 'Patrol complete')
+                      .replace(/travas expiradas limpas/gi, 'expired leases cleared')
+                      .replace(/inbox sincronizada/gi, 'inbox synced')
+                      .replace(/Watchdog/gi, 'Watchdog')
+                      .replace(/nenhuma pendência/gi, 'no pending items')
+                  : status.last_action_pt
+                : t(
+                    'Injeta recados urgentes no meio do turno (hooks), limpa travas expiradas e acorda IAs ociosas automaticamente.',
+                    'Injects urgent cross-AI messages mid-turn via hooks, clears expired locks, and auto-wakes idle AIs.'
+                  )}
             </div>
           </div>
         </div>
@@ -375,7 +384,16 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                 <X size={14} />
               </button>
             </div>
-            <form onSubmit={handleSpawn} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <form
+              onSubmit={handleSpawn}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && busy !== 'spawn') {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
               <div>
                 <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 5 }}>{t('Provedor alvo', 'Target provider')}</div>
                 <div className="eq-seg" style={{ width: '100%' }}>
@@ -457,7 +475,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                   {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busy === 'spawn'}>
-                  <Send size={12} /> {busy === 'spawn' ? t('Despachando…', 'Dispatching…') : t('Despachar agora', 'Dispatch now')}
+                  <Send size={12} /> {busy === 'spawn' ? t('Despachando…', 'Dispatching…') : t('Despachar agora (⌘↵)', 'Dispatch now (⌘↵)')}
                 </button>
               </div>
             </form>

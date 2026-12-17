@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Overlay } from './Overlay';
 import {
   Check,
   ChevronDown,
@@ -1112,12 +1113,16 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
           )}
 
           {/* MODAL: 10-Second Live User Profile Editor (hidden at rest!) */}
-          {profileModalOpen && (
-            <div className="st-backdrop center" onClick={() => setProfileModalOpen(false)}>
-              <div className="st-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+          <Overlay
+            open={profileModalOpen}
+            onClose={() => setProfileModalOpen(false)}
+            variant="modal"
+            ariaLabel="AI Usage Profile"
+            style={{ maxWidth: 540 }}
+          >
                 <div className="st-drawer-head">
                   <h3 className="st-drawer-title">Seu Perfil Vivo de Uso de IA</h3>
-                  <button className="st-icon-btn" onClick={() => setProfileModalOpen(false)}>
+                  <button className="st-icon-btn" aria-label="Close" onClick={() => setProfileModalOpen(false)}>
                     <X size={14} />
                   </button>
                 </div>
@@ -1218,9 +1223,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                     </button>
                   </div>
                 </form>
-              </div>
-            </div>
-          )}
+          </Overlay>
         </>
       )}
     </div>

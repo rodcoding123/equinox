@@ -196,7 +196,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       onToast(toastMsg);
       await load(true, seqAtStart);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar limites de recursos.');
+      onToast(err instanceof Error ? err.message : t('Erro ao salvar limites de recursos.', 'Failed to save resource limits.'));
     } finally {
       setBusy(null);
     }
@@ -212,7 +212,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       onToast(toastMsg);
       await load(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao atualizar coordenação semanal.');
+      onToast(err instanceof Error ? err.message : t('Erro ao atualizar coordenação semanal.', 'Failed to update weekly relay.'));
     } finally {
       setBusy(null);
     }
@@ -235,14 +235,14 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       invalidateCachedPrefix('topology');
       onToast(
         action === 'probe_next'
-          ? `Sonda +1 degrau ativada para ${profile.provider_label}.`
+          ? t(`Sonda +1 degrau ativada para ${profile.provider_label}.`, `+1 level probe enabled for ${profile.provider_label}.`)
           : action === 'reset_auto'
-            ? `Modo automático reativado para ${profile.provider_label}.`
-            : `${profile.provider_label} ajustado para L${level}.`
+            ? t(`Modo automático reativado para ${profile.provider_label}.`, `Auto mode restored for ${profile.provider_label}.`)
+            : t(`${profile.provider_label} ajustado para L${level}.`, `${profile.provider_label} set to L${level}.`)
       );
       await load(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao ajustar perfil adaptativo.');
+      onToast(err instanceof Error ? err.message : t('Erro ao ajustar perfil adaptativo.', 'Failed to update adaptive profile.'));
     } finally {
       setBusy(null);
     }
@@ -1170,7 +1170,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     }`}
                     style={{ fontSize: 10.5 }}
                   >
-                    {prof.status_badge}
+                    {trAdaptive(prof.status_badge)}
                   </span>
                 </div>
 
@@ -1186,7 +1186,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         key={lv.level}
                         type="button"
                         disabled={isBusy}
-                        title={`${lv.code} (${lv.name_pt}): até ${lv.max_files} arq, <=${lv.max_file_lines} linhas — clique para travar`}
+                        title={t(
+                          `${lv.code} (${lv.name_pt}): até ${lv.max_files} arq, <=${lv.max_file_lines} linhas — clique para travar`,
+                          `${lv.code} (${trAdaptive(lv.name_pt)}): up to ${lv.max_files} file(s), <=${lv.max_file_lines} lines — click to pin`
+                        )}
                         onClick={() => applyProfileAction(prof, 'set_level', lv.level)}
                         style={{
                           padding: '5px 0',
@@ -1218,7 +1221,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 </div>
 
                 <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                  <strong>{prof.level_spec.code} · {prof.level_spec.name_pt}</strong>:{' '}
+                  <strong>{prof.level_spec.code} · {trAdaptive(prof.level_spec.name_pt)}</strong>:{' '}
                   {t(
                     `até ${prof.level_spec.max_files} arq, ≤${prof.level_spec.max_file_lines} linhas (${prof.level_spec.examples_pt}).`,
                     `up to ${prof.level_spec.max_files} file(s), ≤${prof.level_spec.max_file_lines} lines.`

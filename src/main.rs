@@ -341,7 +341,10 @@ async fn main() -> Result<()> {
 
             let db = Db::open(&EquinoxConfig::db_path())?;
             brain::seed_defaults_if_empty(&db)?;
-            let _ = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
+            let reconciled = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
+            if reconciled > 0 {
+                tracing::info!("Reconciled {reconciled} historical adaptive_trajectory row(s) to canonical accounting.");
+            }
             if let Ok(reaped) = db.reap_orphaned_work_orders() {
                 if reaped > 0 {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
@@ -542,7 +545,6 @@ async fn main() -> Result<()> {
                             "repo_path": repo_path,
                             "files": files,
                             "holder_provider": provider,
-                            "holder_session": "cli",
                             "reason": "CLI lease",
                             "ttl_mins": ttl,
                         }))
@@ -564,7 +566,7 @@ async fn main() -> Result<()> {
                             repo_path,
                             files,
                             holder_provider: provider,
-                            holder_session: Some("cli".into()),
+                            holder_session: None,
                             reason: Some("CLI lease".into()),
                             ttl_mins: Some(ttl),
                         },

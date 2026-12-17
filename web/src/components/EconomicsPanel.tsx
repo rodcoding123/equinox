@@ -111,10 +111,10 @@ export function EconomicsPanel({
       });
       setPlanModalOpen(false);
       invalidateCachedPrefix('economics:');
-      onToast('Valores das assinaturas atualizados.');
+      onToast(t('Valores das assinaturas atualizados.', 'Subscription amounts updated.'));
       await load(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar planos.');
+      onToast(err instanceof Error ? err.message : t('Erro ao salvar planos.', 'Failed to save plans.'));
     } finally {
       setSaving(false);
     }
@@ -132,14 +132,14 @@ export function EconomicsPanel({
     if (kind === 'terse') {
       try {
         const res = await api.setupTerseMode('direct');
-        onToast(res.message || 'Modo Direto ativado (-35% saída).');
+        onToast(t(res.message || 'Modo Direto ativado (-35% saída).', 'Direct Mode enabled (-35% output tokens).'));
         await load();
       } catch (err) {
-        onToast(err instanceof Error ? err.message : 'Erro ao ativar Modo Direto.');
+        onToast(err instanceof Error ? err.message : t('Erro ao ativar Modo Direto.', 'Failed to enable Direct Mode.'));
       }
       return;
     }
-    onToast('GPU local já economiza em cada micro-fatia enviada.');
+    onToast(t('GPU local já economiza em cada micro-fatia enviada.', 'Local GPU is already saving tokens on every micro-slice offloaded.'));
   }
 
   if (loading && !report) {

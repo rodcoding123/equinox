@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Overlay } from './Overlay';
 import {
   Check,
   CheckCircle2,
@@ -1684,12 +1685,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       </div>
 
       {/* MODAL 1: Day-0 10-Second Personalization (Profile + Real Repo DNA + Prompt Replay) */}
-      {profileOpen && (
-        <div className="st-backdrop center" onClick={() => setProfileOpen(false)}>
-          <div className="st-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        variant="modal"
+        ariaLabel="Personalizar Arena"
+        style={{ maxWidth: 520 }}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">Personalizar Arena em 10 segundos</h3>
-              <button className="st-icon-btn" onClick={() => setProfileOpen(false)}>
+              <button className="st-icon-btn" aria-label="Close" onClick={() => setProfileOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -1779,17 +1784,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL 2: Co-Design with Claude / Codex / Gemini / Local + 1-Click MCP Prompt */}
-      {coDesignOpen && (
-        <div className="st-backdrop center" onClick={() => setCoDesignOpen(false)}>
-          <div className="st-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={coDesignOpen}
+        onClose={() => setCoDesignOpen(false)}
+        variant="modal"
+        ariaLabel="Co-criar Benchmark"
+        style={{ maxWidth: 540 }}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">Co-criar Benchmark com sua IA Frontier</h3>
-              <button className="st-icon-btn" onClick={() => setCoDesignOpen(false)}>
+              <button className="st-icon-btn" aria-label="Close" onClick={() => setCoDesignOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -1914,17 +1921,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL 3: Clean New Custom Task Modal */}
-      {newTaskOpen && (
-        <div className="st-backdrop center" onClick={() => setNewTaskOpen(false)}>
-          <div className="st-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={newTaskOpen}
+        onClose={() => setNewTaskOpen(false)}
+        variant="modal"
+        ariaLabel="Nova tarefa de benchmark"
+        style={{ maxWidth: 520 }}
+      >
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">Nova tarefa de benchmark customizada</h3>
-              <button className="st-icon-btn" onClick={() => setNewTaskOpen(false)}>
+              <button className="st-icon-btn" aria-label="Close" onClick={() => setNewTaskOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -2045,9 +2054,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
     </div>
   );
 }

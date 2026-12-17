@@ -194,15 +194,22 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     if (wa && pa.is_empty()) || (wb && pb.is_empty()) {
         return true;
     }
-    if pa == pb {
-        return true;
-    }
-    // Check directory containment AND filename-prefix glob overlap (e.g. `src/foo*.rs` vs `src/foobar.rs` or `src/foo*` vs `src/foobaz*`)
     if wa && wb {
-        return is_path_within(&pb, &pa)
+        // If both globs specify concrete non-empty trailing suffixes after the last `*` (e.g. `.rs` vs `.ts`),
+        // disjoint extensions can never match the same file!
+        let suf_a = ka.rsplit('*').next().unwrap_or("");
+        let suf_b = kb.rsplit('*').next().unwrap_or("");
+        if !suf_a.is_empty() && !suf_b.is_empty() && !suf_a.ends_with(suf_b) && !suf_b.ends_with(suf_a) {
+            return false;
+        }
+        return pa == pb
+            || is_path_within(&pb, &pa)
             || is_path_within(&pa, &pb)
             || pb.starts_with(&pa)
             || pa.starts_with(&pb);
+    }
+    if pa == pb {
+        return true;
     }
     (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
@@ -1823,6 +1830,7 @@ mod lease_wildcard_tests {
         assert!(patterns_overlap("src/foo*.rs", "src/foobar.rs"));
         assert!(patterns_overlap("src/foobar.rs", "src/foo*.rs"));
         assert!(!patterns_overlap("src/foo*.rs", "src/barfoo.rs"));
+        assert!(!patterns_overlap("src/foo*.rs", "src/foo*.ts"));
         // Exact files respect boundaries (no prefix false-positive on `app.ts` vs `app.ts.bak`)
         assert!(patterns_overlap("src/app.ts", "./src/app.ts"));
         assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));

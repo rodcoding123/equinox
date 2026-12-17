@@ -178,7 +178,7 @@ export function HealthView({
       const wf = await api.sessionWaterfall(provider, sessionId);
       setWaterfall(wf);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao abrir Raio-X da sessão.');
+      onToast(err instanceof Error ? err.message : t('Erro ao abrir Raio-X da sessão.', 'Failed to open session X-Ray.'));
     } finally {
       setLoadingWf(false);
     }
@@ -192,9 +192,9 @@ export function HealthView({
       setFilterStats((prev) => (prev ? { ...prev, cli_filter_enabled: next } : prev));
       const fresh = await fetchCached('filter_stats', () => api.filterStats(), { force: true }).catch(() => null);
       if (fresh) setFilterStats(fresh);
-      onToast(next ? 'Modo enxuto no terminal ativado.' : 'Modo enxuto pausado.');
+      onToast(next ? t('Modo enxuto no terminal ativado.', 'Lean terminal mode enabled.') : t('Modo enxuto pausado.', 'Lean terminal mode paused.'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao alterar filtro.');
+      onToast(err instanceof Error ? err.message : t('Erro ao alterar filtro.', 'Failed to toggle filter.'));
     } finally {
       setBusy(null);
     }
@@ -209,7 +209,7 @@ export function HealthView({
       setTestRes(res);
       await loadAll();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao testar comando.');
+      onToast(err instanceof Error ? err.message : t('Erro ao testar comando.', 'Failed to test command.'));
     } finally {
       setBusy(null);
     }
@@ -444,7 +444,18 @@ export function HealthView({
 
         <div className="st-panel">
           {/* Row 1: Meta-MCP Gateway */}
-          <div className="st-row clickable" onClick={() => setDrawer('gateway')}>
+          <div
+            className="st-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setDrawer('gateway')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDrawer('gateway');
+              }
+            }}
+          >
             <div className="st-row-left">
               <div className="st-row-icon"><Layers size={15} /></div>
               <div>
@@ -471,7 +482,18 @@ export function HealthView({
           </div>
 
           {/* Row 2: CLI Filter */}
-          <div className="st-row clickable" onClick={() => setDrawer('filter')}>
+          <div
+            className="st-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setDrawer('filter')}
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                setDrawer('filter');
+              }
+            }}
+          >
             <div className="st-row-left">
               <div className="st-row-icon"><Terminal size={15} /></div>
               <div>
@@ -503,7 +525,18 @@ export function HealthView({
           </div>
 
           {/* Row 3: Heavy Sessions / Waterfall X-Ray */}
-          <div className="st-row clickable" onClick={() => setDrawer('waterfall')}>
+          <div
+            className="st-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setDrawer('waterfall')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDrawer('waterfall');
+              }
+            }}
+          >
             <div className="st-row-left">
               <div className="st-row-icon"><Activity size={15} /></div>
               <div>
@@ -528,7 +561,18 @@ export function HealthView({
           </div>
 
           {/* Row 4: Kaizen & Correction Distiller */}
-          <div className="st-row clickable" onClick={() => setDrawer('kaizen')}>
+          <div
+            className="st-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setDrawer('kaizen')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDrawer('kaizen');
+              }
+            }}
+          >
             <div className="st-row-left">
               <div className="st-row-icon"><FlaskConical size={15} /></div>
               <div>
@@ -548,7 +592,18 @@ export function HealthView({
           </div>
 
           {/* Row 5: Editorial Local GPU Insights Report */}
-          <div className="st-row clickable" onClick={() => setDrawer('report')}>
+          <div
+            className="st-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setDrawer('report')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDrawer('report');
+              }
+            }}
+          >
             <div className="st-row-left">
               <div className="st-row-icon"><FileSpreadsheet size={15} /></div>
               <div>

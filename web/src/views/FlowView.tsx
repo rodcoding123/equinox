@@ -32,9 +32,9 @@ import {
   WorkOrder,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
-import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
+import { Overlay } from '../components/Overlay';
 
 interface Props {
   refreshTick: number;
@@ -60,7 +60,6 @@ function statusLabel(s: string, en = false) {
 export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const { t, locale } = useLocale();
   const isEn = locale === 'en';
-  const partiturasRef = useRef<HTMLDivElement>(null);
   const [expandedMsgs, setExpandedMsgs] = useState<Record<string, boolean>>({});
   const [sub, setSub] = useState<'map' | 'relay' | 'routines' | 'runs'>('map');
   const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
@@ -84,7 +83,6 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
 
   // Popovers & Drawers (ZERO exposed forms on the canvas!)
   const [partiturasOpen, setPartiturasOpen] = useState(false);
-  useFocusTrap(partiturasRef, partiturasOpen, () => setPartiturasOpen(false));
   const [selectedTpl, setSelectedTpl] = useState<MissionTemplate | null>(null);
   const [tplRepo, setTplRepo] = useState('');
   const [tplGoal, setTplGoal] = useState('');
@@ -234,10 +232,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       setNewMissionOpen(false);
       setMTitle('');
       setMObj('');
-      onToast(`Missão criada com ${created.nodes.length} etapas conectadas.`);
+      onToast(
+        t(
+          `Missão criada com ${created.nodes.length} etapas conectadas.`,
+          `Mission created with ${created.nodes.length} connected steps.`
+        )
+      );
       await loadAll();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao planejar missão.');
+      onToast(err instanceof Error ? err.message : t('Erro ao planejar missão.', 'Failed to plan mission.'));
     } finally {
       setBusy(null);
     }
@@ -256,7 +259,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       setPartiturasOpen(false);
       setSelectedTpl(null);
       setTplGoal('');
-      onToast(`Partitura "${selectedTpl.name}" iniciada no canvas.`);
+      onToast(
+        t(
+          `Partitura "${selectedTpl.name}" iniciada no canvas.`,
+          `Template "${selectedTpl.name}" launched on canvas.`
+        )
+      );
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao iniciar Partitura.');
@@ -606,13 +614,13 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           <path
                             d={d}
                             fill="none"
-                            stroke={e.active ? '#0066ff' : 'rgba(17,17,17,0.22)'}
+                            stroke={e.active ? 'var(--eq-blue)' : 'var(--eq-cable-muted)'}
                             strokeWidth={e.active ? 2 : 1.5}
                             strokeDasharray="6 5"
                             className={e.active ? 'st-cable-animated' : ''}
                           />
-                          <circle cx={e.x1} cy={e.y1} r={3.5} fill="#111111" />
-                          <circle cx={e.x2} cy={e.y2} r={3.5} fill={e.active ? '#0066ff' : '#111111'} />
+                          <circle cx={e.x1} cy={e.y1} r={3.5} fill="var(--eq-ink-1)" />
+                          <circle cx={e.x2} cy={e.y2} r={3.5} fill={e.active ? 'var(--eq-blue)' : 'var(--eq-ink-1)'} />
                         </g>
                       );
                     })}
@@ -1529,9 +1537,13 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       )}
 
       {/* MODAL: PARTITURAS (Reusable Squad Blueprints) */}
-      {partiturasOpen && (
-        <div className="st-backdrop center" onClick={() => setPartiturasOpen(false)}>
-          <div ref={partiturasRef} className="st-modal wide" role="dialog" aria-modal="true" aria-label={t('Partituras de Missão', 'Mission Templates')} style={{ height: 'auto' }} onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={partiturasOpen}
+        onClose={() => setPartiturasOpen(false)}
+        variant="modal-wide"
+        ariaLabel={t('Partituras de Missão', 'Mission Templates')}
+        style={{ height: 'auto' }}
+      >
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title">{t('Partituras de Missão', 'Mission Templates')}</h3>
@@ -1614,145 +1626,176 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 </form>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL: New Custom Mission (GPU Planner) */}
-      {newMissionOpen && (
-        <div className="st-backdrop center" onClick={() => setNewMissionOpen(false)}>
-          <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={newMissionOpen}
+        onClose={() => setNewMissionOpen(false)}
+        variant="modal"
+        ariaLabel={t('Nova missão', 'New mission')}
+      >
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Nova missão (planejada pela GPU local)</h3>
-              <button className="st-icon-btn" onClick={() => setNewMissionOpen(false)}>
+              <h3 className="st-drawer-title">{t('Nova missão (planejada pela GPU local)', 'New mission (planned on local GPU)')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setNewMissionOpen(false)}>
                 <X size={14} />
               </button>
             </div>
-            <form onSubmit={handlePlanMission} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <form
+              onSubmit={handlePlanMission}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && busy !== 'plan') {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
               <input
                 className="eq-input"
-                placeholder="Título curto (ex: Novo checkout Stripe)"
+                placeholder={t('Título curto (ex: Novo checkout Stripe)', 'Short title (e.g. Stripe checkout revamp)')}
                 value={mTitle}
                 onChange={(e) => setMTitle(e.target.value)}
                 required
               />
               <input
                 className="eq-input mono"
-                placeholder="Pasta do repositório"
+                placeholder={t('Pasta do repositório', 'Repository path')}
                 value={mRepo}
                 onChange={(e) => setMRepo(e.target.value)}
                 required
               />
               <textarea
                 className="eq-textarea"
-                placeholder="Descreva o que precisa ser entregue — o Equinox divide em etapas entre Claude, Codex e GPU local."
+                placeholder={t('Descreva o que precisa ser entregue — o Equinox divide em etapas entre Claude, Codex e GPU local.', 'Describe what needs to ship — Equinox splits steps across Claude, Codex, and your local GPU.')}
                 value={mObj}
                 onChange={(e) => setMObj(e.target.value)}
                 required
               />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="eq-btn soft" onClick={() => setNewMissionOpen(false)}>
-                  Cancelar
+                  {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busy === 'plan'}>
-                  <Sparkles size={13} /> {busy === 'plan' ? 'Quebrando etapas…' : 'Criar grafo'}
+                  <Sparkles size={13} /> {busy === 'plan' ? t('Quebrando etapas…', 'Planning steps…') : t('Criar grafo (⌘↵)', 'Create graph (⌘↵)')}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL: Reserve File Lease */}
-      {leaseModal && (
-        <div className="st-backdrop center" onClick={() => setLeaseModal(false)}>
-          <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={leaseModal}
+        onClose={() => setLeaseModal(false)}
+        variant="modal"
+        ariaLabel={t('Reservar arquivos', 'Lock files')}
+      >
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Reservar arquivos</h3>
-              <button className="st-icon-btn" onClick={() => setLeaseModal(false)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Reservar arquivos', 'Lock files')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setLeaseModal(false)}><X size={14} /></button>
             </div>
-            <form onSubmit={handleAcquireLease} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <form
+              onSubmit={handleAcquireLease}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && busy !== 'lease') {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px', gap: 8 }}>
-                <input className="eq-input mono" placeholder="Pasta do repo" value={lRepo} onChange={(e) => setLRepo(e.target.value)} required />
-                <select className="eq-input" value={lProvider} onChange={(e) => setLProvider(e.target.value)}>
+                <input className="eq-input mono" placeholder={t('Pasta do repo', 'Repo path')} value={lRepo} onChange={(e) => setLRepo(e.target.value)} required />
+                <select className="eq-input" aria-label={t('Provedor', 'Provider')} value={lProvider} onChange={(e) => setLProvider(e.target.value)}>
                   <option value="claude">Claude</option>
                   <option value="codex">Codex</option>
                   <option value="gemini">Antigravity</option>
-                  <option value="local">GPU Local</option>
+                  <option value="local">{t('GPU Local', 'Local GPU')}</option>
                 </select>
               </div>
               <input
                 className="eq-input mono"
-                placeholder="Arquivos separados por vírgula (ex: src/api.rs, web/src/App.tsx)"
+                placeholder={t('Arquivos separados por vírgula (ex: src/api.rs, web/src/App.tsx)', 'Comma-separated paths/globs (e.g. src/api.rs, web/src/App.tsx)')}
                 value={lFiles}
                 onChange={(e) => setLFiles(e.target.value)}
                 required
               />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setLeaseModal(false)}>Cancelar</button>
-                <button type="submit" className="eq-btn primary" disabled={busy === 'lease'}>Reservar</button>
+                <button type="button" className="eq-btn soft" onClick={() => setLeaseModal(false)}>{t('Cancelar', 'Cancel')}</button>
+                <button type="submit" className="eq-btn primary" disabled={busy === 'lease'}>{t('Reservar (⌘↵)', 'Lock (⌘↵)')}</button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* MODAL: Send AI Inbox Message */}
-      {msgModal && (
-        <div className="st-backdrop center" onClick={() => setMsgModal(false)}>
-          <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={msgModal}
+        onClose={() => setMsgModal(false)}
+        variant="modal"
+        ariaLabel={t('Novo recado entre IAs', 'New cross-AI note')}
+      >
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Novo recado entre IAs</h3>
-              <button className="st-icon-btn" onClick={() => setMsgModal(false)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Novo recado entre IAs', 'New cross-AI note')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setMsgModal(false)}><X size={14} /></button>
             </div>
-            <form onSubmit={handleSendMsg} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <form
+              onSubmit={handleSendMsg}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && busy !== 'msg') {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <select className="eq-input" value={msgFrom} onChange={(e) => setMsgFrom(e.target.value)}>
-                  <option value="claude">De: Claude</option>
-                  <option value="codex">De: Codex</option>
-                  <option value="gemini">De: Antigravity</option>
-                  <option value="user">De: Você</option>
+                <select className="eq-input" aria-label={t('Remetente', 'From')} value={msgFrom} onChange={(e) => setMsgFrom(e.target.value)}>
+                  <option value="claude">{t('De: Claude', 'From: Claude')}</option>
+                  <option value="codex">{t('De: Codex', 'From: Codex')}</option>
+                  <option value="gemini">{t('De: Antigravity', 'From: Antigravity')}</option>
+                  <option value="user">{t('De: Você', 'From: You')}</option>
                 </select>
-                <select className="eq-input" value={msgTo} onChange={(e) => setMsgTo(e.target.value)}>
-                  <option value="codex">Para: Codex</option>
-                  <option value="claude">Para: Claude</option>
-                  <option value="gemini">Para: Antigravity</option>
-                  <option value="all">Para: Todas</option>
+                <select className="eq-input" aria-label={t('Destinatário', 'To')} value={msgTo} onChange={(e) => setMsgTo(e.target.value)}>
+                  <option value="codex">{t('Para: Codex', 'To: Codex')}</option>
+                  <option value="claude">{t('Para: Claude', 'To: Claude')}</option>
+                  <option value="gemini">{t('Para: Antigravity', 'To: Antigravity')}</option>
+                  <option value="all">{t('Para: Todas', 'To: All AIs')}</option>
                 </select>
               </div>
-              <input className="eq-input" placeholder="Assunto" value={msgSubj} onChange={(e) => setMsgSubj(e.target.value)} required />
-              <textarea className="eq-textarea" placeholder="Instrução, contrato ou aviso para a outra IA..." value={msgBody} onChange={(e) => setMsgBody(e.target.value)} required />
+              <input className="eq-input" placeholder={t('Assunto', 'Subject')} value={msgSubj} onChange={(e) => setMsgSubj(e.target.value)} required />
+              <textarea className="eq-textarea" placeholder={t('Instrução, contrato ou aviso para a outra IA...', 'Instruction, contract, or note for the receiving AI...')} value={msgBody} onChange={(e) => setMsgBody(e.target.value)} required />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setMsgModal(false)}>Cancelar</button>
-                <button type="submit" className="eq-btn primary" disabled={busy === 'msg'}>Enviar</button>
+                <button type="button" className="eq-btn soft" onClick={() => setMsgModal(false)}>{t('Cancelar', 'Cancel')}</button>
+                <button type="submit" className="eq-btn primary" disabled={busy === 'msg'}>{t('Enviar (⌘↵)', 'Send (⌘↵)')}</button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* SLIDE-OVER DRAWER: Connected Project Markdown Notes (.md on disk) */}
-      {notesDrawer && (
-        <div className="st-backdrop" onClick={() => setNotesDrawer(false)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={notesDrawer}
+        onClose={() => setNotesDrawer(false)}
+        variant="drawer"
+        ariaLabel={t('Notas .md conectadas', 'Connected .md notes')}
+      >
             <div className="st-drawer-head">
               <div>
-                <h3 className="st-drawer-title">Notas .md conectadas</h3>
+                <h3 className="st-drawer-title">{t('Notas .md conectadas', 'Connected .md notes')}</h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  Arquivos Markdown reais em disco legíveis por todas as suas IAs.
+                  {t('Arquivos Markdown reais em disco legíveis por todas as suas IAs.', 'Real Markdown files on disk readable by all your AIs.')}
                 </div>
               </div>
-              <button className="st-icon-btn" onClick={() => setNotesDrawer(false)}><X size={14} /></button>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setNotesDrawer(false)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   className="eq-input mono"
-                  placeholder="Pasta do repo (vazio = global ~/.equinox/notes)"
+                  placeholder={t('Pasta do repo (vazio = global ~/.equinox/notes)', 'Repo path (blank = global ~/.equinox/notes)')}
                   value={notesRepo}
                   onChange={(e) => setNotesRepo(e.target.value)}
                 />
-                <button className="eq-btn soft" onClick={() => loadNotes(notesRepo)}>Abrir</button>
+                <button className="eq-btn soft" onClick={() => loadNotes(notesRepo)}>{t('Abrir', 'Open')}</button>
               </div>
 
               {notes.length > 0 && (
@@ -1761,19 +1804,29 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     <div
                       key={n.path}
                       className="st-row clickable"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => {
                         setEditNoteName(n.name.replace(/\.md$/, ''));
                         setEditNoteContent(n.content);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setEditNoteName(n.name.replace(/\.md$/, ''));
+                          setEditNoteContent(n.content);
+                        }
                       }}
                     >
                       <div style={{ minWidth: 0 }}>
                         <div className="mono" style={{ fontSize: 13, fontWeight: 600 }}>{n.name}</div>
                         <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {n.content.slice(0, 80) || '(vazia)'}
+                          {n.content.slice(0, 80) || t('(vazia)', '(empty)')}
                         </div>
                       </div>
                       <button
                         className="st-icon-btn"
+                        aria-label={t('Excluir nota', 'Delete note')}
                         onClick={async (e) => {
                           e.stopPropagation();
                           await api.noteDelete(n.name, notesRepo.trim() || undefined);
@@ -1788,10 +1841,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               )}
 
               <form onSubmit={handleSaveNote} className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="st-section-label">Editor Markdown</div>
+                <div className="st-section-label">{t('Editor Markdown', 'Markdown Editor')}</div>
                 <input
                   className="eq-input mono"
-                  placeholder="nome-da-nota (gera .md automaticamente)"
+                  placeholder={t('nome-da-nota (gera .md automaticamente)', 'note-name (.md appended automatically)')}
                   value={editNoteName}
                   onChange={(e) => setEditNoteName(e.target.value)}
                   required
@@ -1799,55 +1852,63 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 <textarea
                   className="eq-textarea mono"
                   style={{ minHeight: 190 }}
-                  placeholder="# Decisões do projeto&#10;- Contrato da API&#10;- Pendências para o Codex..."
+                  placeholder={t('# Decisões do projeto\n- Contrato da API\n- Pendências para o Codex...', '# Project decisions\n- API contract\n- Next steps for Codex...')}
                   value={editNoteContent}
                   onChange={(e) => setEditNoteContent(e.target.value)}
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button className="eq-btn primary sm" type="submit" disabled={busy === 'note'}>
-                    <Check size={13} /> Salvar .md em disco
+                    <Check size={13} /> {t('Salvar .md em disco', 'Save .md to disk')}
                   </button>
                 </div>
               </form>
             </div>
-          </div>
-        </div>
-      )}
+      </Overlay>
 
       {/* SLIDE-OVER DRAWER: Mission Node Inspector */}
-      {selectedNode && (
-        <div className="st-backdrop" onClick={() => setSelectedNode(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={Boolean(selectedNode)}
+        onClose={() => setSelectedNode(null)}
+        variant="drawer"
+        ariaLabel={selectedNode?.title || t('Etapa da missão', 'Mission step')}
+      >
+        {selectedNode && (
+          <>
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title">{selectedNode.title}</h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  Motor: {ENGINE_META[selectedNode.assigned_engine]?.label ?? selectedNode.assigned_engine} ·{' '}
+                  {t('Motor:', 'Engine:')} {ENGINE_META[selectedNode.assigned_engine]?.label ?? selectedNode.assigned_engine} ·{' '}
                   {statusLabel(selectedNode.status, isEn)}
                 </div>
               </div>
-              <button className="st-icon-btn" onClick={() => setSelectedNode(null)}><X size={14} /></button>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setSelectedNode(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div className="st-panel-pad">
-                <div className="st-section-label" style={{ marginBottom: 6 }}>Instrução da etapa</div>
+                <div className="st-section-label" style={{ marginBottom: 6 }}>{t('Instrução da etapa', 'Step specification')}</div>
                 <div style={{ fontSize: 13.5, whiteSpace: 'pre-wrap' }}>{selectedNode.spec}</div>
               </div>
               {selectedNode.output_summary && (
                 <div className="st-panel-pad">
-                  <div className="st-section-label" style={{ marginBottom: 6 }}>Resultado</div>
+                  <div className="st-section-label" style={{ marginBottom: 6 }}>{t('Resultado', 'Output')}</div>
                   <pre className="eq-code-box">{selectedNode.output_summary}</pre>
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Overlay>
 
       {/* SLIDE-OVER DRAWER: Live Frontier AI Node Inspector */}
-      {inspectedProviderObj && (
-        <div className="st-backdrop" onClick={() => setInspectedProvider(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={Boolean(inspectedProviderObj)}
+        onClose={() => setInspectedProvider(null)}
+        variant="drawer"
+        ariaLabel={inspectedProviderObj ? `${inspectedProviderObj.label} — ${t('Trabalho ao vivo', 'Live activity')}` : t('Provedor', 'Provider')}
+      >
+        {inspectedProviderObj && (
+          <>
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1856,19 +1917,19 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       width: 8,
                       height: 8,
                       borderRadius: '50%',
-                      background: ENGINE_META[inspectedProviderObj.provider]?.color ?? '#111111',
+                      background: ENGINE_META[inspectedProviderObj.provider]?.color ?? 'var(--eq-ink-1)',
                     }}
                   />
-                  {inspectedProviderObj.label} — Trabalho ao vivo
+                  {inspectedProviderObj.label} — {t('Trabalho ao vivo', 'Live activity')}
                 </h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                   {inspectedProviderObj.active_count > 0
-                    ? `${inspectedProviderObj.active_count} sessão(ões) ativa(s)`
-                    : 'Nenhuma sessão rodando agora'}
-                  {inspectedProviderObj.owns_local_job ? ' · Usando GPU Local agora' : ''}
+                    ? t(`${inspectedProviderObj.active_count} sessão(ões) ativa(s)`, `${inspectedProviderObj.active_count} active session(s)`)
+                    : t('Nenhuma sessão rodando agora', 'No running sessions right now')}
+                  {inspectedProviderObj.owns_local_job ? t(' · Usando GPU Local agora', ' · Using Local GPU now') : ''}
                 </div>
               </div>
-              <button className="st-icon-btn" onClick={() => setInspectedProvider(null)}>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setInspectedProvider(null)}>
                 <X size={14} />
               </button>
             </div>
@@ -1894,27 +1955,27 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     }}
                   >
                     <div>
-                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Plano mensal</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{t('Plano mensal', 'Monthly plan')}</div>
                       <div style={{ fontWeight: 600 }}>
-                        {planUsd > 0 ? `${fmtMoney(planUsd, cur, fx, { decimals: 0 })}/mês` : 'Grátis'}
+                        {planUsd > 0 ? `${fmtMoney(planUsd, cur, fx, { decimals: 0 })}${t('/mês', '/mo')}` : t('Grátis', 'Free')}
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Tokens usados (30d)</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{t('Tokens usados (30d)', 'Tokens used (30d)')}</div>
                       <div style={{ fontWeight: 600 }}>
                         {fmtTokens(inspectedProviderObj.tokens_30d ?? 0)} tok
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Custo-benefício</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{t('Custo-benefício', 'Cost efficiency')}</div>
                       <div style={{ fontWeight: 600, color: roi >= 2 ? '#15803d' : roi >= 0.85 ? 'var(--eq-ink)' : '#b45309' }}>
-                        {planUsd > 0 ? `${roi.toFixed(1)}× (${inspectedProviderObj.value_verdict_pt || 'ROI'})` : 'Grátis'}
+                        {planUsd > 0 ? `${roi.toFixed(1)}× (${t(inspectedProviderObj.value_verdict_pt || 'ROI', 'ROI')})` : t('Grátis', 'Free')}
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Semana &amp; Autonomia</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{t('Semana & Autonomia', 'Weekly & Autonomy')}</div>
                       <div style={{ fontWeight: 600 }}>
-                        {inspectedProviderObj.weekly_used_pct ?? 0}% sem. · Reset {inspectedProviderObj.reset_day_label_pt || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}
+                        {inspectedProviderObj.weekly_used_pct ?? 0}% {t('sem.', 'wk')} · Reset {inspectedProviderObj.reset_day_label_pt || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}
                       </div>
                     </div>
                   </div>
@@ -1930,13 +1991,13 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     setMsgModal(true);
                   }}
                 >
-                  <Mail size={12} /> Enviar recado para {inspectedProviderObj.label}
+                  <Mail size={12} /> {t(`Enviar recado para ${inspectedProviderObj.label}`, `Message ${inspectedProviderObj.label}`)}
                 </button>
               </div>
 
               {inspectedProviderObj.sessions.length === 0 ? (
                 <div className="eq-empty">
-                  Nenhuma sessão recente detectada para {inspectedProviderObj.label}.
+                  {t(`Nenhuma sessão recente detectada para ${inspectedProviderObj.label}.`, `No recent sessions detected for ${inspectedProviderObj.label}.`)}
                 </div>
               ) : (
                 <div className="st-panel">
@@ -1956,14 +2017,14 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             style={{ fontSize: 10 }}
                           >
                             {s.state === 'working'
-                              ? 'Trabalhando'
+                              ? t('Trabalhando', 'Working')
                               : s.state === 'needs_attention'
-                                ? 'Aguardando você'
-                                : 'Em pausa'}
+                                ? t('Aguardando você', 'Waiting on you')
+                                : t('Em pausa', 'Idle')}
                           </span>
                           {s.dirty_files_count > 0 && (
                             <span className="eq-pill gray" style={{ fontSize: 10 }}>
-                              {s.dirty_files_count} arq. abertos
+                              {s.dirty_files_count} {t('arq. abertos', 'open files')}
                             </span>
                           )}
                         </div>
@@ -1982,25 +2043,30 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Overlay>
 
       {/* SLIDE-OVER DRAWER: Live Local GPU Queue & Execution Inspector */}
-      {gpuInspectorOpen && topology?.local_gpu && (
-        <div className="st-backdrop" onClick={() => setGpuInspectorOpen(false)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+      <Overlay
+        open={Boolean(gpuInspectorOpen && topology?.local_gpu)}
+        onClose={() => setGpuInspectorOpen(false)}
+        variant="drawer"
+        ariaLabel={t('GPU Local — Execução & Fila FIFO', 'Local GPU — Execution & FIFO Queue')}
+      >
+        {topology?.local_gpu && (
+          <>
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Cpu size={15} color="#15803d" />
-                  GPU Local — Execução &amp; Fila FIFO
+                  {t('GPU Local — Execução & Fila FIFO', 'Local GPU — Execution & FIFO Queue')}
                 </h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                   <span className="mono">{topology.local_gpu.model}</span> · {topology.local_gpu.pressure_summary_pt}
                 </div>
               </div>
-              <button className="st-icon-btn" onClick={() => setGpuInspectorOpen(false)}>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setGpuInspectorOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -2009,13 +2075,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               <div className="st-panel">
                 <div className="st-row" style={{ background: 'var(--eq-canvas)' }}>
                   <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
-                    <strong>Capacidade:</strong> máx. {topology.local_gpu.max_concurrent} rodando por vez ·{' '}
-                    {topology.local_gpu.running_count} ativo(s) · {topology.local_gpu.queued_count} na fila
+                    <strong>{t('Capacidade:', 'Capacity:')}</strong> {t(`máx. ${topology.local_gpu.max_concurrent} rodando por vez · ${topology.local_gpu.running_count} ativo(s) · ${topology.local_gpu.queued_count} na fila`, `max ${topology.local_gpu.max_concurrent} concurrent · ${topology.local_gpu.running_count} active · ${topology.local_gpu.queued_count} queued`)}
                   </div>
                   <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
                     {topology.local_gpu.vram_free_mb != null
                       ? `${(topology.local_gpu.vram_free_mb / 1024).toFixed(1)}/${((topology.local_gpu.vram_total_mb ?? 0) / 1024).toFixed(0)} GB VRAM`
-                      : `${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB RAM livre`}
+                      : `${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB ${t('RAM livre', 'free RAM')}`}
                   </span>
                 </div>
               </div>
@@ -2028,7 +2093,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                         <Zap size={13} color="#15803d" />
-                        Economia Ativa &amp; Shadow Copilot
+                        {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
                       </div>
                       <button
                         className="eq-btn primary sm"
@@ -2044,7 +2109,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           }
                         }}
                       >
-                        <Sparkles size={11} /> {ae.running_shadow ? 'Revisando diff…' : 'Pedir trabalho + Shadow'}
+                        <Sparkles size={11} /> {ae.running_shadow ? t('Revisando diff…', 'Reviewing diff…') : t('Pedir trabalho + Shadow', 'Request work + Shadow')}
                       </button>
                     </div>
                     <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
@@ -2057,7 +2122,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             await loadTopology(true);
                           }}
                         />
-                        Pedir trabalho quando ociosa (hooks + inbox)
+                        {t('Pedir trabalho quando ociosa (hooks + inbox)', 'Request work when idle (hooks + inbox)')}
                       </label>
                       <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
                         <input
@@ -2068,11 +2133,11 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             await loadTopology(true);
                           }}
                         />
-                        Shadow Pre-Review em git diff ($0)
+                        {t('Shadow Pre-Review em git diff ($0)', 'Shadow Pre-Review on git diff ($0)')}
                       </label>
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                      {ae.total_offers_sent} oferta(s) enviada(s) · {ae.total_shadow_runs} Shadow review(s) · ~{fmtTokens(ae.total_tokens_saved)} tok poupados
+                      {t(`${ae.total_offers_sent} oferta(s) enviada(s) · ${ae.total_shadow_runs} Shadow review(s) · ~${fmtTokens(ae.total_tokens_saved)} tok poupados`, `${ae.total_offers_sent} offer(s) sent · ${ae.total_shadow_runs} Shadow review(s) · ~${fmtTokens(ae.total_tokens_saved)} tok saved`)}
                     </div>
                     {ae.active_offers.length > 0 && (
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -2117,13 +2182,13 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               {/* Currently Running on GPU */}
               <div>
                 <div className="st-section-label" style={{ marginBottom: 6 }}>
-                  Rodando agora na GPU ({topology.local_gpu.running_jobs.length + (topology.local_gpu.arena_running ? 1 : 0)})
+                  {t('Rodando agora na GPU', 'Running on GPU now')} ({topology.local_gpu.running_jobs.length + (topology.local_gpu.arena_running ? 1 : 0)})
                 </div>
                 <div className="st-panel">
                   {topology.local_gpu.arena_running && (
                     <div className="st-row" style={{ background: 'rgba(217, 119, 6, 0.05)' }}>
                       <div style={{ flex: 1 }}>
-                        <div className="st-row-title">Benchmark Arena Local ({topology.local_gpu.arena_percent}%)</div>
+                        <div className="st-row-title">{t('Benchmark Arena Local', 'Local Arena Benchmark')} ({topology.local_gpu.arena_percent}%)</div>
                         <div className="st-row-sub">{topology.local_gpu.arena_status_pt}</div>
                       </div>
                       <span className="eq-pill amber">Arena</span>
@@ -2131,7 +2196,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   )}
                   {topology.local_gpu.running_jobs.length === 0 && !topology.local_gpu.arena_running ? (
                     <div className="eq-empty" style={{ padding: 16 }}>
-                      GPU livre agora — pronta para o próximo offload gratuito ($0).
+                      {t('GPU livre agora — pronta para o próximo offload gratuito ($0).', 'GPU idle now — ready for the next free ($0) offload.')}
                     </div>
                   ) : (
                     topology.local_gpu.running_jobs.map((job) => (
@@ -2139,12 +2204,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                           <div className="st-row-title">{job.title}</div>
                           <span className="eq-pill blue mono">
-                            passo {job.steps_taken}/{job.max_steps} · {job.elapsed_secs}s
+                            {t('passo', 'step')} {job.steps_taken}/{job.max_steps} · {job.elapsed_secs}s
                           </span>
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>{job.last_step_pt}</div>
                         <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                          Projeto: <strong>{job.project}</strong> · pedido por <strong>{job.requested_by}</strong> · <span className="mono">{job.id}</span>
+                          {t('Projeto:', 'Project:')} <strong>{job.project}</strong> · {t('pedido por', 'requested by')} <strong>{job.requested_by}</strong> · <span className="mono">{job.id}</span>
                         </div>
                       </div>
                     ))
@@ -2155,12 +2220,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               {/* FIFO Waiting Queue */}
               <div>
                 <div className="st-section-label" style={{ marginBottom: 6 }}>
-                  Fila FIFO aguardando ({topology.local_gpu.queued_jobs.length})
+                  {t('Fila FIFO aguardando', 'FIFO queue waiting')} ({topology.local_gpu.queued_jobs.length})
                 </div>
                 <div className="st-panel">
                   {topology.local_gpu.queued_jobs.length === 0 ? (
                     <div className="eq-empty" style={{ padding: 16 }}>
-                      Nenhum job na fila de espera — política single-flight evita gargalos de RAM/VRAM.
+                      {t('Nenhum job na fila de espera — política single-flight evita gargalos de RAM/VRAM.', 'No queued jobs — single-flight policy prevents RAM/VRAM contention.')}
                     </div>
                   ) : (
                     topology.local_gpu.queued_jobs.map((q) => (
@@ -2171,7 +2236,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             {q.title}
                           </div>
                           <div className="st-row-sub">
-                            {q.project} · pedido por {q.requested_by} · aguardando há {q.elapsed_secs}s
+                            {q.project} · {t('pedido por', 'requested by')} {q.requested_by} · {t(`aguardando há ${q.elapsed_secs}s`, `waiting ${q.elapsed_secs}s`)}
                           </div>
                         </div>
                       </div>
@@ -2184,7 +2249,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               {topology.local_gpu.recent_jobs.length > 0 && (
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                    <div className="st-section-label">Últimas entregas na GPU local</div>
+                    <div className="st-section-label">{t('Últimas entregas na GPU local', 'Recent local GPU deliveries')}</div>
                     <button
                       className="eq-btn ghost sm"
                       onClick={() => {
@@ -2192,7 +2257,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         setSub('runs');
                       }}
                     >
-                      Ver todas →
+                      {t('Ver todas →', 'View all →')}
                     </button>
                   </div>
                   <div className="st-panel">
@@ -2211,7 +2276,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             <div className="st-row-sub">
                               {r.project} · via {r.requested_by}
                               {r.duration_secs > 0 ? ` · ${Number(r.duration_secs).toFixed(1)}s` : ''}
-                              {r.quality_score > 0 ? ` · nota ${r.quality_score}/100` : ' · grátis ($0)'}
+                              {r.quality_score > 0 ? ` · ${t('nota', 'score')} ${r.quality_score}/100` : t(' · grátis ($0)', ' · free ($0)')}
                               {` · ${r.finished_label}`}
                               {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}
                             </div>
@@ -2226,9 +2291,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Overlay>
     </div>
   );
 }
