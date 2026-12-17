@@ -1,0 +1,34 @@
+name: equinox-site
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: equinox-site-web
+    restart: unless-stopped
+    env_file:
+      - /opt/equinox-site/.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3195"
+      DATA_DIR: "/app/data"
+    ports:
+      - "127.0.0.1:3195:3195"
+    volumes:
+      - equinox_site_data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.5"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  equinox_site_data:

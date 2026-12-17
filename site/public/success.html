@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Your Equinox Offline License Key — Equinox</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="ambient-grid" aria-hidden="true"></div>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a class="brand" href="/">
+          <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <circle cx="18" cy="18" r="15" stroke="currentColor" stroke-width="1.8" />
+            <path d="M18 3 A15 15 0 0 0 18 33 Z" fill="#f59e0b" />
+            <circle cx="24.5" cy="13.5" r="2.2" fill="#34d399" />
+          </svg>
+          <span class="brand-name">Equinox</span>
+        </a>
+        <a class="btn btn-ghost" href="/">← Back to Equinox</a>
+      </div>
+    </header>
+
+    <main class="section">
+      <div class="container success-shell">
+        <div class="instrument-card success-card">
+          <div class="eyebrow" id="success-badge">
+            <span class="pulse-dot"></span>
+            <span>VERIFYING STRIPE CHECKOUT SESSION</span>
+          </div>
+          <h1 id="success-title">Issuing your offline Ed25519 key…</h1>
+          <p class="hero-sub" id="success-subtitle">
+            Confirming payment directly with Stripe and signing your standalone offline key.
+          </p>
+
+          <div id="license-result" class="hidden">
+            <div class="sandbox-banner hidden" id="success-sandbox-note">
+              <strong>Stripe Sandbox Test Key:</strong> This key is cryptographically valid and signed with our official Ed25519 key, tagged with <code>mode: "test"</code> so <code>equinox license status</code> clearly reports <code>SandboxTest</code>.
+            </div>
+
+            <div class="receipt-grid">
+              <div><span>License ID</span><strong id="rec-id">—</strong></div>
+              <div><span>Plan &amp; Seats</span><strong id="rec-tier">—</strong></div>
+              <div><span>Holder Email</span><strong id="rec-email">—</strong></div>
+              <div><span>Updates Through (Perpetual Fallback After)</span><strong id="rec-until">—</strong></div>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span>Your Offline Ed25519 Key (keep private)</span>
+                <div class="btn-row">
+                  <button class="copy-btn" type="button" id="copy-key-btn">Copy Key</button>
+                  <button class="copy-btn" type="button" id="download-key-btn">Download equinox.key</button>
+                </div>
+              </div>
+              <pre><code id="license-key-box" class="wrap-key"></code></pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span>Activate Safely (Zero Process-List Exposure)</span>
+                <button class="copy-btn" type="button" id="copy-activate-btn">Copy</button>
+              </div>
+              <pre><code id="activate-cmd">equinox license activate --file ./equinox.key
+equinox license status</code></pre>
+            </div>
+          </div>
+
+          <div id="license-error" class="error-box hidden"></div>
+        </div>
+      </div>
+    </main>
+
+    <script src="/success.js" defer></script>
+  </body>
+</html>

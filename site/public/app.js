@@ -1,0 +1,361 @@
+(() => {
+  const state = {
+    role: '',
+    q: '',
+    sort: 'pass',
+    preset: 'smart',
+    offloadPct: 35,
+    seats: 3,
+    stripeMode: 'test',
+  };
+
+  const PRESETS = {
+    smart: { subUsd: 60, monthlyApiEquiv: 420 },
+    hybrid: { subUsd: 140, monthlyApiEquiv: 960 },
+    ultra: { subUsd: 600, monthlyApiEquiv: 3600 },
+  };
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'className') node.className = v;
+      else if (k === 'textContent') node.textContent = v;
+      else node.setAttribute(k, v);
+    }
+    for (const child of children) {
+      if (typeof child === 'string') node.appendChild(document.createTextNode(child));
+      else if (child) node.appendChild(child);
+    }
+    return node;
+  }
+
+  function roleBadge(role) {
+    if (role === 'dual') return el('span', { className: 'tag tag-emerald', textContent: 'Dual-Role' });
+    if (role === 'compressor') return el('span', { className: 'tag tag-amber', textContent: 'Compressor' });
+    return el('span', { className: 'tag tag-slate', textContent: 'Atomic Coder' });
+  }
+
+  function sourceBadge(src) {
+    if (src === 'official_baseline') {
+      return el('span', { className: 'tag tag-amber', textContent: 'Official Baseline' });
+    }
+    return el('span', { className: 'tag tag-emerald', textContent: 'Community Self-Reported' });
+  }
+
+  async function loadConfig() {
+    try {
+      const resp = await fetch('/api/config');
+      if (!resp.ok) return;
+      const cfg = await resp.json();
+      state.stripeMode = cfg.stripe_mode || 'unconfigured';
+      const versionPill = document.getElementById('version-pill');
+      if (versionPill && cfg.version) versionPill.textContent = `v${cfg.version} · MIT`;
+      const footerPub = document.getElementById('footer-pubkey');
+      if (footerPub && cfg.pubkey_sha256_prefix) footerPub.textContent = cfg.pubkey_sha256_prefix;
+      const modeNote = document.getElementById('stripe-mode-note');
+      const sandboxBanner = document.getElementById('sandbox-banner');
+      if (cfg.stripe_mode === 'test') {
+        if (modeNote) modeNote.textContent = 'Stripe Sandbox Checkout (live demo)';
+        if (sandboxBanner) sandboxBanner.classList.remove('hidden');
+      } else if (cfg.stripe_mode === 'live') {
+        if (modeNote) modeNote.textContent = 'Stripe Checkout · Instant Delivery';
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function loadBenchmarks() {
+    const tbody = document.getElementById('lb-tbody');
+    if (!tbody) return;
+    const params = new URLSearchParams();
+    if (state.role) params.set('role', state.role);
+    if (state.q) params.set('q', state.q);
+    if (state.sort) params.set('sort', state.sort);
+
+    try {
+      const resp = await fetch(`/api/benchmarks?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Failed to load');
+
+      const summary = data.summary || {};
+      const setText = (id, val) => {
+        const node = document.getElementById(id);
+        if (node) node.textContent = String(val ?? '—');
+      };
+      setText('kpi-runs', summary.total_runs ?? 0);
+      setText('kpi-gpus', summary.unique_gpus ?? 0);
+      setText('kpi-models', summary.unique_models ?? 0);
+
+      tbody.replaceChildren();
+      if (!data.rows || data.rows.length === 0) {
+        tbody.appendChild(
+          el('tr', {}, [
+            el('td', {
+              colspan: '7',
+              className: 'empty-cell',
+              textContent: 'No benchmark runs match this filter yet.',
+            }),
+          ])
+        );
+        return;
+      }
+
+      for (const row of data.rows) {
+        const rate = Number(row.edit_pass_rate) || 0;
+        const fillClass = rate >= 80 ? 'pass-fill' : rate >= 40 ? 'pass-fill mid' : 'pass-fill low';
+        const fill = el('div', { className: fillClass });
+        fill.style.width = `${Math.max(4, Math.min(100, rate))}%`;
+
+        const tr = el('tr', {}, [
+          el('td', {}, [
+            el('div', { className: 'cell-main', textContent: row.gpu_name }),
+            el('span', { className: 'cell-sub', textContent: `${row.vram_gb} GB · ${row.os}` }),
+          ]),
+          el('td', {}, [
+            el('code', { className: 'cell-main', textContent: row.model_tag }),
+            row.notes ? el('span', { className: 'cell-sub', textContent: row.notes }) : null,
+          ]),
+          el('td', {}, [roleBadge(row.role)]),
+          el('td', {}, [
+            el('div', { className: 'pass-bar-wrap' }, [
+              el('div', { className: 'pass-bar' }, [fill]),
+              el('strong', { textContent: `${rate.toFixed(0)}%` }),
+            ]),
+            el('span', {
+              className: 'cell-sub',
+              textContent: `${row.edit_tasks_passed}/${row.edit_tasks_total} verified tasks`,
+            }),
+          ]),
+          el('td', {}, [
+            el('strong', { textContent: `${Number(row.tok_per_sec).toFixed(1)} tok/s` }),
+            el('span', { className: 'cell-sub', textContent: `${(Number(row.latency_ms) / 1000).toFixed(1)}s avg` }),
+          ]),
+          el('td', {}, [
+            el('strong', { textContent: `${Number(row.vram_used_gb).toFixed(1)} GB` }),
+            el('span', { className: 'cell-sub', textContent: `of ${row.vram_gb} GB` }),
+          ]),
+          el('td', {}, [
+            sourceBadge(row.verified_source),
+            el('span', { className: 'cell-sub', textContent: `v${row.equinox_version}` }),
+          ]),
+        ]);
+        tbody.appendChild(tr);
+      }
+    } catch (err) {
+      tbody.replaceChildren(
+        el('tr', {}, [
+          el('td', {
+            colspan: '7',
+            className: 'empty-cell',
+            textContent: `Could not load leaderboard: ${err.message}`,
+          }),
+        ])
+      );
+    }
+  }
+
+  function updateSimulator() {
+    const p = PRESETS[state.preset] || PRESETS.smart;
+    const pct = state.offloadPct;
+    const apiSaved = Math.round((p.monthlyApiEquiv * pct) / 100);
+    const paybackDays = Math.max(1, Math.ceil((39 / Math.max(1, apiSaved)) * 30));
+
+    document.getElementById('offload-pct-label').textContent = `${pct}%`;
+    document.getElementById('sim-sub-spend').textContent = `$${p.subUsd} / mo`;
+    document.getElementById('sim-headroom').textContent = `+${pct}% capacity`;
+    document.getElementById('sim-api-saved').textContent = `~$${apiSaved.toLocaleString('en-US')} / mo`;
+    document.getElementById('sim-payback').textContent = paybackDays <= 1 ? '< 24 hours' : `~${paybackDays} days`;
+  }
+
+  function updateCompanySeats(nextSeats) {
+    state.seats = Math.max(1, Math.min(500, Math.trunc(Number(nextSeats) || 1)));
+    const input = document.getElementById('company-seats');
+    if (input) input.value = String(state.seats);
+    const totalStr = `US$ ${(state.seats * 99).toLocaleString('en-US')}`;
+    const totalEl = document.getElementById('company-total');
+    const btnLabelEl = document.getElementById('company-btn-label');
+    if (totalEl) totalEl.textContent = totalStr;
+    if (btnLabelEl) btnLabelEl.textContent = `Buy Company License (${totalStr})`;
+  }
+
+  async function startCheckout(tier, btn) {
+    const feedback = document.getElementById(`feedback-${tier}`);
+    if (feedback) feedback.textContent = '';
+    const labelTarget = tier === 'company' ? document.getElementById('company-btn-label') || btn : btn;
+    const originalText = labelTarget.textContent;
+    btn.disabled = true;
+    labelTarget.textContent = 'Opening Stripe Checkout…';
+
+    try {
+      const attemptId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '')
+          : `${Date.now()}`;
+      const payload =
+        tier === 'company'
+          ? { tier: 'company', seats: state.seats, attempt_id: attemptId }
+          : { tier: 'individual', seats: 1, attempt_id: attemptId };
+      const resp = await fetch('/api/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.checkout_url) {
+        throw new Error(data.error || 'Could not start Stripe Checkout');
+      }
+      window.location.assign(data.checkout_url);
+    } catch (err) {
+      if (feedback) feedback.textContent = err.message;
+      btn.disabled = false;
+      labelTarget.textContent = originalText;
+      if (tier === 'company') updateCompanySeats(state.seats);
+    }
+  }
+
+  function bindEvents() {
+    // Copy buttons
+    document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const target = document.getElementById(btn.getAttribute('data-copy-target'));
+        if (!target) return;
+        try {
+          await navigator.clipboard.writeText(target.textContent.trim());
+          const prev = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => {
+            btn.textContent = prev;
+          }, 1500);
+        } catch {
+          btn.textContent = 'Select & copy';
+        }
+      });
+    });
+
+    // Simulator presets + slider
+    document.querySelectorAll('.preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.preset-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.preset = btn.getAttribute('data-preset') || 'smart';
+        updateSimulator();
+      });
+    });
+    const range = document.getElementById('offload-range');
+    if (range) {
+      range.addEventListener('input', () => {
+        state.offloadPct = Number(range.value) || 35;
+        updateSimulator();
+      });
+    }
+
+    // Leaderboard controls
+    document.querySelectorAll('.filter-pill').forEach((pill) => {
+      pill.addEventListener('click', () => {
+        document.querySelectorAll('.filter-pill').forEach((p) => p.classList.remove('active'));
+        pill.classList.add('active');
+        state.role = pill.getAttribute('data-role') || '';
+        loadBenchmarks();
+      });
+    });
+
+    let searchTimer = null;
+    const searchInput = document.getElementById('lb-search');
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          state.q = searchInput.value.trim();
+          loadBenchmarks();
+        }, 180);
+      });
+    }
+
+    const sortSelect = document.getElementById('lb-sort');
+    if (sortSelect) {
+      sortSelect.addEventListener('change', () => {
+        state.sort = sortSelect.value;
+        loadBenchmarks();
+      });
+    }
+
+    // Benchmark submission drawer
+    const drawer = document.getElementById('submit-drawer');
+    document.getElementById('toggle-submit-btn')?.addEventListener('click', () => {
+      drawer?.classList.toggle('hidden');
+    });
+    document.getElementById('close-submit-btn')?.addEventListener('click', () => {
+      drawer?.classList.add('hidden');
+    });
+
+    const benchForm = document.getElementById('bench-form');
+    benchForm?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const msg = document.getElementById('bench-form-msg');
+      const submitBtn = document.getElementById('bench-submit-btn');
+      if (msg) {
+        msg.textContent = '';
+        msg.classList.remove('error');
+      }
+      submitBtn.disabled = true;
+
+      const fd = new FormData(benchForm);
+      const body = {
+        gpu_name: fd.get('gpu_name'),
+        vram_gb: Number(fd.get('vram_gb')),
+        os: fd.get('os'),
+        model_tag: fd.get('model_tag'),
+        role: fd.get('role'),
+        edit_tasks_passed: Number(fd.get('edit_tasks_passed')),
+        edit_tasks_total: Number(fd.get('edit_tasks_total')),
+        tok_per_sec: Number(fd.get('tok_per_sec')),
+        latency_ms: Number(fd.get('latency_ms')),
+        vram_used_gb: Number(fd.get('vram_used_gb')),
+        notes: fd.get('notes') || '',
+      };
+
+      try {
+        const resp = await fetch('/api/benchmarks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Submission failed');
+        if (msg) msg.textContent = 'Published to live leaderboard!';
+        benchForm.reset();
+        loadBenchmarks();
+      } catch (err) {
+        if (msg) {
+          msg.textContent = err.message;
+          msg.classList.add('error');
+        }
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    // Seats stepper & Stripe Checkout buttons
+    document.getElementById('seats-dec')?.addEventListener('click', () => updateCompanySeats(state.seats - 1));
+    document.getElementById('seats-inc')?.addEventListener('click', () => updateCompanySeats(state.seats + 1));
+    document.getElementById('company-seats')?.addEventListener('change', (ev) => {
+      updateCompanySeats(ev.target.value);
+    });
+
+    document.querySelectorAll('.checkout-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tier = btn.getAttribute('data-tier');
+        if (tier) startCheckout(tier, btn);
+      });
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    bindEvents();
+    updateSimulator();
+    updateCompanySeats(3);
+    loadConfig();
+    loadBenchmarks();
+  });
+})();
