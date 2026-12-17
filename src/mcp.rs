@@ -119,8 +119,8 @@ async fn dispatch_tool_call(
                             - **Engine:** `{model_label}` (single-flight 1 job at a time).\n\
                             - **{adaptive_directive}**\n\
                             - **Smart Offload Policy (High-ROI only):**\n\
-                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic slice at a time** within your current Adaptive level above (never stack 2+ parallel `wait=false` local jobs and NEVER schedule timers/sleeps to poll).\n\
-                              2. **Above your current Adaptive level or GPU busy:** Edit directly in frontier OR delegate via `target_engine=\"codex\"` / `\"gemini\"` (following Weekly Relay advice above).\n\
+                              1. **Free Local GPU (`target_engine=\"local\"`, `wait=true`):** Send **ONE atomic slice at a time** within your current Adaptive level above (standalone unit/parity/QA scripts <=450L, mocks, i18n, pure helpers — or via CLI `equinox offload --engine local --wait ...`). NEVER stack 2+ parallel `wait=false` local jobs or polling loops.\n\
+                              2. **Above your current Adaptive level or GPU busy:** Edit directly in frontier (e.g. >450L core engine/physics files) OR delegate via `target_engine=\"codex\"` / `\"gemini\"`.\n\
                               3. **Free token compression:** Use `equinox_compress_context` before reading 600+ line logs/files and `equinox_run_filtered` for noisy test/git output.\n\
                             - **Zero worktree friction:** Omit `use_worktree` and apply isolated diffs with `equinox_apply_work_order`."
                         )

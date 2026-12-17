@@ -57,6 +57,14 @@ pub fn build_compact_digest(
         effective_scope, caller_provider
     ));
 
+    // Put live Unread Inbox + Active File Leases FIRST so max_chars truncation NEVER drops
+    // cross-provider directives, Overwatch alerts, or active file locks!
+    let orch_snippet = crate::orchestrator::build_orchestrator_context_snippet(db, caller_provider);
+    if !orch_snippet.is_empty() {
+        md.push_str(orch_snippet.trim_start_matches('\n'));
+        md.push('\n');
+    }
+
     let profiles: Vec<&MemoryItem> = memories
         .iter()
         .filter(|m| m.kind == "user_profile" || m.kind == "preference")
@@ -116,11 +124,6 @@ pub fn build_compact_digest(
                 compact_line(&e.detail, 140)
             ));
         }
-    }
-
-    let orch_snippet = crate::orchestrator::build_orchestrator_context_snippet(db, caller_provider);
-    if !orch_snippet.is_empty() {
-        md.push_str(&orch_snippet);
     }
 
     if md.len() > max_chars {
