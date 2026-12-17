@@ -386,7 +386,7 @@ export function EconomicsPanel({
                 <div className="st-row-left">
                   <div
                     className="st-row-icon"
-                    style={{ background: '#ffffff', border: '1px solid var(--eq-line)' }}
+                    style={{ background: 'var(--eq-card)', border: '1px solid var(--eq-line)' }}
                   >
                     <span
                       style={{
@@ -415,8 +415,8 @@ export function EconomicsPanel({
                       )}
                     </div>
                     <div className="st-row-sub">
-                      {p.advice_pt}
-                      {cost1m > 0 ? ` · Custo efetivo: ${money(cost1m, 2)}/1M tok` : ''}
+                      {t(p.advice_pt, p.advice_en || p.advice_pt)}
+                      {cost1m > 0 ? ` · ${t('Custo efetivo', 'Effective cost')}: ${money(cost1m, 2)}/1M tok` : ''}
                     </div>
                   </div>
                 </div>
@@ -445,7 +445,7 @@ export function EconomicsPanel({
         <section className="st-section">
           <div className="st-section-head">
             <span className="st-section-label">
-              Onde economizar mais · até {money(report.potential_monthly_savings_usd)}/mês
+              {t(`Onde economizar mais · até ${money(report.potential_monthly_savings_usd)}/mês`, `Where to save more · up to ${money(report.potential_monthly_savings_usd)}/mo`)}
             </span>
           </div>
 
@@ -457,21 +457,21 @@ export function EconomicsPanel({
                     <Sparkles size={14} />
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="st-row-title">{opp.title_pt}</div>
-                    <div className="st-row-sub">{opp.detail_pt}</div>
+                    <div className="st-row-title">{t(opp.title_pt, opp.title_en || opp.title_pt)}</div>
+                    <div className="st-row-sub">{t(opp.detail_pt, opp.detail_en || opp.detail_pt)}</div>
                   </div>
                 </div>
                 <div className="st-row-right">
-                  <span className="eq-pill green">+{money(opp.est_monthly_usd)}/mês</span>
+                  <span className="eq-pill green">+{money(opp.est_monthly_usd)}{t('/mês', '/mo')}</span>
                   <button
                     className="eq-btn soft sm"
                     onClick={() => handleOpportunityAction(opp.action_kind)}
                   >
                     {opp.action_kind === 'gateway'
-                      ? 'Abrir Modo leve'
+                      ? t('Abrir Modo leve', 'Open Lean mode')
                       : opp.action_kind === 'terse'
-                        ? 'Ativar'
-                        : 'Revisar'}
+                        ? t('Ativar', 'Enable')
+                        : t('Revisar', 'Review')}
                     <ArrowUpRight size={12} />
                   </button>
                 </div>
@@ -611,15 +611,15 @@ export function EconomicsPanel({
       {/* Clean Plan & FX Settings Modal (on-demand only!) */}
       {planModalOpen && (
         <div className="st-backdrop center" onClick={() => setPlanModalOpen(false)}>
-          <div className="st-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+          <div className="st-modal" role="dialog" aria-modal="true" aria-label={t('Suas assinaturas mensais (USD)', 'Monthly subscriptions (USD)')} style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Coins size={15} />
-                <h3 className="st-drawer-title">Suas assinaturas mensais (USD)</h3>
+                <h3 className="st-drawer-title">{t('Suas assinaturas mensais (USD)', 'Monthly subscriptions (USD)')}</h3>
               </div>
               <button
                 className="st-icon-btn"
-                aria-label="Fechar"
+                aria-label={t('Fechar', 'Close')}
                 onClick={() => setPlanModalOpen(false)}
               >
                 <X size={14} />
@@ -630,7 +630,7 @@ export function EconomicsPanel({
               style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
             >
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingBottom: 10, borderBottom: '1px solid var(--eq-line)' }}>
-                <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', alignSelf: 'center', marginRight: 4 }}>Presets rápidos:</span>
+                <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', alignSelf: 'center', marginRight: 4 }}>{t('Presets rápidos:', 'Quick presets:')}</span>
                 <button
                   type="button"
                   className="eq-btn soft sm"
@@ -693,7 +693,7 @@ export function EconomicsPanel({
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingTop: 6, borderTop: '1px solid var(--eq-line)' }}>
                 <div>
                   <label style={{ display: 'block', fontSize: 12, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                    Câmbio USD → BRL
+                    {t('Câmbio USD → BRL', 'USD → BRL FX rate')}
                   </label>
                   <input
                     type="number"
@@ -707,7 +707,7 @@ export function EconomicsPanel({
                 </div>
                 <div>
                   <label style={{ display: 'block', fontSize: 12, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                    Energia GPU (USD/kWh)
+                    {t('Energia GPU (USD/kWh)', 'GPU Power (USD/kWh)')}
                   </label>
                   <input
                     type="number"
@@ -727,10 +727,10 @@ export function EconomicsPanel({
                   className="eq-btn soft"
                   onClick={() => setPlanModalOpen(false)}
                 >
-                  Cancelar
+                  {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={saving}>
-                  {saving ? 'Salvando…' : 'Salvar planos'}
+                  {saving ? t('Salvando…', 'Saving…') : t('Salvar planos', 'Save plans')}
                 </button>
               </div>
             </form>

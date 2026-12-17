@@ -5,14 +5,17 @@ import {
   Coins,
   Cpu,
   Layers,
+  Moon,
   Search,
   Settings,
   Smartphone,
   Sparkles,
+  Sun,
   Terminal,
   Workflow,
 } from 'lucide-react';
 import { useLocale } from '../i18n';
+import { useTheme } from '../theme';
 import { HealthDrawer } from '../views/HealthView';
 import { SettingsTab } from './StudioSettingsModal';
 
@@ -32,6 +35,7 @@ export function CommandPalette({
   onOpenSettings,
 }: Props) {
   const { t } = useLocale();
+  const { isDark, toggle: toggleTheme } = useTheme();
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
 
@@ -130,6 +134,15 @@ export function CommandPalette({
       hint: 'PWA Mobile',
       icon: Smartphone,
       run: () => onOpenSettings('remote'),
+    },
+    {
+      id: 'theme',
+      label: isDark
+        ? t('Mudar para modo Claro (Equinox Day)', 'Switch to Light mode (Equinox Day)')
+        : t('Mudar para modo Escuro (Equinox Night)', 'Switch to Dark mode (Equinox Night)'),
+      hint: t('Aparência', 'Theme'),
+      icon: isDark ? Sun : Moon,
+      run: () => toggleTheme(),
     },
     {
       id: 'connections',

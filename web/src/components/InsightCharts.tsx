@@ -37,7 +37,7 @@ export function QualityRing({
         cy={size / 2}
         r={r}
         fill="none"
-        stroke="rgba(0,0,0,0.08)"
+        stroke="var(--eq-line)"
         strokeWidth={stroke}
       />
       <circle
@@ -58,7 +58,7 @@ export function QualityRing({
         dominantBaseline="central"
         fontSize={size * 0.29}
         fontWeight="700"
-        fill="#1d1d1f"
+        fill="var(--eq-ink-1)"
         style={{ fontVariantNumeric: 'tabular-nums' }}
       >
         {clamped}
@@ -111,11 +111,11 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
         >
           <div style={{ fontWeight: 600 }}>{hovered.label}</div>
           <div>
-            Qualidade: <b>{Math.round(hovered.quality_score)}/100</b> · Média:{' '}
-            <b>{fmtTokens(hovered.avg_tokens_per_task)} tok/tarefa</b>
+            {t('Qualidade:', 'Quality:')} <b>{Math.round(hovered.quality_score)}/100</b> · {t('Média:', 'Avg:')}{' '}
+            <b>{fmtTokens(hovered.avg_tokens_per_task)} {t('tok/tarefa', 'tok/task')}</b>
           </div>
           <div style={{ opacity: 0.78 }}>
-            {hovered.tasks_count} {hovered.kind === 'local' ? 'Work Orders' : 'tarefas reais'}
+            {hovered.tasks_count} {hovered.kind === 'local' ? 'Work Orders' : t('tarefas reais', 'real tasks')}
           </div>
         </div>
       )}
@@ -149,10 +149,10 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
                 y1={y}
                 x2={w - padR}
                 y2={y}
-                stroke="rgba(0,0,0,0.06)"
+                stroke="var(--eq-line)"
                 strokeDasharray={v === 0 ? undefined : '3 3'}
               />
-              <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize={10} fill="#86868b">
+              <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize={10} fill="var(--eq-ink-3)">
                 {v}
               </text>
             </g>
@@ -171,10 +171,10 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
                   y1={padT}
                   x2={x}
                   y2={padT + plotH}
-                  stroke="rgba(0,0,0,0.045)"
+                  stroke="var(--eq-line)"
                   strokeDasharray="2 3"
                 />
-                <text x={x} y={h - 18} textAnchor="middle" fontSize={10} fill="#86868b">
+                <text x={x} y={h - 18} textAnchor="middle" fontSize={10} fill="var(--eq-ink-3)">
                   {fmtTokens(t)}
                 </text>
               </g>
@@ -186,7 +186,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           y={h - 3}
           textAnchor="middle"
           fontSize={10}
-          fill="#86868b"
+          fill="var(--eq-ink-3)"
           fontWeight="500"
         >
           {t('Tokens médios por tarefa (escala log → menor é mais econômico)', 'Average tokens per task (log scale → lower is more efficient)')}
@@ -230,7 +230,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
                   r={radius}
                   fill={color}
                   fillOpacity={pt.kind === 'local' ? 0.85 : 0.8}
-                  stroke="#ffffff"
+                  stroke="var(--eq-card)"
                   strokeWidth={2}
                 />
                 <text
@@ -239,7 +239,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
                   textAnchor={cx > padL + plotW * 0.78 ? 'end' : 'middle'}
                   fontSize={10.5}
                   fontWeight="600"
-                  fill="#1d1d1f"
+                  fill="var(--eq-ink-1)"
                 >
                   {shortLabel}
                 </text>
@@ -254,7 +254,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           <span className="eq-legend-swatch" style={{ background: '#c25e2c' }} /> Claude
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#1d1d1f' }} /> Codex
+          <span className="eq-legend-swatch" style={{ background: 'var(--eq-ink-1)' }} /> Codex
         </span>
         <span className="eq-legend-item">
           <span className="eq-legend-swatch" style={{ background: '#0071e3' }} /> Antigravity
@@ -334,10 +334,10 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
                 y1={y}
                 x2={w - padR}
                 y2={y}
-                stroke="rgba(0,0,0,0.06)"
+                stroke="var(--eq-line)"
                 strokeDasharray={frac === 0 ? undefined : '3 3'}
               />
-              <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize={10} fill="#86868b">
+              <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize={10} fill="var(--eq-ink-3)">
                 {fmtTokens(Math.round(maxDay * frac))}
               </text>
             </g>
@@ -370,13 +370,13 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
                 y={padT}
                 width={barStep}
                 height={plotH}
-                fill={hoverIdx === i ? 'rgba(0,0,0,0.03)' : 'transparent'}
+                fill={hoverIdx === i ? 'var(--eq-subtle)' : 'transparent'}
               />
               {hClaude > 0.5 && (
                 <rect x={x} y={yClaude} width={barW} height={hClaude} rx={2} fill="#c25e2c" />
               )}
               {hCodex > 0.5 && (
-                <rect x={x} y={yCodex} width={barW} height={hCodex} rx={2} fill="#1d1d1f" />
+                <rect x={x} y={yCodex} width={barW} height={hCodex} rx={2} fill="var(--eq-ink-1)" />
               )}
               {hGemini > 0.5 && (
                 <rect x={x} y={yGemini} width={barW} height={hGemini} rx={2} fill="#0071e3" />
@@ -392,7 +392,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
                 />
               )}
               {i % labelStep === 0 && (
-                <text x={xCenter} y={h - 8} textAnchor="middle" fontSize={9.5} fill="#86868b">
+                <text x={xCenter} y={h - 8} textAnchor="middle" fontSize={9.5} fill="var(--eq-ink-3)">
                   {d.day.slice(5)}
                 </text>
               )}
@@ -406,7 +406,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
           <span className="eq-legend-swatch" style={{ background: '#c25e2c' }} /> Claude
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#1d1d1f' }} /> Codex
+          <span className="eq-legend-swatch" style={{ background: 'var(--eq-ink-1)' }} /> Codex
         </span>
         <span className="eq-legend-item">
           <span className="eq-legend-swatch" style={{ background: '#0071e3' }} /> Antigravity
@@ -420,6 +420,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
 }
 
 export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] }) {
+  const { t } = useLocale();
   const maxTurn0 = Math.max(10_000, ...providers.map((p) => p.total_turn0_tokens));
 
   return (
@@ -430,7 +431,11 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
         const pillClass =
           p.status === 'bloated' ? 'red' : p.status === 'moderate' ? 'amber' : 'green';
         const pillLabel =
-          p.status === 'bloated' ? 'Pesado' : p.status === 'moderate' ? 'Moderado' : 'Enxuto';
+          p.status === 'bloated'
+            ? t('Pesado', 'Heavy')
+            : p.status === 'moderate'
+              ? t('Moderado', 'Moderate')
+              : t('Enxuto', 'Lean');
 
         return (
           <div
@@ -457,8 +462,8 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
                 <span className={`eq-pill ${pillClass}`}>{pillLabel}</span>
               </div>
               <div className="mono" style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
-                <b>~{fmtTokens(p.total_turn0_tokens)}</b> tok no Turno 0 ({p.mcp_count} MCPs ·{' '}
-                {p.rules_words} palavras de regras)
+                <b>~{fmtTokens(p.total_turn0_tokens)}</b> {t('tok no Turno 0', 'tok on Turn 0')} ({p.mcp_count} MCPs ·{' '}
+                {p.rules_words} {t('palavras de regras', 'rule words')})
               </div>
             </div>
 
@@ -466,7 +471,7 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
               style={{
                 height: 9,
                 borderRadius: 999,
-                background: 'rgba(0,0,0,0.07)',
+                background: 'var(--eq-line)',
                 overflow: 'hidden',
                 display: 'flex',
               }}
@@ -477,7 +482,7 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
                   background: p.status === 'bloated' ? '#c92a2a' : '#0071e3',
                   height: '100%',
                 }}
-                title={`Schemas MCP: ~${fmtTokens(p.estimated_mcp_tokens)} tokens`}
+                title={`${t('Schemas MCP:', 'MCP Schemas:')} ~${fmtTokens(p.estimated_mcp_tokens)} tokens`}
               />
               <div
                 style={{
@@ -485,16 +490,16 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
                   background: '#f59e0b',
                   height: '100%',
                 }}
-                title={`Regras (${p.rules_file}): ~${fmtTokens(p.rules_tokens)} tokens`}
+                title={`${t('Regras', 'Rules')} (${p.rules_file}): ~${fmtTokens(p.rules_tokens)} tokens`}
               />
             </div>
 
             {p.mcp_names.length > 0 && (
               <div style={{ marginTop: 8, fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                MCPs ativos ({p.mcp_count}):{' '}
+                {t('MCPs ativos', 'Active MCPs')} ({p.mcp_count}):{' '}
                 <span className="mono">
                   {p.mcp_names.slice(0, 8).join(', ')}
-                  {p.mcp_names.length > 8 ? ` +${p.mcp_names.length - 8} mais` : ''}
+                  {p.mcp_names.length > 8 ? ` +${p.mcp_names.length - 8} ${t('mais', 'more')}` : ''}
                 </span>
               </div>
             )}
@@ -511,6 +516,7 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
 }
 
 export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
+  const { t } = useLocale();
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
       {items.map((item) => {
@@ -532,9 +538,9 @@ export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
                 : 'green';
         const etaText =
           item.eta_minutes_to_limit === null
-            ? 'Ritmo leve'
+            ? t('Ritmo leve', 'Light pace')
             : item.eta_minutes_to_limit === 0
-              ? 'No limite!'
+              ? t('No limite!', 'At limit!')
               : item.eta_minutes_to_limit >= 60
                 ? `ETA ~${Math.floor(item.eta_minutes_to_limit / 60)}h${String(item.eta_minutes_to_limit % 60).padStart(2, '0')}`
                 : `ETA ~${item.eta_minutes_to_limit} min`;
@@ -555,7 +561,7 @@ export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
                 {item.usage_pct.toFixed(0)}% · {etaText}
               </span>
             </div>
-            <div style={{ height: 8, borderRadius: 999, background: 'rgba(0,0,0,0.07)', overflow: 'hidden', marginBottom: 7 }}>
+            <div style={{ height: 8, borderRadius: 999, background: 'var(--eq-line)', overflow: 'hidden', marginBottom: 7 }}>
               <div
                 style={{
                   width: `${Math.min(100, Math.max(2, item.usage_pct))}%`,
@@ -570,7 +576,7 @@ export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
             </div>
             {item.recommended_switch && (
               <div style={{ fontSize: 11.5, color: 'var(--eq-amber)', marginTop: 4, fontWeight: 500 }}>
-                Sugestão: desviar próximas tarefas para {item.recommended_switch}
+                {t('Sugestão: desviar próximas tarefas para', 'Suggestion: route next tasks to')} {item.recommended_switch}
               </div>
             )}
           </div>
@@ -581,9 +587,10 @@ export function QuotaEtaBars({ items }: { items: QuotaRadarItem[] }) {
 }
 
 export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
+  const { t } = useLocale();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   if (!turns.length) {
-    return <div className="eq-empty" style={{ padding: 16 }}>Sem eventos de turno disponíveis para esta sessão.</div>;
+    return <div className="eq-empty" style={{ padding: 16 }}>{t('Sem eventos de turno disponíveis para esta sessão.', 'No turn events available for this session.')}</div>;
   }
 
   const w = 540;
@@ -609,9 +616,9 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
         >
           <div style={{ fontWeight: 600 }}>{hovered.label}</div>
           <div>
-            Contexto: <b>{fmtTokens(hovered.cumulative_context)}</b> (salto +{fmtTokens(hovered.delta_tokens)})
+            {t('Contexto:', 'Context:')} <b>{fmtTokens(hovered.cumulative_context)}</b> ({t('salto', 'jump')} +{fmtTokens(hovered.delta_tokens)})
           </div>
-          {hovered.had_error && <div style={{ color: '#fca5a5' }}>Teve erro de ferramenta neste turno</div>}
+          {hovered.had_error && <div style={{ color: '#fca5a5' }}>{t('Teve erro de ferramenta neste turno', 'Tool error occurred on this turn')}</div>}
         </div>
       )}
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
@@ -620,9 +627,9 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           return (
             <g>
               <line x1={padL} y1={y120} x2={w - padR} y2={y120} stroke="#c92a2a" strokeDasharray="4 3" strokeOpacity={0.55} />
-              <rect x={w - padR - 114} y={y120 - 15} width={114} height={14} rx={4} fill="#ffffff" fillOpacity={0.92} />
+              <rect x={w - padR - 126} y={y120 - 15} width={126} height={14} rx={4} fill="var(--eq-card)" fillOpacity={0.92} />
               <text x={w - padR - 4} y={y120 - 4} textAnchor="end" fontSize={9.5} fill="#c92a2a" fontWeight="600">
-                120k (limite saudável)
+                {t('120k (limite saudável)', '120k (healthy limit)')}
               </text>
             </g>
           );
@@ -631,8 +638,8 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           const y = padT + (1 - frac) * plotH;
           return (
             <g key={frac}>
-              <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(0,0,0,0.06)" />
-              <text x={padL - 6} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+              <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--eq-line)" />
+              <text x={padL - 6} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--eq-ink-3)">
                 {fmtTokens(Math.round(maxCtx * frac))}
               </text>
             </g>
@@ -655,8 +662,8 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
             </g>
           );
         })}
-        <text x={padL + plotW / 2} y={h - 5} textAnchor="middle" fontSize={9.5} fill="#86868b">
-          Evolução do contexto por turno (barra vermelha = maior salto de tokens)
+        <text x={padL + plotW / 2} y={h - 5} textAnchor="middle" fontSize={9.5} fill="var(--eq-ink-3)">
+          {t('Evolução do contexto por turno (barra vermelha = maior salto de tokens)', 'Context growth per turn (red bar = largest token jump)')}
         </text>
       </svg>
     </div>
@@ -686,8 +693,8 @@ export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
         const y = padT + (1 - frac) * plotH;
         return (
           <g key={frac}>
-            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(0,0,0,0.06)" strokeDasharray="3 3" />
-            <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--eq-line)" strokeDasharray="3 3" />
+            <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--eq-ink-3)">
               {fmtTokens(Math.round(maxTok * frac))}
             </text>
           </g>
@@ -709,10 +716,10 @@ export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
               fill={isLatest ? '#1e8e3e' : '#0071e3'}
               fillOpacity={isLatest ? 0.9 : 0.72}
             />
-            <text x={cx} y={y - 5} textAnchor="middle" fontSize={10} fontWeight="600" fill="#1d1d1f">
+            <text x={cx} y={y - 5} textAnchor="middle" fontSize={10} fontWeight="600" fill="var(--eq-ink-1)">
               {fmtTokens(wk.avg_tokens_per_task)} · Q{Math.round(wk.avg_quality)}
             </text>
-            <text x={cx} y={h - 8} textAnchor="middle" fontSize={10} fill="#515154">
+            <text x={cx} y={h - 8} textAnchor="middle" fontSize={10} fill="var(--eq-ink-2)">
               {wk.week_label}
             </text>
           </g>
@@ -777,7 +784,7 @@ export function DailyCostChart({
         >
           <div style={{ fontWeight: 600, marginBottom: 2 }}>{hovered.label}</div>
           <div>
-            Valor API: <b>{fmtMoney(hovered.total_usd, currency, usdToBrl, { decimals: 2 })}</b>
+            {t('Valor API:', 'API Value:')} <b>{fmtMoney(hovered.total_usd, currency, usdToBrl, { decimals: 2 })}</b>
           </div>
           <div style={{ opacity: 0.82 }}>
             Claude {fmtMoney(hovered.claude_usd, currency, usdToBrl, { decimals: 2 })} · Codex{' '}
@@ -786,7 +793,7 @@ export function DailyCostChart({
           </div>
           {hovered.saved_usd > 0.005 && (
             <div style={{ color: '#6ee7b7', marginTop: 2 }}>
-              Poupado (Equinox): {fmtMoney(hovered.saved_usd, currency, usdToBrl, { decimals: 2 })}
+              {t('Poupado (Equinox):', 'Saved (Equinox):')} {fmtMoney(hovered.saved_usd, currency, usdToBrl, { decimals: 2 })}
             </div>
           )}
         </div>
@@ -807,10 +814,10 @@ export function DailyCostChart({
                 y1={y}
                 x2={w - padR}
                 y2={y}
-                stroke="rgba(0,0,0,0.06)"
+                stroke="var(--eq-line)"
                 strokeDasharray={frac === 0 ? undefined : '3 3'}
               />
-              <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="#86868b">
+              <text x={padL - 8} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--eq-ink-3)">
                 {fmtMoney(maxDay * frac, currency, usdToBrl, { compact: true, decimals: frac === 0 ? 0 : 1 })}
               </text>
             </g>
@@ -850,13 +857,13 @@ export function DailyCostChart({
                 <rect x={x} y={yClaude} width={barW} height={hClaude} rx={2} fill="#c25e2c" fillOpacity={0.88} />
               )}
               {hCodex > 0.4 && (
-                <rect x={x} y={yCodex} width={barW} height={hCodex} rx={2} fill="#1d1d1f" fillOpacity={0.86} />
+                <rect x={x} y={yCodex} width={barW} height={hCodex} rx={2} fill="var(--eq-ink-1)" fillOpacity={0.86} />
               )}
               {hGemini > 0.4 && (
                 <rect x={x} y={yGemini} width={barW} height={hGemini} rx={2} fill="#0066ff" fillOpacity={0.85} />
               )}
               {i % labelStep === 0 && (
-                <text x={cx} y={h - 9} textAnchor="middle" fontSize={9.5} fill="#71717a">
+                <text x={cx} y={h - 9} textAnchor="middle" fontSize={9.5} fill="var(--eq-ink-3)">
                   {d.label}
                 </text>
               )}
@@ -885,7 +892,7 @@ export function DailyCostChart({
                   cy={cy}
                   r={hoverIdx === i ? 4 : 2.6}
                   fill="#15803d"
-                  stroke="#ffffff"
+                  stroke="var(--eq-card)"
                   strokeWidth={1.3}
                 />
               );
@@ -899,7 +906,7 @@ export function DailyCostChart({
           <span className="eq-legend-swatch" style={{ background: '#c25e2c' }} /> Claude
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#1d1d1f' }} /> Codex
+          <span className="eq-legend-swatch" style={{ background: 'var(--eq-ink-1)' }} /> Codex
         </span>
         <span className="eq-legend-item">
           <span className="eq-legend-swatch" style={{ background: '#0066ff' }} /> Antigravity

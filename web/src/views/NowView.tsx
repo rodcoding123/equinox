@@ -28,6 +28,7 @@ import {
   fmtTime,
   fmtTokens,
   GuardHookStatus,
+  GuardReport,
   OverviewPayload,
   ProjectPulse,
   ProviderLanePulse,
@@ -99,8 +100,10 @@ export function NowView({
   const [councilResult, setCouncilResult] = useState<CouncilReviewResult | null>(null);
   const [councilBusyProject, setCouncilBusyProject] = useState<string | null>(null);
   const [guardStatus, setGuardStatus] = useState<GuardHookStatus | null>(null);
+  const [guardReport, setGuardReport] = useState<GuardReport | null>(null);
   const [guardBusy, setGuardBusy] = useState(false);
   const [projFilter, setProjFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'attention'>('all');
   const [showIdleProjects, setShowIdleProjects] = useState(false);
 
   // Floating Modals (zero forms exposed on the main page!)
@@ -119,6 +122,23 @@ export function NowView({
   const [hfDone, setHfDone] = useState('');
   const [hfNext, setHfNext] = useState('');
   const [savingHf, setSavingHf] = useState(false);
+
+  // Close open slide-over drawer or modals with Escape
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (handoffOpen) {
+        setHandoffOpen(false);
+        setHfSessionId(undefined);
+      } else if (askOpen) {
+        setAskOpen(false);
+      } else if (selectedProjKey) {
+        setSelectedProjKey(null);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [handoffOpen, askOpen, selectedProjKey]);
 
   // Per-view request generation guards so superseded or invalidated fetches NEVER paint stale UI state!
   const agoraGenRef = useRef(0);
@@ -176,6 +196,7 @@ export function NowView({
     setSymHits([]);
     setSymQuery('');
     setGuardStatus(null);
+    setGuardReport(null);
     if (proj.repo_path) {
       api
         .wikiList(proj.repo_path)
@@ -199,18 +220,29 @@ export function NowView({
 
   async function handleToggleGuardHook() {
     if (!selectedProject?.repo_path || guardBusy) return;
+    const reqKey = projKey(selectedProject);
     setGuardBusy(true);
     try {
       const installing = !(guardStatus?.installed && guardStatus?.reachable);
       const res = installing
         ? await api.guardInstall(selectedProject.repo_path)
         : await api.guardUninstall(selectedProject.repo_path);
+      if (activeProjKeyRef.current !== reqKey) return;
       setGuardStatus(res.status);
-      onToast(
-        installing
-          ? t('Pre-commit Guard ativado neste repositório.', 'Pre-commit Guard enabled for this repository.')
-          : t('Pre-commit Guard removido (demais hooks preservados).', 'Pre-commit Guard removed (other hooks preserved).')
-      );
+      if (installing) {
+        if (res.status.installed && res.status.reachable) {
+          onToast(t('Pre-commit Guard ativado neste repositório.', 'Pre-commit Guard enabled for this repository.'));
+        } else {
+          onToast(
+            t(
+              'Bloco gravado, mas o hook pré-commit não está alcançável — verifique o caminho do binário ou comandos anteriores.',
+              'Block written, but the pre-commit hook is unreachable — check earlier hook commands or binary path.'
+            )
+          );
+        }
+      } else {
+        onToast(t('Pre-commit Guard removido (demais hooks preservados).', 'Pre-commit Guard removed (other hooks preserved).'));
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.'));
     } finally {
@@ -220,9 +252,12 @@ export function NowView({
 
   async function handleQuickGuardScan() {
     if (!selectedProject?.repo_path || guardBusy) return;
+    const reqKey = projKey(selectedProject);
     setGuardBusy(true);
     try {
       const rep = await api.guardScan(selectedProject.repo_path, false);
+      if (activeProjKeyRef.current !== reqKey) return;
+      setGuardReport(rep);
       const cov = rep.coverage_complete
         ? t('cobertura completa', 'complete coverage')
         : t('cobertura parcial', 'partial coverage');
@@ -626,19 +661,27 @@ export function NowView({
   const topOpportunity = econ?.opportunities?.[0] ?? null;
 
   const allProjects = agora?.projects ?? [];
+  const attentionCount = allProjects.filter((p) => p.state === 'attention').length;
+  const activeCount = allProjects.filter((p) => p.state !== 'calm').length;
   const queryNorm = projFilter.trim().toLowerCase();
+  const filteredByStatus =
+    statusFilter === 'attention'
+      ? allProjects.filter((p) => p.state === 'attention')
+      : statusFilter === 'active'
+        ? allProjects.filter((p) => p.state !== 'calm')
+        : allProjects;
   const filteredProjects = queryNorm
-    ? allProjects.filter(
+    ? filteredByStatus.filter(
         (p) =>
           p.project.toLowerCase().includes(queryNorm) ||
           p.headline_pt.toLowerCase().includes(queryNorm) ||
           p.providers.some((pr) => pr.toLowerCase().includes(queryNorm))
       )
-    : allProjects;
+    : filteredByStatus;
   const activeProjects = filteredProjects.filter((p) => p.state !== 'calm');
   const idleProjects = filteredProjects.filter((p) => p.state === 'calm');
   const visibleProjects =
-    queryNorm || showIdleProjects || activeProjects.length === 0
+    queryNorm || showIdleProjects || statusFilter !== 'all' || activeProjects.length === 0
       ? filteredProjects
       : activeProjects;
 
@@ -751,16 +794,13 @@ export function NowView({
             {agora.blockers.map((b) => (
               <div
                 key={b.id}
-                className="st-row"
-                style={{
-                  background: b.kind === 'collision' ? 'var(--eq-amber-bg)' : 'var(--eq-red-bg)',
-                }}
+                className={`st-row eq-blocker-row ${b.kind === 'collision' ? '' : 'is-critical'}`}
               >
                 <div className="st-row-left">
                   <div
                     className="st-row-icon"
                     style={{
-                      background: '#ffffff',
+                      background: b.kind === 'collision' ? 'var(--eq-amber-bg)' : 'var(--eq-red-bg)',
                       color: b.kind === 'collision' ? 'var(--eq-amber)' : 'var(--eq-red)',
                     }}
                   >
@@ -826,13 +866,13 @@ export function NowView({
                   ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}${t('/mês', '/mo')}`
                   : t('No ponto ótimo', 'Optimized')}
           </span>
-          <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
+          <span className="eq-savings-hint" title={topOpportunity ? t(topOpportunity.title_pt, topOpportunity.title_en || topOpportunity.title_pt) : ''}>
             {econStatus === 'loading'
               ? t('Analisando assinaturas e consumo recente…', 'Analyzing plans and recent usage…')
               : econStatus === 'error'
                 ? t('Não foi possível ler os dados financeiros agora.', 'Could not load financial data right now.')
                 : topOpportunity
-                  ? topOpportunity.title_pt
+                  ? t(topOpportunity.title_pt, topOpportunity.title_en || topOpportunity.title_pt)
                   : t('Suas IAs e GPU local já estão operando em alta eficiência.', 'Your AIs and local GPU are running at high efficiency.')}
           </span>
         </div>
@@ -864,10 +904,37 @@ export function NowView({
       {/* 4. PAINEL UNIFICADO: TODOS OS PROJETOS × PROVIDERS EM PARALELO (Flight-Status Board) */}
       <section className="st-section">
         <div className="st-section-head" style={{ gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
             <span className="st-section-label" style={{ whiteSpace: 'nowrap' }}>
               {t('Projetos × IAs', 'Projects × AIs')} ({allProjects.length})
             </span>
+            {allProjects.length > 1 && (
+              <div className="eq-filter-pills" role="group" aria-label={t('Filtrar por status', 'Filter by status')}>
+                <button
+                  type="button"
+                  className={`eq-filter-pill ${statusFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setStatusFilter('all')}
+                >
+                  {t('Todos', 'All')}
+                </button>
+                <button
+                  type="button"
+                  className={`eq-filter-pill ${statusFilter === 'active' ? 'active' : ''}`}
+                  onClick={() => setStatusFilter('active')}
+                >
+                  {t('Ativos', 'Active')} ({activeCount})
+                </button>
+                {attentionCount > 0 && (
+                  <button
+                    type="button"
+                    className={`eq-filter-pill ${statusFilter === 'attention' ? 'active' : ''}`}
+                    onClick={() => setStatusFilter('attention')}
+                  >
+                    {t('Atenção', 'Attention')} ({attentionCount})
+                  </button>
+                )}
+              </div>
+            )}
             {summarizing && (
               <span className="eq-pill gray" style={{ fontSize: 11 }}>
                 {t('Atualizando resumos…', 'Updating summaries…')}
@@ -878,7 +945,7 @@ export function NowView({
             {allProjects.length > 3 && (
               <input
                 className="eq-input"
-                style={{ width: 190, padding: '5px 10px', fontSize: 12.5 }}
+                style={{ width: 176, padding: '5px 10px', fontSize: 12.5 }}
                 placeholder={t('Filtrar projeto…', 'Filter project…')}
                 value={projFilter}
                 onChange={(e) => setProjFilter(e.target.value)}
@@ -893,17 +960,36 @@ export function NowView({
 
         {visibleProjects.length === 0 ? (
           <div className="st-panel-pad" style={{ textAlign: 'center', padding: '36px 20px' }}>
-            <div style={{ fontSize: 15, fontWeight: 600 }}>Nenhum projeto ativo no momento</div>
-            <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 4 }}>
-              Assim que Claude, Codex ou Antigravity abrirem um repositório, o andamento em paralelo aparece aqui.
+            <div style={{ fontSize: 15, fontWeight: 600 }}>
+              {statusFilter !== 'all' || queryNorm
+                ? t('Nenhum projeto encontrado com este filtro', 'No matching projects for this filter')
+                : t('Nenhum projeto ativo no momento', 'No active projects right now')}
             </div>
-            <button
-              className="eq-btn primary sm"
-              style={{ marginTop: 14 }}
-              onClick={() => onOpenSettings('connections')}
-            >
-              Conectar minhas IAs
-            </button>
+            <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+              {statusFilter !== 'all' || queryNorm
+                ? t('Limpe o filtro para ver todos os projetos sincronizados.', 'Clear the filter to view all synced projects.')
+                : t('Assim que Claude, Codex ou Antigravity abrirem um repositório, o andamento em paralelo aparece aqui.', 'As soon as Claude, Codex, or Antigravity open a repo, live parallel lanes appear here.')}
+            </div>
+            {statusFilter !== 'all' || queryNorm ? (
+              <button
+                className="eq-btn soft sm"
+                style={{ marginTop: 14 }}
+                onClick={() => {
+                  setStatusFilter('all');
+                  setProjFilter('');
+                }}
+              >
+                {t('Mostrar todos', 'Show all')}
+              </button>
+            ) : (
+              <button
+                className="eq-btn primary sm"
+                style={{ marginTop: 14 }}
+                onClick={() => onOpenSettings('connections')}
+              >
+                {t('Conectar minhas IAs', 'Connect my AIs')}
+              </button>
+            )}
           </div>
         ) : (
           <div className="eq-matrix">
@@ -1002,7 +1088,19 @@ export function NowView({
                     </div>
                   ))}
 
-                  <div>
+                  <div className="eq-row-actions">
+                    {p.repo_path && (
+                      <button
+                        type="button"
+                        className="eq-btn ghost sm eq-row-quick-btn"
+                        style={{ padding: '5px 7px' }}
+                        title={t('Passar bastão deste projeto para a IA com mais folga', 'Hand off this project to the coolest AI')}
+                        aria-label={t(`Passar bastão de ${p.project}`, `Hand off ${p.project}`)}
+                        onClick={() => openCleanHandoffForProject(p)}
+                      >
+                        <Send size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="eq-btn soft sm"
@@ -1215,6 +1313,64 @@ export function NowView({
                         : t('Ativar Guard', 'Enable Guard')}
                     </button>
                   </div>
+                </div>
+              )}
+
+              {/* Explainable Guard Scan Results Card (shown inline right after 1-click Scan!) */}
+              {guardReport && (
+                <div
+                  className="st-panel-pad"
+                  style={{
+                    padding: '11px 14px',
+                    borderLeft: `3px solid ${guardReport.passed ? 'var(--eq-green)' : 'var(--eq-red)'}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className={`eq-pill ${guardReport.passed ? 'green' : 'red'}`}>
+                        {guardReport.passed ? 'GUARD PASS' : 'GUARD BLOCKED'}
+                      </span>
+                      <span className={`eq-pill ${guardReport.coverage_complete ? 'gray' : 'amber'}`}>
+                        {guardReport.coverage_complete
+                          ? t('Cobertura completa', 'Complete coverage')
+                          : t('Cobertura parcial', 'Partial coverage')}
+                      </span>
+                      <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {guardReport.files_scanned} {t('arq.', 'file(s)')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="st-icon-btn"
+                      style={{ width: 24, height: 24 }}
+                      aria-label={t('Fechar resultado', 'Dismiss scan result')}
+                      onClick={() => setGuardReport(null)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                  {guardReport.risks.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {guardReport.risks.map((r, idx) => (
+                        <div key={idx} style={{ fontSize: 12, color: 'var(--eq-red)' }}>! {r}</div>
+                      ))}
+                    </div>
+                  )}
+                  {guardReport.warnings.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {guardReport.warnings.map((w, idx) => (
+                        <div key={idx} style={{ fontSize: 11.5, color: 'var(--eq-amber)' }}>• {w}</div>
+                      ))}
+                    </div>
+                  )}
+                  {guardReport.passed && guardReport.risks.length === 0 && guardReport.warnings.length === 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                      {t('Nenhum segredo, SQL destrutiva ou enfraquecimento de teste encontrado.', 'No secrets, destructive SQL, or test-weakening patterns detected.')}
+                    </div>
+                  )}
                 </div>
               )}
 

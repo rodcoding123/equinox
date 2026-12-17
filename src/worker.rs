@@ -1553,6 +1553,7 @@ Rules:
     }
 
     // H1: Confirm the live worktree diff STILL matches the exact SHA-256 captured DURING verification (zero post-verify TOCTOU!).
+    // Any missing certificate OR recapture failure MUST invalidate `succeeded` / `verify_passed` so unapplicable patches earn $0!
     if wo.status == "succeeded" && wo.verify_passed == Some(true) {
         if let Some(ref wt_str) = wo.worktree_path {
             match (last_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
@@ -1568,8 +1569,22 @@ Rules:
                             .to_string(),
                     );
                 }
-                _ => {
+                (_, Err(e)) => {
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
                     wo.verified_patch_sha256 = None;
+                    wo.error = Some(format!(
+                        "Falha ao certificar snapshot final da worktree ({e}) — re-verifique antes de aplicar."
+                    ));
+                }
+                (None, Ok(_)) => {
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
+                    wo.verified_patch_sha256 = None;
+                    wo.error = Some(
+                        "Work Order sem certificado SHA-256 de verificação — re-verifique antes de aplicar."
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -1628,7 +1643,7 @@ Rules:
         tags: vec!["work-order".into(), wo.status.clone()],
         pinned: false,
     });
-    let _ = db.log_event(
+    let _ = db.log_event_with_wo(
         "offload",
         &wo.assigned_engine,
         &format!("Work Order {} ({})", wo.title, wo.status),
@@ -1638,6 +1653,7 @@ Rules:
             .unwrap_or("completed"),
         wo.local_tokens_in + wo.local_tokens_out,
         wo.frontier_tokens_saved,
+        Some(&wo.id),
     );
 
     notify::send_desktop_notification(
@@ -3074,27 +3090,33 @@ fn capture_full_worktree_diff_bytes(dir: &Path) -> Result<Vec<u8>> {
         let stderr = String::from_utf8_lossy(&add_out.stderr);
         return Err(anyhow!("git add -N . failed in worktree: {stderr}"));
     }
-    let has_head = Command::new("git")
+    let head_out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args([
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--binary",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ]);
-    if has_head {
-        cmd.arg("HEAD");
+        .context("Failed resolving HEAD in isolated worktree")?;
+    if !head_out.status.success() {
+        let stderr = String::from_utf8_lossy(&head_out.stderr);
+        return Err(anyhow!(
+            "HEAD inválido na worktree isolada — abortado para não omitir alterações staged: {stderr}"
+        ));
     }
-    let out = cmd.output().context("Failed executing git diff in worktree")?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--binary",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+        ])
+        .output()
+        .context("Failed executing git diff in worktree")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("git diff failed in worktree: {stderr}"));
@@ -3137,7 +3159,11 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
     for p in &sorted {
         cmd.arg(p);
     }
-    let out = cmd.output()?;
+    let out = cmd.output().context("Failed executing scoped git diff")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("scoped git diff failed: {stderr}"));
+    }
     let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
 
     // Also include newly created untracked files in the scoped diff without touching git index

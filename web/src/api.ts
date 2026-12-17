@@ -1525,6 +1525,7 @@ export interface ProviderEconomics {
   top_model: string | null;
   verdict: 'great_value' | 'balanced' | 'underused' | 'free' | string;
   advice_pt: string;
+  advice_en?: string;
 }
 
 // v5.8.0 Adaptive Economics, Resource Budget Envelope & Staggered Weekly Quota Coordinator
@@ -1867,7 +1868,9 @@ export interface SavingsBreakdown {
 export interface SavingsOpportunity {
   id: string;
   title_pt: string;
+  title_en?: string;
   detail_pt: string;
+  detail_en?: string;
   est_monthly_usd: number;
   action_kind: 'gateway' | 'plan' | 'terse' | 'local' | string;
 }

@@ -417,7 +417,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     border: `1px solid ${isPriority ? 'rgba(0,102,255,0.42)' : 'var(--eq-line)'}`,
                     borderRadius: 12,
                     padding: 13,
-                    background: '#ffffff',
+                    background: 'var(--eq-card)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 9,
@@ -697,7 +697,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         border: `1px solid ${combo.badge_pt?.includes('Recomendado') ? 'rgba(21,128,61,0.45)' : 'var(--eq-line)'}`,
                         borderRadius: 12,
                         padding: 13,
-                        background: '#ffffff',
+                        background: 'var(--eq-card)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 8,
@@ -1125,16 +1125,16 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                           border: isProbe
                             ? '1.5px dashed #0066ff'
                             : isActive
-                              ? '1.5px solid #111111'
+                              ? '1.5px solid var(--eq-ink-1)'
                               : '1px solid var(--eq-line)',
                           background: isActive
-                            ? '#111111'
+                            ? 'var(--eq-ink-1)'
                             : isProbe
                               ? 'rgba(0,102,255,0.08)'
                               : locked
                                 ? 'var(--eq-canvas)'
-                                : '#ffffff',
-                          color: isActive ? '#ffffff' : isProbe ? '#0066ff' : 'var(--eq-ink-2)',
+                                : 'var(--eq-card)',
+                          color: isActive ? 'var(--eq-card)' : isProbe ? '#0066ff' : 'var(--eq-ink-2)',
                           opacity: locked && !isActive ? 0.45 : 1,
                         }}
                       >

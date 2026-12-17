@@ -82,6 +82,7 @@ pub struct ProviderEconomics {
     /// "great_value" | "balanced" | "underused" | "free"
     pub verdict: String,
     pub advice_pt: String,
+    pub advice_en: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,7 +148,9 @@ pub struct SavingsBreakdown {
 pub struct SavingsOpportunity {
     pub id: String,
     pub title_pt: String,
+    pub title_en: String,
     pub detail_pt: String,
+    pub detail_en: String,
     pub est_monthly_usd: f64,
     /// "gateway" | "plan" | "terse" | "local"
     pub action_kind: String,
@@ -443,17 +446,23 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             .max_by_key(|(_, c)| *c)
             .map(|(m, _)| m);
 
-        let (verdict, advice_pt) = if monthly_plan <= 0.01 {
-            ("free", "Sem custo fixo configurado.".to_string())
+        let (verdict, advice_pt, advice_en) = if monthly_plan <= 0.01 {
+            (
+                "free",
+                "Sem custo fixo configurado.".to_string(),
+                "No fixed subscription configured.".to_string(),
+            )
         } else if roi >= 2.0 {
             (
                 "great_value",
                 format!("Excelente retorno ({roi:.1}×) — valor em API muito acima do plano."),
+                format!("Great value ({roi:.1}×) — API-equivalent output far exceeds plan cost."),
             )
         } else if roi >= 0.85 {
             (
                 "balanced",
                 format!("Equilibrado ({roi:.1}×) — plano adequado ao seu volume atual."),
+                format!("Balanced ({roi:.1}×) — plan matches your current workload."),
             )
         } else {
             let suggested = if monthly_plan >= 150.0 && projected_30d < 60.0 {
@@ -466,8 +475,13 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 opportunities.push(SavingsOpportunity {
                     id: format!("plan_{pid}"),
                     title_pt: format!("Reavaliar plano de {label}"),
+                    title_en: format!("Re-evaluate {label} plan"),
                     detail_pt: format!(
                         "Uso projetado de ~US$ {:.0}/mês em API num plano de US$ {:.0}/mês — um tier menor já cobriria seu ritmo.",
+                        projected_30d, monthly_plan
+                    ),
+                    detail_en: format!(
+                        "Projected ~${:.0}/mo API-equivalent usage on a ${:.0}/mo plan — a lower tier would cover your pace.",
                         projected_30d, monthly_plan
                     ),
                     est_monthly_usd: round2(potential_save),
@@ -478,6 +492,10 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 "underused",
                 format!(
                     "Subutilizado ({roi:.1}× · proj. US$ {:.0}/mês em API vs plano de US$ {:.0}).",
+                    projected_30d, monthly_plan
+                ),
+                format!(
+                    "Underused ({roi:.1}× · ~${:.0}/mo projected API value vs ${:.0} plan).",
                     projected_30d, monthly_plan
                 ),
             )
@@ -511,6 +529,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             top_model,
             verdict: verdict.to_string(),
             advice_pt,
+            advice_en,
         });
     }
 
@@ -524,8 +543,13 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 opportunities.push(SavingsOpportunity {
                     id: "gateway_turn0".to_string(),
                     title_pt: format!("Modo leve nas {} ferramentas do Turno 0", g.total_servers),
+                    title_en: format!("Enable lean mode on {} Turn-0 MCP servers", g.total_servers),
                     detail_pt: format!(
                         "Remove ~{}k tokens fixos do início de cada sessão carregando ferramentas só sob demanda.",
+                        g.potential_additional_savings / 1000
+                    ),
+                    detail_en: format!(
+                        "Removes ~{}k fixed tokens from every session start by loading tools strictly on demand.",
                         g.potential_additional_savings / 1000
                     ),
                     est_monthly_usd: est_usd,
@@ -541,7 +565,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             opportunities.push(SavingsOpportunity {
                 id: "terse_mode".to_string(),
                 title_pt: "Ativar Modo Direto nas respostas".to_string(),
+                title_en: "Enable Direct Mode for concise replies".to_string(),
                 detail_pt: "Tokens de saída custam 4×–5× mais que entrada; respostas diretas economizam ~40% dessa fatia.".to_string(),
+                detail_en: "Output tokens cost 4×–5× more than input; concise replies trim ~40% of output spend.".to_string(),
                 est_monthly_usd: est_save,
                 action_kind: "terse".to_string(),
             });
@@ -720,15 +746,20 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     models.truncate(10);
 
     let mut daily: Vec<DailyCostPoint> = daily_map.into_values().collect();
-    // Hamilton exact-cent allocation on daily saved_usd so sum(daily.saved_usd) == round2(local_gpu_savings_usd) to $0.00!
+    // Hamilton exact-cent allocation on BOTH daily saved_usd AND daily total_usd so sums reconcile to $0.00!
     let raw_daily_saved: Vec<f64> = daily.iter().map(|d| d.saved_usd).collect();
     let target_saved_cents = (round2(local_gpu_savings_usd) * 100.0).round() as i64;
     let alloc_daily_saved = allocate_exact_cents(&raw_daily_saved, target_saved_cents);
+
+    let raw_daily_total: Vec<f64> = daily.iter().map(|d| d.total_usd).collect();
+    let target_api_cents = (round2(api_equivalent_usd) * 100.0).round() as i64;
+    let alloc_daily_total = allocate_exact_cents(&raw_daily_total, target_api_cents);
+
     for (i, d) in daily.iter_mut().enumerate() {
         d.claude_usd = round2(d.claude_usd);
         d.codex_usd = round2(d.codex_usd);
         d.gemini_usd = round2(d.gemini_usd);
-        d.total_usd = round2(d.total_usd);
+        d.total_usd = round2(alloc_daily_total[i] as f64 / 100.0);
         d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
     }
 

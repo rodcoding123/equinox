@@ -995,12 +995,14 @@ fn normalize_trajectory_rows(
                 cfg.economics.electricity_kwh_usd,
             );
             t.verify_passed = wo.verify_passed;
+            t.first_pass_ok = verified_ok && !t.rework_detected;
             t.gross_saved_usd = gross;
             t.spec_review_cost_usd = review;
             t.rework_cost_usd = rework;
             t.energy_cost_usd = energy;
             t.net_roi_usd = net_roi;
         } else if t.verify_passed != Some(true) {
+            t.first_pass_ok = false;
             t.gross_saved_usd = 0.0;
             t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
         }

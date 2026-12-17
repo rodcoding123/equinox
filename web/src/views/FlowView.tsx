@@ -479,11 +479,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   </button>
                   <button
                     className="st-icon-btn"
-                    title="Remover missão"
+                    title={t('Remover missão', 'Delete mission')}
+                    aria-label={t('Remover missão', 'Delete mission')}
                     onClick={async () => {
                       await api.orchestratorMissionDelete(activeMission.mission.id);
                       setActiveMissionId(null);
-                      onToast('Missão removida.');
+                      onToast(t('Missão removida.', 'Mission deleted.'));
                       await loadAll(true);
                     }}
                   >
@@ -525,7 +526,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           borderColor: topology.local_gpu.active_economy.enabled ? 'rgba(21,128,61,0.35)' : undefined,
                           color: topology.local_gpu.active_economy.enabled ? '#15803d' : undefined,
                         }}
-                        title="Quando ligada, a GPU ociosa pede trabalho proativamente às IAs ativas e roda Shadow Pre-Review grátis ($0)"
+                        title={t(
+                          'Quando ligada, a GPU ociosa pede trabalho proativamente às IAs ativas e roda Shadow Pre-Review grátis ($0)',
+                          'When enabled, your idle GPU proactively requests atomic slices and runs free Shadow Pre-Reviews ($0)'
+                        )}
                         disabled={busy === 'ae_toggle'}
                         onClick={async () => {
                           const next = !topology.local_gpu.active_economy!.enabled;
@@ -534,8 +538,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             await api.activeEconomyConfig({ enabled: next });
                             onToast(
                               next
-                                ? 'Economia Ativa ligada — GPU ociosa agora pede trabalho às IAs ativas!'
-                                : 'Economia Ativa pausada.'
+                                ? t('Economia Ativa ligada — GPU ociosa agora pede trabalho às IAs ativas!', 'Active Economy enabled — idle GPU now requests work from active AIs!')
+                                : t('Economia Ativa pausada.', 'Active Economy paused.')
                             );
                             await loadTopology(true);
                           } finally {
@@ -544,7 +548,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         }}
                       >
                         <Zap size={11} />
-                        {topology.local_gpu.active_economy.enabled ? 'Economia Ativa' : 'Passiva'}
+                        {topology.local_gpu.active_economy.enabled ? t('Economia Ativa', 'Active Economy') : t('Passiva', 'Passive')}
                       </button>
                       <button
                         className="eq-btn primary sm"
@@ -554,23 +558,24 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           setBusy('ae_trigger');
                           try {
                             const r = await api.activeEconomyTrigger(true);
-                            onToast(r.message || 'Pedindo trabalho às IAs ativas…');
+                            onToast(r.message || t('Pedindo trabalho às IAs ativas…', 'Requesting work from active AIs…'));
                             await loadTopology(true);
                           } catch (err) {
-                            onToast(err instanceof Error ? err.message : 'Erro ao acionar Economia Ativa.');
+                            onToast(err instanceof Error ? err.message : t('Erro ao acionar Economia Ativa.', 'Failed to trigger Active Economy.'));
                           } finally {
                             setBusy(null);
                           }
                         }}
                       >
                         <Sparkles size={11} />
-                        {topology.local_gpu.active_economy.running_shadow ? 'Revisando…' : 'Pedir trabalho'}
+                        {topology.local_gpu.active_economy.running_shadow ? t('Revisando…', 'Reviewing…') : t('Pedir trabalho', 'Request work')}
                       </button>
                     </>
                   )}
                   <button
                     className="st-icon-btn"
-                    title="Atualizar topologia agora"
+                    title={t('Atualizar topologia agora', 'Refresh live topology')}
+                    aria-label={t('Atualizar topologia', 'Refresh topology')}
                     disabled={refreshingTopo}
                     onClick={() => loadTopology(true)}
                   >
@@ -729,12 +734,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           const d = `M 262 ${y1} C 300 ${y1}, 300 ${hubCenterY}, 338 ${hubCenterY}`;
                           const active = pn.state === 'working' || pn.state === 'attention' || pn.owns_local_job;
                           const stroke = pn.owns_local_job
-                            ? '#15803d'
+                            ? 'var(--eq-green)'
                             : pn.state === 'attention'
-                              ? '#d97706'
+                              ? 'var(--eq-amber)'
                               : pn.state === 'working'
-                                ? '#0066ff'
-                                : 'rgba(17,17,17,0.16)';
+                                ? 'var(--eq-blue)'
+                                : 'var(--eq-cable-muted)';
                           return (
                             <g key={pn.provider}>
                               <path
@@ -793,11 +798,11 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         const pillText =
                           pn.state === 'working'
                             ? pn.active_count > 1
-                              ? `${pn.active_count} ativas`
-                              : 'Trabalhando'
+                              ? t(`${pn.active_count} ativas`, `${pn.active_count} active`)
+                              : t('Trabalhando', 'Working')
                             : pn.state === 'attention'
-                              ? 'Atenção'
-                              : 'Livre';
+                              ? t('Atenção', 'Attention')
+                              : t('Livre', 'Idle');
 
                         const cur = (pn.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
                         const fx = pn.usd_to_brl || 5.8;
@@ -835,7 +840,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                     : undefined,
                             }}
                             onClick={() => setInspectedProvider(pn.provider)}
-                            title="Clique para inspecionar sessões, plano, tokens e ROI desta IA"
+                            title={t('Clique para inspecionar sessões, plano, tokens e ROI desta IA', 'Click to inspect sessions, plan, tokens & ROI for this AI')}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
@@ -865,7 +870,11 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                   whiteSpace: 'nowrap',
                                 }}
                               >
-                                {pn.current_project ? pn.current_project : pn.meta_pt}
+                                {pn.current_project
+                                  ? pn.current_project === 'Sessões gerais'
+                                    ? t('Sessões gerais', 'General sessions')
+                                    : pn.current_project
+                                  : pn.meta_pt}
                               </div>
                               <div
                                 style={{
@@ -950,13 +959,21 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           <span className={`eq-dot ${gpuBusy || (hub?.active_ais ?? 0) > 0 ? 'green' : 'gray'}`} />
                         </div>
                         <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.78)', lineHeight: 1.45, fontVariantNumeric: 'tabular-nums' }}>
-                          <div>{hub ? `${hub.active_ais} IA(s) ativa(s) · ${hub.leases_count} trava(s)` : 'Sincronizando hub…'}</div>
-                          <div>{hub ? `${hub.unread_messages} recado(s) · ${hub.pending_handoffs} bastão` : 'Partituras · SLA 150s'}</div>
+                          <div>
+                            {hub
+                              ? t(`${hub.active_ais} IA(s) ativa(s) · ${hub.leases_count} trava(s)`, `${hub.active_ais} active AI(s) · ${hub.leases_count} lock(s)`)
+                              : t('Sincronizando hub…', 'Syncing hub…')}
+                          </div>
+                          <div>
+                            {hub
+                              ? t(`${hub.unread_messages} recado(s) · ${hub.pending_handoffs} bastão`, `${hub.unread_messages} msg(s) · ${hub.pending_handoffs} handoff`)
+                              : t('Partituras · SLA 150s', 'Templates · 150s SLA')}
+                          </div>
                         </div>
                         <div style={{ fontSize: 10.5, color: '#4ade80', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
                           {hub && hub.tokens_saved_total > 0
-                            ? `~${fmtTokens(hub.tokens_saved_total)} tok poupados`
-                            : 'Memória & Fila FIFO'}
+                            ? t(`~${fmtTokens(hub.tokens_saved_total)} tok poupados`, `~${fmtTokens(hub.tokens_saved_total)} tok saved`)
+                            : t('Memória & Fila FIFO', 'Memory & FIFO Queue')}
                         </div>
                       </div>
 
@@ -977,13 +994,13 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           boxShadow: gpuBusy ? '0 0 0 3px rgba(21,128,61,0.12)' : undefined,
                         }}
                         onClick={() => setGpuInspectorOpen(true)}
-                        title="Clique para inspecionar a execução e a fila FIFO da GPU local"
+                        title={t('Clique para inspecionar a execução e a fila FIFO da GPU local', 'Click to inspect local GPU execution & FIFO queue')}
                       >
                         {/* Header: Model + Queue Pill */}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                             <span className={`eq-dot ${gpuBusy ? 'green' : gpu?.engine_status === 'offline' ? 'gray' : 'green'}`} />
-                            <span style={{ fontWeight: 600, fontSize: 12.5 }}>GPU Local</span>
+                            <span style={{ fontWeight: 600, fontSize: 12.5 }}>{t('GPU Local', 'Local GPU')}</span>
                           </div>
                           <span
                             className={`eq-pill ${
@@ -998,10 +1015,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             {gpu?.arena_running
                               ? `Arena ${gpu.arena_percent}%`
                               : gpu && (gpu.running_count > 0 || gpu.queued_count > 0)
-                                ? `${gpu.running_count} rodando · ${gpu.queued_count} fila`
+                                ? t(`${gpu.running_count} rodando · ${gpu.queued_count} fila`, `${gpu.running_count} running · ${gpu.queued_count} queued`)
                                 : gpu?.active_economy?.running_shadow
-                                  ? 'Shadow ativo'
-                                  : 'Livre · 0 fila'}
+                                  ? t('Shadow ativo', 'Shadow active')
+                                  : t('Livre · 0 fila', 'Idle · 0 queued')}
                           </span>
                         </div>
 
@@ -1069,32 +1086,34 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               <div style={{ fontSize: 10.5, fontWeight: 600, color: '#15803d' }}>
                                 ⚡ {gpu.active_economy.last_solicitation_pt}
                               </div>
-                              <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
-                                {gpuLast ? `Última entrega: ${gpuLast.title}` : 'Aguardando 1 fatia das IAs ativas…'}
+                                <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                  {gpuLast
+                                    ? t(`Última entrega: ${gpuLast.title}`, `Last delivery: ${gpuLast.title}`)
+                                    : t('Aguardando 1 fatia das IAs ativas…', 'Waiting for 1 slice from active AIs…')}
+                                </div>
+                              </>
+                            ) : gpuLast ? (
+                              <>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                                  <span>{t(`Última (${gpuLast.requested_by})`, `Last (${gpuLast.requested_by})`)}</span>
+                                  <span>{Number(gpuLast.duration_secs).toFixed(1)}s · {gpuLast.finished_label}</span>
+                                </div>
+                                <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                                  {gpuLast.title}
+                                </div>
+                              </>
+                            ) : (
+                              <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                                {t(`Pronta para offload gratuito ($0) · máx. ${gpu?.max_concurrent ?? 1}/vez`, `Ready for free offload ($0) · max ${gpu?.max_concurrent ?? 1}/at a time`)}
                               </div>
-                            </>
-                          ) : gpuLast ? (
-                            <>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                                <span>Última ({gpuLast.requested_by})</span>
-                                <span>{Number(gpuLast.duration_secs).toFixed(1)}s · {gpuLast.finished_label}</span>
-                              </div>
-                              <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
-                                {gpuLast.title}
-                              </div>
-                            </>
-                          ) : (
-                            <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                              Pronta para offload gratuito ($0) · máx. {gpu?.max_concurrent ?? 1}/vez
-                            </div>
-                          )}
-                        </div>
+                            )}
+                          </div>
 
                         {/* Live FIFO Queue Strip */}
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                            <span>Fila FIFO ({gpuQueued.length})</span>
-                            <span>máx. {gpu?.max_concurrent ?? 1} por vez</span>
+                            <span>{t(`Fila FIFO (${gpuQueued.length})`, `FIFO Queue (${gpuQueued.length})`)}</span>
+                            <span>{t(`máx. ${gpu?.max_concurrent ?? 1} por vez`, `max ${gpu?.max_concurrent ?? 1} at a time`)}</span>
                           </div>
                           {gpuQueued.length > 0 ? (
                             gpuQueued.slice(0, 2).map((q) => (
@@ -1120,7 +1139,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             ))
                           ) : (
                             <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                              Vazia · clique para ver fila &amp; entregas recentes
+                              {t('Vazia · clique para ver fila & entregas recentes', 'Empty · click to inspect queue & recent deliveries')}
                             </div>
                           )}
                         </div>
@@ -1144,7 +1163,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
-                            <FileText size={13} /> Notas .md &amp; Memória
+                            <FileText size={13} /> {t('Notas .md & Memória', 'Notes .md & Memory')}
                           </span>
                           <span className="eq-pill gray" style={{ fontSize: 10, padding: '1px 6px' }}>
                             {hub?.notes_count ?? 0} .md
@@ -1152,11 +1171,11 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
                           {hub
-                            ? `${hub.memories_count} memórias no cérebro · ${hub.leases_count} arquivo(s) protegidos`
-                            : 'Contexto vivo em disco'}
+                            ? t(`${hub.memories_count} memórias no cérebro · ${hub.leases_count} arquivo(s) protegidos`, `${hub.memories_count} shared memories · ${hub.leases_count} file(s) locked`)
+                            : t('Contexto vivo em disco', 'Live context on disk')}
                         </div>
                         <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                          Clique para abrir e editar notas Markdown compartilhadas
+                          {t('Clique para abrir e editar notas Markdown compartilhadas', 'Click to open and edit shared Markdown notes')}
                         </div>
                       </div>
                     </div>
@@ -1173,12 +1192,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 <div className="st-row-left">
                   <div className="st-row-icon"><Lock size={14} /></div>
                   <div>
-                    <div className="st-row-title">Arquivos em uso ({orch?.leases.length ?? 0})</div>
-                    <div className="st-row-sub">Impede duas IAs de editarem o mesmo arquivo juntas.</div>
+                    <div className="st-row-title">{t('Arquivos em uso', 'Files in use')} ({orch?.leases.length ?? 0})</div>
+                    <div className="st-row-sub">{t('Impede duas IAs de editarem o mesmo arquivo juntas.', 'Prevents two AIs from editing the same file simultaneously.')}</div>
                   </div>
                 </div>
                 <button className="eq-btn soft sm" onClick={() => setLeaseModal(true)}>
-                  + Reservar
+                  {t('+ Reservar', '+ Lock')}
                 </button>
               </div>
               {orch?.leases.slice(0, 4).map((l) => (
@@ -1196,7 +1215,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       await loadAll();
                     }}
                   >
-                    Liberar
+                    {t('Liberar', 'Release')}
                   </button>
                 </div>
               ))}
@@ -1207,12 +1226,12 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 <div className="st-row-left">
                   <div className="st-row-icon"><Mail size={14} /></div>
                   <div>
-                    <div className="st-row-title">Recados entre IAs ({orch?.messages.length ?? 0})</div>
-                    <div className="st-row-sub">Avisos entregues automaticamente no início de cada sessão.</div>
+                    <div className="st-row-title">{t('Recados entre IAs', 'Cross-AI messages')} ({orch?.messages.length ?? 0})</div>
+                    <div className="st-row-sub">{t('Avisos entregues automaticamente no início de cada sessão.', 'Notes delivered automatically at the start of each AI session.')}</div>
                   </div>
                 </div>
                 <button className="eq-btn soft sm" onClick={() => setMsgModal(true)}>
-                  + Recado
+                  {t('+ Recado', '+ Note')}
                 </button>
               </div>
               {orch?.messages.slice(0, 4).map((m) => (
@@ -1234,7 +1253,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         await loadAll();
                       }}
                     >
-                      Lido
+                      {t('Lido', 'Read')}
                     </button>
                   )}
                 </div>
@@ -1374,8 +1393,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       key={tpl.id}
                       className="st-node-card"
                       style={{
-                        borderColor: chosen ? '#111111' : 'var(--eq-line-strong)',
-                        background: chosen ? '#fafafa' : '#ffffff',
+                        borderColor: chosen ? 'var(--eq-ink-1)' : 'var(--eq-line-strong)',
+                        background: chosen ? 'var(--eq-subtle)' : 'var(--eq-card)',
                       }}
                       onClick={() => setSelectedTpl(tpl)}
                     >

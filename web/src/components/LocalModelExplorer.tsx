@@ -934,7 +934,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               <div
                                 key={`${b.label}-${b.benchmark}`}
                                 style={{
-                                  background: '#ffffff',
+                                  background: 'var(--eq-card)',
                                   border: '1px solid var(--eq-line)',
                                   borderRadius: 8,
                                   padding: '8px 10px',

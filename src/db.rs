@@ -997,13 +997,16 @@ impl Db {
             "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
             "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT",
             "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
+            "ALTER TABLE events ADD COLUMN work_order_id TEXT",
         ] {
             let _ = conn.execute(alter, []);
         }
 
         // Idempotent authoritative-ledger sanitation (Codex M3 & M4):
-        // Zero legacy failed / unverified offload events and unverified adaptive trajectories directly in SQLite
-        // so both raw SQLite queries and live API / AIMD routing reflect strictly verified realized savings.
+        // 1. Zero legacy failed / unverified offload events directly in SQLite (matching work_order_id first when present).
+        // 2. Zero `first_pass_ok`, `gross_saved_usd`, and recalculate `net_roi_usd` on unverified adaptive trajectories.
+        // 3. Re-normalize stored historical verified adaptive trajectories to canonical `blended_provider_usd_per_mtok`
+        //    (claude=7.50, gemini/antigravity=4.50, codex/other=5.50) so SQLite matches runtime pricing 100%.
         let _ = conn.execute_batch(
             r#"
             UPDATE events
@@ -1014,21 +1017,34 @@ impl Db {
                 title LIKE '%(failed)%'
                 OR title LIKE '%(failed_local)%'
                 OR title LIKE '%(cancelled)%'
-                OR NOT EXISTS (
-                  SELECT 1 FROM work_orders w
-                  WHERE w.status IN ('succeeded', 'applied')
-                    AND w.verify_passed = 1
-                    AND events.title IN (
-                      'Work Order ' || w.title || ' (succeeded)',
-                      'Work Order ' || w.title || ' (applied)'
-                    )
+                OR (
+                  work_order_id IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM work_orders w
+                    WHERE w.id = events.work_order_id
+                      AND w.status IN ('succeeded', 'applied')
+                      AND w.verify_passed = 1
+                  )
+                )
+                OR (
+                  work_order_id IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM work_orders w
+                    WHERE w.status IN ('succeeded', 'applied')
+                      AND w.verify_passed = 1
+                      AND events.title IN (
+                        'Work Order ' || w.title || ' (succeeded)',
+                        'Work Order ' || w.title || ' (applied)'
+                      )
+                  )
                 )
               );
 
             UPDATE adaptive_trajectory
-            SET gross_saved_usd = 0.0,
+            SET first_pass_ok = 0,
+                gross_saved_usd = 0.0,
                 net_roi_usd = ROUND(-(spec_review_cost_usd + rework_cost_usd + energy_cost_usd), 4)
-            WHERE (gross_saved_usd > 0.0 OR net_roi_usd > 0.0)
+            WHERE (first_pass_ok != 0 OR gross_saved_usd > 0.0 OR net_roi_usd > 0.0)
               AND (
                 verify_passed IS NULL
                 OR verify_passed != 1
@@ -1038,6 +1054,40 @@ impl Db {
                     AND (w.verify_passed IS NULL OR w.verify_passed != 1 OR w.status NOT IN ('succeeded', 'applied'))
                 )
               );
+
+            UPDATE adaptive_trajectory
+            SET gross_saved_usd = ROUND(
+                  (
+                    SELECT (MAX(0, w.frontier_tokens_saved) / 1000000.0) *
+                      CASE
+                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%claude%' THEN 7.50
+                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%gemini%' OR LOWER(adaptive_trajectory.provider) LIKE '%antigravity%' THEN 4.50
+                        ELSE 5.50
+                      END
+                    FROM work_orders w
+                    WHERE w.id = adaptive_trajectory.work_order_id
+                  ),
+                  4
+                ),
+                net_roi_usd = ROUND(
+                  (
+                    SELECT (MAX(0, w.frontier_tokens_saved) / 1000000.0) *
+                      CASE
+                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%claude%' THEN 7.50
+                        WHEN LOWER(adaptive_trajectory.provider) LIKE '%gemini%' OR LOWER(adaptive_trajectory.provider) LIKE '%antigravity%' THEN 4.50
+                        ELSE 5.50
+                      END
+                    FROM work_orders w
+                    WHERE w.id = adaptive_trajectory.work_order_id
+                  ) - spec_review_cost_usd - rework_cost_usd - energy_cost_usd,
+                  4
+                )
+            WHERE EXISTS (
+              SELECT 1 FROM work_orders w
+              WHERE w.id = adaptive_trajectory.work_order_id
+                AND w.status IN ('succeeded', 'applied')
+                AND w.verify_passed = 1
+            );
             "#,
         );
         Ok(())
@@ -1751,12 +1801,25 @@ impl Db {
         tokens_local: i64,
         tokens_saved: i64,
     ) -> Result<TransitEvent> {
+        self.log_event_with_wo(kind, provider, title, detail, tokens_local, tokens_saved, None)
+    }
+
+    pub fn log_event_with_wo(
+        &self,
+        kind: &str,
+        provider: &str,
+        title: &str,
+        detail: &str,
+        tokens_local: i64,
+        tokens_saved: i64,
+        work_order_id: Option<&str>,
+    ) -> Result<TransitEvent> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO events (kind, provider, title, detail, tokens_local, tokens_saved, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![kind, provider, title, detail, tokens_local, tokens_saved, now],
+            "INSERT INTO events (kind, provider, title, detail, tokens_local, tokens_saved, work_order_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![kind, provider, title, detail, tokens_local, tokens_saved, work_order_id, now],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TransitEvent {
@@ -2785,6 +2848,71 @@ impl Db {
         Ok(rows)
     }
 
+    /// Atomically checks active leases and inserts non-conflicting leases inside a single SQLite
+    /// `BEGIN IMMEDIATE` transaction so concurrent callers can NEVER both acquire overlapping leases!
+    pub fn acquire_file_leases_atomic<F>(
+        &self,
+        candidates: Vec<AgentFileLease>,
+        is_conflict: F,
+    ) -> Result<(Vec<AgentFileLease>, Vec<(AgentFileLease, AgentFileLease)>)>
+    where
+        F: Fn(&AgentFileLease, &AgentFileLease) -> bool,
+    {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let _ = tx.execute("DELETE FROM agent_file_leases WHERE expires_at <= ?1", params![now]);
+        let mut existing: Vec<AgentFileLease> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at
+                 FROM agent_file_leases
+                 WHERE expires_at > ?1
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![now], |r| {
+                Ok(AgentFileLease {
+                    id: r.get(0)?,
+                    repo_path: r.get(1)?,
+                    file_pattern: r.get(2)?,
+                    holder_provider: r.get(3)?,
+                    holder_session: r.get(4)?,
+                    reason: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut acquired = Vec::new();
+        let mut conflicts = Vec::new();
+        for cand in candidates {
+            if let Some(c) = existing.iter().find(|l| is_conflict(l, &cand)) {
+                conflicts.push((cand, c.clone()));
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO agent_file_leases (id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    cand.id,
+                    cand.repo_path,
+                    cand.file_pattern,
+                    cand.holder_provider,
+                    cand.holder_session,
+                    cand.reason,
+                    cand.expires_at,
+                    cand.created_at
+                ],
+            )?;
+            existing.push(cand.clone());
+            acquired.push(cand);
+        }
+        tx.commit()?;
+        Ok((acquired, conflicts))
+    }
+
+    #[allow(dead_code)]
     pub fn insert_file_lease(&self, lease: &AgentFileLease) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

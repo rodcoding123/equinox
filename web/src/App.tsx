@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Command, Globe, Settings, Smartphone } from 'lucide-react';
+import { Command, Globe, Moon, Settings, Smartphone, Sun } from 'lucide-react';
 import {
   api,
   getRemoteToken,
@@ -9,6 +9,7 @@ import {
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
 import { useLocale } from './i18n';
+import { useTheme } from './theme';
 import { NowView } from './views/NowView';
 import type { HealthDrawer } from './views/HealthView';
 import type { SettingsTab } from './components/StudioSettingsModal';
@@ -28,6 +29,7 @@ export type Tab = 'now' | 'flow' | 'health';
 
 export default function App() {
   const { locale, toggle: toggleLocale, t } = useLocale();
+  const { isDark, toggle: toggleTheme } = useTheme();
   const [tab, setTab] = useState<Tab>('now');
   const [overview, setOverview] = useState<OverviewPayload | null>(() => getCached('overview'));
   const [setup, setSetup] = useState<SetupStatus | null>(() => getCached('setup:status'));
@@ -108,11 +110,35 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((v) => !v);
+        return;
       }
+      if (e.key === 'Escape') {
+        if (cmdOpen) setCmdOpen(false);
+        else if (settingsTab) setSettingsTab(null);
+        return;
+      }
+      // Single-key view navigation (1 = Now, 2 = Flow, 3 = Health) when not typing in an input
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        (e.target as HTMLElement | null)?.isContentEditable ||
+        cmdOpen ||
+        settingsTab
+      ) {
+        return;
+      }
+      if (e.key === '1') setTab('now');
+      else if (e.key === '2') setTab('flow');
+      else if (e.key === '3') setTab('health');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [cmdOpen, settingsTab]);
 
   useEffect(() => {
     loadCore(refreshTick > 0);
@@ -298,6 +324,15 @@ export default function App() {
 
           <div className="st-actions">
             <button
+              className="st-icon-btn"
+              onClick={toggleTheme}
+              title={isDark ? t('Mudar para modo Claro (Equinox Day)', 'Switch to Light mode (Equinox Day)') : t('Mudar para modo Escuro (Equinox Night)', 'Switch to Dark mode (Equinox Night)')}
+              aria-label={isDark ? t('Ativar modo claro', 'Switch to light mode') : t('Ativar modo escuro', 'Switch to dark mode')}
+            >
+              {isDark ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+
+            <button
               className="st-kbd-btn"
               onClick={toggleLocale}
               title={t('Switch interface to English', 'Mudar interface para Português')}
@@ -355,11 +390,15 @@ export default function App() {
               onToast={showToast}
             />
           ) : (
-            <div className="eq-empty">Abrindo Equinox…</div>
+            <div className="eq-skeleton-stack" aria-busy="true" aria-label={t('Carregando Equinox…', 'Loading Equinox…')}>
+              <div className="eq-skeleton" style={{ height: 42, width: '48%' }} />
+              <div className="eq-skeleton" style={{ height: 84, width: '100%' }} />
+              <div className="eq-skeleton" style={{ height: 220, width: '100%' }} />
+            </div>
           ))}
 
         {tab === 'flow' && (
-          <Suspense fallback={<div className="eq-empty">Abrindo Fluxo…</div>}>
+          <Suspense fallback={<div className="eq-skeleton-stack"><div className="eq-skeleton" style={{ height: 40, width: '36%' }} /><div className="eq-skeleton" style={{ height: 360, width: '100%' }} /></div>}>
             <FlowView
               refreshTick={refreshTick}
               onRefresh={() => setRefreshTick((n) => n + 1)}
@@ -369,7 +408,7 @@ export default function App() {
         )}
 
         {tab === 'health' && (
-          <Suspense fallback={<div className="eq-empty">Abrindo Saúde…</div>}>
+          <Suspense fallback={<div className="eq-skeleton-stack"><div className="eq-skeleton" style={{ height: 40, width: '36%' }} /><div className="eq-skeleton" style={{ height: 110, width: '100%' }} /><div className="eq-skeleton" style={{ height: 260, width: '100%' }} /></div>}>
             <HealthView
               refreshTick={refreshTick}
               requestedDrawer={requestedHealthDrawer}

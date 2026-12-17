@@ -168,29 +168,9 @@ pub fn acquire_file_leases(
         .unwrap_or_else(|| format!("{}-session", req.holder_provider));
     let reason = req.reason.unwrap_or_default();
 
-    let existing = db.list_active_leases(None)?;
-    let mut acquired = Vec::new();
-    let mut conflicts = Vec::new();
-
-    for f_clean in cleaned_files {
-        let conflicting = existing.iter().find(|l| {
-            normalize_path_key(&l.repo_path) == repo_norm
-                && patterns_overlap(&l.file_pattern, &f_clean)
-                && !(l.holder_provider.eq_ignore_ascii_case(&req.holder_provider)
-                    && l.holder_session == holder_session)
-        });
-        if let Some(c) = conflicting {
-            conflicts.push(LeaseConflict {
-                requested_file: f_clean,
-                held_by_provider: c.holder_provider.clone(),
-                held_by_session: c.holder_session.clone(),
-                existing_pattern: c.file_pattern.clone(),
-                reason: c.reason.clone(),
-                expires_at: c.expires_at.clone(),
-            });
-            continue;
-        }
-        let lease = AgentFileLease {
+    let candidates: Vec<AgentFileLease> = cleaned_files
+        .into_iter()
+        .map(|f_clean| AgentFileLease {
             id: format!("lse_{}", &Uuid::new_v4().simple().to_string()[..10]),
             repo_path: req.repo_path.clone(),
             file_pattern: f_clean,
@@ -199,10 +179,29 @@ pub fn acquire_file_leases(
             reason: reason.clone(),
             expires_at: expires_at.clone(),
             created_at: now.to_rfc3339(),
-        };
-        db.insert_file_lease(&lease)?;
-        acquired.push(lease);
-    }
+        })
+        .collect();
+
+    let holder_prov_cmp = req.holder_provider.clone();
+    let holder_sess_cmp = holder_session.clone();
+    let (acquired, raw_conflicts) = db.acquire_file_leases_atomic(candidates, |existing, cand| {
+        normalize_path_key(&existing.repo_path) == repo_norm
+            && patterns_overlap(&existing.file_pattern, &cand.file_pattern)
+            && !(existing.holder_provider.eq_ignore_ascii_case(&holder_prov_cmp)
+                && existing.holder_session == holder_sess_cmp)
+    })?;
+
+    let conflicts: Vec<LeaseConflict> = raw_conflicts
+        .into_iter()
+        .map(|(cand, c)| LeaseConflict {
+            requested_file: cand.file_pattern,
+            held_by_provider: c.holder_provider,
+            held_by_session: c.holder_session,
+            existing_pattern: c.file_pattern,
+            reason: c.reason,
+            expires_at: c.expires_at,
+        })
+        .collect();
 
     if !acquired.is_empty() {
         let _ = db.log_event(

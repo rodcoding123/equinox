@@ -130,6 +130,16 @@ export function HealthView({
     if (f) setFilterStats(f);
   }
 
+  // Escape key closes any open diagnostic drawer cleanly
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawer(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawer]);
+
   // Lazy-fetch drawer-only telemetry when opened
   useEffect(() => {
     if (drawer === 'gateway') {
@@ -214,12 +224,12 @@ export function HealthView({
     setBusy(`rest_${provider}`);
     try {
       const r = await api.mcpGatewayRestore(provider);
-      onToast(r.message || 'Backup restaurado com sucesso.');
+      onToast(r.message || t('Backup restaurado com sucesso.', 'Backup restored cleanly.'));
       const freshGw = await fetchCached('gateway', () => api.mcpGateway(), { force: true }).catch(() => null);
       if (freshGw) setGateway(freshGw);
       await loadAll(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao restaurar backup.');
+      onToast(err instanceof Error ? err.message : t('Erro ao restaurar backup.', 'Failed to restore backup.'));
     } finally {
       setBusy(null);
     }
@@ -230,9 +240,14 @@ export function HealthView({
     try {
       const r = await api.kaizenDistillCorrections();
       setDistill(r);
-      onToast(`${r.proposals.length} sugestão(ões) extraída(s) das suas conversas.`);
+      onToast(
+        t(
+          `${r.proposals.length} sugestão(ões) extraída(s) das suas conversas.`,
+          `${r.proposals.length} suggestion(s) extracted from your conversations.`
+        )
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao analisar correções.');
+      onToast(err instanceof Error ? err.message : t('Erro ao analisar correções.', 'Failed to analyze corrections.'));
     } finally {
       setBusy(null);
     }
@@ -250,7 +265,7 @@ export function HealthView({
       });
       setExpTitle('');
       setExpHyp('');
-      onToast('Experimento iniciado — o Equinox vai comparar Antes × Depois.');
+      onToast(t('Experimento iniciado — o Equinox vai comparar Antes × Depois.', 'Experiment started — Equinox will compare Before × After.'));
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao criar experimento.');

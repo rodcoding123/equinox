@@ -72,6 +72,17 @@ pub async fn get_setup_status(
     };
 
     let home = dirs::home_dir();
+    if let Some(ref h) = home {
+        if let Ok(exe_path) = std::env::current_exe() {
+            let exe = exe_path.to_string_lossy().replace('\\', "/");
+            backfill_installed_manifest_if_exact(&h.join(".codex").join("config.toml"), &exe);
+            backfill_installed_manifest_if_exact(
+                &h.join(".gemini").join("antigravity").join("mcp_config.json"),
+                &exe,
+            );
+            backfill_installed_manifest_if_exact(&h.join(".gemini").join("settings.json"), &exe);
+        }
+    }
     let claude_connected = home
         .as_ref()
         .map(|h| check_claude_connected(h))
@@ -202,7 +213,7 @@ pub async fn connect_provider(
             };
             let updated = upsert_codex_mcp_toml(&existing, &exe)?;
             atomic_write_text(&path, &updated)?;
-            record_installed_manifest(&path, &exe);
+            record_installed_manifest(&path, &exe)?;
             "Codex conectado ao Equinox via toml_edit! (Backup original imutável preservado em config.toml.equinox.orig.bak)"
                 .to_string()
         }
@@ -1774,10 +1785,47 @@ fn installed_manifest_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn record_installed_manifest(path: &std::path::Path, exe: &str) {
+fn record_installed_manifest(path: &std::path::Path, exe: &str) -> Result<()> {
     let manifest = installed_manifest_path(path);
     let body = json!({ "command": exe, "args": ["mcp"] }).to_string();
-    let _ = std::fs::write(&manifest, body);
+    atomic_write_text(&manifest, &body)
+}
+
+/// Safely backfills `.equinox.installed.json` for pre-existing Equinox registrations
+/// ONLY when the file exists, has no manifest yet, and its `equinox` MCP entry strictly matches
+/// the exact running `exe` with `args = ["mcp"]` and ZERO extra user keys.
+fn backfill_installed_manifest_if_exact(path: &std::path::Path, exe: &str) -> bool {
+    if !path.is_file() || installed_manifest_path(path).exists() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let is_exact = if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+        raw.parse::<toml_edit::DocumentMut>()
+            .ok()
+            .and_then(|doc| {
+                doc.get("mcp_servers")
+                    .and_then(|v| v.as_table_like())
+                    .and_then(|t| t.get("equinox"))
+                    .map(|item| is_standard_equinox_toml_entry(item, Some(exe)))
+            })
+            .unwrap_or(false)
+    } else {
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|root| {
+                root.get("mcpServers")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("equinox"))
+                    .map(|entry| is_standard_equinox_json_entry(entry, Some(exe)))
+            })
+            .unwrap_or(false)
+    };
+    if !is_exact {
+        return false;
+    }
+    record_installed_manifest(path, exe).is_ok()
 }
 
 fn read_installed_manifest_command(path: &std::path::Path) -> Option<String> {
@@ -2148,7 +2196,7 @@ fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
     eq_obj.insert("args".to_string(), json!(["mcp"]));
     root["mcpServers"]["equinox"] = Value::Object(eq_obj);
     atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
-    record_installed_manifest(path, exe);
+    record_installed_manifest(path, exe)?;
     Ok(())
 }
 
@@ -3342,7 +3390,7 @@ mod tests {
         let toml_path = dir.join("codex_manifest.toml");
         let installed_toml = upsert_codex_mcp_toml("", "/installed/bin/equinox").unwrap();
         atomic_write_text(&toml_path, &installed_toml).unwrap();
-        record_installed_manifest(&toml_path, "/installed/bin/equinox");
+        record_installed_manifest(&toml_path, "/installed/bin/equinox").unwrap();
         // User swaps to a custom build also named `equinox`
         let user_swapped = upsert_codex_mcp_toml(&installed_toml, "/custom/bin/equinox").unwrap();
         let expected = read_installed_manifest_command(&toml_path);
@@ -3355,6 +3403,23 @@ mod tests {
         let (after_match, changed_match, _) =
             remove_or_restore_codex_mcp_toml(&installed_toml, None, expected.as_deref()).unwrap();
         assert!(changed_match && !after_match.contains("/installed/bin/equinox"));
+
+        // 12. Cycle 8 M5: Backfill creates manifest ONLY for exact running binary & never for custom/extra-key entries!
+        let pre_existing_toml = dir.join("pre_codex.toml");
+        let pre_body = upsert_codex_mcp_toml("", "D:/bin/equinox.exe").unwrap();
+        atomic_write_text(&pre_existing_toml, &pre_body).unwrap();
+        assert!(
+            !backfill_installed_manifest_if_exact(&pre_existing_toml, "D:/other/equinox.exe"),
+            "Backfill must NOT claim ownership when command path differs!"
+        );
+        assert!(
+            backfill_installed_manifest_if_exact(&pre_existing_toml, "D:/bin/equinox.exe"),
+            "Backfill MUST create manifest when pre-existing config strictly matches running exe!"
+        );
+        assert_eq!(
+            read_installed_manifest_command(&pre_existing_toml).as_deref(),
+            Some("D:/bin/equinox.exe")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

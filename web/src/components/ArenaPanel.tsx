@@ -1462,7 +1462,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                 fontVariantNumeric: 'tabular-nums',
                                 padding: '4px 8px',
                                 borderRadius: 7,
-                                background: '#ffffff',
+                                background: 'var(--eq-card)',
                                 border: '1px solid var(--eq-line)',
                                 flexWrap: 'wrap',
                               }}
