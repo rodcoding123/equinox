@@ -908,7 +908,8 @@ pub fn which_binary(name: &str) -> Option<PathBuf> {
     }
     let path_var = std::env::var_os("PATH")?;
     let exts: Vec<&str> = if cfg!(windows) {
-        vec!["", ".exe", ".cmd", ".bat", ".ps1"]
+        // Prefer real Windows executables/wrappers BEFORE extensionless npm POSIX shims (`#!/bin/sh`)!
+        vec![".exe", ".cmd", ".bat", ".ps1", ""]
     } else {
         vec![""]
     };

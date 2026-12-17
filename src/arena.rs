@@ -1984,6 +1984,10 @@ pub fn find_reusable_model_results(
             if mr.tasks.len() != expected_ids.len() {
                 continue;
             }
+            // Never reuse a run where every single task failed with an infrastructure/CLI error!
+            if mr.tasks.iter().all(|t| t.error.is_some()) {
+                continue;
+            }
             let ids_match = fp_matches
                 || mr
                     .tasks

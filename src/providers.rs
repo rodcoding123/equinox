@@ -161,25 +161,44 @@ pub async fn ask_peer(
 }
 
 fn build_os_command(bin: &PathBuf, args: &[&str]) -> Command {
-    let ext = bin
+    // On Windows, if caller passed an extensionless npm POSIX shim, resolve its real .exe/.cmd/.ps1 sibling!
+    let resolved = if cfg!(windows) && bin.extension().is_none() {
+        [".exe", ".cmd", ".bat", ".ps1"]
+            .iter()
+            .map(|e| PathBuf::from(format!("{}{e}", bin.to_string_lossy())))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| bin.clone())
+    } else {
+        bin.clone()
+    };
+
+    let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
     if cfg!(windows) && ext == "ps1" {
+        // Prefer sibling .cmd over .ps1 so piped stdin reaches Node CLIs without PowerShell pipe issues
+        let cmd_sibling = resolved.with_extension("cmd");
+        if cmd_sibling.is_file() {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(&cmd_sibling);
+            c.args(args);
+            return c;
+        }
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
-        c.arg(bin);
+        c.arg(&resolved);
         c.args(args);
         c
     } else if cfg!(windows) && (ext == "cmd" || ext == "bat") {
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(bin);
+        c.arg("/C").arg(&resolved);
         c.args(args);
         c
     } else {
-        let mut c = Command::new(bin);
+        let mut c = Command::new(&resolved);
         c.args(args);
         c
     }
