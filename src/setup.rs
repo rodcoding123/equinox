@@ -202,6 +202,7 @@ pub async fn connect_provider(
             };
             let updated = upsert_codex_mcp_toml(&existing, &exe)?;
             atomic_write_text(&path, &updated)?;
+            record_installed_manifest(&path, &exe);
             "Codex conectado ao Equinox via toml_edit! (Backup original imutável preservado em config.toml.equinox.orig.bak)"
                 .to_string()
         }
@@ -2039,19 +2040,20 @@ fn upsert_codex_mcp_toml(raw: &str, exe: &str) -> Result<String> {
 fn remove_or_restore_codex_mcp_toml(
     raw: &str,
     orig_bak_raw: Option<&str>,
+    expected_exe: Option<&str>,
 ) -> Result<(String, bool, bool)> {
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .context("config.toml contém TOML inválido — remoção abortada para proteger suas configurações.")?;
 
     // 3-way conflict protection BEFORE restore or removal:
-    // if the user customized `[mcp_servers.equinox]` (added env/custom keys or wrapper command), NEVER overwrite it!
+    // if the user customized `[mcp_servers.equinox]` (added env/custom keys, wrapper command, or switched binary path), NEVER overwrite it!
     if let Some(existing) = doc
         .get("mcp_servers")
         .and_then(|s| s.as_table_like())
         .and_then(|t| t.get("equinox"))
     {
-        if !is_standard_equinox_toml_entry(existing, None) {
+        if !is_standard_equinox_toml_entry(existing, expected_exe) {
             return Ok((doc.to_string(), false, false));
         }
     }
@@ -2097,7 +2099,7 @@ fn remove_or_restore_codex_mcp_toml(
 
 #[cfg(test)]
 fn remove_codex_mcp_toml(raw: &str) -> Result<(String, bool)> {
-    let (s, changed, _) = remove_or_restore_codex_mcp_toml(raw, None)?;
+    let (s, changed, _) = remove_or_restore_codex_mcp_toml(raw, None, None)?;
     Ok((s, changed))
 }
 
@@ -3000,8 +3002,9 @@ pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
         } else {
             None
         };
+        let expected_exe = read_installed_manifest_command(&codex_cfg);
         let (cleaned, changed, restored_orig) =
-            remove_or_restore_codex_mcp_toml(&raw, bak_raw.as_deref())?;
+            remove_or_restore_codex_mcp_toml(&raw, bak_raw.as_deref(), expected_exe.as_deref())?;
         if changed {
             atomic_write_text(&codex_cfg, &cleaned)?;
             retire_lifecycle_markers(&codex_cfg);
@@ -3248,7 +3251,7 @@ mod tests {
         // 4. Restore pre-existing Equinox registration while keeping post-install edits!
         let orig_with_eq = "[mcp_servers.equinox]\ncommand = \"/old/custom/equinox\"\nargs = [\"mcp\"]\n";
         let cur_with_later = "[mcp_servers.equinox]\ncommand = \"/new/equinox\"\nargs = [\"mcp\"]\n\n[mcp_servers.added_later]\ncommand = \"later\"\n";
-        let (restored, changed, was_orig) = remove_or_restore_codex_mcp_toml(cur_with_later, Some(orig_with_eq)).unwrap();
+        let (restored, changed, was_orig) = remove_or_restore_codex_mcp_toml(cur_with_later, Some(orig_with_eq), None).unwrap();
         assert!(changed && was_orig);
         assert!(restored.contains("/old/custom/equinox"));
         assert!(restored.contains("added_later"));
@@ -3334,6 +3337,24 @@ mod tests {
         let (removed_wrap, _) = remove_or_restore_json_mcp_server(&wrapper_json, false).unwrap();
         assert!(!removed_wrap, "custom wrapper containing 'equinox' substring must NOT be deleted!");
         assert!(std::fs::read_to_string(&wrapper_json).unwrap().contains("my-equinox-wrapper"));
+
+        // 11. Codex M5: Codex TOML manifest records installed executable; a user-switched `/custom/bin/equinox` MUST be preserved!
+        let toml_path = dir.join("codex_manifest.toml");
+        let installed_toml = upsert_codex_mcp_toml("", "/installed/bin/equinox").unwrap();
+        atomic_write_text(&toml_path, &installed_toml).unwrap();
+        record_installed_manifest(&toml_path, "/installed/bin/equinox");
+        // User swaps to a custom build also named `equinox`
+        let user_swapped = upsert_codex_mcp_toml(&installed_toml, "/custom/bin/equinox").unwrap();
+        let expected = read_installed_manifest_command(&toml_path);
+        assert_eq!(expected.as_deref(), Some("/installed/bin/equinox"));
+        let (after_swap, changed_swap, _) =
+            remove_or_restore_codex_mcp_toml(&user_swapped, None, expected.as_deref()).unwrap();
+        assert!(!changed_swap, "User-selected alternative `equinox` binary must NOT be removed when manifest points elsewhere!");
+        assert!(after_swap.contains("/custom/bin/equinox"));
+        // Matching installed executable IS removed cleanly
+        let (after_match, changed_match, _) =
+            remove_or_restore_codex_mcp_toml(&installed_toml, None, expected.as_deref()).unwrap();
+        assert!(changed_match && !after_match.contains("/installed/bin/equinox"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -27,6 +27,7 @@ import {
   fmtMoney,
   fmtTime,
   fmtTokens,
+  GuardHookStatus,
   OverviewPayload,
   ProjectPulse,
   ProviderLanePulse,
@@ -97,6 +98,8 @@ export function NowView({
   const [liveReview, setLiveReview] = useState<ReviewCard | null>(null);
   const [councilResult, setCouncilResult] = useState<CouncilReviewResult | null>(null);
   const [councilBusyProject, setCouncilBusyProject] = useState<string | null>(null);
+  const [guardStatus, setGuardStatus] = useState<GuardHookStatus | null>(null);
+  const [guardBusy, setGuardBusy] = useState(false);
   const [projFilter, setProjFilter] = useState('');
   const [showIdleProjects, setShowIdleProjects] = useState(false);
 
@@ -120,11 +123,14 @@ export function NowView({
   // Per-view request generation guards so superseded or invalidated fetches NEVER paint stale UI state!
   const agoraGenRef = useRef(0);
   const econGenRef = useRef(0);
+  const lastRefreshTickRef = useRef(refreshTick);
 
   useEffect(() => {
+    const isActualRefresh = refreshTick !== lastRefreshTickRef.current;
+    lastRefreshTickRef.current = refreshTick;
     const aGen = ++agoraGenRef.current;
     const eGen = ++econGenRef.current;
-    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 25_000, force: refreshTick > 0 })
+    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 25_000, force: isActualRefresh })
       .then((snap) => {
         if (agoraGenRef.current !== aGen) return;
         setAgora(snap);
@@ -143,7 +149,7 @@ export function NowView({
         }
       })
       .catch(() => {});
-    fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000, force: refreshTick > 0 })
+    fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000, force: isActualRefresh })
       .then((rep) => {
         if (econGenRef.current !== eGen) return;
         setEcon(rep);
@@ -161,23 +167,84 @@ export function NowView({
     agora?.projects.find((p) => projKey(p) === selectedProjKey) ?? null;
 
   function openProjectDrawer(proj: ProjectPulse, initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary') {
-    setSelectedProjKey(projKey(proj));
+    const reqKey = projKey(proj);
+    setSelectedProjKey(reqKey);
     setDrawerTab(initialTab);
     setLiveReview(proj.latest_review);
     setCouncilResult(null);
     setCodeMap(null);
     setSymHits([]);
     setSymQuery('');
+    setGuardStatus(null);
     if (proj.repo_path) {
       api
         .wikiList(proj.repo_path)
         .then((r) => {
+          if (activeProjKeyRef.current !== reqKey) return;
           setWikiPages(r.pages);
           setActiveWikiPage(r.pages[0]?.name ?? 'index.md');
         })
         .catch(() => setWikiPages([]));
+      api
+        .guardStatus(proj.repo_path)
+        .then((st) => {
+          if (activeProjKeyRef.current !== reqKey) return;
+          setGuardStatus(st);
+        })
+        .catch(() => setGuardStatus(null));
     } else {
       setWikiPages([]);
+    }
+  }
+
+  async function handleToggleGuardHook() {
+    if (!selectedProject?.repo_path || guardBusy) return;
+    setGuardBusy(true);
+    try {
+      const installing = !(guardStatus?.installed && guardStatus?.reachable);
+      const res = installing
+        ? await api.guardInstall(selectedProject.repo_path)
+        : await api.guardUninstall(selectedProject.repo_path);
+      setGuardStatus(res.status);
+      onToast(
+        installing
+          ? t('Pre-commit Guard ativado neste repositório.', 'Pre-commit Guard enabled for this repository.')
+          : t('Pre-commit Guard removido (demais hooks preservados).', 'Pre-commit Guard removed (other hooks preserved).')
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.'));
+    } finally {
+      setGuardBusy(false);
+    }
+  }
+
+  async function handleQuickGuardScan() {
+    if (!selectedProject?.repo_path || guardBusy) return;
+    setGuardBusy(true);
+    try {
+      const rep = await api.guardScan(selectedProject.repo_path, false);
+      const cov = rep.coverage_complete
+        ? t('cobertura completa', 'complete coverage')
+        : t('cobertura parcial', 'partial coverage');
+      if (rep.passed) {
+        onToast(
+          t(
+            `Guard PASS (${cov}): ${rep.files_scanned} arquivo(s) sem bloqueadores.`,
+            `Guard PASS (${cov}): ${rep.files_scanned} file(s) scanned, 0 blockers.`
+          )
+        );
+      } else {
+        onToast(
+          t(
+            `Guard BLOQUEOU (${rep.risks.length} risco(s)): ${rep.risks[0] || ''}`,
+            `Guard BLOCKED (${rep.risks.length} issue(s)): ${rep.risks[0] || ''}`
+          )
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao rodar scan do Guard.', 'Failed to run Guard scan.'));
+    } finally {
+      setGuardBusy(false);
     }
   }
 
@@ -207,7 +274,7 @@ export function NowView({
       agora?.projects.find((p) => b.repo_path && p.repo_path === b.repo_path);
     const holder = match?.sessions[0]?.provider?.toLowerCase() || 'claude';
     try {
-      await api.orchestratorLeaseAcquire({
+      const res = await api.orchestratorLeaseAcquire({
         repo_path: b.repo_path,
         files: ['*'],
         holder_provider: holder,
@@ -216,10 +283,32 @@ export function NowView({
       });
       invalidateCachedPrefix('agora');
       invalidateCachedPrefix('topology');
+      // H3: Report truthful lease outcome — NEVER emit success if conflicts occurred or 0 leases were acquired!
+      if (res.conflicts && res.conflicts.length > 0) {
+        const c = res.conflicts[0];
+        onToast(
+          t(
+            `Conflito de trava em ${b.project}: já reservado por ${c.held_by_provider} (${c.existing_pattern}).`,
+            `Lease conflict in ${b.project}: already held by ${c.held_by_provider} (${c.existing_pattern}).`
+          )
+        );
+        onNavigate('flow');
+        return;
+      }
+      if (!res.acquired || res.acquired.length === 0) {
+        onToast(
+          t(
+            `Nenhuma trava adquirida para ${b.project} — verifique no Fluxo.`,
+            `No file lease acquired for ${b.project} — inspect under Flow.`
+          )
+        );
+        onNavigate('flow');
+        return;
+      }
       onToast(
         t(
-          `Arquivos de ${b.project} protegidos para ${holder} (20 min).`,
-          `Files in ${b.project} leased for ${holder} (20 min).`
+          `Arquivos de ${b.project} protegidos para ${holder} (${res.acquired[0].file_pattern}, 20 min).`,
+          `Files in ${b.project} leased for ${holder} (${res.acquired[0].file_pattern}, 20 min).`
         )
       );
       onRefresh();
@@ -842,7 +931,10 @@ export function NowView({
                         type="button"
                         className="eq-matrix-proj-btn"
                         onClick={() => openProjectDrawer(p, 'summary')}
-                        title={p.repo_path || p.project}
+                        title={
+                          p.repo_path ||
+                          (p.project === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : p.project)
+                        }
                       >
                         <span
                           className={`eq-dot ${
@@ -1023,15 +1115,19 @@ export function NowView({
           ========================================================= */}
       {selectedProject && (
         <div className="st-backdrop" onClick={() => setSelectedProjKey(null)}>
-          <div className="st-drawer" role="dialog" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div style={{ minWidth: 0 }}>
-                <h3 className="st-drawer-title">{selectedProject.project}</h3>
+                <h3 className="st-drawer-title">
+                  {selectedProject.project === 'Sessões gerais'
+                    ? t('Sessões gerais', 'General sessions')
+                    : selectedProject.project}
+                </h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  {selectedProject.providers.join(' · ')} · {selectedProject.state_label_pt}
+                  {selectedProject.providers.join(' · ')} · {t(selectedProject.state_label_pt, selectedProject.state === 'working' ? 'Active' : selectedProject.state === 'attention' ? 'Needs attention' : selectedProject.state === 'handoff' ? 'Handoff ready' : 'Idle')}
                 </div>
               </div>
-              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setSelectedProjKey(null)}>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setSelectedProjKey(null)}>
                 <X size={14} />
               </button>
             </div>
@@ -1039,21 +1135,89 @@ export function NowView({
             <div style={{ padding: '10px 20px', background: 'var(--eq-card)', borderBottom: '1px solid var(--eq-line)' }}>
               <div className="eq-seg">
                 <button className={`eq-seg-btn ${drawerTab === 'summary' ? 'active' : ''}`} onClick={() => setDrawerTab('summary')}>
-                  Resumo & Bastão
+                  {t('Resumo & Bastão', 'Summary & Handoff')}
                 </button>
                 <button className={`eq-seg-btn ${drawerTab === 'review' ? 'active' : ''}`} onClick={() => setDrawerTab('review')}>
-                  Revisão 10s
+                  {t('Revisão 10s', '10s Review')}
                 </button>
                 <button className={`eq-seg-btn ${drawerTab === 'wiki' ? 'active' : ''}`} onClick={() => setDrawerTab('wiki')}>
                   Wiki ({wikiPages.length})
                 </button>
                 <button className={`eq-seg-btn ${drawerTab === 'codemap' ? 'active' : ''}`} onClick={() => setDrawerTab('codemap')}>
-                  Símbolos
+                  {t('Símbolos', 'Symbols')}
                 </button>
               </div>
             </div>
 
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Zero-Terminal 1-Click Pre-Commit Guard Strip (for any Git repo) */}
+              {selectedProject.repo_path && (
+                <div
+                  className="st-panel-pad"
+                  style={{
+                    padding: '10px 14px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <ShieldCheck
+                      size={15}
+                      color={guardStatus?.installed && guardStatus?.reachable ? 'var(--eq-green)' : 'var(--eq-ink-3)'}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span>Pre-commit Guard</span>
+                        <span
+                          className={`eq-pill ${
+                            guardStatus?.installed && guardStatus?.reachable
+                              ? 'green'
+                              : guardStatus?.installed
+                                ? 'amber'
+                                : 'gray'
+                          }`}
+                        >
+                          {guardStatus?.installed && guardStatus?.reachable
+                            ? t('Ativo ($0)', 'Active ($0)')
+                            : guardStatus?.installed
+                              ? t('Inalcançável', 'Unreachable')
+                              : t('Inativo', 'Off')}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {t(
+                          'Bloqueia segredos, SQL sem WHERE e .skip/.only antes do commit (0 tokens).',
+                          'Blocks added secrets, unguarded SQL, and .skip/.only before commit (0 tokens).'
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="eq-btn ghost sm"
+                      disabled={guardBusy}
+                      onClick={handleQuickGuardScan}
+                    >
+                      {t('Escanear', 'Scan')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`eq-btn sm ${guardStatus?.installed && guardStatus?.reachable ? 'soft' : 'primary'}`}
+                      disabled={guardBusy}
+                      onClick={handleToggleGuardHook}
+                    >
+                      {guardStatus?.installed && guardStatus?.reachable
+                        ? t('Desativar', 'Disable')
+                        : t('Ativar Guard', 'Enable Guard')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* TAB A: RESUMO & BASTÃO */}
               {drawerTab === 'summary' && (
                 <>

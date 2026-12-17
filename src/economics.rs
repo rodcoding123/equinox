@@ -258,10 +258,13 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let mut total_cache_savings_usd = 0.0;
     let mut total_tasks = 0u64;
 
-    // Daily buckets initialized across the window
+    // Daily buckets initialized across EVERY UTC calendar day in `[cutoff.date_naive(), now.date_naive()]`
+    // so rolling windows (e.g. `days=2` or `days=90`) reconcile 100% with SQLite totals!
     let mut daily_map: BTreeMap<String, DailyCostPoint> = BTreeMap::new();
-    for offset in (0..days).rev() {
-        let d = (now - Duration::days(offset as i64)).format("%Y-%m-%d").to_string();
+    let mut cur_day = cutoff.date_naive();
+    let end_day = now.date_naive();
+    while cur_day <= end_day {
+        let d = cur_day.format("%Y-%m-%d").to_string();
         let lbl = d.get(5..10).unwrap_or(&d).to_string();
         daily_map.insert(
             d.clone(),
@@ -275,6 +278,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 saved_usd: 0.0,
             },
         );
+        cur_day += Duration::days(1);
     }
 
     // Project & Model accumulators
@@ -365,8 +369,10 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             let blended_rate = blended_provider_usd_per_mtok(&w.requested_by);
             let saved_u = (realized_tok as f64 / 1_000_000.0) * blended_rate;
             local_gpu_savings_usd += saved_u;
-            let day = w.created_at.get(0..10).unwrap_or("");
-            if let Some(dp) = daily_map.get_mut(day) {
+            let day = chrono::DateTime::parse_from_rfc3339(&w.created_at)
+                .map(|dt| dt.with_timezone(&Utc).format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| w.created_at.chars().take(10).collect());
+            if let Some(dp) = daily_map.get_mut(&day) {
                 dp.saved_usd += saved_u;
             }
             let proj = std::path::Path::new(&w.repo_path)
@@ -713,17 +719,18 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     models.sort_by(|a, b| b.api_equivalent_usd.total_cmp(&a.api_equivalent_usd));
     models.truncate(10);
 
-    let daily: Vec<DailyCostPoint> = daily_map
-        .into_values()
-        .map(|mut d| {
-            d.claude_usd = round2(d.claude_usd);
-            d.codex_usd = round2(d.codex_usd);
-            d.gemini_usd = round2(d.gemini_usd);
-            d.total_usd = round2(d.total_usd);
-            d.saved_usd = round2(d.saved_usd);
-            d
-        })
-        .collect();
+    let mut daily: Vec<DailyCostPoint> = daily_map.into_values().collect();
+    // Hamilton exact-cent allocation on daily saved_usd so sum(daily.saved_usd) == round2(local_gpu_savings_usd) to $0.00!
+    let raw_daily_saved: Vec<f64> = daily.iter().map(|d| d.saved_usd).collect();
+    let target_saved_cents = (round2(local_gpu_savings_usd) * 100.0).round() as i64;
+    let alloc_daily_saved = allocate_exact_cents(&raw_daily_saved, target_saved_cents);
+    for (i, d) in daily.iter_mut().enumerate() {
+        d.claude_usd = round2(d.claude_usd);
+        d.codex_usd = round2(d.codex_usd);
+        d.gemini_usd = round2(d.gemini_usd);
+        d.total_usd = round2(d.total_usd);
+        d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
+    }
 
     EconomicsReport {
         window_days: days,

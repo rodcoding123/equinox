@@ -1000,6 +1000,46 @@ impl Db {
         ] {
             let _ = conn.execute(alter, []);
         }
+
+        // Idempotent authoritative-ledger sanitation (Codex M3 & M4):
+        // Zero legacy failed / unverified offload events and unverified adaptive trajectories directly in SQLite
+        // so both raw SQLite queries and live API / AIMD routing reflect strictly verified realized savings.
+        let _ = conn.execute_batch(
+            r#"
+            UPDATE events
+            SET tokens_saved = 0
+            WHERE kind = 'offload'
+              AND tokens_saved > 0
+              AND (
+                title LIKE '%(failed)%'
+                OR title LIKE '%(failed_local)%'
+                OR title LIKE '%(cancelled)%'
+                OR NOT EXISTS (
+                  SELECT 1 FROM work_orders w
+                  WHERE w.status IN ('succeeded', 'applied')
+                    AND w.verify_passed = 1
+                    AND events.title IN (
+                      'Work Order ' || w.title || ' (succeeded)',
+                      'Work Order ' || w.title || ' (applied)'
+                    )
+                )
+              );
+
+            UPDATE adaptive_trajectory
+            SET gross_saved_usd = 0.0,
+                net_roi_usd = ROUND(-(spec_review_cost_usd + rework_cost_usd + energy_cost_usd), 4)
+            WHERE (gross_saved_usd > 0.0 OR net_roi_usd > 0.0)
+              AND (
+                verify_passed IS NULL
+                OR verify_passed != 1
+                OR EXISTS (
+                  SELECT 1 FROM work_orders w
+                  WHERE w.id = adaptive_trajectory.work_order_id
+                    AND (w.verify_passed IS NULL OR w.verify_passed != 1 OR w.status NOT IN ('succeeded', 'applied'))
+                )
+              );
+            "#,
+        );
         Ok(())
     }
 

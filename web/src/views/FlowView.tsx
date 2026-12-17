@@ -32,6 +32,7 @@ import {
   WorkOrder,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
+import { useLocale } from '../i18n';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 
 interface Props {
@@ -56,6 +57,7 @@ function statusLabel(s: string) {
 }
 
 export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
+  const { t } = useLocale();
   const [sub, setSub] = useState<'map' | 'relay' | 'routines' | 'runs'>('map');
   const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
   const [templates, setTemplates] = useState<MissionTemplate[]>(
@@ -408,18 +410,18 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       {/* Minimal Header */}
       <div className="st-page-head">
         <div>
-          <h1 className="st-h1">Fluxo</h1>
-          <p className="st-sub">Orquestre suas IAs visualmente, use Partituras prontas e compartilhe notas em disco.</p>
+          <h1 className="st-h1">{t('Fluxo', 'Flow')}</h1>
+          <p className="st-sub">{t('Orquestre suas IAs visualmente, use Partituras prontas e compartilhe notas em disco.', 'Orchestrate your AIs visually, launch mission templates, and share notes on disk.')}</p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button className="eq-btn soft sm" onClick={openNotesDrawer}>
-            <FileText size={13} /> Notas .md
+            <FileText size={13} /> {t('Notas .md', 'Notes .md')}
           </button>
           <button className="eq-btn soft sm" onClick={() => setPartiturasOpen(true)}>
-            <Layers size={13} /> Partituras
+            <Layers size={13} /> {t('Partituras', 'Templates')}
           </button>
           <button className="eq-btn primary sm" onClick={() => setNewMissionOpen(true)}>
-            <Plus size={13} /> Nova missão
+            <Plus size={13} /> {t('Nova missão', 'New mission')}
           </button>
         </div>
       </div>
@@ -428,16 +430,16 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       <div style={{ marginBottom: 16 }}>
         <div className="eq-seg">
           <button className={`eq-seg-btn ${sub === 'map' ? 'active' : ''}`} onClick={() => setSub('map')}>
-            Mapa conectado
+            {t('Mapa conectado', 'Connected map')}
           </button>
           <button className={`eq-seg-btn ${sub === 'relay' ? 'active' : ''}`} onClick={() => setSub('relay')}>
-            Relay & Watchdog
+            {t('Relay & Watchdog', 'Relay & Watchdog')}
           </button>
           <button className={`eq-seg-btn ${sub === 'routines' ? 'active' : ''}`} onClick={() => setSub('routines')}>
-            Rotinas ({tasks.length})
+            {t('Rotinas', 'Routines')} ({tasks.length})
           </button>
           <button className={`eq-seg-btn ${sub === 'runs' ? 'active' : ''}`} onClick={() => setSub('runs')}>
-            Execuções ({workOrders.length})
+            {t('Execuções', 'Runs')} ({workOrders.length})
           </button>
         </div>
       </div>
@@ -452,7 +454,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   className={`eq-btn sm ${!activeMission ? 'primary' : 'soft'}`}
                   onClick={() => setActiveMissionId(null)}
                 >
-                  <Activity size={12} /> Topologia ao vivo
+                  <Activity size={12} /> {t('Topologia ao vivo', 'Live topology')}
                 </button>
                 {orch &&
                   orch.missions.slice(0, 4).map((m) => (
@@ -495,18 +497,21 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       <span className={`eq-dot ${topology.local_gpu.busy || topology.hub.active_ais > 0 ? 'green' : 'gray'}`} />
                       <span>
                         {topology.hub.active_ais > 0
-                          ? `${topology.hub.active_ais} IA(s) ativa(s)`
-                          : 'IAs em espera'}
+                          ? t(`${topology.hub.active_ais} IA(s) ativa(s)`, `${topology.hub.active_ais} active AI(s)`)
+                          : t('IAs em espera', 'AIs idle')}
                       </span>
                       <span style={{ color: 'var(--eq-ink-4)' }}>·</span>
                       <span>
                         {topology.local_gpu.active_economy?.running_shadow
-                          ? 'Shadow Copilot ativo'
+                          ? t('Shadow Copilot ativo', 'Shadow Copilot active')
                           : topology.local_gpu.running_count > 0 || topology.local_gpu.queued_count > 0
-                            ? `Fila local: ${topology.local_gpu.running_count} rodando, ${topology.local_gpu.queued_count} aguardando`
+                            ? t(
+                                `Fila local: ${topology.local_gpu.running_count} rodando, ${topology.local_gpu.queued_count} aguardando`,
+                                `Local queue: ${topology.local_gpu.running_count} running, ${topology.local_gpu.queued_count} queued`
+                              )
                             : topology.local_gpu.arena_running
-                              ? `Arena local ${topology.local_gpu.arena_percent}%`
-                              : 'Fila local livre'}
+                              ? t(`Arena local ${topology.local_gpu.arena_percent}%`, `Local Arena ${topology.local_gpu.arena_percent}%`)
+                              : t('Fila local livre', 'Local queue idle')}
                       </span>
                     </span>
                   )}

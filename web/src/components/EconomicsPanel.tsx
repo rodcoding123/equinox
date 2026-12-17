@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   Coins,
@@ -16,7 +16,12 @@ import {
   fmtTokens,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
-import { DailyCostChart, providerColor } from './InsightCharts';
+import { useLocale } from '../i18n';
+import { providerColor } from './providerColor';
+
+const DailyCostChart = lazy(() =>
+  import('./InsightCharts').then((m) => ({ default: m.DailyCostChart }))
+);
 
 interface Props {
   days: 7 | 30;
@@ -35,6 +40,7 @@ export function EconomicsPanel({
   onOpenAdaptive,
   onToast,
 }: Props) {
+  const { t } = useLocale();
   const [report, setReport] = useState<EconomicsReport | null>(() => getCached(`economics:${days}`));
   const [loading, setLoading] = useState(() => !getCached(`economics:${days}`));
   const [ledgerTab, setLedgerTab] = useState<'projects' | 'models'>('projects');
@@ -133,11 +139,11 @@ export function EconomicsPanel({
   }
 
   if (loading && !report) {
-    return <div className="eq-empty">Calculando valor equivalente de API e ROI das assinaturas…</div>;
+    return <div className="eq-empty">{t('Calculando valor equivalente de API e ROI das assinaturas…', 'Calculating API-equivalent value and subscription ROI…')}</div>;
   }
 
   if (!report) {
-    return <div className="eq-empty">Sem dados de custos disponíveis ainda.</div>;
+    return <div className="eq-empty">{t('Sem dados de custos disponíveis ainda.', 'No cost data available yet.')}</div>;
   }
 
   const cur = report.currency || 'USD';
@@ -170,8 +176,8 @@ export function EconomicsPanel({
       >
         <div style={{ fontSize: 12.5, color: 'var(--eq-ink-3)' }}>
           {cur === 'BRL'
-            ? `Câmbio R$ ${fx.toFixed(2)}/USD · Tabela API 2026 (entrada, cache e saída)`
-            : 'Valor equivalente em API pública 2026 (entrada, cache e saída)'}
+            ? t(`Câmbio R$ ${fx.toFixed(2)}/USD · Tabela API 2026 (entrada, cache e saída)`, `FX R$ ${fx.toFixed(2)}/USD · 2026 public API rates (input, cache & output)`)
+            : t('Valor equivalente em API pública 2026 (entrada, cache e saída)', '2026 public API-equivalent value (input, cache & output)')}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <div className="eq-seg">
@@ -192,7 +198,7 @@ export function EconomicsPanel({
             className="eq-btn soft sm"
             onClick={() => setPlanModalOpen(true)}
           >
-            <SlidersHorizontal size={12} /> Planos
+            <SlidersHorizontal size={12} /> {t('Planos', 'Plans')}
           </button>
         </div>
       </div>
@@ -201,41 +207,41 @@ export function EconomicsPanel({
       <div className="st-strip">
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Valor API ({days}d)</span>
+            <span className="st-cell-name">{t(`Valor API (${days}d)`, `API value (${days}d)`)}</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 23 }}>
             {money(report.api_equivalent_usd)}
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>Projeção 30d: {money(report.projected_30d_api_usd)}</span>
+            <span>{t('Projeção 30d:', '30d pace:')} {money(report.projected_30d_api_usd)}</span>
           </div>
         </div>
 
         <div className="st-strip-cell" onClick={() => setPlanModalOpen(true)}>
           <div className="st-cell-top">
-            <span className="st-cell-name">Assinaturas & ROI</span>
+            <span className="st-cell-name">{t('Assinaturas & ROI', 'Subscriptions & ROI')}</span>
             <span className={`eq-pill ${roiBadgeClass}`}>
               {report.roi_multiplier.toFixed(1)}×
             </span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 23 }}>
             {money(report.monthly_subscriptions_usd, 0)}
-            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--eq-ink-3)' }}>/mês</span>
+            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--eq-ink-3)' }}>{t('/mês', '/mo')}</span>
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
               {report.net_value_usd >= 0
-                ? `+${money(report.net_value_usd)} de saldo positivo`
-                : `${money(report.net_value_usd)} abaixo do plano`}
+                ? t(`+${money(report.net_value_usd)} de saldo positivo`, `+${money(report.net_value_usd)} net headroom`)
+                : t(`${money(report.net_value_usd)} abaixo do plano`, `${money(report.net_value_usd)} under plan`)}
             </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Economia Equinox</span>
+            <span className="st-cell-name">{t('Economia Equinox', 'Equinox savings')}</span>
             {report.savings.direct_equinox_saved_usd > 0.05 && (
-              <span className="eq-pill green">grátis</span>
+              <span className="eq-pill green">{t('grátis', 'free')}</span>
             )}
           </div>
           <div className="st-hero-num" style={{ fontSize: 23 }}>
@@ -243,21 +249,21 @@ export function EconomicsPanel({
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              GPU {money(report.savings.local_gpu_savings_usd)} · Filtro{' '}
-              {money(report.savings.cli_and_context_savings_usd)} · Luz -{money(report.savings.local_gpu_power_usd)}
+              GPU {money(report.savings.local_gpu_savings_usd)} · {t('Filtro', 'Filter')}{' '}
+              {money(report.savings.cli_and_context_savings_usd)} · {t('Luz', 'Power')} -{money(report.savings.local_gpu_power_usd)}
             </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Média por tarefa</span>
+            <span className="st-cell-name">{t('Média por tarefa', 'Avg per task')}</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 23 }}>
             {money(report.cost_per_task_usd, 2)}
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>{report.total_tasks} tarefas no período</span>
+            <span>{report.total_tasks} {t('tarefas no período', 'tasks in window')}</span>
           </div>
         </div>
       </div>
@@ -276,15 +282,17 @@ export function EconomicsPanel({
             }}
           >
             <div style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}>
-              Valor consumido por dia vs. economia Equinox
+              {t('Valor consumido por dia vs. economia Equinox', 'Daily API value vs. Equinox savings')}
             </div>
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
               <Cpu size={12} />
-              Luz GPU estimada: {money(report.savings.local_gpu_power_usd, 2)} (já descontada)
+              {t(`Luz GPU estimada: ${money(report.savings.local_gpu_power_usd, 2)} (já descontada)`, `Est. GPU power: ${money(report.savings.local_gpu_power_usd, 2)} (deducted)`)}
             </div>
           </div>
 
-          <DailyCostChart series={report.daily} currency={cur} usdToBrl={fx} />
+          <Suspense fallback={<div className="eq-empty">{t('Carregando gráfico…', 'Loading chart…')}</div>}>
+            <DailyCostChart series={report.daily} currency={cur} usdToBrl={fx} />
+          </Suspense>
 
           {/* Compact 3-segment Cost Mix Bar */}
           <div
@@ -306,16 +314,16 @@ export function EconomicsPanel({
                 flexWrap: 'wrap',
               }}
             >
-              <span style={{ fontWeight: 600 }}>Composição do custo equivalente</span>
+              <span style={{ fontWeight: 600 }}>{t('Composição do custo equivalente', 'API-equivalent cost mix')}</span>
               <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontVariantNumeric: 'tabular-nums' }}>
                 <span>
-                  <b style={{ color: '#0066ff' }}>●</b> Entrada {report.cost_mix.input_pct.toFixed(0)}% ({money(report.cost_mix.input_usd)})
+                  <b style={{ color: '#0066ff' }}>●</b> {t('Entrada', 'Input')} {report.cost_mix.input_pct.toFixed(0)}% ({money(report.cost_mix.input_usd)})
                 </span>
                 <span>
                   <b style={{ color: '#15803d' }}>●</b> Cache {report.cost_mix.cache_read_pct.toFixed(0)}% ({money(report.cost_mix.cache_read_usd)})
                 </span>
                 <span>
-                  <b style={{ color: '#111111' }}>●</b> Saída {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
+                  <b style={{ color: '#111111' }}>●</b> {t('Saída', 'Output')} {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
                 </span>
               </div>
             </div>
@@ -346,15 +354,15 @@ export function EconomicsPanel({
       {/* Subscription ROI Advisor (Plan + Tokens Used + Cost-Benefit per Provider) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label">Planos, tokens usados &amp; custo-benefício por provedor</span>
+          <span className="st-section-label">{t('Planos, tokens usados & custo-benefício por provedor', 'Plans, token usage & ROI by provider')}</span>
           <div style={{ display: 'flex', gap: 6 }}>
             {onOpenAdaptive && (
               <button className="eq-btn soft sm" onClick={onOpenAdaptive}>
-                Relay Semanal &amp; Adaptativo →
+                {t('Relay Semanal & Adaptativo →', 'Weekly Relay & Limits →')}
               </button>
             )}
             <button className="eq-btn ghost sm" onClick={() => setPlanModalOpen(true)}>
-              Editar planos
+              {t('Editar planos', 'Edit plans')}
             </button>
           </div>
         </div>
@@ -393,7 +401,7 @@ export function EconomicsPanel({
                     <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span>{p.label}</span>
                       <span className="eq-pill gray" style={{ fontSize: 10.5, fontWeight: 600 }}>
-                        Plano {money(p.monthly_plan_usd, 0)}/mês
+                        {t('Plano', 'Plan')} {money(p.monthly_plan_usd, 0)}{t('/mês', '/mo')}
                       </span>
                       {tokCount > 0 && (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', fontWeight: 500 }}>
@@ -419,11 +427,11 @@ export function EconomicsPanel({
                       <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}> equiv./30d</span>
                     </div>
                     <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                      {p.tasks_count} tarefas · {p.sessions_count} sessões
+                      {p.tasks_count} {t('tarefas', 'tasks')} · {p.sessions_count} {t('sessões', 'sessions')}
                     </div>
                   </div>
-                  <span className={`eq-pill ${pillTone}`} title="Custo-benefício: valor equivalente entregue dividido pela mensalidade">
-                    {p.monthly_plan_usd > 0 ? `${p.roi_multiplier.toFixed(1)}× ROI` : 'Grátis'}
+                  <span className={`eq-pill ${pillTone}`} title={t('Custo-benefício: valor equivalente entregue dividido pela mensalidade', 'Value delivered divided by monthly subscription')}>
+                    {p.monthly_plan_usd > 0 ? `${p.roi_multiplier.toFixed(1)}× ROI` : t('Grátis', 'Free')}
                   </span>
                 </div>
               </div>
@@ -477,20 +485,22 @@ export function EconomicsPanel({
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label">
-            {ledgerTab === 'projects' ? 'Custo equivalente por projeto' : 'Custo equivalente por modelo'}
+            {ledgerTab === 'projects'
+              ? t('Custo equivalente por projeto', 'API-equivalent cost by project')
+              : t('Custo equivalente por modelo', 'API-equivalent cost by model')}
           </span>
           <div className="eq-seg">
             <button
               className={`eq-seg-btn ${ledgerTab === 'projects' ? 'active' : ''}`}
               onClick={() => setLedgerTab('projects')}
             >
-              Por projeto
+              {t('Por projeto', 'By project')}
             </button>
             <button
               className={`eq-seg-btn ${ledgerTab === 'models' ? 'active' : ''}`}
               onClick={() => setLedgerTab('models')}
             >
-              Por modelo
+              {t('Por modelo', 'By model')}
             </button>
           </div>
         </div>
@@ -499,11 +509,14 @@ export function EconomicsPanel({
           {ledgerTab === 'projects' ? (
             report.projects.length === 0 ? (
               <div className="eq-empty" style={{ padding: 24 }}>
-                Nenhum projeto com sessões faturadas neste período.
+                {t('Nenhum projeto com sessões faturadas neste período.', 'No projects with billed sessions in this window.')}
               </div>
             ) : (
               report.projects.slice(0, 10).map((pr) => {
                 const widthPct = Math.max(4, (pr.api_equivalent_usd / maxProjectUsd) * 100);
+                const projLabel = pr.is_other_bucket
+                  ? t(`Outros projetos (${pr.other_count ?? ''})`, `Other projects (${pr.other_count ?? ''})`)
+                  : pr.project;
                 return (
                   <div key={pr.project} className="st-row" style={{ alignItems: 'center' }}>
                     <div className="st-row-left" style={{ flex: 1, minWidth: 0 }}>
@@ -512,13 +525,13 @@ export function EconomicsPanel({
                       </div>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span className="st-row-title">{pr.project}</span>
+                          <span className="st-row-title">{projLabel}</span>
                           <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                            {pr.tasks_count} tarefas · {money(pr.cost_per_task_usd, 2)}/tarefa
+                            {pr.tasks_count} {t('tarefas', 'tasks')} · {money(pr.cost_per_task_usd, 2)}{t('/tarefa', '/task')}
                           </span>
                           {pr.local_savings_usd > 0.05 && (
                             <span className="eq-pill green">
-                              GPU poupou {money(pr.local_savings_usd, 2)}
+                              {t('GPU poupou', 'GPU saved')} {money(pr.local_savings_usd, 2)}
                             </span>
                           )}
                         </div>

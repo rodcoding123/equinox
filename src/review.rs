@@ -165,43 +165,46 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"\bnpm_[A-Za-z0-9]{16,}\b",
             r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-            r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*",
-            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
+            r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{6,512}=*",
+            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,512}={0,2}",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("valid direct redaction regex"))
         .collect();
 
-        // Unified credential keyword core shared identically across JSON, JS/TS/Rust/Python code, .env, AND post-redaction checks!
+        // Unified credential keyword core + assignment operator (supports JS/TS/Rust/Python type annotations
+        // like `const token: string = "..."` AND multiline assignments including unified diff `+` continuations!).
         const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
+        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|[ \t]*(?:\r?\n[+\- \t]*)+))"#;
+        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|[ \t]*(?:\r?\n[+\- \t]*)+))";
 
         let url_pw = Regex::new(
             r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
         )
         .expect("url_pw");
         let json_dq = Regex::new(&format!(
-            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']\s*:\s*")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}")((?:\\.|[^"\\\r\n]){{4,}})(")"#
         ))
         .expect("json_dq");
         let json_sq = Regex::new(&format!(
-            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']\s*:\s*')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}')((?:\\.|[^'\\\r\n]){{4,}})(')"#
         ))
         .expect("json_sq");
         let code_dq = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}")((?:\\.|[^"\\\r\n]){{4,}})(")"#
         ))
         .expect("code_dq");
         let code_sq = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}')((?:\\.|[^'\\\r\n]){{4,}})(')"#
         ))
         .expect("code_sq");
         let code_bt = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*`)((?:\\.|[^`\\\r\n]){{4,}})(`)"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}`)((?:\\.|[^`\\\r\n]){{4,}})(`)"#
         ))
         .expect("code_bt");
-        // Handles truncated/unclosed credential string literals at end-of-line (e.g. truncated JSON diffs!)
+        // Handles truncated/unclosed credential string literals at end-of-line (e.g. truncated JSON/TS diffs!)
         let trunc_kv = Regex::new(&format!(
-            r#"(?im)(["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*["'`])([^\r\n"'`]{{4,}})$"#
+            r#"(?im)(["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`])([^\r\n"'`]{{4,}})$"#
         ))
         .expect("trunc_kv");
         let env_dq = Regex::new(
@@ -221,17 +224,17 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b",
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
+            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,512}={0,2}",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("unresolved marker"))
         .collect();
         let unresolved_kv = Regex::new(&format!(
-            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*(?:"((?:\\.|[^"\\\r\n]){{4,}})"|'((?:\\.|[^'\\\r\n]){{4,}})'|`((?:\\.|[^`\\\r\n]){{4,}})`)"#
+            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}(?:"((?:\\.|[^"\\\r\n]){{4,}})"|'((?:\\.|[^'\\\r\n]){{4,}})'|`((?:\\.|[^`\\\r\n]){{4,}})`)"#
         ))
         .expect("unresolved_kv");
         let unresolved_trunc = Regex::new(&format!(
-            r#"(?im)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*["'`]([^\r\n"'`]{{4,}})$"#
+            r#"(?im)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`]([^\r\n"'`]{{4,}})$"#
         ))
         .expect("unresolved_trunc");
 
@@ -521,12 +524,12 @@ fn extract_diff(
     let (stat_tracked, numstat_raw, mut diff) = if has_head {
         let st = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "HEAD"])?;
         let ns = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD"])?;
-        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"])?;
         (st, ns, df)
     } else {
         let st = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", "--stat"])?;
         let ns = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--numstat"])?;
-        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--cached"])?;
         (st, ns, df)
     };
 
@@ -1491,6 +1494,18 @@ pub struct GuardReport {
     pub warnings: Vec<String>,
     pub has_secrets: bool,
     pub incomplete_coverage: bool,
+    pub coverage_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuardHookStatus {
+    pub installed: bool,
+    pub hook_path: String,
+    pub binary_path: Option<String>,
+    pub binary_exists: bool,
+    pub reachable: bool,
+    pub has_other_hooks: bool,
+    pub repo_path: String,
 }
 
 fn extract_added_diff_lines(diff: &str) -> String {
@@ -1521,7 +1536,7 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
         )?;
         let df = run_git_checked_str(
             &canonical_repo,
-            &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"],
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--cached"],
         )?;
         (ns, df)
     } else {
@@ -1537,7 +1552,7 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
             )?;
             let df = run_git_checked_str(
                 &canonical_repo,
-                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"],
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"],
             )?;
             (ns, df)
         } else {
@@ -1547,13 +1562,15 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
             )?;
             let df = run_git_checked_str(
                 &canonical_repo,
-                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"],
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--cached"],
             )?;
             (ns, df)
         }
     };
 
-    let (numstat_files, _, _, _, tracked_binaries) = parse_numstat(&numstat_raw);
+    let (numstat_files, _, _, tracked_paths, tracked_binaries) = parse_numstat(&numstat_raw);
+    let tracked_set: std::collections::HashSet<String> = tracked_paths.into_iter().collect();
+    let (tracked_text_files_scanned, _, _, _) = parse_diff_metrics(&diff);
     let mut warnings: Vec<String> = Vec::new();
     let mut incomplete_coverage = false;
 
@@ -1568,49 +1585,51 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
 
     let mut untracked_scanned = 0i64;
     if !staged_only {
-        if let Ok(porcelain_z) = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-z", "-uall"]) {
-            for entry in porcelain_z.split(|b| *b == 0) {
-                if entry.len() > 3 && &entry[0..3] == b"?? " {
-                    let rel = String::from_utf8_lossy(&entry[3..]).to_string();
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    match read_bounded_regular_file(root, &rel, 128_000) {
-                        Ok((bytes, _, truncated, _)) => {
-                            if bytes.contains(&0) {
+        // Fail closed if untracked enumeration fails (never silently ignore `git status` errors!)
+        let porcelain_z = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-z", "-uall"])?;
+        let mut seen_untracked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in porcelain_z.split(|b| *b == 0) {
+            if entry.len() > 3 && &entry[0..3] == b"?? " {
+                let rel = String::from_utf8_lossy(&entry[3..]).to_string();
+                if rel.is_empty() || tracked_set.contains(&rel) || !seen_untracked.insert(rel.clone()) {
+                    continue;
+                }
+                match read_bounded_regular_file(root, &rel, 1_048_576) {
+                    Ok((bytes, _, truncated, _)) => {
+                        if bytes.contains(&0) {
+                            incomplete_coverage = true;
+                            warnings.push(format!("Cobertura incompleta: arquivo novo binário `{rel}`."));
+                        } else {
+                            if truncated {
                                 incomplete_coverage = true;
-                                warnings.push(format!("Cobertura incompleta: arquivo novo binário `{rel}`."));
-                            } else {
-                                if truncated {
-                                    incomplete_coverage = true;
-                                    warnings.push(format!("Cobertura parcial: arquivo novo `{rel}` excedeu 128 KB."));
-                                }
-                                untracked_scanned += 1;
-                                diff.push_str(&format!("\ndiff --git a/{rel} b/{rel}\n+++ b/{rel}\n"));
-                                for line in String::from_utf8_lossy(&bytes).lines() {
-                                    diff.push('+');
-                                    diff.push_str(line);
-                                    diff.push('\n');
-                                }
+                                warnings.push(format!("Cobertura parcial: arquivo novo `{rel}` excedeu 1 MB."));
+                            }
+                            untracked_scanned += 1;
+                            diff.push_str(&format!("\ndiff --git a/{rel} b/{rel}\n+++ b/{rel}\n"));
+                            for line in String::from_utf8_lossy(&bytes).lines() {
+                                diff.push('+');
+                                diff.push_str(line);
+                                diff.push('\n');
                             }
                         }
-                        Err(reason) => {
-                            incomplete_coverage = true;
-                            warnings.push(format!("Cobertura incompleta: `{rel}` ({reason})."));
-                        }
+                    }
+                    Err(reason) => {
+                        incomplete_coverage = true;
+                        warnings.push(format!("Cobertura incompleta: `{rel}` ({reason})."));
                     }
                 }
             }
         }
     }
 
-    let (text_files_scanned, _, _, _) = parse_diff_metrics(&diff);
-    let files_scanned = numstat_files.max(text_files_scanned) + untracked_scanned;
+    // Deduplicated total: tracked files (numstat vs parsed) + newly appended untracked files (never double-counted!)
+    let (all_text_files_scanned, _, _, _) = parse_diff_metrics(&diff);
+    let files_scanned = (numstat_files + untracked_scanned).max(all_text_files_scanned);
     let mut risks = static_risk_scan(&diff);
 
-    // Fail closed if numstat proves non-binary files changed yet textual diff came back empty!
+    // Fail closed if numstat proves non-binary tracked files changed yet textual tracked diff came back empty!
     let expected_text_files = numstat_files.saturating_sub(tracked_binaries.len() as i64);
-    let unexplained_gap = expected_text_files > 0 && text_files_scanned == 0;
+    let unexplained_gap = expected_text_files > 0 && tracked_text_files_scanned == 0;
     if unexplained_gap {
         incomplete_coverage = true;
         risks.push(format!(
@@ -1646,25 +1665,94 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
         warnings,
         has_secrets,
         incomplete_coverage,
+        coverage_complete: !incomplete_coverage,
     })
 }
 
 const GUARD_HOOK_BEGIN: &str = "# EQUINOX-GUARD:BEGIN";
 const GUARD_HOOK_END: &str = "# EQUINOX-GUARD:END";
 
-/// Safely installs a reversible fenced pre-commit hook block into the repository's Git hooks dir
-/// (works in regular repos AND linked worktrees via `git rev-parse --git-path hooks/pre-commit`),
-/// preserving 100% of any existing pre-commit hook (Husky, Lefthook, custom scripts).
-pub fn install_guard_hook(repo_path: &str) -> Result<String> {
-    let canonical_repo = canonicalize_repo_path(repo_path);
-    let hook_rel = run_git_checked_str(&canonical_repo, &["rev-parse", "--git-path", "hooks/pre-commit"])?
+fn resolve_guard_hook_path(canonical_repo: &str) -> Result<std::path::PathBuf> {
+    let hook_rel = run_git_checked_str(canonical_repo, &["rev-parse", "--git-path", "hooks/pre-commit"])?
         .trim()
         .to_string();
-    let hook_path = if Path::new(&hook_rel).is_absolute() {
+    Ok(if Path::new(&hook_rel).is_absolute() {
         std::path::PathBuf::from(&hook_rel)
     } else {
-        Path::new(&canonical_repo).join(&hook_rel)
-    };
+        Path::new(canonical_repo).join(&hook_rel)
+    })
+}
+
+/// Inspects whether Equinox Guard is installed, reachable (not shadowed by an earlier `exit`/`exec`),
+/// and points to an existing executable on disk.
+pub fn guard_hook_status(repo_path: &str) -> Result<GuardHookStatus> {
+    let canonical_repo = canonicalize_repo_path(repo_path);
+    let hook_path = resolve_guard_hook_path(&canonical_repo)?;
+    if !hook_path.exists() {
+        return Ok(GuardHookStatus {
+            installed: false,
+            hook_path: hook_path.to_string_lossy().to_string(),
+            binary_path: None,
+            binary_exists: false,
+            reachable: false,
+            has_other_hooks: false,
+            repo_path: canonical_repo,
+        });
+    }
+    let content = std::fs::read_to_string(&hook_path)
+        .map_err(|e| anyhow!("Falha ao ler hook em {}: {e}", hook_path.display()))?;
+    let (installed, binary_path, binary_exists, reachable, has_other_hooks) =
+        if let (Some(s), Some(e)) = (content.find(GUARD_HOOK_BEGIN), content.find(GUARD_HOOK_END)) {
+            let before = &content[..s];
+            let block_body = &content[s..e];
+            let after = &content[e + GUARD_HOOK_END.len()..];
+            // Check whether any non-comment command BEFORE our fenced block runs `exit` or `exec` unconditionally
+            let shadowed = before.lines().any(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !t.starts_with('#')
+                    && (t.starts_with("exit ") || t == "exit" || t.starts_with("exec "))
+            });
+            let bin = block_body.lines().find_map(|l| {
+                let t = l.trim();
+                if let Some(rest) = t.strip_prefix('"') {
+                    rest.split('"').next().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            });
+            let bin_ok = bin
+                .as_deref()
+                .map(|p| Path::new(p).is_file() || p == "equinox")
+                .unwrap_or(false);
+            let other = format!("{before}\n{after}")
+                .lines()
+                .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
+            (true, bin, bin_ok, !shadowed && bin_ok, other)
+        } else {
+            let other = content
+                .lines()
+                .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
+            (false, None, false, false, other)
+        };
+    Ok(GuardHookStatus {
+        installed,
+        hook_path: hook_path.to_string_lossy().to_string(),
+        binary_path,
+        binary_exists,
+        reachable,
+        has_other_hooks,
+        repo_path: canonical_repo,
+    })
+}
+
+/// Safely installs a reversible fenced pre-commit hook block into the repository's Git hooks dir
+/// (works in regular repos AND linked worktrees via `git rev-parse --git-path hooks/pre-commit`),
+/// PREPENDING right after `#!` so existing `exit 0` / `exec` hooks can never make the guard unreachable,
+/// while preserving 100% of any existing pre-commit hook (Husky, Lefthook, custom scripts).
+pub fn install_guard_hook(repo_path: &str) -> Result<String> {
+    let canonical_repo = canonicalize_repo_path(repo_path);
+    let hook_path = resolve_guard_hook_path(&canonical_repo)?;
     if let Some(parent) = hook_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1675,16 +1763,27 @@ pub fn install_guard_hook(repo_path: &str) -> Result<String> {
     let block = format!(
         "{GUARD_HOOK_BEGIN}\n\"{exe}\" guard --staged \".\" || exit $?\n{GUARD_HOOK_END}\n"
     );
-    let existing = std::fs::read_to_string(&hook_path).unwrap_or_default();
+    // Fail closed if existing hook file cannot be read — NEVER fall back to empty & overwrite!
+    let existing = if hook_path.exists() {
+        std::fs::read_to_string(&hook_path).map_err(|e| {
+            anyhow!(
+                "Não foi possível ler o hook pré-commit existente em {} ({e}) — operação abortada para preservar seu hook.",
+                hook_path.display()
+            )
+        })?
+    } else {
+        String::new()
+    };
     let updated = if let (Some(s), Some(e)) = (existing.find(GUARD_HOOK_BEGIN), existing.find(GUARD_HOOK_END)) {
         let after_end = e + GUARD_HOOK_END.len();
-        let tail = existing[after_end..].trim_start_matches('\n').trim_start_matches('\r');
-        format!("{}{}{}", &existing[..s], block, tail)
+        let tail = existing[after_end..].trim_start_matches('\r').trim_start_matches('\n');
+        // Strip old block first, then re-prepend right after shebang so upgrades also fix unreachable positions!
+        let stripped = format!("{}{}", existing[..s].trim_end_matches('\r').trim_end_matches('\n'), if tail.is_empty() { String::new() } else { format!("\n{tail}") });
+        prepend_block_after_shebang(&stripped, &block)
     } else if existing.trim().is_empty() {
         format!("#!/bin/sh\n{block}")
     } else {
-        let sep = if existing.ends_with('\n') { "" } else { "\n" };
-        format!("{existing}{sep}\n{block}")
+        prepend_block_after_shebang(&existing, &block)
     };
     std::fs::write(&hook_path, updated)?;
     #[cfg(unix)]
@@ -1693,9 +1792,30 @@ pub fn install_guard_hook(repo_path: &str) -> Result<String> {
         let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
     }
     Ok(format!(
-        "Hook pré-commit instalado com segurança em {} (bloco isolado; hooks existentes preservados). Remova a qualquer hora com `equinox guard uninstall`.",
+        "Hook pré-commit instalado com segurança em {} (bloco inserido no topo; hooks existentes preservados). Remova a qualquer hora com `equinox guard uninstall`.",
         hook_path.display()
     ))
+}
+
+fn prepend_block_after_shebang(existing: &str, block: &str) -> String {
+    let trimmed = existing.trim_start_matches('\u{feff}');
+    if trimmed.starts_with("#!") {
+        if let Some(nl) = trimmed.find('\n') {
+            let shebang = &trimmed[..=nl];
+            let rest = trimmed[nl + 1..].trim_start_matches('\r').trim_start_matches('\n');
+            if rest.is_empty() {
+                return format!("{shebang}{block}");
+            }
+            return format!("{shebang}{block}\n{rest}");
+        }
+        return format!("{trimmed}\n{block}");
+    }
+    let body = trimmed.trim_start_matches('\r').trim_start_matches('\n');
+    if body.is_empty() {
+        format!("#!/bin/sh\n{block}")
+    } else {
+        format!("#!/bin/sh\n{block}\n{body}")
+    }
 }
 
 pub fn uninstall_guard_hook(repo_path: &str) -> Result<String> {
@@ -1741,6 +1861,42 @@ fn strip_sql_inline_comment(line: &str) -> &str {
         Some(idx) => &line[..idx],
         None => line,
     }
+}
+
+/// Splits a SQL line on `;` outside single-quoted string literals (honoring `''` and `\'` escapes),
+/// keeping the trailing `;` attached to each completed statement slice.
+fn split_sql_statements_outside_quotes(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut in_sq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b';' {
+            parts.push(&s[start..=i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
 }
 
 fn strip_js_inline_comment(line: &str) -> &str {
@@ -1849,7 +2005,9 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
-        // Track removed WHERE clauses inside SQL hunks (`-WHERE id = 1` without a replacement `+WHERE ...`)
+        // Track removed WHERE clauses inside SQL hunks (`-WHERE id = 1` without a replacement `+WHERE ...`).
+        // IMPORTANT: Do NOT set `hunk_has_sql_dml` solely from removed (`-`) lines — deleting an entire old
+        // `DELETE FROM ... WHERE ...` query leaves no surviving destructive SQL!
         if let Some(removed) = line.strip_prefix('-') {
             let trimmed = removed.trim();
             if !is_comment_only_line(trimmed) {
@@ -1858,18 +2016,16 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
                 if re.sql_where.is_match(&stripped) {
                     hunk_removed_where = true;
                 }
-                if re.sql_start.is_match(&stripped) {
-                    hunk_has_sql_dml = true;
-                }
             }
             continue;
         }
-        // Context lines (` `) inside a hunk can carry `UPDATE`/`DELETE` while a `-` line removes its `WHERE`!
+        // Context lines (` `) inside a hunk carry surviving `UPDATE`/`DELETE` while a `-` line removes its `WHERE`!
         if let Some(ctx) = line.strip_prefix(' ') {
             let trimmed = ctx.trim();
             if !is_comment_only_line(trimmed) {
                 let code = strip_sql_inline_comment(trimmed);
-                if re.sql_start.is_match(code) {
+                let stripped = re.sql_single_str.replace_all(code, "''");
+                if re.sql_start.is_match(&stripped) {
                     hunk_has_sql_dml = true;
                 }
             }
@@ -1902,26 +2058,34 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_console_log = true;
         }
 
-        // Multiline statement-aware SQL hazard tracking (strips `--` comments AND `'...'` string literals!)
+        // Statement-by-statement multiline SQL hazard tracking (splits on `;` OUTSIDE single-quoted literals
+        // so `DELETE FROM a WHERE id=1; DELETE FROM b;` NEVER lets the first WHERE mask the second statement!)
         let sql_code = strip_sql_inline_comment(trimmed);
         if re.sql_drop.is_match(sql_code) {
             has_unsafe_sql = true;
         }
-        let stripped_line = re.sql_single_str.replace_all(sql_code, "''");
-        if re.sql_where.is_match(&stripped_line) {
-            hunk_added_where = true;
-        }
-        if !sql_buf.is_empty() {
-            sql_buf.push(' ');
-            sql_buf.push_str(sql_code);
-            if sql_code.contains(';') {
-                flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+        for seg in split_sql_statements_outside_quotes(sql_code) {
+            let seg_trimmed = seg.trim();
+            if seg_trimmed.is_empty() {
+                continue;
             }
-        } else if re.sql_start.is_match(&stripped_line) {
-            hunk_has_sql_dml = true;
-            sql_buf.push_str(sql_code);
-            if sql_code.contains(';') {
-                flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+            let stripped_seg = re.sql_single_str.replace_all(seg_trimmed, "''");
+            if re.sql_where.is_match(&stripped_seg) {
+                hunk_added_where = true;
+            }
+            let ends_stmt = seg_trimmed.ends_with(';');
+            if !sql_buf.is_empty() {
+                sql_buf.push(' ');
+                sql_buf.push_str(seg_trimmed);
+                if ends_stmt {
+                    flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+                }
+            } else if re.sql_start.is_match(&stripped_seg) {
+                hunk_has_sql_dml = true;
+                sql_buf.push_str(seg_trimmed);
+                if ends_stmt {
+                    flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+                }
             }
         }
 
@@ -2198,5 +2362,88 @@ mod tests {
         );
         assert!(!picked.contains(&"claude".to_string()));
         assert_eq!(picked, vec!["codex".to_string(), "local".to_string()]);
+    }
+
+    #[test]
+    fn cycle7_redacts_ts_typed_and_multiline_credentials_and_handles_sql_multistmt_and_hook_prepend() {
+        // Codex C1: TypeScript typed & multiline credential assignments
+        let ts_raw = concat!(
+            "+const token: string = \"demo_credential_xyz\";\n",
+            "+let apiKey: string | undefined = \"demo_credential_abc\";\n",
+            "+const secretKey =\n",
+            "+  \"multiline_credential_999\";\n",
+            "+const session: Option<&str> =\n",
+            "+  `backtick_multiline_777`;\n",
+        );
+        assert!(
+            has_unresolved_secret_marker(ts_raw),
+            "Raw TS typed/multiline credentials must trigger unresolved secret detector"
+        );
+        let cleaned = redact_secrets_in_diff(ts_raw);
+        for leak in [
+            "demo_credential_xyz",
+            "demo_credential_abc",
+            "multiline_credential_999",
+            "backtick_multiline_777",
+        ] {
+            assert!(!cleaned.contains(leak), "Leaked `{leak}` in:\n{cleaned}");
+        }
+        assert!(
+            !has_unresolved_secret_marker(&cleaned),
+            "Redacted output must clear unresolved detector:\n{cleaned}"
+        );
+
+        // Codex M6: Multi-statement SQL on one line (guarded 1st stmt MUST NOT mask unguarded 2nd stmt)
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+DELETE FROM a WHERE id = 1; DELETE FROM b;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva"))
+        );
+        // Deletion-only SQL hunk MUST PASS (nothing destructive survives!)
+        assert!(
+            static_risk_scan("@@ -1,2 +0,0 @@\n-DELETE FROM old_table\n-WHERE id = 1;\n")
+                .is_empty(),
+            "Deletion-only SQL hunk must not trigger destructive SQL risk"
+        );
+        // Semicolon inside single-quoted literal with valid WHERE MUST PASS
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE users SET note = 'a;b' WHERE id = 1;\n")
+                .is_empty()
+        );
+
+        // Codex H4: Prepending guard hook before existing `exit 0` makes guard reachable
+        let existing = "#!/bin/sh\necho user-hook\nexit 0\n";
+        let block = format!("{GUARD_HOOK_BEGIN}\n\"equinox\" guard --staged \".\" || exit $?\n{GUARD_HOOK_END}\n");
+        let merged = prepend_block_after_shebang(existing, &block);
+        let guard_pos = merged.find(GUARD_HOOK_BEGIN).unwrap();
+        let exit_pos = merged.find("exit 0").unwrap();
+        assert!(guard_pos < exit_pos, "Guard block must precede existing `exit 0`:\n{merged}");
+        assert!(merged.contains("echo user-hook"));
+    }
+
+    #[test]
+    fn cycle7_guard_handles_diff_noprefix_and_deduplicates_untracked_counts() {
+        let tmp = std::env::temp_dir().join(format!("eq_noprefix_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run_git = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&tmp).args(args).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@equinox.local"]);
+        run_git(&["config", "user.name", "Equinox"]);
+        run_git(&["config", "diff.noprefix", "true"]);
+        std::fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        // Modify tracked file + add 1 untracked text file (expect files_scanned == 2, NOT 3!)
+        std::fs::write(tmp.join("a.txt"), "hello world\n").unwrap();
+        std::fs::write(tmp.join("b.txt"), "safe content\n").unwrap();
+
+        let rep = run_guard_scan(tmp.to_str().unwrap(), false).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(rep.passed, "Guard should pass under diff.noprefix=true: {:?}", rep.risks);
+        assert!(rep.coverage_complete);
+        assert_eq!(rep.files_scanned, 2, "Expected 2 deduplicated files, got {}", rep.files_scanned);
     }
 }

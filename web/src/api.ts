@@ -1800,6 +1800,29 @@ export interface ProjectEconomics {
   cost_per_task_usd: number;
   top_provider: string;
   local_savings_usd: number;
+  is_other_bucket?: boolean;
+  other_count?: number;
+}
+
+export interface GuardHookStatus {
+  installed: boolean;
+  hook_path: string;
+  binary_path: string | null;
+  binary_exists: boolean;
+  reachable: boolean;
+  has_other_hooks: boolean;
+  repo_path: string;
+}
+
+export interface GuardReport {
+  passed: boolean;
+  staged_only: boolean;
+  files_scanned: number;
+  risks: string[];
+  warnings: string[];
+  has_secrets: boolean;
+  incomplete_coverage: boolean;
+  coverage_complete: boolean;
 }
 
 export interface ModelEconomics {
@@ -2498,7 +2521,17 @@ export const api = {
     reason?: string;
     ttl_mins?: number;
   }) =>
-    req<{ acquired: AgentFileLease[]; conflicts: Array<{ requested_file: string; held_by_provider: string; reason: string }> }>(
+    req<{
+      acquired: AgentFileLease[];
+      conflicts: Array<{
+        requested_file: string;
+        held_by_provider: string;
+        held_by_session?: string;
+        existing_pattern?: string;
+        reason: string;
+        expires_at?: string;
+      }>;
+    }>(
       '/api/orchestrator/leases',
       { method: 'POST', body: JSON.stringify(body) }
     ),
@@ -2815,6 +2848,23 @@ export const api = {
     }),
   arenaCancel: () =>
     req<{ ok: boolean; cancelled: boolean }>('/api/arena/cancel', { method: 'POST', body: '{}' }),
+  guardStatus: (repo_path: string) =>
+    req<GuardHookStatus>(`/api/guard/status?repo_path=${encodeURIComponent(repo_path)}`),
+  guardInstall: (repo_path: string) =>
+    req<{ ok: boolean; message: string; status: GuardHookStatus }>('/api/guard/install', {
+      method: 'POST',
+      body: JSON.stringify({ repo_path }),
+    }),
+  guardUninstall: (repo_path: string) =>
+    req<{ ok: boolean; message: string; status: GuardHookStatus }>('/api/guard/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ repo_path }),
+    }),
+  guardScan: (repo_path: string, staged_only = false) =>
+    req<GuardReport>('/api/guard/scan', {
+      method: 'POST',
+      body: JSON.stringify({ repo_path, staged_only }),
+    }),
 };
 
 export function fmtMoney(

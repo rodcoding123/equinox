@@ -25,7 +25,7 @@ import {
   PlanComboEvaluation,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
-import { providerColor } from './InsightCharts';
+import { providerColor } from './providerColor';
 
 interface Props {
   refreshTick: number;

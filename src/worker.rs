@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
@@ -969,6 +969,7 @@ Rules:
     let mut finished_summary: Option<String> = None;
     let mut last_verify_passed: Option<bool> = None;
     let mut last_verify_output: Option<String> = None;
+    let mut last_verified_patch_sha: Option<String> = None;
     let mut edited_since_verify = false;
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
@@ -1197,26 +1198,84 @@ Rules:
             let tc = &resp.tool_calls[idx];
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
-            let (ok, output) = if tc.name == "run_verify" {
+            let (ok, output, official_verify_sha) = if tc.name == "run_verify" {
                 let _vguard = verify_gate().lock().await;
-                let ws = workspace_dir.clone();
-                let rr = effective_repo_root.clone();
-                let tname = tc.name.clone();
-                let targs = tc.arguments.clone();
-                let vcmd = wo.verify_cmd.clone();
-                tokio::task::spawn_blocking(move || {
-                    execute_worker_tool(&ws, &rr, &tname, &targs, vcmd.as_deref())
-                })
-                .await
-                .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")))
+                let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+                let requested_override = tc
+                    .arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                // C2: NEVER allow a worker-supplied override command to substitute for `wo.verify_cmd` or self-certify!
+                let is_official = match (req_verify, requested_override) {
+                    (Some(_), None) => true,
+                    (Some(expected), Some(ov)) if ov == expected => true,
+                    _ => false,
+                };
+                if req_verify.is_some() && !is_official {
+                    (
+                        false,
+                        format!(
+                            "Override rejeitado: `run_verify` deve executar exatamente o `verify_cmd` configurado (`{}`). Omita `command` para executar a verificação oficial.",
+                            req_verify.unwrap_or_default()
+                        ),
+                        None,
+                    )
+                } else {
+                    let pre_sha = if is_official {
+                        wo.worktree_path
+                            .as_deref()
+                            .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
+                            .map(|b| sha256_bytes(&b))
+                    } else {
+                        None
+                    };
+                    let ws = workspace_dir.clone();
+                    let rr = effective_repo_root.clone();
+                    let tname = tc.name.clone();
+                    let targs = tc.arguments.clone();
+                    let vcmd = wo.verify_cmd.clone();
+                    let (mut v_ok, mut v_out) = tokio::task::spawn_blocking(move || {
+                        execute_worker_tool(&ws, &rr, &tname, &targs, vcmd.as_deref())
+                    })
+                    .await
+                    .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")));
+
+                    let mut certified_sha: Option<String> = None;
+                    if is_official && v_ok {
+                        if let Some(wt_str) = wo.worktree_path.as_deref() {
+                            match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                                Ok(post_bytes) => {
+                                    let post_sha = sha256_bytes(&post_bytes);
+                                    if pre_sha.as_deref() != Some(post_sha.as_str()) {
+                                        // H1: Reject mid-verification mutation (pre-verify != post-verify)
+                                        v_ok = false;
+                                        v_out = format!(
+                                            "TOCTOU rejeitado: a worktree mudou durante a verificação (pre != post).\n{v_out}"
+                                        );
+                                    } else if !post_bytes.is_empty() {
+                                        certified_sha = Some(post_sha);
+                                    }
+                                }
+                                Err(e) => {
+                                    v_ok = false;
+                                    v_out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{v_out}");
+                                }
+                            }
+                        }
+                    }
+                    (v_ok, v_out, if is_official { certified_sha } else { None })
+                }
             } else {
-                execute_worker_tool(
+                let (t_ok, t_out) = execute_worker_tool(
                     &workspace_dir,
                     &effective_repo_root,
                     &tc.name,
                     &tc.arguments,
                     wo.verify_cmd.as_deref(),
-                )
+                );
+                (t_ok, t_out, None)
             };
 
             if !ok && tc.name != "run_verify" {
@@ -1224,6 +1283,7 @@ Rules:
             }
             if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
                 edited_since_verify = true;
+                last_verified_patch_sha = None;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
                     let clean = p.trim().replace('\\', "/");
                     if !clean.is_empty() {
@@ -1232,9 +1292,24 @@ Rules:
                 }
             }
             if tc.name == "run_verify" {
-                last_verify_passed = Some(ok);
-                last_verify_output = Some(output.clone());
-                edited_since_verify = false;
+                let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+                let requested_override = tc
+                    .arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                let is_official = match (req_verify, requested_override) {
+                    (Some(_), None) => true,
+                    (Some(expected), Some(ov)) if ov == expected => true,
+                    _ => false,
+                };
+                if is_official {
+                    last_verify_passed = Some(ok);
+                    last_verify_output = Some(output.clone());
+                    last_verified_patch_sha = if ok { official_verify_sha } else { None };
+                    edited_since_verify = false;
+                }
             }
             if tc.name == "finish" {
                 let (missing_all, missing_tests) =
@@ -1335,15 +1410,44 @@ Rules:
         }
     }
 
-    // Final verification gate if verify_cmd exists and edits happened since last run
+    // Final verification gate if verify_cmd exists and edits happened since last official run
     if wo.error.is_none() {
-        if let Some(vcmd) = wo.verify_cmd.as_deref() {
+        if let Some(vcmd) = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             if last_verify_passed.is_none() || edited_since_verify {
                 let _vguard = verify_gate().lock().await;
+                let pre_sha = wo
+                    .worktree_path
+                    .as_deref()
+                    .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
+                    .map(|b| sha256_bytes(&b));
                 let vt0 = Instant::now();
-                let (ok, out) = run_shell_in_dir_with_repo(&workspace_dir, Some(&effective_repo_root), vcmd);
+                let (mut ok, mut out) =
+                    run_shell_in_dir_with_repo(&workspace_dir, Some(&effective_repo_root), vcmd);
+                let mut certified_sha: Option<String> = None;
+                if ok {
+                    if let Some(wt_str) = wo.worktree_path.as_deref() {
+                        match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                            Ok(post_bytes) => {
+                                let post_sha = sha256_bytes(&post_bytes);
+                                if pre_sha.as_deref() != Some(post_sha.as_str()) {
+                                    ok = false;
+                                    out = format!(
+                                        "TOCTOU rejeitado: a worktree mudou durante a verificação final (pre != post).\n{out}"
+                                    );
+                                } else if !post_bytes.is_empty() {
+                                    certified_sha = Some(post_sha);
+                                }
+                            }
+                            Err(e) => {
+                                ok = false;
+                                out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{out}");
+                            }
+                        }
+                    }
+                }
                 last_verify_passed = Some(ok);
                 last_verify_output = Some(out.clone());
+                last_verified_patch_sha = if ok { certified_sha } else { None };
                 let _ = db.add_work_order_step(
                     &wo.id,
                     wo.steps_taken + 1,
@@ -1448,20 +1552,32 @@ Rules:
         }
     }
 
-    // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
-    wo.frontier_tokens_saved =
-        crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
-
-    // Bind verified worktree patch digest (SHA-256 of full untruncated diff) so apply_worktree_to_repo rejects post-verify TOCTOU mutations!
+    // H1: Confirm the live worktree diff STILL matches the exact SHA-256 captured DURING verification (zero post-verify TOCTOU!).
     if wo.status == "succeeded" && wo.verify_passed == Some(true) {
         if let Some(ref wt_str) = wo.worktree_path {
-            if let Ok(full_diff) = capture_full_worktree_diff_raw(Path::new(wt_str)) {
-                if !full_diff.trim().is_empty() {
-                    wo.verified_patch_sha256 = Some(sha256_hex(&full_diff));
+            match (last_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
+                (Some(certified), Ok(live_bytes)) if !live_bytes.is_empty() && sha256_bytes(&live_bytes) == certified => {
+                    wo.verified_patch_sha256 = Some(certified.to_string());
+                }
+                (Some(_), Ok(_)) => {
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
+                    wo.verified_patch_sha256 = None;
+                    wo.error = Some(
+                        "TOCTOU bloqueado: o diff na worktree mudou entre a verificação e o fechamento do Work Order."
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    wo.verified_patch_sha256 = None;
                 }
             }
         }
     }
+
+    // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
+    wo.frontier_tokens_saved =
+        crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
 
     let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
     wo.diff_lines_added = added;
@@ -1760,12 +1876,13 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     let repo_root = git_toplevel(repo_raw).unwrap_or_else(|| repo_raw.to_path_buf());
     let repo = repo_root.as_path();
 
-    // Capture full untruncated deterministic patch and verify SHA-256 matches the exact verified snapshot (zero TOCTOU!)
-    let diff = capture_full_worktree_diff_raw(wt)?;
-    if diff.trim().is_empty() {
+    // Capture exact untruncated raw bytes against HEAD (includes staged + unstaged + intent-to-add, checks git exit status!)
+    // and verify SHA-256 matches the exact verified snapshot (zero TOCTOU, zero lossy UTF-8!).
+    let raw_diff = capture_full_worktree_diff_bytes(wt)?;
+    if raw_diff.is_empty() || raw_diff.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(anyhow!("Worktree has no changes to apply"));
     }
-    let live_sha = sha256_hex(&diff);
+    let live_sha = sha256_bytes(&raw_diff);
     match wo.verified_patch_sha256.as_deref() {
         Some(expected) if expected == live_sha => {}
         Some(_) => {
@@ -1780,18 +1897,25 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         }
     }
 
-    let patch_file = std::env::temp_dir().join(format!("{}.patch", wo.id));
-    std::fs::write(&patch_file, &diff)?;
-
-    let out = Command::new("git")
+    // H2: Pipe the exact verified raw bytes directly into `git apply -` via stdin (ZERO predictable temp patch file on disk!)
+    use std::io::Write;
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .arg("apply")
-        .arg("--whitespace=nowarn")
-        .arg(&patch_file)
-        .output()
-        .context("Failed executing git apply")?;
-    let _ = std::fs::remove_file(&patch_file);
+        .args(["apply", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed spawning git apply")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&raw_diff)
+            .context("Failed piping verified patch bytes to git apply stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("Failed waiting for git apply")?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2514,14 +2638,22 @@ fn execute_worker_tool(
             }
         }
         "run_verify" => {
-            let cmd = args
+            let override_cmd = args
                 .get("command")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .or(default_verify_cmd);
-            match cmd {
-                Some(c) => run_shell_in_dir_with_repo(workspace, Some(repo_root), c),
-                None => (false, "No verification command configured".to_string()),
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let default_cmd = default_verify_cmd.map(|s| s.trim()).filter(|s| !s.is_empty());
+            match (default_cmd, override_cmd) {
+                (Some(expected), Some(ov)) if ov != expected => (
+                    false,
+                    format!(
+                        "Override rejected: configured verify_cmd is `{expected}`. Omit `command` to run official verification."
+                    ),
+                ),
+                (Some(expected), _) => run_shell_in_dir_with_repo(workspace, Some(repo_root), expected),
+                (None, Some(ov)) => run_shell_in_dir_with_repo(workspace, Some(repo_root), ov),
+                (None, None) => (false, "No verification command configured".to_string()),
             }
         }
         "finish" => {
@@ -2921,30 +3053,58 @@ fn strip_tool_call_xml(text: &str) -> String {
         .to_string()
 }
 
-fn sha256_hex(input: &str) -> String {
+fn sha256_bytes(input: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(input.as_bytes());
+    h.update(input);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn capture_full_worktree_diff_raw(dir: &Path) -> Result<String> {
+/// Captures exact, untruncated raw patch bytes of a worktree against HEAD (includes staged + unstaged + untracked),
+/// strictly validating every git exit code and suppressing external diff/textconv/noprefix configs.
+fn capture_full_worktree_diff_bytes(dir: &Path) -> Result<Vec<u8>> {
     // Include untracked files in diff via temporary intent-to-add (`git add -N .`) inside isolated worktree
-    let _ = Command::new("git")
+    let add_out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["add", "-N", "."])
-        .output();
-    let out = Command::new("git")
+        .output()
+        .context("Failed executing git add -N . in worktree")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        return Err(anyhow!("git add -N . failed in worktree: {stderr}"));
+    }
+    let has_head = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
-        .output()?;
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    if has_head {
+        cmd.arg("HEAD");
+    }
+    let out = cmd.output().context("Failed executing git diff in worktree")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("git diff failed in worktree: {stderr}"));
+    }
+    Ok(out.stdout)
 }
 
 fn capture_git_diff(dir: &Path) -> Result<String> {
-    let diff = capture_full_worktree_diff_raw(dir)?;
+    let bytes = capture_full_worktree_diff_bytes(dir)?;
+    let diff = String::from_utf8_lossy(&bytes);
     Ok(truncate(&diff, 32_000))
 }
 
@@ -2954,8 +3114,26 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
     }
     let mut sorted: Vec<&String> = touched.iter().collect();
     sorted.sort();
+    let has_head = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(["diff", "--no-color", "--"]);
+    cmd.arg("-C").arg(dir).args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    if has_head {
+        cmd.arg("HEAD");
+    }
+    cmd.arg("--");
     for p in &sorted {
         cmd.arg(p);
     }
@@ -3439,4 +3617,18 @@ fn apply_resilient_patch(
     Err(format!(
         "old_text not found in {rel}.{hint} Tip: call `read_file` and use `replace_lines(path, start_line, end_line, new_text)` (or `write_file` for small files <= 250 lines)."
     ))
+}
+
+#[cfg(test)]
+mod cycle7_verify_tests {
+    use super::*;
+
+    #[test]
+    fn run_verify_rejects_worker_command_override_when_verify_cmd_is_configured() {
+        let tmp = std::env::temp_dir();
+        let args = json!({ "command": "echo fake_pass" });
+        let (ok, out) = execute_worker_tool(&tmp, &tmp, "run_verify", &args, Some("cargo test"));
+        assert!(!ok, "Worker override must NOT pass when verify_cmd is configured");
+        assert!(out.contains("Override rejected"), "Expected explicit override rejection, got: {out}");
+    }
 }

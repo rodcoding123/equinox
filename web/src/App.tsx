@@ -36,6 +36,11 @@ export default function App() {
   const sseTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Sync browser tab title with active PT/EN locale
+  useEffect(() => {
+    document.title = locale === 'en' ? 'Equinox — Your AIs in sync' : 'Equinox — Suas IAs em sincronia';
+  }, [locale]);
+
   // Defer secondary Ombro HUD chunk until browser idle after initial paint
   useEffect(() => {
     const id = window.setTimeout(() => setHudReady(true), 1200);

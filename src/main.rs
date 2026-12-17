@@ -868,11 +868,22 @@ async fn main() -> Result<()> {
             } else if target.eq_ignore_ascii_case("uninstall") {
                 let msg = review::uninstall_guard_hook(&repo)?;
                 println!("{msg}");
+            } else if target.eq_ignore_ascii_case("status") {
+                let st = review::guard_hook_status(&repo)?;
+                println!(
+                    "[EQUINOX GUARD STATUS] installed={} reachable={} binary_exists={} hook={}",
+                    st.installed, st.reachable, st.binary_exists, st.hook_path
+                );
             } else {
                 let rep = review::run_guard_scan(&target, staged)?;
+                let cov_badge = if rep.coverage_complete {
+                    "COBERTURA COMPLETA"
+                } else {
+                    "COBERTURA PARCIAL"
+                };
                 if rep.passed {
                     println!(
-                        "[EQUINOX GUARD PASS] {} arquivo(s) escaneado(s) ({}) — 0 bloqueadores.",
+                        "[EQUINOX GUARD PASS · {cov_badge}] {} arquivo(s) escaneado(s) ({}) — 0 bloqueadores.",
                         rep.files_scanned,
                         if rep.staged_only { "staged" } else { "working tree" }
                     );
@@ -884,7 +895,7 @@ async fn main() -> Result<()> {
                     }
                 } else {
                     eprintln!(
-                        "[EQUINOX GUARD BLOCKED] {} risco(s) crítico(s) em {} arquivo(s):",
+                        "[EQUINOX GUARD BLOCKED · {cov_badge}] {} risco(s) crítico(s) em {} arquivo(s):",
                         rep.risks.len(),
                         rep.files_scanned
                     );

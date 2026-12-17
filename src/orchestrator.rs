@@ -99,13 +99,49 @@ fn normalize_path_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_repo_wide_wildcard(norm: &str) -> bool {
+    matches!(norm, "*" | "**" | "**/*" | ".")
+}
+
+fn strip_wildcard_prefix(norm: &str) -> (String, bool) {
+    if is_repo_wide_wildcard(norm) {
+        return (String::new(), true);
+    }
+    if norm.contains('*') {
+        let prefix = norm
+            .split('*')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string();
+        (prefix, true)
+    } else {
+        (norm.to_string(), false)
+    }
+}
+
+fn is_path_within(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
 fn patterns_overlap(a: &str, b: &str) -> bool {
-    let na = normalize_path_key(a).trim_end_matches('*').to_string();
-    let nb = normalize_path_key(b).trim_end_matches('*').to_string();
-    if na.is_empty() || nb.is_empty() {
+    let ka = normalize_path_key(a);
+    let kb = normalize_path_key(b);
+    if ka.is_empty() || kb.is_empty() {
         return false;
     }
-    na == nb || na.starts_with(&nb) || nb.starts_with(&na)
+    if is_repo_wide_wildcard(&ka) || is_repo_wide_wildcard(&kb) {
+        return true;
+    }
+    let (pa, wa) = strip_wildcard_prefix(&ka);
+    let (pb, wb) = strip_wildcard_prefix(&kb);
+    if (wa && pa.is_empty()) || (wb && pb.is_empty()) {
+        return true;
+    }
+    if pa == pb {
+        return true;
+    }
+    (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
 
 pub fn acquire_file_leases(
@@ -113,8 +149,14 @@ pub fn acquire_file_leases(
     tx: &broadcast::Sender<String>,
     req: AcquireLeaseReq,
 ) -> Result<LeaseAcquireResult> {
-    if req.files.is_empty() {
-        return Err(anyhow!("Informe ao menos 1 arquivo ou padrão em `files`."));
+    let cleaned_files: Vec<String> = req
+        .files
+        .into_iter()
+        .map(|f| f.trim().replace('\\', "/"))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if cleaned_files.is_empty() {
+        return Err(anyhow!("Informe ao menos 1 arquivo ou padrão válido em `files`."));
     }
     let ttl = req.ttl_mins.unwrap_or(15).clamp(2, 180);
     let now = Utc::now();
@@ -130,11 +172,7 @@ pub fn acquire_file_leases(
     let mut acquired = Vec::new();
     let mut conflicts = Vec::new();
 
-    for file in req.files {
-        let f_clean = file.trim().replace('\\', "/");
-        if f_clean.is_empty() {
-            continue;
-        }
+    for f_clean in cleaned_files {
         let conflicting = existing.iter().find(|l| {
             normalize_path_key(&l.repo_path) == repo_norm
                 && patterns_overlap(&l.file_pattern, &f_clean)
@@ -1693,5 +1731,28 @@ pub async fn build_live_topology_snapshot(
             recent_jobs,
             active_economy,
         },
+    }
+}
+
+#[cfg(test)]
+mod lease_wildcard_tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_patterns_enforce_true_overlap_and_segment_boundaries() {
+        // Codex H3: Repo-wide wildcards `*` / `**` MUST overlap every file and wildcard!
+        assert!(patterns_overlap("*", "src/main.rs"));
+        assert!(patterns_overlap("src/main.rs", "*"));
+        assert!(patterns_overlap("*", "*"));
+        assert!(patterns_overlap("**", "web/src/App.tsx"));
+        // Directory wildcards respect path-segment boundaries
+        assert!(patterns_overlap("src/*", "src/worker.rs"));
+        assert!(patterns_overlap("src/**", "src/nested/file.rs"));
+        assert!(!patterns_overlap("src/*", "src2/worker.rs"));
+        // Exact files respect boundaries (no prefix false-positive on `app.ts` vs `app.ts.bak`)
+        assert!(patterns_overlap("src/app.ts", "./src/app.ts"));
+        assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));
+        // Empty patterns never match
+        assert!(!patterns_overlap("", "src/main.rs"));
     }
 }

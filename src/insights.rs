@@ -618,12 +618,14 @@ pub fn compute_benchmark_report(
         }
     }
 
-    // Daily Trend Series (last `min(days, 14)` days or `days`)
-    let span_days = days.clamp(1, 30) as i64;
+    // Daily Trend Series: cover EVERY UTC calendar day from `cutoff.date_naive()` through `now.date_naive()`
+    // (full 1..=90d support, zero boundary truncation on rolling windows like `days=2`!).
     let mut day_map: BTreeMap<String, (u64, u64, u64, u64, u64, u64, f64, u64)> = BTreeMap::new();
-    for d in (0..span_days).rev() {
-        let day_key = (now - Duration::days(d)).format("%Y-%m-%d").to_string();
-        day_map.insert(day_key, (0, 0, 0, 0, 0, 0, 0.0, 0));
+    let mut cur_day = cutoff.date_naive();
+    let end_day = now.date_naive();
+    while cur_day <= end_day {
+        day_map.insert(cur_day.format("%Y-%m-%d").to_string(), (0, 0, 0, 0, 0, 0, 0.0, 0));
+        cur_day += Duration::days(1);
     }
     for f in &facets {
         if let Some(e) = day_map.get_mut(&f.last_active_day) {
@@ -638,15 +640,19 @@ pub fn compute_benchmark_report(
             e.7 += 1;
         }
     }
+    let mut work_order_tokens_saved: u64 = 0;
     for w in &wos {
-        let day_key = w.created_at.chars().take(10).collect::<String>();
+        let day_key = chrono::DateTime::parse_from_rfc3339(&w.created_at)
+            .map(|dt| dt.with_timezone(&Utc).format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|_| w.created_at.chars().take(10).collect());
         let realized = crate::db::realized_work_order_tokens_saved(
             &w.status,
             w.verify_passed,
             w.frontier_tokens_saved,
-        );
+        ) as u64;
+        work_order_tokens_saved += realized;
         if let Some(e) = day_map.get_mut(&day_key) {
-            e.3 += realized as u64;
+            e.3 += realized;
             e.5 += 1;
         }
     }
@@ -760,7 +766,6 @@ pub fn compute_benchmark_report(
     let total_billable: u64 = providers.iter().map(|p| p.billable_tokens).sum();
     let total_saved: u64 = providers.iter().map(|p| p.tokens_saved).sum::<u64>()
         + savings_by_provider.get("local").map(|x| x.0).unwrap_or(0);
-    let work_order_tokens_saved: u64 = daily_series.iter().map(|d| d.saved_tokens).sum();
     let mcp_context_tokens_saved: u64 = total_saved.saturating_sub(work_order_tokens_saved);
     let est_usd_saved: f64 = round2(providers.iter().map(|p| p.est_usd_saved).sum());
     let total_friction: u64 = providers.iter().map(|p| p.friction_loops).sum();

@@ -12,6 +12,7 @@ import {
   Terminal,
   Workflow,
 } from 'lucide-react';
+import { useLocale } from '../i18n';
 import { HealthDrawer } from '../views/HealthView';
 import { SettingsTab } from './StudioSettingsModal';
 
@@ -30,40 +31,49 @@ export function CommandPalette({
   onOpenHealthDrawer,
   onOpenSettings,
 }: Props) {
+  const { t } = useLocale();
   const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
 
   useEffect(() => {
-    if (open) setQuery('');
+    if (open) {
+      setQuery('');
+      setActiveIdx(0);
+    }
   }, [open]);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query]);
 
   if (!open) return null;
 
   const actions = [
     {
       id: 'now',
-      label: 'Ir para Agora (Cockpit ao vivo)',
-      hint: 'Visão principal',
+      label: t('Ir para Agora (Cockpit ao vivo)', 'Go to Now (Live cockpit)'),
+      hint: t('Visão principal', 'Primary view'),
       icon: Sparkles,
       run: () => onNavigate('now'),
     },
     {
       id: 'flow',
-      label: 'Ir para Fluxo (Mapa, Partituras & Notas .md)',
-      hint: 'Orquestração',
+      label: t('Ir para Fluxo (Mapa, Partituras & Notas .md)', 'Go to Flow (Map, Templates & Notes .md)'),
+      hint: t('Orquestração', 'Orchestration'),
       icon: Workflow,
       run: () => onNavigate('flow'),
     },
     {
       id: 'health',
-      label: 'Ir para Saúde (Qualidade & Economia)',
-      hint: 'Insights',
+      label: t('Ir para Saúde (Qualidade & Economia)', 'Go to Health (Quality & Savings)'),
+      hint: t('Insights', 'Insights'),
       icon: Activity,
       run: () => onNavigate('health'),
     },
     {
       id: 'economics',
-      label: 'Abrir Custos, ROI & Assinaturas ($)',
-      hint: 'Financeiro',
+      label: t('Abrir Custos, ROI & Assinaturas ($)', 'Open Economics, ROI & Subscriptions ($)'),
+      hint: t('Financeiro', 'Economics'),
       icon: Coins,
       run: () => {
         onNavigate('health');
@@ -72,7 +82,7 @@ export function CommandPalette({
     },
     {
       id: 'gateway',
-      label: 'Conexões leves sob demanda (economizar Turno 0)',
+      label: t('Conexões leves sob demanda (economizar Turno 0)', 'On-demand lean connections (save Turn 0)'),
       hint: 'Gateway',
       icon: Layers,
       run: () => {
@@ -82,8 +92,8 @@ export function CommandPalette({
     },
     {
       id: 'filter',
-      label: 'Testar modo enxuto no terminal',
-      hint: 'Filtro CLI',
+      label: t('Testar modo enxuto no terminal', 'Test lean terminal mode'),
+      hint: t('Filtro CLI', 'CLI Filter'),
       icon: Terminal,
       run: () => {
         onNavigate('health');
@@ -92,7 +102,7 @@ export function CommandPalette({
     },
     {
       id: 'waterfall',
-      label: 'Abrir Raio-X de conversas pesadas',
+      label: t('Abrir Raio-X de conversas pesadas', 'Open heavy conversation X-Ray'),
       hint: 'Waterfall',
       icon: Activity,
       run: () => {
@@ -102,29 +112,29 @@ export function CommandPalette({
     },
     {
       id: 'local',
-      label: 'Modelos Locais, Joias Escondidas & Radar Hugging Face',
-      hint: 'GPU Local',
+      label: t('Modelos Locais, Joias Escondidas & Radar Hugging Face', 'Local Models, Hidden Gems & Hugging Face Radar'),
+      hint: t('GPU Local', 'Local GPU'),
       icon: Cpu,
       run: () => onOpenSettings('local'),
     },
     {
       id: 'memory',
-      label: 'Abrir Memória Compartilhada',
-      hint: 'Ajustes',
+      label: t('Abrir Memória Compartilhada', 'Open Shared Memory'),
+      hint: t('Ajustes', 'Settings'),
       icon: Brain,
       run: () => onOpenSettings('memory'),
     },
     {
       id: 'remote',
-      label: 'Parear Celular via QR Code (Equinox Remote)',
+      label: t('Parear Celular via QR Code (Equinox Remote)', 'Pair Mobile via QR Code (Equinox Remote)'),
       hint: 'PWA Mobile',
       icon: Smartphone,
       run: () => onOpenSettings('remote'),
     },
     {
       id: 'connections',
-      label: 'Conexões, Hooks & Modo CLI-First',
-      hint: 'Ajustes',
+      label: t('Conexões, Hooks & Modo CLI-First', 'Connections, Hooks & CLI-First Mode'),
+      hint: t('Ajustes', 'Settings'),
       icon: Settings,
       run: () => onOpenSettings('connections'),
     },
@@ -136,10 +146,17 @@ export function CommandPalette({
         (a) => a.label.toLowerCase().includes(q) || a.hint.toLowerCase().includes(q)
       )
     : actions;
+  const clampedIdx = filtered.length > 0 ? Math.min(activeIdx, filtered.length - 1) : 0;
 
   return (
     <div className="st-backdrop center" onClick={onClose}>
-      <div className="st-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="st-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('Paleta de comandos', 'Command palette')}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div
           style={{
             display: 'flex',
@@ -160,13 +177,22 @@ export function CommandPalette({
               fontFamily: 'inherit',
               background: 'transparent',
             }}
-            placeholder="Ir para tela, ação ou ajuste…"
+            placeholder={t('Ir para tela, ação ou ajuste…', 'Jump to a screen, action, or setting…')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
-              if (e.key === 'Enter' && filtered[0]) {
-                filtered[0].run();
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              } else if (e.key === 'ArrowDown' && filtered.length > 0) {
+                e.preventDefault();
+                setActiveIdx((i) => (i + 1) % filtered.length);
+              } else if (e.key === 'ArrowUp' && filtered.length > 0) {
+                e.preventDefault();
+                setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
+              } else if (e.key === 'Enter' && filtered[clampedIdx]) {
+                e.preventDefault();
+                filtered[clampedIdx].run();
                 onClose();
               }
             }}
@@ -175,13 +201,18 @@ export function CommandPalette({
         </div>
 
         <div style={{ maxHeight: 340, overflowY: 'auto' }}>
-          {filtered.map((a) => {
+          {filtered.map((a, idx) => {
             const Icon = a.icon;
+            const isSelected = idx === clampedIdx;
             return (
               <div
                 key={a.id}
                 className="st-row clickable"
-                style={{ padding: '11px 16px' }}
+                style={{
+                  padding: '11px 16px',
+                  background: isSelected ? 'var(--eq-surface-2, rgba(0,0,0,0.035))' : undefined,
+                }}
+                onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {
                   a.run();
                   onClose();
@@ -196,7 +227,9 @@ export function CommandPalette({
             );
           })}
           {filtered.length === 0 && (
-            <div className="eq-empty" style={{ padding: 24 }}>Nenhum comando encontrado.</div>
+            <div className="eq-empty" style={{ padding: 24 }}>
+              {t('Nenhum comando encontrado.', 'No matching actions.')}
+            </div>
           )}
         </div>
       </div>

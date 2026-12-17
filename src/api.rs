@@ -182,6 +182,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/reviews/council", post(generate_council_review_api))
         .route("/api/reviews/{id}/approve", post(approve_review_api))
         .route("/api/reviews/{id}/request-fix", post(request_fix_review_api))
+        // Equinox Cycle 7: Zero-terminal Pre-Commit Guard status/install/uninstall/scan API
+        .route("/api/guard/status", get(get_guard_status_api))
+        .route("/api/guard/install", post(install_guard_api))
+        .route("/api/guard/uninstall", post(uninstall_guard_api))
+        .route("/api/guard/scan", post(scan_guard_api))
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
         .route("/api/economics/config", post(update_economics_config))
@@ -3134,4 +3139,95 @@ async fn update_user_profile_api(
     }
     let _ = state.tx.send(json!({"type": "profile_updated"}).to_string());
     (StatusCode::OK, Json(rep)).into_response()
+}
+
+#[derive(Deserialize)]
+struct GuardRepoQuery {
+    repo_path: String,
+}
+
+#[derive(Deserialize)]
+struct GuardRepoBody {
+    repo_path: String,
+    #[serde(default)]
+    staged_only: bool,
+}
+
+async fn get_guard_status_api(Query(q): Query<GuardRepoQuery>) -> impl IntoResponse {
+    let repo = q.repo_path.trim().to_string();
+    if repo.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "repo_path obrigatório".to_string());
+    }
+    match tokio::task::spawn_blocking(move || review::guard_hook_status(&repo)).await {
+        Ok(Ok(st)) => (StatusCode::OK, Json(st)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn install_guard_api(
+    State(state): State<AppState>,
+    Json(body): Json<GuardRepoBody>,
+) -> impl IntoResponse {
+    let repo = body.repo_path.trim().to_string();
+    if repo.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "repo_path obrigatório".to_string());
+    }
+    match tokio::task::spawn_blocking(move || {
+        let msg = review::install_guard_hook(&repo)?;
+        let status = review::guard_hook_status(&repo)?;
+        Ok::<_, anyhow::Error>((msg, status))
+    })
+    .await
+    {
+        Ok(Ok((message, status))) => {
+            let _ = state
+                .tx
+                .send(json!({"type": "guard_updated", "data": {"installed": status.installed}}).to_string());
+            (StatusCode::OK, Json(json!({ "ok": true, "message": message, "status": status })))
+                .into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn uninstall_guard_api(
+    State(state): State<AppState>,
+    Json(body): Json<GuardRepoBody>,
+) -> impl IntoResponse {
+    let repo = body.repo_path.trim().to_string();
+    if repo.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "repo_path obrigatório".to_string());
+    }
+    match tokio::task::spawn_blocking(move || {
+        let msg = review::uninstall_guard_hook(&repo)?;
+        let status = review::guard_hook_status(&repo)?;
+        Ok::<_, anyhow::Error>((msg, status))
+    })
+    .await
+    {
+        Ok(Ok((message, status))) => {
+            let _ = state
+                .tx
+                .send(json!({"type": "guard_updated", "data": {"installed": status.installed}}).to_string());
+            (StatusCode::OK, Json(json!({ "ok": true, "message": message, "status": status })))
+                .into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn scan_guard_api(Json(body): Json<GuardRepoBody>) -> impl IntoResponse {
+    let repo = body.repo_path.trim().to_string();
+    let staged = body.staged_only;
+    if repo.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "repo_path obrigatório".to_string());
+    }
+    match tokio::task::spawn_blocking(move || review::run_guard_scan(&repo, staged)).await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

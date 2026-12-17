@@ -379,9 +379,13 @@ impl LocalEngineManager {
             st.last_used = Some(Instant::now());
         }
 
-        // Wait up to 120s for llama-server /v1/models readiness (large 18GB+ MoE load)
+        // Wait up to 120s for llama-server /v1/models readiness (large 18GB+ MoE load) — strictly loopback, no redirects, no proxy
         let models_url = format!("{endpoint}/models");
-        let probe = Client::builder().timeout(Duration::from_secs(2)).build()?;
+        let probe = Client::builder()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
         for _ in 0..120 {
             {
                 let mut st = self.inner.write().await;
@@ -439,12 +443,15 @@ impl LocalEngineManager {
 
     /// Attempts to start Ollama silently in the background when configured on :11434 and offline
     /// (for example right after an Ollama auto-update closes the tray daemon).
+    /// Strictly uses a no-redirect, no-proxy loopback client.
     async fn try_start_ollama(&self) -> bool {
         let _start_guard = self.start_lock.lock().await;
         let probe = Client::builder()
             .timeout(Duration::from_millis(900))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
-            .unwrap_or_else(|_| self.client.clone());
+            .unwrap_or_else(|_| self.loopback_client.clone());
         if probe
             .get("http://127.0.0.1:11434/api/tags")
             .send()
@@ -537,7 +544,7 @@ impl LocalEngineManager {
         // If user selected Ollama (:11434), auto-start Ollama on demand instead of hijacking :11434 with llama-server!
         if wants_ollama {
             if self.try_start_ollama().await {
-                let re_probed = self.probe_backends(cfg).await;
+                let re_probed = self.probe_backends_filtered(cfg, require_loopback).await;
                 if let Some(b) = re_probed.iter().find(|b| b.name == "configured" && b.online) {
                     let model = pick_preferred_model(&b.models, &cfg.model);
                     let mut st = self.inner.write().await;

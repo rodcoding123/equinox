@@ -957,6 +957,56 @@ fn normalize_path_tail(p: &str) -> String {
     }
 }
 
+/// Normalizes historical adaptive trajectory rows against the authoritative verified-only
+/// `work_orders` ledger & canonical pricing policy — shared across BOTH routing/AIMD and dashboard!
+fn normalize_trajectory_rows(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    rows: &mut [AdaptiveTrajectoryRow],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let wo_lookup: HashMap<String, WorkOrder> = db
+        .list_work_orders_since("1970-01-01T00:00:00Z", 50_000)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| (w.id.clone(), w))
+        .collect();
+    for t in rows.iter_mut() {
+        if let Some(wo) = wo_lookup.get(&t.work_order_id) {
+            let realized_tok = crate::db::realized_work_order_tokens_saved(
+                &wo.status,
+                wo.verify_passed,
+                wo.frontier_tokens_saved,
+            );
+            let verified_ok =
+                matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
+            let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+            let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
+                &t.provider,
+                realized_tok,
+                t.spec_chars,
+                diff_lines,
+                t.duration_ms,
+                verified_ok,
+                t.rework_detected,
+                diff_lines as usize,
+                cfg.economics.electricity_kwh_usd,
+            );
+            t.verify_passed = wo.verify_passed;
+            t.gross_saved_usd = gross;
+            t.spec_review_cost_usd = review;
+            t.rework_cost_usd = rework;
+            t.energy_cost_usd = energy;
+            t.net_roi_usd = net_roi;
+        } else if t.verify_passed != Some(true) {
+            t.gross_saved_usd = 0.0;
+            t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
+        }
+    }
+}
+
 /// Core AIMD / Economic Hill-Climbing state machine per `(provider, local_model)`.
 fn recompute_profile_after_event(
     db: &Db,
@@ -966,9 +1016,10 @@ fn recompute_profile_after_event(
     env: &BudgetEnvelopeStatus,
     was_update_only: bool,
 ) {
-    let hist = db
+    let mut hist = db
         .list_adaptive_trajectory_for_pair(&profile.provider, &profile.local_model, 40)
         .unwrap_or_default();
+    normalize_trajectory_rows(db, cfg, &mut hist);
     profile.total_runs = hist.len() as i64;
     profile.total_net_roi_usd = round4(hist.iter().map(|h| h.net_roi_usd).sum());
     profile.updated_at = Utc::now().to_rfc3339();
@@ -1150,9 +1201,10 @@ pub fn effective_allowance_for(db: &Db, cfg: &EquinoxConfig, provider_raw: &str)
         profile.current_level.min(cap)
     };
 
-    let hist = db
+    let mut hist = db
         .list_adaptive_trajectory_for_pair(provider, model_key, 25)
         .unwrap_or_default();
+    normalize_trajectory_rows(db, cfg, &mut hist);
     let first_pass_rate_pct = if hist.is_empty() {
         100
     } else {
@@ -1934,46 +1986,7 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
     };
 
     let mut all_traj = db.list_adaptive_trajectory(250).unwrap_or_default();
-    // Re-normalize historical trajectories to the SINGLE canonical pricing policy & verified-only ledger!
-    let wo_lookup: HashMap<String, WorkOrder> = db
-        .list_work_orders_since("1970-01-01T00:00:00Z", 50_000)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| (w.id.clone(), w))
-        .collect();
-    for t in &mut all_traj {
-        if let Some(wo) = wo_lookup.get(&t.work_order_id) {
-            let realized_tok = crate::db::realized_work_order_tokens_saved(
-                &wo.status,
-                wo.verify_passed,
-                wo.frontier_tokens_saved,
-            );
-            let verified_ok =
-                matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
-            let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
-            let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
-                &t.provider,
-                realized_tok,
-                t.spec_chars,
-                diff_lines,
-                t.duration_ms,
-                verified_ok,
-                t.rework_detected,
-                diff_lines as usize,
-                cfg.economics.electricity_kwh_usd,
-            );
-            t.verify_passed = wo.verify_passed;
-            t.gross_saved_usd = gross;
-            t.spec_review_cost_usd = review;
-            t.rework_cost_usd = rework;
-            t.energy_cost_usd = energy;
-            t.net_roi_usd = net_roi;
-        } else if t.verify_passed != Some(true) {
-            // Standalone unverified trajectory without matching verified WO earns $0 realized gross savings
-            t.gross_saved_usd = 0.0;
-            t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
-        }
-    }
+    normalize_trajectory_rows(db, cfg, &mut all_traj);
     let stored_profiles = db.list_adaptive_profiles().unwrap_or_default();
 
     // Ensure the 3 core frontier providers always have a visible card on the active local model

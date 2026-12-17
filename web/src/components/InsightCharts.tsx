@@ -10,15 +10,10 @@ import {
   fmtMoney,
   fmtTokens,
 } from '../api';
+import { useLocale } from '../i18n';
+import { providerColor } from './providerColor';
 
-export function providerColor(provider: string, kind?: string): string {
-  const p = provider.toLowerCase();
-  if (kind === 'local' || p === 'local') return '#1e8e3e';
-  if (p.includes('claude')) return '#c25e2c';
-  if (p.includes('codex')) return '#1d1d1f';
-  if (p.includes('gemini') || p.includes('anti')) return '#0071e3';
-  return '#6e6e73';
-}
+export { providerColor };
 
 export function QualityRing({
   score,
@@ -73,6 +68,7 @@ export function QualityRing({
 }
 
 export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
+  const { t } = useLocale();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const w = 500;
   const h = 264;
@@ -84,7 +80,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
   const plotH = h - padT - padB;
 
   if (!points.length) {
-    return <div className="eq-empty">Sem dados suficientes ainda para o gráfico de eficiência.</div>;
+    return <div className="eq-empty">{t('Sem dados suficientes ainda para o gráfico de eficiência.', 'Not enough data yet for the efficiency chart.')}</div>;
   }
 
   const maxTok = Math.max(
@@ -140,7 +136,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           fill="rgba(30, 142, 62, 0.065)"
         />
         <text x={padL + 8} y={padT + 14} fontSize={10} fontWeight="600" fill="#1e8e3e">
-          Zona Ideal (alta qualidade · baixo custo)
+          {t('Zona Ideal (alta qualidade · baixo custo)', 'Ideal Zone (high quality · low cost)')}
         </text>
 
         {/* Horizontal gridlines */}
@@ -193,7 +189,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           fill="#86868b"
           fontWeight="500"
         >
-          Tokens médios por tarefa (escala log → menor é mais econômico)
+          {t('Tokens médios por tarefa (escala log → menor é mais econômico)', 'Average tokens per task (log scale → lower is more efficient)')}
         </text>
 
         {/* Points with collision-free labels */}
@@ -264,7 +260,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           <span className="eq-legend-swatch" style={{ background: '#0071e3' }} /> Antigravity
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#1e8e3e' }} /> GPU Local (grátis)
+          <span className="eq-legend-swatch" style={{ background: '#1e8e3e' }} /> {t('GPU Local (grátis)', 'Local GPU (free)')}
         </span>
       </div>
     </div>
@@ -272,6 +268,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
 }
 
 export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
+  const { t } = useLocale();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const w = 500;
   const h = 230;
@@ -283,7 +280,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
   const plotH = h - padT - padB;
 
   if (!series.length) {
-    return <div className="eq-empty">Sem série diária registrada neste período.</div>;
+    return <div className="eq-empty">{t('Sem série diária registrada neste período.', 'No daily series recorded in this window.')}</div>;
   }
 
   const maxDay = Math.max(
@@ -309,14 +306,14 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
         >
           <div style={{ fontWeight: 600 }}>{hovered.day}</div>
           <div>
-            Assinaturas:{' '}
+            {t('Assinaturas:', 'Subscriptions:')}{' '}
             <b>
               {fmtTokens(hovered.claude_tokens + hovered.codex_tokens + hovered.gemini_tokens)}
             </b>{' '}
-            · Poupados: <b style={{ color: '#6ee7b7' }}>{fmtTokens(hovered.saved_tokens)}</b>
+            · {t('Poupados:', 'Saved:')} <b style={{ color: '#6ee7b7' }}>{fmtTokens(hovered.saved_tokens)}</b>
           </div>
           <div style={{ opacity: 0.78 }}>
-            {hovered.tasks_count} tarefas · {hovered.work_orders} WOs · Qualidade{' '}
+            {hovered.tasks_count} {t('tarefas', 'tasks')} · {hovered.work_orders} WOs · {t('Qualidade', 'Quality')}{' '}
             {Math.round(hovered.avg_quality)}
           </div>
         </div>
@@ -415,7 +412,7 @@ export function DailyTrendChart({ series }: { series: DailyTrendPoint[] }) {
           <span className="eq-legend-swatch" style={{ background: '#0071e3' }} /> Antigravity
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#1e8e3e' }} /> Poupados (GPU local)
+          <span className="eq-legend-swatch" style={{ background: '#1e8e3e' }} /> {t('Poupados (GPU local)', 'Saved (local GPU)')}
         </span>
       </div>
     </div>
@@ -667,8 +664,9 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
 }
 
 export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
+  const { t } = useLocale();
   if (!weeks.length) {
-    return <div className="eq-empty" style={{ padding: 14 }}>Coletando histórico semanal Kaizen…</div>;
+    return <div className="eq-empty" style={{ padding: 14 }}>{t('Coletando histórico semanal Kaizen…', 'Collecting weekly Kaizen history…')}</div>;
   }
   const w = 480;
   const h = 175;
@@ -733,6 +731,7 @@ export function DailyCostChart({
   currency: string;
   usdToBrl: number;
 }) {
+  const { t } = useLocale();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const w = 520;
   const h = 216;
@@ -744,7 +743,7 @@ export function DailyCostChart({
   const plotH = h - padT - padB;
 
   if (!series.length) {
-    return <div className="eq-empty">Sem custos registrados neste período.</div>;
+    return <div className="eq-empty">{t('Sem custos registrados neste período.', 'No costs recorded in this window.')}</div>;
   }
 
   const maxDay = Math.max(
@@ -906,7 +905,7 @@ export function DailyCostChart({
           <span className="eq-legend-swatch" style={{ background: '#0066ff' }} /> Antigravity
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#15803d' }} /> Economia Equinox (linha)
+          <span className="eq-legend-swatch" style={{ background: '#15803d' }} /> {t('Economia Equinox (linha)', 'Equinox savings (line)')}
         </span>
       </div>
     </div>

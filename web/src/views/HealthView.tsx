@@ -554,28 +554,31 @@ export function HealthView({
       {/* DRAWER 1: Gateway */}
       {drawer === 'gateway' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Conexões leves sob demanda', 'On-demand lean connections')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div>
-                <h3 className="st-drawer-title">Conexões leves sob demanda</h3>
+                <h3 className="st-drawer-title">{t('Conexões leves sob demanda', 'On-demand lean connections')}</h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  Substitui dezenas de ferramentas fixas no Turno 0 por 3 buscas sob demanda (com backup automático).
+                  {t(
+                    'Substitui dezenas de ferramentas fixas no Turno 0 por 3 buscas sob demanda (com backup automático).',
+                    'Replaces dozens of eager Turn-0 tools with 3 on-demand lookups (with automatic backup).'
+                  )}
                 </div>
               </div>
-              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {gateway && (
                 <>
                   <div className="st-strip" style={{ marginBottom: 0 }}>
                     <div className="st-strip-cell">
-                      <div className="st-cell-meta">Turno 0 atual</div>
+                      <div className="st-cell-meta">{t('Turno 0 atual', 'Current Turn 0')}</div>
                       <div className="st-hero-num" style={{ fontSize: 22, marginTop: 4 }}>
                         ~{fmtTokens(gateway.current_eager_turn0_tokens)}
                       </div>
                     </div>
                     <div className="st-strip-cell">
-                      <div className="st-cell-meta">Com modo leve</div>
+                      <div className="st-cell-meta">{t('Com modo leve', 'With lean mode')}</div>
                       <div className="st-hero-num" style={{ fontSize: 22, marginTop: 4, color: 'var(--eq-green)' }}>
                         ~{fmtTokens(gateway.gateway_meta_tokens)}
                       </div>
@@ -588,7 +591,7 @@ export function HealthView({
                         <div style={{ minWidth: 0 }}>
                           <div className="st-row-title">{p.label}</div>
                           <div className="st-row-sub">
-                            {p.eager_count} ativas (~{fmtTokens(p.eager_tokens_est)} tok) · {p.absorbed_count} no modo leve
+                            {p.eager_count} {t('ativas', 'eager')} (~{fmtTokens(p.eager_tokens_est)} tok) · {p.absorbed_count} {t('no modo leve', 'on-demand')}
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6 }}>
@@ -598,7 +601,7 @@ export function HealthView({
                               disabled={busy === `abs_${p.provider}`}
                               onClick={() => handleGatewayAbsorb(p.provider)}
                             >
-                              Ativar modo leve
+                              {t('Ativar modo leve', 'Enable lean mode')}
                             </button>
                           )}
                           {p.absorbed_count > 0 && (
@@ -607,7 +610,7 @@ export function HealthView({
                               disabled={busy === `rest_${p.provider}`}
                               onClick={() => handleGatewayRestore(p.provider)}
                             >
-                              <RotateCcw size={12} /> Restaurar
+                              <RotateCcw size={12} /> {t('Restaurar', 'Restore')}
                             </button>
                           )}
                         </div>
@@ -624,15 +627,18 @@ export function HealthView({
       {/* DRAWER 2: Terminal Filter */}
       {drawer === 'filter' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Modo enxuto no terminal', 'Lean terminal mode')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Modo enxuto no terminal</h3>
-              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Modo enxuto no terminal', 'Lean terminal mode')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div className="st-panel-pad">
                 <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
-                  Teste qualquer comando (`git status`, `git log -n 15`, `cargo test`) para ver quanto ruído o filtro remove em menos de 5 ms.
+                  {t(
+                    'Teste qualquer comando (`git status`, `git log -n 15`, `cargo test`) para ver quanto ruído o filtro remove em menos de 5 ms.',
+                    'Test any command (`git status`, `git log -n 15`, `cargo test`) to see how much noise the deterministic filter strips.'
+                  )}
                 </div>
                 <form onSubmit={handlePreviewFilter} style={{ display: 'flex', gap: 8 }}>
                   <input
@@ -642,16 +648,16 @@ export function HealthView({
                     placeholder="git status"
                   />
                   <button className="eq-btn primary sm" type="submit" disabled={busy === 'filter_preview'}>
-                    <Play size={12} /> Testar
+                    <Play size={12} /> {t('Testar', 'Test')}
                   </button>
                 </form>
               </div>
               {testRes && (
                 <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="eq-pill green">-{Math.round(testRes.result.reduction_pct)}% de ruído</span>
+                    <span className="eq-pill green">-{Math.round(testRes.result.reduction_pct)}% {t('de ruído', 'noise')}</span>
                     <span className="eq-pill gray">{testRes.result.raw_chars} → {testRes.result.filtered_chars} chars</span>
-                    <span className="eq-pill gray">~{testRes.result.tokens_saved} tokens poupados</span>
+                    <span className="eq-pill gray">~{testRes.result.tokens_saved} {t('tokens poupados', 'tokens saved')}</span>
                   </div>
                   <pre className="eq-code-box">{testRes.result.filtered_output}</pre>
                 </div>
@@ -664,15 +670,15 @@ export function HealthView({
       {/* DRAWER 3: Waterfall X-Ray */}
       {drawer === 'waterfall' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Raio-X de conversas pesadas</h3>
-              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div className="st-panel">
                 {(diet?.obese_sessions ?? []).length === 0 ? (
-                  <div className="eq-empty">Nenhuma conversa acima de 120k tokens encontrada.</div>
+                  <div className="eq-empty">{t('Nenhuma conversa acima de 120k tokens encontrada.', 'No conversations over 120k tokens found.')}</div>
                 ) : (
                   diet!.obese_sessions.slice(0, 8).map((s) => (
                     <div
@@ -683,21 +689,21 @@ export function HealthView({
                       <div style={{ minWidth: 0 }}>
                         <div className="st-row-title">{s.project} · {s.provider}</div>
                         <div className="st-row-sub">
-                          Pico ~{fmtTokens(s.peak_context_tokens)} tok ·{' '}
-                          {s.real_tasks === 1 ? '1 tarefa' : `${s.real_tasks} tarefas`}
+                          {t('Pico', 'Peak')} ~{fmtTokens(s.peak_context_tokens)} tok ·{' '}
+                          {s.real_tasks === 1 ? t('1 tarefa', '1 task') : t(`${s.real_tasks} tarefas`, `${s.real_tasks} tasks`)}
                         </div>
                       </div>
-                      <button className="eq-btn soft sm">Ver turnos</button>
+                      <button className="eq-btn soft sm">{t('Ver turnos', 'Inspect turns')}</button>
                     </div>
                   ))
                 )}
               </div>
 
-              {loadingWf && <div className="eq-empty">Reconstruindo turnos…</div>}
+              {loadingWf && <div className="eq-empty">{t('Reconstruindo turnos…', 'Reconstructing turns…')}</div>}
               {!loadingWf && waterfall && (
                 <div className="st-panel-pad">
                   <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 4 }}>
-                    {waterfall.provider} · pico {fmtTokens(waterfall.peak_context_tokens)}
+                    {waterfall.provider} · {t('pico', 'peak')} {fmtTokens(waterfall.peak_context_tokens)}
                   </div>
                   <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
                     {waterfall.culprit_summary}
@@ -715,35 +721,35 @@ export function HealthView({
       {/* DRAWER 4: Kaizen + Distiller + Brain Hygiene */}
       {drawer === 'kaizen' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Melhorias & aprendizado contínuo</h3>
-              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               {/* Quick Actions */}
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button className="eq-btn primary sm" onClick={handleDistill} disabled={busy === 'distill'}>
-                  <Sparkles size={12} /> {busy === 'distill' ? 'Analisando…' : 'Extrair regras das minhas correções'}
+                  <Sparkles size={12} /> {busy === 'distill' ? t('Analisando…', 'Analyzing…') : t('Extrair regras das minhas correções', 'Extract rules from corrections')}
                 </button>
                 <button
                   className="eq-btn soft sm"
                   onClick={async () => {
                     const r = await api.kaizenBrainHygiene();
-                    onToast(`Higiene: ${r.duplicates_removed} duplicata(s), ${r.stale_archived} nota(s) antiga(s).`);
+                    onToast(t(`Higiene: ${r.duplicates_removed} duplicata(s), ${r.stale_archived} nota(s) antiga(s).`, `Hygiene: ${r.duplicates_removed} duplicate(s), ${r.stale_archived} stale note(s) archived.`));
                   }}
                 >
-                  <Trash2 size={12} /> Limpar memória
+                  <Trash2 size={12} /> {t('Limpar memória', 'Clean memory')}
                 </button>
                 <button
                   className="eq-btn soft sm"
                   onClick={async () => {
                     await api.kaizenEvaluate();
-                    onToast('Experimentos avaliados com dados atuais.');
+                    onToast(t('Experimentos avaliados com dados atuais.', 'Experiments evaluated with live metrics.'));
                     await loadAll();
                   }}
                 >
-                  Avaliar experimentos
+                  {t('Avaliar experimentos', 'Evaluate experiments')}
                 </button>
               </div>
 
@@ -760,10 +766,10 @@ export function HealthView({
                         onClick={async () => {
                           await api.ruleCreate({ title: prop.title, content: prop.rule_text, scope: 'global' });
                           await api.rulesSync();
-                          onToast('Regra salva e sincronizada para Claude, Codex e Antigravity.');
+                          onToast(t('Regra salva e sincronizada para Claude, Codex e Antigravity.', 'Rule saved and synced across Claude, Codex, and Antigravity.'));
                         }}
                       >
-                        Aplicar
+                        {t('Aplicar', 'Apply')}
                       </button>
                     </div>
                   ))}
@@ -772,11 +778,11 @@ export function HealthView({
 
               {/* New Experiment */}
               <form onSubmit={handleCreateExp} className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div className="st-section-label">Novo experimento (Antes × Depois)</div>
-                <input className="eq-input" placeholder="Título (ex: Comprimir logs antes de ler)" value={expTitle} onChange={(e) => setExpTitle(e.target.value)} required />
-                <input className="eq-input" placeholder="Hipótese (ex: Reduzir tokens/tarefa em 25%)" value={expHyp} onChange={(e) => setExpHyp(e.target.value)} required />
+                <div className="st-section-label">{t('Novo experimento (Antes × Depois)', 'New experiment (Before × After)')}</div>
+                <input className="eq-input" placeholder={t('Título (ex: Comprimir logs antes de ler)', 'Title (e.g. Compress logs before reading)')} value={expTitle} onChange={(e) => setExpTitle(e.target.value)} required />
+                <input className="eq-input" placeholder={t('Hipótese (ex: Reduzir tokens/tarefa em 25%)', 'Hypothesis (e.g. Reduce tokens/task by 25%)')} value={expHyp} onChange={(e) => setExpHyp(e.target.value)} required />
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button className="eq-btn primary sm" type="submit" disabled={busy === 'exp'}>Registrar baseline</button>
+                  <button className="eq-btn primary sm" type="submit" disabled={busy === 'exp'}>{t('Registrar baseline', 'Record baseline')}</button>
                 </div>
               </form>
 
@@ -788,7 +794,7 @@ export function HealthView({
                       <div style={{ minWidth: 0 }}>
                         <div className="st-row-title">{ex.title}</div>
                         <div className="st-row-sub">
-                          Baseline: {fmtTokens(ex.baseline_avg_tokens)} tok/tarefa · {ex.status}
+                          Baseline: {fmtTokens(ex.baseline_avg_tokens)} {t('tok/tarefa', 'tok/task')} · {ex.status}
                         </div>
                       </div>
                       {ex.status !== 'reverted' && (
@@ -796,11 +802,11 @@ export function HealthView({
                           className="eq-btn soft sm"
                           onClick={async () => {
                             await api.kaizenRevert(ex.id);
-                            onToast('Experimento revertido.');
+                            onToast(t('Experimento revertido.', 'Experiment reverted.'));
                             await loadAll();
                           }}
                         >
-                          <RotateCcw size={12} /> Reverter
+                          <RotateCcw size={12} /> {t('Reverter', 'Revert')}
                         </button>
                       )}
                     </div>
@@ -815,10 +821,10 @@ export function HealthView({
       {/* DRAWER 5: Editorial Insights Report */}
       {drawer === 'report' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Relatório completo da IA local', 'Full local-AI report')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Relatório completo da IA local</h3>
-              <button className="st-icon-btn" onClick={() => setDrawer(null)}><X size={14} /></button>
+              <h3 className="st-drawer-title">{t('Relatório completo da IA local', 'Full local-AI report')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
             </div>
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -829,14 +835,14 @@ export function HealthView({
                     setBusy('gen_ins');
                     try {
                       await api.insightsGenerate(days);
-                      onToast('Novo relatório gerado na GPU local.');
+                      onToast(t('Novo relatório gerado na GPU local.', 'New report generated on local GPU.'));
                       await loadAll();
                     } finally {
                       setBusy(null);
                     }
                   }}
                 >
-                  <Sparkles size={12} /> {busy === 'gen_ins' ? 'Gerando…' : 'Gerar agora na GPU'}
+                  <Sparkles size={12} /> {busy === 'gen_ins' ? t('Gerando…', 'Generating…') : t('Gerar agora na GPU', 'Generate on local GPU')}
                 </button>
                 {insights?.latest && (
                   <a
@@ -846,7 +852,7 @@ export function HealthView({
                     rel="noreferrer"
                     style={{ textDecoration: 'none' }}
                   >
-                    <ExternalLink size={12} /> Abrir versão HTML
+                    <ExternalLink size={12} /> {t('Abrir versão HTML', 'Open HTML report')}
                   </a>
                 )}
               </div>
@@ -861,7 +867,7 @@ export function HealthView({
                   )}
                   {insights.latest.narrative.friction_patterns.length > 0 && (
                     <div>
-                      <div className="st-section-label" style={{ marginBottom: 6 }}>Principais gargalos</div>
+                      <div className="st-section-label" style={{ marginBottom: 6 }}>{t('Principais gargalos', 'Top bottlenecks')}</div>
                       {insights.latest.narrative.friction_patterns.slice(0, 4).map((fp, idx) => (
                         <div key={idx} style={{ fontSize: 13, marginBottom: 6 }}>
                           <strong>{fp.title}:</strong> <span style={{ color: 'var(--eq-ink-2)' }}>{fp.detail}</span>
@@ -871,7 +877,7 @@ export function HealthView({
                   )}
                 </div>
               ) : (
-                <div className="eq-empty">Clique em "Gerar agora na GPU" para criar seu primeiro relatório.</div>
+                <div className="eq-empty">{t('Clique em "Gerar agora na GPU" para criar seu primeiro relatório.', 'Click "Generate on local GPU" to create your first report.')}</div>
               )}
             </div>
           </div>
