@@ -218,37 +218,58 @@
     prompt: {
       cmd: 'Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).',
       btn: 'Copy Prompt',
-      note: 'Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, automatic .equinox.bak backups.',
+      note: 'Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, immutable .equinox.orig.bak backups.',
     },
     source: {
-      cmd: 'git clone https://github.com/outfight-studio/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard --apply && ./target/release/equinox serve --open',
+      cmd: 'git clone https://github.com/outfight-studio/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard',
       btn: 'Copy Command',
-      note: '100% MIT source compile with automatic client detection and safe backup-first MCP wiring.',
+      note: '100% MIT source compile followed by a read-only dry-run preview (`equinox onboard`). Run `--apply` only after inspecting the planned edits.',
     },
     undo: {
       cmd: 'equinox uninstall --restore',
       btn: 'Copy Undo',
-      note: 'Full reversibility: cleanly removes Equinox MCP entries and restores your original .equinox.bak config backups.',
+      note: 'Conflict-aware reversibility: surgically removes ONLY Equinox MCP entries, hooks, and protocol blocks while preserving post-install edits.',
     },
   };
 
   function bindEvents() {
-    // 1-Prompt Zero-Friction Onboarding Tabs
-    document.querySelectorAll('[data-onboard-tab]').forEach((tabBtn) => {
-      tabBtn.addEventListener('click', () => {
-        const key = tabBtn.getAttribute('data-onboard-tab') || 'prompt';
-        const cfg = ONBOARD_MODES[key] || ONBOARD_MODES.prompt;
-        document.querySelectorAll('[data-onboard-tab]').forEach((b) => {
-          const isCur = b === tabBtn;
-          b.classList.toggle('active', isCur);
-          b.setAttribute('aria-selected', isCur ? 'true' : 'false');
-        });
-        const cmdEl = document.getElementById('hero-cmd');
-        const noteEl = document.getElementById('onboard-note');
-        const copyEl = document.querySelector('[data-copy-target="hero-cmd"]');
-        if (cmdEl) cmdEl.textContent = cfg.cmd;
-        if (noteEl) noteEl.textContent = cfg.note;
-        if (copyEl) copyEl.textContent = cfg.btn;
+    // 1-Prompt Zero-Friction Onboarding Tabs (full WAI-ARIA Tabs Pattern with Left/Right/Home/End keys)
+    const tabBtns = Array.from(document.querySelectorAll('[data-onboard-tab]'));
+    function activateOnboardTab(tabBtn, moveFocus) {
+      const key = tabBtn.getAttribute('data-onboard-tab') || 'prompt';
+      const cfg = ONBOARD_MODES[key] || ONBOARD_MODES.prompt;
+      tabBtns.forEach((b) => {
+        const isCur = b === tabBtn;
+        b.classList.toggle('active', isCur);
+        b.setAttribute('aria-selected', isCur ? 'true' : 'false');
+        b.setAttribute('tabindex', isCur ? '0' : '-1');
+      });
+      const panelEl = document.getElementById('onboard-panel');
+      if (panelEl && tabBtn.id) panelEl.setAttribute('aria-labelledby', tabBtn.id);
+      const cmdEl = document.getElementById('hero-cmd');
+      const noteEl = document.getElementById('onboard-note');
+      const copyEl = document.querySelector('[data-copy-target="hero-cmd"]');
+      if (cmdEl) cmdEl.textContent = cfg.cmd;
+      if (noteEl) noteEl.textContent = cfg.note;
+      if (copyEl) copyEl.textContent = cfg.btn;
+      if (moveFocus) tabBtn.focus();
+    }
+    tabBtns.forEach((tabBtn, idx) => {
+      tabBtn.addEventListener('click', () => activateOnboardTab(tabBtn, false));
+      tabBtn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          activateOnboardTab(tabBtns[(idx + 1) % tabBtns.length], true);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          activateOnboardTab(tabBtns[(idx - 1 + tabBtns.length) % tabBtns.length], true);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          activateOnboardTab(tabBtns[0], true);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          activateOnboardTab(tabBtns[tabBtns.length - 1], true);
+        }
       });
     });
 

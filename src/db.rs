@@ -3306,6 +3306,16 @@ impl Db {
         Ok((cnt, raw / 4))
     }
 
+    pub fn context_blob_stats_since(&self, since_iso: &str) -> Result<(i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let (cnt, raw): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(raw_chars), 0) FROM context_blobs WHERE created_at >= ?1",
+            params![since_iso],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt, raw / 4))
+    }
+
     // ---------- INGESTED SESSIONS (PASSIVE AUTO-MEM / LLM WIKI) ----------
 
     pub fn is_session_ingested(&self, session_key: &str, last_active_at: &str) -> bool {
@@ -3410,6 +3420,43 @@ impl Db {
             for r in rows {
                 out.push(r?);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn list_unresolved_review_cards(&self, limit: usize) -> Result<Vec<ReviewCard>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, repo_path, source_kind, source_ref, reviewer_engine, verdict, headline_pt, changes_json, risks_json, files_changed, lines_added, lines_removed, approved, created_at
+             FROM review_cards
+             WHERE approved = 0 AND verdict != 'safe'
+             ORDER BY CASE verdict WHEN 'blocker' THEN 0 ELSE 1 END, created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let c_json: String = r.get(8)?;
+            let r_json: String = r.get(9)?;
+            Ok(ReviewCard {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                repo_path: r.get(2)?,
+                source_kind: r.get(3)?,
+                source_ref: r.get(4)?,
+                reviewer_engine: r.get(5)?,
+                verdict: r.get(6)?,
+                headline_pt: r.get(7)?,
+                changes_pt: serde_json::from_str(&c_json).unwrap_or_default(),
+                risks_pt: serde_json::from_str(&r_json).unwrap_or_default(),
+                files_changed: r.get(10)?,
+                lines_added: r.get(11)?,
+                lines_removed: r.get(12)?,
+                approved: r.get::<_, i64>(13)? != 0,
+                created_at: r.get(14)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
         }
         Ok(out)
     }

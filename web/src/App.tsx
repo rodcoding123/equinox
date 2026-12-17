@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Command, Settings, Smartphone } from 'lucide-react';
 import {
   api,
@@ -9,11 +9,19 @@ import {
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
 import { NowView } from './views/NowView';
-import { FlowView } from './views/FlowView';
-import { HealthDrawer, HealthView } from './views/HealthView';
-import { OmbroHud } from './components/OmbroHud';
-import { SettingsTab, StudioSettingsModal } from './components/StudioSettingsModal';
-import { CommandPalette } from './components/CommandPalette';
+import type { HealthDrawer } from './views/HealthView';
+import type { SettingsTab } from './components/StudioSettingsModal';
+
+// Code-split secondary views & modals so initial Agora bundle stays lean (<200 KB raw, <65 KB gzipped!)
+const FlowView = lazy(() => import('./views/FlowView').then((m) => ({ default: m.FlowView })));
+const HealthView = lazy(() => import('./views/HealthView').then((m) => ({ default: m.HealthView })));
+const OmbroHud = lazy(() => import('./components/OmbroHud').then((m) => ({ default: m.OmbroHud })));
+const StudioSettingsModal = lazy(() =>
+  import('./components/StudioSettingsModal').then((m) => ({ default: m.StudioSettingsModal }))
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
 
 export type Tab = 'now' | 'flow' | 'health';
 
@@ -328,49 +336,61 @@ export default function App() {
           ))}
 
         {tab === 'flow' && (
-          <FlowView
-            refreshTick={refreshTick}
-            onRefresh={() => setRefreshTick((n) => n + 1)}
-            onToast={showToast}
-          />
+          <Suspense fallback={<div className="eq-empty">Abrindo Fluxo…</div>}>
+            <FlowView
+              refreshTick={refreshTick}
+              onRefresh={() => setRefreshTick((n) => n + 1)}
+              onToast={showToast}
+            />
+          </Suspense>
         )}
 
         {tab === 'health' && (
-          <HealthView
-            refreshTick={refreshTick}
-            requestedDrawer={requestedHealthDrawer}
-            onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
-            onToast={showToast}
-          />
+          <Suspense fallback={<div className="eq-empty">Abrindo Saúde…</div>}>
+            <HealthView
+              refreshTick={refreshTick}
+              requestedDrawer={requestedHealthDrawer}
+              onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
+              onToast={showToast}
+            />
+          </Suspense>
         )}
       </main>
 
       {/* Bottom-Right Floating Ombro Companion */}
-      <OmbroHud
-        refreshTick={refreshTick}
-        onNavigateFlow={() => setTab('flow')}
-        onToast={showToast}
-      />
+      <Suspense fallback={null}>
+        <OmbroHud
+          refreshTick={refreshTick}
+          onNavigateFlow={() => setTab('flow')}
+          onToast={showToast}
+        />
+      </Suspense>
 
       {/* macOS-Style Preferences Modal Sheet */}
       {settingsTab && (
-        <StudioSettingsModal
-          initialTab={settingsTab}
-          setup={setup}
-          onClose={() => setSettingsTab(null)}
-          onRefresh={() => setRefreshTick((n) => n + 1)}
-          onToast={showToast}
-        />
+        <Suspense fallback={null}>
+          <StudioSettingsModal
+            initialTab={settingsTab}
+            setup={setup}
+            onClose={() => setSettingsTab(null)}
+            onRefresh={() => setRefreshTick((n) => n + 1)}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
 
       {/* Spotlight Ctrl+K Command Palette */}
-      <CommandPalette
-        open={cmdOpen}
-        onClose={() => setCmdOpen(false)}
-        onNavigate={setTab}
-        onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
-        onOpenSettings={(s) => setSettingsTab(s)}
-      />
+      {cmdOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={cmdOpen}
+            onClose={() => setCmdOpen(false)}
+            onNavigate={setTab}
+            onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
+            onOpenSettings={(s) => setSettingsTab(s)}
+          />
+        </Suspense>
+      )}
 
       {toast && <div className="st-toast">{toast}</div>}
     </div>

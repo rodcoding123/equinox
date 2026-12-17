@@ -266,7 +266,7 @@ enum LicenseAction {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Fast path for deterministic CLI hooks: ZERO tracing output, fails open on any error.
+    // Fast path for deterministic CLI hooks & read-only onboard/uninstall (NEVER creates ~/.equinox config/db unnecessarily!)
     if let Some(Commands::Hook { event, provider }) = cli.command {
         let code = hooks::run_hook_cli(&event, &provider);
         std::process::exit(code);
@@ -274,6 +274,16 @@ async fn main() -> Result<()> {
     if let Some(Commands::Filter { provider, cmd }) = cli.command {
         let code = filter::run_filter_cli(&provider, &cmd);
         std::process::exit(code);
+    }
+    if let Some(Commands::Onboard { apply: false }) = cli.command {
+        let report = setup::run_onboard_dry_run_cli()?;
+        println!("{report}");
+        return Ok(());
+    }
+    if let Some(Commands::Uninstall { restore }) = cli.command {
+        let report = setup::run_uninstall_restore_cli(restore)?;
+        println!("{report}");
+        return Ok(());
     }
 
     let mut cfg = EquinoxConfig::load_or_init()?;
@@ -376,7 +386,11 @@ async fn main() -> Result<()> {
                 notify::open_in_browser(&url);
             }
 
-            axum::serve(listener, app).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await?;
         }
         Commands::Mcp => {
             mcp::run_stdio_bridge(cfg).await?;
@@ -768,6 +782,7 @@ async fn main() -> Result<()> {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let local_eng = LocalEngineManager::new(&cfg.local_engine);
             let (tx, _) = broadcast::channel::<String>(8);
+            let canonical_repo = review::canonicalize_repo_path(&repo);
             if council {
                 let res = review::generate_adversarial_council_review(
                     &db,
@@ -775,18 +790,20 @@ async fn main() -> Result<()> {
                     &local_eng,
                     &tx,
                     review::CouncilReviewReq {
-                        repo_path: repo,
+                        repo_path: canonical_repo,
                         project: None,
                         author_provider: author,
                         work_order_id: None,
                         reviewers: vec![],
                         notify_author: true,
+                        local_only: false,
                     },
                 )
                 .await?;
                 println!(
-                    "[COUNCIL: {}] {}",
+                    "[COUNCIL: {} · {}% cob.] {}",
                     res.consensus.to_uppercase(),
+                    res.coverage_pct,
                     res.card.headline_pt
                 );
                 for v in &res.votes {
@@ -805,7 +822,7 @@ async fn main() -> Result<()> {
                     &local_eng,
                     &tx,
                     review::GenerateReviewReq {
-                        repo_path: repo,
+                        repo_path: canonical_repo,
                         project: None,
                         work_order_id: None,
                         reviewer_engine: Some(rev_engine),

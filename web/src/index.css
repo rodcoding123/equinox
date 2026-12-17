@@ -61,6 +61,8 @@ body,
   margin: 0;
   padding: 0;
   min-height: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--eq-canvas);
   color: var(--eq-ink-1);
   font-family: var(--eq-sans);
@@ -208,6 +210,8 @@ body,
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
@@ -1166,8 +1170,8 @@ body,
 
 .eq-savings-label {
   font-size: 11.5px;
-  font-weight: 500;
-  color: var(--eq-ink-3);
+  font-weight: 600;
+  color: var(--eq-ink-2);
 }
 
 .eq-savings-value {
@@ -1236,8 +1240,23 @@ body,
   border-bottom: none;
 }
 
-.eq-matrix-row:hover {
+.eq-matrix-row:hover,
+.eq-matrix-row:focus-visible {
   background: var(--eq-hover);
+  outline: 2px solid var(--eq-blue);
+  outline-offset: -2px;
+}
+
+.eq-matrix-row > * {
+  min-width: 0;
+}
+
+.eq-lane-mob-label {
+  display: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--eq-ink-2);
+  margin-right: 4px;
 }
 
 .eq-matrix-row.is-attention {
@@ -1360,18 +1379,28 @@ body,
     display: none;
   }
   .eq-matrix-row {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 8px;
+    padding: 10px 12px;
+  }
+  .eq-lane-mob-label {
+    display: inline;
   }
   .eq-matrix-proj {
     grid-column: 1 / -1;
   }
   .st-top-wrap {
-    padding: 10px 12px 8px;
+    padding: 10px 10px 8px;
   }
   .st-float-bar {
     height: 44px;
     padding: 0 6px 0 10px;
+    gap: 4px;
+    max-width: 100%;
+  }
+  .st-pill-btn {
+    padding: 0 9px;
+    font-size: 11.5px;
   }
   .st-brand-name,
   .st-kbd-btn {

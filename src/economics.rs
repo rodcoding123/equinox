@@ -227,9 +227,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let five_hours_ago = now - Duration::hours(5);
 
     let facets = insights::collect_session_facets(db, cutoff, five_hours_ago);
-    let wos = db.list_work_orders_since(&cutoff_iso, 600).unwrap_or_default();
+    let wos = db.list_work_orders_since(&cutoff_iso, 50_000).unwrap_or_default();
     let (_, filter_tok_saved) = db.filter_savings_stats(days).unwrap_or((0, 0));
-    let (_, ctx_tok_saved) = db.context_blob_stats().unwrap_or((0, 0));
+    let (_, ctx_tok_saved) = db.context_blob_stats_since(&cutoff_iso).unwrap_or((0, 0));
     let gw = mcp_gateway::get_gateway_overview(db).ok();
 
     let mut total_input_usd = 0.0;
@@ -367,9 +367,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
 
     let cli_and_context_savings_usd =
         round2(((filter_tok_saved + ctx_tok_saved).max(0) as f64 / 1_000_000.0) * 5.0);
-    // Honestly deduct estimated local GPU electricity cost from direct Equinox savings
+    // Honestly deduct estimated local GPU electricity cost without hiding net drag below zero
     let direct_equinox_saved_usd =
-        round2((local_gpu_savings_usd + cli_and_context_savings_usd - local_gpu_power_usd).max(0.0));
+        round2(local_gpu_savings_usd + cli_and_context_savings_usd - local_gpu_power_usd);
 
     // Per-Provider ROI & Plan Advisor
     let scale_to_30d = 30.0 / (days as f64);
@@ -520,8 +520,18 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     }
 
     opportunities.sort_by(|a, b| b.est_monthly_usd.total_cmp(&a.est_monthly_usd));
-    let potential_monthly_savings_usd =
-        round2(opportunities.iter().map(|o| o.est_monthly_usd).sum());
+    // Avoid double-counting overlapping plan-downgrade cash savings + API-equivalent usage savings
+    let plan_savings_sum: f64 = opportunities
+        .iter()
+        .filter(|o| o.action_kind == "plan")
+        .map(|o| o.est_monthly_usd)
+        .sum();
+    let usage_savings_sum: f64 = opportunities
+        .iter()
+        .filter(|o| o.action_kind != "plan")
+        .map(|o| o.est_monthly_usd)
+        .sum();
+    let potential_monthly_savings_usd = round2(plan_savings_sum.max(usage_savings_sum));
 
     let api_equivalent_usd = total_input_usd + total_cache_read_usd + total_output_usd;
     let projected_30d_api_usd = api_equivalent_usd * scale_to_30d;

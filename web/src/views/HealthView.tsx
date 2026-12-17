@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Activity,
   ChevronRight,
@@ -34,8 +34,13 @@ import {
   QuadrantScatterChart,
   SessionWaterfallChart,
 } from '../components/InsightCharts';
-import { EconomicsPanel } from '../components/EconomicsPanel';
-import { AdaptivePanel } from '../components/AdaptivePanel';
+
+const EconomicsPanel = lazy(() =>
+  import('../components/EconomicsPanel').then((m) => ({ default: m.EconomicsPanel }))
+);
+const AdaptivePanel = lazy(() =>
+  import('../components/AdaptivePanel').then((m) => ({ default: m.AdaptivePanel }))
+);
 
 export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics' | 'adaptive' | null;
 
@@ -97,29 +102,36 @@ export function HealthView({
   }, [requestedDrawer, onClearRequestedDrawer]);
 
   async function loadAll(force = false) {
+    // Only fetch what the active sub-tab actually renders (<=3 initial requests instead of 7!)
+    if (healthMode !== 'efficiency' && !drawer) {
+      return;
+    }
     const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
     if (cachedB) setBench(cachedB);
-    const [b, d, g, f, k, ins, perf] = await Promise.all([
+    const [b, d, k] = await Promise.all([
       fetchCached(`benchmarks:${days}`, () => api.benchmarks(days), { maxAgeMs: 45_000, force }).catch(() => null),
       fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
-      fetchCached('gateway', () => api.mcpGateway(), { maxAgeMs: 60_000, force }).catch(() => null),
-      fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
       fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000, force }).catch(() => null),
-      fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000, force }).catch(() => null),
-      fetchCached('sys_perf', () => api.systemPerf(), { maxAgeMs: 30_000, force }).catch(() => null),
     ]);
     if (b) setBench(b);
     if (d) setDiet(d);
-    if (g) setGateway(g);
-    if (f) setFilterStats(f);
     if (k) setKaizen(k);
-    if (ins) setInsights(ins);
-    if (perf) setSysPerf(perf);
   }
+
+  // Lazy-fetch drawer-only telemetry when opened
+  useEffect(() => {
+    if (drawer === 'gateway' && !gateway) {
+      fetchCached('gateway', () => api.mcpGateway(), { maxAgeMs: 60_000 }).then(setGateway).catch(() => {});
+    } else if (drawer === 'filter' && !filterStats) {
+      fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000 }).then(setFilterStats).catch(() => {});
+    } else if (drawer === 'report' && !insights) {
+      fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000 }).then(setInsights).catch(() => {});
+    }
+  }, [drawer]);
 
   useEffect(() => {
     loadAll(refreshTick > 0);
-  }, [days, refreshTick]);
+  }, [days, refreshTick, healthMode]);
 
   async function openWaterfall(provider: string, sessionId: string) {
     setDrawer('waterfall');
@@ -235,9 +247,9 @@ export function HealthView({
           <h1 className="st-h1">Saúde</h1>
           <p className="st-sub">
             {healthMode === 'economics'
-              ? 'Planos, tokens consumidos, custo-benefício real (ROI) e economia por projeto.'
+              ? 'Quanto você economizou, retorno das assinaturas e onde dá para poupar mais.'
               : healthMode === 'adaptive'
-                ? 'Envelope de recursos, Auto-Dialer L0–L4 por provedor, curva de ROI líquido e relay semanal.'
+                ? 'Limites de memória da máquina, economia automática e rodízio semanal das suas IAs.'
                 : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
             {sysPerf && (
               <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11.5 }}>
@@ -258,13 +270,13 @@ export function HealthView({
               className={`eq-seg-btn ${healthMode === 'economics' ? 'active' : ''}`}
               onClick={() => setHealthMode('economics')}
             >
-              Custos ($)
+              Economia ($)
             </button>
             <button
               className={`eq-seg-btn ${healthMode === 'adaptive' ? 'active' : ''}`}
               onClick={() => setHealthMode('adaptive')}
             >
-              Adaptativo
+              Limites
             </button>
           </div>
           {healthMode !== 'adaptive' && (
@@ -281,15 +293,19 @@ export function HealthView({
       </div>
 
       {healthMode === 'adaptive' ? (
-        <AdaptivePanel refreshTick={refreshTick} onToast={onToast} />
+        <Suspense fallback={<div className="eq-empty">Carregando limites e rodízio semanal…</div>}>
+          <AdaptivePanel refreshTick={refreshTick} onToast={onToast} />
+        </Suspense>
       ) : healthMode === 'economics' ? (
-        <EconomicsPanel
-          days={days}
-          refreshTick={refreshTick}
-          onOpenGateway={() => setDrawer('gateway')}
-          onOpenAdaptive={() => setHealthMode('adaptive')}
-          onToast={onToast}
-        />
+        <Suspense fallback={<div className="eq-empty">Carregando painel de economia…</div>}>
+          <EconomicsPanel
+            days={days}
+            refreshTick={refreshTick}
+            onOpenGateway={() => setDrawer('gateway')}
+            onOpenAdaptive={() => setHealthMode('adaptive')}
+            onToast={onToast}
+          />
+        </Suspense>
       ) : (
         <>
           {/* Unified 3-KPI Hairline Strip */}

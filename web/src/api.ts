@@ -1384,6 +1384,7 @@ export interface AgoraBlocker {
   id: string;
   kind: 'collision' | 'needs_you' | 'review' | string;
   project: string;
+  project_key?: string | null;
   title_pt: string;
   detail_pt: string;
   action_label: string;
@@ -1411,14 +1412,21 @@ export interface PeerReviewVote {
 }
 
 export interface CouncilReviewResult {
-  consensus: 'unanimous_pass' | 'disagreement' | 'blocker' | 'incomplete' | string;
+  consensus: 'unanimous_pass' | 'single_pass' | 'partial_pass' | 'clean_tree' | 'disagreement' | 'blocker' | 'incomplete' | string;
   disagreement_pt: string | null;
   card: ReviewCard;
   votes: PeerReviewVote[];
   notified_author: boolean;
+  coverage_pct?: number;
+  files_covered?: number;
+  files_total?: number;
+  untracked_files?: string[];
+  diff_fingerprint?: string;
+  deduplicated?: boolean;
 }
 
 export interface ProjectPulse {
+  project_key?: string;
   project: string;
   repo_path: string | null;
   providers: string[];
@@ -2598,6 +2606,7 @@ export const api = {
     work_order_id?: string;
     reviewers?: string[];
     notify_author?: boolean;
+    local_only?: boolean;
   }) =>
     req<CouncilReviewResult>('/api/reviews/council', {
       method: 'POST',
@@ -2605,6 +2614,11 @@ export const api = {
     }),
   reviewApprove: (id: string) =>
     req<{ ok: boolean }>(`/api/reviews/${id}/approve`, { method: 'POST', body: '{}' }),
+  reviewRequestFix: (id: string, body: { to_provider: string; note?: string }) =>
+    req<AgentMessage>(`/api/reviews/${id}/request-fix`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   // v5.1: AI Economics & ROI Ledger ($)
   economics: (days = 30) => req<EconomicsReport>(`/api/economics?days=${days}`),
   economicsConfig: (body: {

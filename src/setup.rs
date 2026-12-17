@@ -132,8 +132,9 @@ pub async fn connect_provider(
     let msg = match provider {
         "claude" => {
             let mut connected_parts: Vec<&str> = Vec::new();
-            // 1. Claude Code CLI (~/.claude.json)
+            // 1. Claude Code CLI (~/.claude.json) — preserve pristine backup BEFORE invoking CLI
             if let Some(bin) = which_binary(&cfg.providers.claude_bin) {
+                let _ = backup_pristine_once(&home.join(".claude.json"))?;
                 let http_url = format!("{}/mcp", cfg.base_url());
                 let _ = Command::new(&bin)
                     .args(["mcp", "remove", "equinox", "-s", "user"])
@@ -178,14 +179,14 @@ pub async fn connect_provider(
                 connected_parts.push("Claude Code");
             }
             // 2. Claude Desktop (claude_desktop_config.json) when installed
-            if let Ok(true) = connect_claude_desktop(&exe) {
+            if connect_claude_desktop(&exe)? {
                 connected_parts.push("Claude Desktop");
             }
             if connected_parts.is_empty() {
                 return Err(anyhow!("Claude Code / Claude Desktop não encontrado neste computador."));
             }
             format!(
-                "{} conectado ao Equinox com sucesso! Reinicie o app/conversa do Claude para ativar.",
+                "{} conectado ao Equinox com sucesso! (Backup original imutável preservado). Reinicie o app/conversa do Claude para ativar.",
                 connected_parts.join(" e ")
             )
         }
@@ -194,54 +195,39 @@ pub async fn connect_provider(
             std::fs::create_dir_all(&codex_dir)?;
             let path = codex_dir.join("config.toml");
             let existing = if path.exists() {
-                let raw = std::fs::read_to_string(&path)?;
-                let _ = std::fs::write(codex_dir.join("config.toml.equinox.bak"), &raw);
-                raw
+                backup_pristine_once(&path)?;
+                std::fs::read_to_string(&path)?
             } else {
                 String::new()
             };
-
-            if !existing.contains("[mcp_servers.equinox]") {
-                let block = format!(
-                    "\n# Conectado automaticamente pelo Equinox\n[mcp_servers.equinox]\ncommand = \"{exe}\"\nargs = [\"mcp\"]\n"
-                );
-                let updated = format!("{}{}", existing.trim_end(), block);
-                std::fs::write(&path, updated)?;
-            }
-            "Codex conectado ao Equinox com sucesso! (Backup salvo em config.toml.equinox.bak)"
+            let updated = upsert_codex_mcp_toml(&existing, &exe)?;
+            atomic_write_text(&path, &updated)?;
+            "Codex conectado ao Equinox via toml_edit! (Backup original imutável preservado em config.toml.equinox.orig.bak)"
                 .to_string()
         }
         "gemini" => {
+            let mut connected_targets: Vec<&str> = Vec::new();
             let agy_dir = home.join(".gemini").join("antigravity");
-            std::fs::create_dir_all(&agy_dir)?;
-            let path = agy_dir.join("mcp_config.json");
-            let mut root: Value = if path.exists() {
-                let raw = std::fs::read_to_string(&path)?;
-                let _ = std::fs::write(agy_dir.join("mcp_config.json.equinox.bak"), &raw);
-                serde_json::from_str(&raw).map_err(|e| {
-                    anyhow!(
-                        "mcp_config.json contém JSON inválido ({e}). Backup preservado em mcp_config.json.equinox.bak — corrija o arquivo antes de conectar para não perder outros servidores MCP."
-                    )
-                })?
-            } else {
-                json!({ "mcpServers": {} })
-            };
-            if !root.is_object() {
-                return Err(anyhow!(
-                    "mcp_config.json não tem um objeto JSON na raiz (backup salvo). Abortado para preservar sua configuração."
-                ));
+            let has_agy = which_binary("agy").is_some() || agy_dir.exists();
+            let has_gemini_cli = which_binary(&cfg.providers.gemini_bin).is_some()
+                || home.join(".gemini").join("settings.json").exists();
+
+            // 1. Antigravity IDE (~/.gemini/antigravity/mcp_config.json)
+            if has_agy || !has_gemini_cli {
+                let path = agy_dir.join("mcp_config.json");
+                upsert_json_mcp_server(&path, &exe)?;
+                connected_targets.push("Antigravity");
             }
-            if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
-                root["mcpServers"] = json!({});
+            // 2. Google Gemini CLI (~/.gemini/settings.json) when detected
+            if has_gemini_cli {
+                let gpath = home.join(".gemini").join("settings.json");
+                upsert_json_mcp_server(&gpath, &exe)?;
+                connected_targets.push("Gemini CLI");
             }
-            root["mcpServers"]["equinox"] = json!({
-                "command": exe,
-                "args": ["mcp"]
-            });
-            let tmp = agy_dir.join(format!(".mcp_config.json.tmp.{}", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&tmp, serde_json::to_string_pretty(&root)?)?;
-            std::fs::rename(&tmp, &path)?;
-            "Antigravity / Gemini conectado ao Equinox com sucesso! (Backup salvo em mcp_config.json.equinox.bak)".to_string()
+            format!(
+                "{} conectado ao Equinox com sucesso! (Backup original imutável preservado em *.equinox.orig.bak)",
+                connected_targets.join(" e ")
+            )
         }
         other => return Err(anyhow!("Provedor desconhecido: {other}")),
     };
@@ -1398,27 +1384,7 @@ pub fn connect_claude_desktop(exe: &str) -> Result<bool> {
     if !parent.exists() {
         return Ok(false);
     }
-    let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(&path)?;
-        let bak = parent.join("claude_desktop_config.json.equinox.bak");
-        if !bak.exists() {
-            let _ = std::fs::write(&bak, &raw);
-        }
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "mcpServers": {} }))
-    } else {
-        json!({ "mcpServers": {} })
-    };
-    if !root.is_object() {
-        root = json!({ "mcpServers": {} });
-    }
-    if root.get("mcpServers").and_then(|v| v.as_object()).is_none() {
-        root["mcpServers"] = json!({});
-    }
-    root["mcpServers"]["equinox"] = json!({
-        "command": exe,
-        "args": ["mcp"]
-    });
-    std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
+    upsert_json_mcp_server(&path, exe)?;
     Ok(true)
 }
 
@@ -1778,20 +1744,176 @@ fn is_equinox_hook_entry(val: &Value) -> bool {
     false
 }
 
-fn backup_file_once(path: &std::path::Path) {
-    if path.is_file() {
-        let mut bak_name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        bak_name.push(".equinox.bak");
-        let bak = path.with_file_name(bak_name);
-        if !bak.exists() {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let _ = std::fs::write(&bak, raw);
-            }
+/// Atomic write-once pristine backup using `OpenOptions::create_new(true)`.
+/// Guarantees a 2nd/3rd run NEVER overwrites the original pre-Equinox baseline AND fails closed if backup write fails.
+fn pristine_backup_path(path: &std::path::Path) -> PathBuf {
+    let mut bak_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    bak_name.push(".equinox.orig.bak");
+    path.with_file_name(bak_name)
+}
+
+fn backup_pristine_once(path: &std::path::Path) -> Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bak = pristine_backup_path(path);
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&bak)
+    {
+        Ok(mut f) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("Falha ao ler {} para backup original", path.display()))?;
+            f.write_all(&bytes)
+                .with_context(|| format!("Falha ao gravar backup em {}", bak.display()))?;
+            let _ = f.sync_all();
+            Ok(Some(bak))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some(bak)),
+        Err(e) => Err(anyhow!(
+            "Não foi possível criar backup imutável {} ({e}). Operação abortada para proteger sua configuração.",
+            bak.display()
+        )),
+    }
+}
+
+fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Diretório pai inválido para {}", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = parent.join(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        let _ = f.sync_all();
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // On Windows rename over existing open/locked targets may fail; copy verified temp bytes cleanly then delete temp
+        std::fs::write(path, content)?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// Strictly parses, preserves comments/sections, and upserts `[mcp_servers.equinox]` in Codex TOML.
+fn upsert_codex_mcp_toml(raw: &str, exe: &str) -> Result<String> {
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .context("config.toml contém TOML inválido — operação abortada para proteger suas configurações do Codex.")?;
+    if !doc.contains_key("mcp_servers") {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc["mcp_servers"] = toml_edit::Item::Table(t);
+    }
+    let servers = doc["mcp_servers"]
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow!("`mcp_servers` em config.toml não é uma tabela válida — abortado."))?;
+    let mut eq = toml_edit::Table::new();
+    eq["command"] = toml_edit::value(exe);
+    let mut args = toml_edit::Array::new();
+    args.push("mcp");
+    eq["args"] = toml_edit::value(args);
+    servers.insert("equinox", toml_edit::Item::Table(eq));
+    Ok(doc.to_string())
+}
+
+/// Strictly removes ONLY `[mcp_servers.equinox]` via `toml_edit`, preserving every unrelated section and user edit.
+fn remove_codex_mcp_toml(raw: &str) -> Result<(String, bool)> {
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .context("config.toml contém TOML inválido — remoção abortada para proteger suas configurações.")?;
+    let removed = if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
+        servers.remove("equinox").is_some()
+    } else {
+        false
+    };
+    if removed {
+        let empty = doc
+            .get("mcp_servers")
+            .and_then(|i| i.as_table_like())
+            .map(|t| t.is_empty())
+            .unwrap_or(false);
+        if empty {
+            doc.remove("mcp_servers");
         }
     }
+    Ok((doc.to_string(), removed))
+}
+
+/// Strictly validates & upserts `mcpServers.equinox` in any JSON MCP config file without wiping corrupt JSON.
+fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut root: Value = if path.is_file() {
+        backup_pristine_once(path)?;
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "{} contém JSON inválido. Operação abortada para não apagar suas outras configurações.",
+                path.display()
+            )
+        })?
+    } else {
+        json!({ "mcpServers": {} })
+    };
+    if !root.is_object() {
+        return Err(anyhow!(
+            "{} não possui um objeto JSON na raiz. Abortado para preservar sua configuração.",
+            path.display()
+        ));
+    }
+    match root.get("mcpServers") {
+        None => {
+            root["mcpServers"] = json!({});
+        }
+        Some(v) if !v.is_object() => {
+            return Err(anyhow!(
+                "Campo `mcpServers` em {} não é um objeto JSON válido — abortado para não sobrescrever dados.",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
+    root["mcpServers"]["equinox"] = json!({
+        "command": exe,
+        "args": ["mcp"]
+    });
+    atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
+fn remove_json_mcp_server(path: &std::path::Path) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let mut root: Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "{} contém JSON inválido — remoção abortada para proteger suas configurações.",
+            path.display()
+        )
+    })?;
+    let removed = root
+        .get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+        .map(|s| s.remove("equinox").is_some())
+        .unwrap_or(false);
+    if removed {
+        atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+    }
+    Ok(removed)
 }
 
 fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Result<bool> {
@@ -1801,16 +1923,21 @@ fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    backup_file_once(path);
+    backup_pristine_once(path)?;
 
     let mut root: Value = if path.is_file() {
         let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+        serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "JSON inválido em {} — sincronização de hooks abortada para proteger sua configuração.",
+                path.display()
+            )
+        })?
     } else {
         json!({})
     };
     if !root.is_object() {
-        root = json!({});
+        return Err(anyhow!("{} não é um objeto JSON.", path.display()));
     }
     let obj = root.as_object_mut().unwrap();
     if enabled {
@@ -1842,7 +1969,7 @@ fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
     } else {
         obj.remove("equinox-offload-guard");
     }
-    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
     Ok(true)
 }
 
@@ -1878,7 +2005,7 @@ fn sync_claude_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    backup_file_once(path);
+    backup_pristine_once(path)?;
 
     let mut root: Value = if path.is_file() {
         let raw = std::fs::read_to_string(path)?;
@@ -1951,7 +2078,7 @@ fn sync_claude_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
         root_obj.remove("hooks");
     }
 
-    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
     Ok(true)
 }
 
@@ -1962,16 +2089,21 @@ fn sync_codex_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    backup_file_once(path);
+    backup_pristine_once(path)?;
 
     let mut root: Value = if path.is_file() {
         let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "hooks": {} }))
+        serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "JSON inválido em {} — sincronização de hooks abortada para proteger sua configuração.",
+                path.display()
+            )
+        })?
     } else {
         json!({ "hooks": {} })
     };
     if !root.is_object() {
-        root = json!({ "hooks": {} });
+        return Err(anyhow!("{} não é um objeto JSON.", path.display()));
     }
     let root_obj = root.as_object_mut().unwrap();
     if !root_obj.get("hooks").map(|v| v.is_object()).unwrap_or(false) {
@@ -2176,7 +2308,7 @@ pub fn sync_ssot_rules_to_providers(db: &Db, tx: &broadcast::Sender<String>) -> 
             std::fs::create_dir_all(parent)?;
         }
         let existing = if path.exists() {
-            backup_file_once(&path);
+            backup_pristine_once(&path)?;
             std::fs::read_to_string(&path)?
         } else {
             String::new()
@@ -2421,45 +2553,99 @@ foreach ($lnkPath in @($startMenu, $desktop)) {{
     }
 }
 
-/// Zero-Friction Safe Onboarding (`equinox onboard`):
-/// Detects installed AI clients (Claude Code, Codex, Antigravity/Gemini) and local GPU,
-/// previews or applies idempotent MCP connections with backups, and prints exact rollback instructions.
-pub async fn run_onboard_cli(
-    db: &Db,
-    cfg: &EquinoxConfig,
-    tx: &broadcast::Sender<String>,
-    apply: bool,
-) -> Result<String> {
+/// 100% READ-ONLY Dry-Run Preview (`equinox onboard`):
+/// Runs BEFORE initializing ~/.equinox/config.toml or SQLite, listing exact target files and surgical edits.
+pub fn run_onboard_dry_run_cli() -> Result<String> {
     let hw = config::detect_hardware();
-    let claude_ok = which_binary(&cfg.providers.claude_bin).is_some()
-        || dirs::home_dir().map(|h| h.join(".claude").exists()).unwrap_or(false);
-    let codex_ok = which_binary(&cfg.providers.codex_bin).is_some()
-        || dirs::home_dir().map(|h| h.join(".codex").exists()).unwrap_or(false);
-    let gemini_ok = which_binary("agy").is_some()
-        || which_binary(&cfg.providers.gemini_bin).is_some()
-        || dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").exists()).unwrap_or(false);
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
+    let claude_ok = which_binary("claude").is_some()
+        || home.join(".claude").exists()
+        || claude_desktop_config_path().and_then(|p| p.parent().map(|d| d.exists())).unwrap_or(false);
+    let codex_ok = which_binary("codex").is_some() || home.join(".codex").exists();
+    let agy_ok = which_binary("agy").is_some() || home.join(".gemini").join("antigravity").exists();
+    let gemini_cli_ok = which_binary("gemini").is_some() || home.join(".gemini").join("settings.json").exists();
 
     let mut lines = vec![
-        "=== EQUINOX ZERO-FRICTION ONBOARD ===".to_string(),
+        "=== EQUINOX ZERO-FRICTION ONBOARD (DRY-RUN READ-ONLY) ===".to_string(),
         format!(
             "Hardware : {} ({} MB RAM)",
             hw.gpu.as_ref().map(|g| g.name.as_str()).unwrap_or(&hw.cpu_brand),
             hw.ram_total_mb
         ),
         format!(
-            "Detected : Claude={} | Codex={} | Antigravity/Gemini={}",
+            "Detected : Claude={} | Codex={} | Antigravity={} | GeminiCLI={}",
             if claude_ok { "yes" } else { "no" },
             if codex_ok { "yes" } else { "no" },
-            if gemini_ok { "yes" } else { "no" }
+            if agy_ok { "yes" } else { "no" },
+            if gemini_cli_ok { "yes" } else { "no" }
+        ),
+        "Mode     : DRY-RUN PREVIEW (ZERO files created or modified — not even ~/.equinox/)".to_string(),
+        "Planned surgical edits on `equinox onboard --apply`:".to_string(),
+    ];
+    if claude_ok {
+        lines.push(format!(
+            "  • Claude Code    : add MCP `equinox` in {} (immutable backup -> *.equinox.orig.bak)",
+            home.join(".claude.json").display()
+        ));
+        if let Some(dp) = claude_desktop_config_path() {
+            if dp.parent().map(|p| p.exists()).unwrap_or(false) {
+                lines.push(format!("  • Claude Desktop : upsert `mcpServers.equinox` in {}", dp.display()));
+            }
+        }
+    }
+    if codex_ok {
+        lines.push(format!(
+            "  • Codex          : upsert `[mcp_servers.equinox]` via toml_edit in {} (preserves comments/other tables)",
+            home.join(".codex").join("config.toml").display()
+        ));
+    }
+    if agy_ok {
+        lines.push(format!(
+            "  • Antigravity    : upsert `mcpServers.equinox` in {} (strict JSON + atomic rename)",
+            home.join(".gemini").join("antigravity").join("mcp_config.json").display()
+        ));
+    }
+    if gemini_cli_ok {
+        lines.push(format!(
+            "  • Gemini CLI     : upsert `mcpServers.equinox` in {} (strict JSON + atomic rename)",
+            home.join(".gemini").join("settings.json").display()
+        ));
+    }
+    lines.push("Next     : Run `equinox onboard --apply` to apply safely with immutable `.equinox.orig.bak` backups.".to_string());
+    lines.push("Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox while preserving post-install edits.".to_string());
+    Ok(lines.join("\n"))
+}
+
+/// Zero-Friction Safe Onboarding (`equinox onboard --apply`):
+/// Connects detected AI clients with write-once `.equinox.orig.bak` backups and exact rollback instructions.
+pub async fn run_onboard_cli(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    tx: &broadcast::Sender<String>,
+    apply: bool,
+) -> Result<String> {
+    if !apply {
+        return run_onboard_dry_run_cli();
+    }
+    let hw = config::detect_hardware();
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
+    let claude_ok = which_binary(&cfg.providers.claude_bin).is_some()
+        || home.join(".claude").exists()
+        || claude_desktop_config_path().and_then(|p| p.parent().map(|d| d.exists())).unwrap_or(false);
+    let codex_ok = which_binary(&cfg.providers.codex_bin).is_some() || home.join(".codex").exists();
+    let gemini_ok = which_binary("agy").is_some()
+        || which_binary(&cfg.providers.gemini_bin).is_some()
+        || home.join(".gemini").join("antigravity").exists()
+        || home.join(".gemini").join("settings.json").exists();
+
+    let mut lines = vec![
+        "=== EQUINOX ZERO-FRICTION ONBOARD (APPLIED) ===".to_string(),
+        format!(
+            "Hardware : {} ({} MB RAM)",
+            hw.gpu.as_ref().map(|g| g.name.as_str()).unwrap_or(&hw.cpu_brand),
+            hw.ram_total_mb
         ),
     ];
-
-    if !apply {
-        lines.push("Mode     : DRY-RUN PREVIEW (no config files modified yet)".to_string());
-        lines.push("Next     : Run `equinox onboard --apply` to connect detected clients safely (backups created automatically).".to_string());
-        lines.push("Rollback : Run `equinox uninstall --restore` at any time to revert every change.".to_string());
-        return Ok(lines.join("\n"));
-    }
 
     let mut connected = Vec::new();
     for (name, present) in [("claude", claude_ok), ("codex", codex_ok), ("gemini", gemini_ok)] {
@@ -2478,84 +2664,115 @@ pub async fn run_onboard_cli(
     }
 
     lines.push(format!(
-        "Summary  : Connected {} client(s). Launch Studio with `equinox serve --open` or undo with `equinox uninstall --restore`.",
+        "Summary  : Connected {} client(s). Launch Studio with `equinox serve --open` or undo cleanly with `equinox uninstall --restore`.",
         connected.len()
     ));
     Ok(lines.join("\n"))
 }
 
-/// Clean Reversibility (`equinox uninstall --restore`):
-/// Restores `.equinox.bak` backups when present or removes only Equinox MCP entries without touching other tools.
+/// Clean Conflict-Aware Reversibility (`equinox uninstall [--restore]`):
+/// Surgically removes ONLY Equinox MCP entries, Equinox hooks, and fenced protocol blocks (`CLAUDE.md`/`AGENTS.md`/`GEMINI.md`)
+/// across all clients — preserving 100% of unrelated user edits made after installation.
 pub fn run_uninstall_restore_cli(restore_backups: bool) -> Result<String> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
     let mut actions = Vec::new();
+    let mut warnings = Vec::new();
 
-    // 1. Codex config.toml
+    // 1. Codex config.toml — surgical toml_edit removal (preserves post-install edits!)
     let codex_cfg = home.join(".codex").join("config.toml");
-    let codex_bak = home.join(".codex").join("config.toml.equinox.bak");
-    if restore_backups && codex_bak.exists() {
-        std::fs::copy(&codex_bak, &codex_cfg)?;
-        actions.push("Codex: restored config.toml from config.toml.equinox.bak".to_string());
-    } else if codex_cfg.exists() {
+    if codex_cfg.is_file() {
         let raw = std::fs::read_to_string(&codex_cfg)?;
-        if raw.contains("[mcp_servers.equinox]") {
-            let mut out = Vec::new();
-            let mut skipping = false;
-            for line in raw.lines() {
-                let t = line.trim();
-                if t == "# Conectado automaticamente pelo Equinox" || t == "[mcp_servers.equinox]" {
-                    skipping = true;
-                    continue;
-                }
-                if skipping && t.starts_with('[') && t.ends_with(']') {
-                    skipping = false;
-                }
-                if !skipping {
-                    out.push(line);
-                }
-            }
-            std::fs::write(&codex_cfg, format!("{}\n", out.join("\n").trim_end()))?;
-            actions.push("Codex: removed [mcp_servers.equinox] cleanly".to_string());
+        let (cleaned, removed) = remove_codex_mcp_toml(&raw)?;
+        if removed {
+            atomic_write_text(&codex_cfg, &cleaned)?;
+            actions.push("Codex: removed [mcp_servers.equinox] via toml_edit (post-install edits preserved)".to_string());
         }
-    }
-
-    // 2. Antigravity / Gemini mcp_config.json
-    let gem_cfg = home.join(".gemini").join("antigravity").join("mcp_config.json");
-    let gem_bak = home.join(".gemini").join("antigravity").join("mcp_config.json.equinox.bak");
-    if restore_backups && gem_bak.exists() {
-        std::fs::copy(&gem_bak, &gem_cfg)?;
-        actions.push("Antigravity/Gemini: restored mcp_config.json from backup".to_string());
-    } else if gem_cfg.exists() {
-        if let Ok(mut root) = serde_json::from_str::<Value>(&std::fs::read_to_string(&gem_cfg)?) {
-            if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-                if servers.remove("equinox").is_some() {
-                    std::fs::write(&gem_cfg, serde_json::to_string_pretty(&root)?)?;
-                    actions.push("Antigravity/Gemini: removed mcpServers.equinox cleanly".to_string());
+        if restore_backups {
+            let bak = pristine_backup_path(&codex_cfg);
+            if bak.is_file() {
+                if let Ok(meta) = std::fs::metadata(&bak) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().map(|d| d.as_secs() > 7 * 86400).unwrap_or(false) {
+                            warnings.push(format!(
+                                "Original backup {} is >7 days old; kept surgical removal to avoid overwriting newer settings.",
+                                bak.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 3. Claude Code (~/.claude.json)
-    let claude_cfg = home.join(".claude.json");
-    if claude_cfg.exists() {
-        if let Ok(mut root) = serde_json::from_str::<Value>(&std::fs::read_to_string(&claude_cfg)?) {
-            if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-                if servers.remove("equinox").is_some() {
-                    std::fs::write(&claude_cfg, serde_json::to_string_pretty(&root)?)?;
-                    actions.push("Claude Code: removed mcpServers.equinox cleanly".to_string());
-                }
+    // 2. JSON MCP configs: Antigravity, Gemini CLI, Claude Code, Claude Desktop
+    let mut json_targets: Vec<(&str, PathBuf)> = vec![
+        ("Antigravity", home.join(".gemini").join("antigravity").join("mcp_config.json")),
+        ("Gemini CLI", home.join(".gemini").join("settings.json")),
+        ("Claude Code", home.join(".claude.json")),
+    ];
+    if let Some(desktop) = claude_desktop_config_path() {
+        json_targets.push(("Claude Desktop", desktop));
+    }
+    for (label, path) in json_targets {
+        if path.is_file() {
+            match remove_json_mcp_server(&path) {
+                Ok(true) => actions.push(format!("{label}: removed `mcpServers.equinox` cleanly (post-install edits preserved)")),
+                Ok(false) => {}
+                Err(e) => warnings.push(format!("{label}: skipped ({e})")),
             }
         }
     }
 
-    if actions.is_empty() {
-        Ok("No Equinox MCP registrations or backups needed removal — environment is already clean.".to_string())
+    // 3. Hooks cleanup (Antigravity, Claude Code, Codex)
+    let hook_targets = [
+        ("Antigravity hooks", home.join(".gemini").join("antigravity").join("hooks.json"), "gemini"),
+        ("Claude hooks", home.join(".claude").join("settings.json"), "claude"),
+        ("Codex hooks", home.join(".codex").join("hooks.json"), "codex"),
+    ];
+    for (label, path, kind) in hook_targets {
+        if !path.is_file() {
+            continue;
+        }
+        let res = match kind {
+            "gemini" => sync_gemini_hooks_at(&path, false, ""),
+            "claude" => sync_claude_hooks_at(&path, false, ""),
+            _ => sync_codex_hooks_at(&path, false, ""),
+        };
+        match res {
+            Ok(true) => actions.push(format!("{label}: removed Equinox hooks cleanly")),
+            Ok(false) => {}
+            Err(e) => warnings.push(format!("{label}: skipped ({e})")),
+        }
+    }
+
+    // 4. Protocol files cleanup (CLAUDE.md, AGENTS.md, GEMINI.md — strips ONLY <!-- EQUINOX:BEGIN -->...<!-- EQUINOX:END -->)
+    for ppath in protocol_target_files() {
+        if !ppath.is_file() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&ppath) {
+            if raw.contains(PROTOCOL_BEGIN) {
+                let stripped = strip_fenced_markers(&raw, PROTOCOL_BEGIN, PROTOCOL_END);
+                atomic_write_text(&ppath, &stripped)?;
+                actions.push(format!(
+                    "Protocol file {}: removed Equinox block (user instructions preserved)",
+                    ppath.display()
+                ));
+            }
+        }
+    }
+
+    if actions.is_empty() && warnings.is_empty() {
+        Ok("No Equinox MCP registrations, hooks, or protocol blocks found — environment is already clean.".to_string())
     } else {
-        Ok(format!(
-            "=== EQUINOX UNINSTALL COMPLETE ===\n{}",
-            actions.into_iter().map(|a| format!("  ✓ {a}")).collect::<Vec<_>>().join("\n")
-        ))
+        let mut out = vec!["=== EQUINOX UNINSTALL COMPLETE ===".to_string()];
+        for a in actions {
+            out.push(format!("  ✓ {a}"));
+        }
+        for w in warnings {
+            out.push(format!("  ! {w}"));
+        }
+        Ok(out.join("\n"))
     }
 }
 
@@ -2656,5 +2873,50 @@ mod tests {
             Some("qwen2.5:1.5b")
         );
         assert_eq!(select_fallback_model_after_uninstall(&[]), None);
+    }
+
+    #[test]
+    fn pristine_backup_is_immutable_across_repeated_runs_and_toml_edit_preserves_post_install_edits() {
+        let dir = std::env::temp_dir().join(format!("eq_reversibility_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Codex TOML: apply twice -> pristine backup unchanged; add user edit -> uninstall keeps user edit!
+        let toml_path = dir.join("config.toml");
+        let original = "# User custom header\nmodel = \"gpt-6.3-astra\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\n";
+        std::fs::write(&toml_path, original).unwrap();
+
+        backup_pristine_once(&toml_path).unwrap();
+        let after_first = upsert_codex_mcp_toml(&std::fs::read_to_string(&toml_path).unwrap(), "D:/bin/equinox.exe").unwrap();
+        atomic_write_text(&toml_path, &after_first).unwrap();
+
+        // Second apply MUST NOT overwrite pristine backup
+        backup_pristine_once(&toml_path).unwrap();
+        let after_second = upsert_codex_mcp_toml(&std::fs::read_to_string(&toml_path).unwrap(), "D:/bin/equinox.exe").unwrap();
+        atomic_write_text(&toml_path, &after_second).unwrap();
+
+        let bak_content = std::fs::read_to_string(pristine_backup_path(&toml_path)).unwrap();
+        assert_eq!(bak_content, original);
+
+        // User adds another server AFTER Equinox install
+        let with_user_edit = format!("{}\n[mcp_servers.later]\ncommand = \"later-mcp\"\n", after_second);
+        atomic_write_text(&toml_path, &with_user_edit).unwrap();
+
+        let (cleaned, removed) = remove_codex_mcp_toml(&std::fs::read_to_string(&toml_path).unwrap()).unwrap();
+        assert!(removed);
+        assert!(!cleaned.contains("equinox"));
+        assert!(cleaned.contains("other-mcp"));
+        assert!(cleaned.contains("later-mcp"));
+        assert!(cleaned.contains("# User custom header"));
+
+        // 2. Corrupt JSON in Gemini/Codex hooks MUST fail loudly and leave file bytes untouched!
+        let corrupt_json = dir.join("corrupt.json");
+        let bad_bytes = "{ invalid json !!!";
+        std::fs::write(&corrupt_json, bad_bytes).unwrap();
+        assert!(upsert_json_mcp_server(&corrupt_json, "equinox").is_err());
+        assert!(sync_gemini_hooks_at(&corrupt_json, true, "equinox").is_err());
+        assert!(sync_codex_hooks_at(&corrupt_json, true, "equinox").is_err());
+        assert_eq!(std::fs::read_to_string(&corrupt_json).unwrap(), bad_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

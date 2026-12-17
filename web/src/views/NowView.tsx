@@ -65,11 +65,14 @@ export function NowView({
 }: Props) {
   const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
   const [econ, setEcon] = useState<EconomicsReport | null>(() => getCached('economics:30'));
+  const [econStatus, setEconStatus] = useState<'loading' | 'ready' | 'error'>(() =>
+    getCached('economics:30') ? 'ready' : 'loading'
+  );
   const [summarizing, setSummarizing] = useState(false);
   const autoSummarizedRef = useRef(false);
 
-  // Project Executive Slide-Over Drawer (ALL technical details stay tucked inside!)
-  const [selectedProjName, setSelectedProjName] = useState<string | null>(null);
+  // Project Executive Slide-Over Drawer (keyed by canonical project_key so same-name repos NEVER collide!)
+  const [selectedProjKey, setSelectedProjKey] = useState<string | null>(null);
   const [drawerTab, setDrawerTab] = useState<'summary' | 'review' | 'wiki' | 'codemap'>('summary');
   const [wikiPages, setWikiPages] = useState<WikiPage[]>([]);
   const [activeWikiPage, setActiveWikiPage] = useState<string>('index.md');
@@ -117,16 +120,23 @@ export function NowView({
         }
       })
       .catch(() => {});
-    fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000 })
-      .then(setEcon)
-      .catch(() => {});
+    fetchCached('economics:30', () => api.economics(30), { maxAgeMs: 45_000, force: refreshTick > 0 })
+      .then((rep) => {
+        setEcon(rep);
+        setEconStatus('ready');
+      })
+      .catch(() => {
+        setEconStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+      });
   }, [refreshTick]);
 
+  const projKey = (p: ProjectPulse) => p.project_key || p.repo_path || p.project;
+
   const selectedProject: ProjectPulse | null =
-    agora?.projects.find((p) => p.project === selectedProjName) ?? null;
+    agora?.projects.find((p) => projKey(p) === selectedProjKey) ?? null;
 
   function openProjectDrawer(proj: ProjectPulse, initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary') {
-    setSelectedProjName(proj.project);
+    setSelectedProjKey(projKey(proj));
     setDrawerTab(initialTab);
     setLiveReview(proj.latest_review);
     setCouncilResult(null);
@@ -162,8 +172,17 @@ export function NowView({
   async function handleClaimHandoff(id: string) {
     try {
       const res = await api.handoffClaim(id, 'dashboard');
-      await navigator.clipboard?.writeText(res.markdown).catch(() => {});
-      onToast('Prompt de retomada copiado para a área de transferência.');
+      if (!navigator.clipboard?.writeText) {
+        onToast('Bastão obtido, mas o navegador bloqueou a cópia automática.');
+        onRefresh();
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(res.markdown);
+        onToast('Prompt de retomada copiado para a área de transferência.');
+      } catch {
+        onToast('Bastão obtido, mas não foi possível copiar para a área de transferência.');
+      }
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao copiar retomada.');
@@ -196,7 +215,8 @@ export function NowView({
       return;
     }
     const primaryAuthor = proj.sessions[0]?.provider?.toLowerCase();
-    setCouncilBusyProject(proj.project);
+    const key = projKey(proj);
+    setCouncilBusyProject(key);
     setBusyDrawer('rev_council');
     try {
       const res = await api.reviewCouncil({
@@ -206,15 +226,17 @@ export function NowView({
         notify_author: true,
       });
       if (openDrawerAfter) {
-        setSelectedProjName(proj.project);
+        setSelectedProjKey(key);
         setDrawerTab('review');
       }
       setLiveReview(res.card);
       setCouncilResult(res);
       onToast(
-        res.consensus === 'unanimous_pass'
-          ? `Conselho aprovou ${proj.project} por unanimidade.`
-          : `Conselho sinalizou pontos em ${proj.project}${res.notified_author ? ' e avisou o autor na Inbox.' : '.'}`
+        res.deduplicated
+          ? `Revisão recente idêntica reutilizada (0 tokens extras · ${res.coverage_pct ?? 100}% cob.).`
+          : res.consensus === 'unanimous_pass'
+            ? `Conselho aprovou ${proj.project} por unanimidade (100% do diff).`
+            : `Conselho sinalizou pontos em ${proj.project}${res.notified_author ? ' e avisou o autor na Inbox.' : '.'}`
       );
       onRefresh();
     } catch (err) {
@@ -227,12 +249,32 @@ export function NowView({
 
   async function handleApproveReview(id: string) {
     try {
-      await api.reviewApprove(id);
+      const res = await api.reviewApprove(id);
+      if (!res.ok) {
+        onToast('Não foi possível confirmar a aprovação no servidor.');
+        return;
+      }
       setLiveReview((cur) => (cur ? { ...cur, approved: true } : cur));
       onToast('Revisão marcada como aprovada.');
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao aprovar.');
+    }
+  }
+
+  async function handleRequestFix(cardId: string) {
+    if (!selectedProject) return;
+    const rawAuthor = selectedProject.sessions[0]?.provider?.toLowerCase() || 'claude';
+    const target = ['claude', 'codex', 'gemini', 'local'].includes(rawAuthor) ? rawAuthor : 'claude';
+    setBusyDrawer('req_fix');
+    try {
+      await api.reviewRequestFix(cardId, { to_provider: target });
+      onToast(`Pedido de correção enviado para a Inbox de ${target}.`);
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao enviar pedido de correção.');
+    } finally {
+      setBusyDrawer(null);
     }
   }
 
@@ -402,57 +444,9 @@ export function NowView({
         </div>
       </div>
 
-      {/* 2. ECONOMIA SIMPLES ESTILO APPLE — Só 2 números humanos + 1 ação (zero jargão técnico!) */}
-      <section className="eq-savings-bar" aria-label="Resumo de economia">
-        <div className="eq-savings-metric">
-          <span className="eq-savings-label">Você economizou (30 dias)</span>
-          <span className="eq-savings-value green">
-            {fmtMoney(savedMonthlyUsd, currency, usdToBrl)}
-          </span>
-          <span className="eq-savings-hint">
-            GPU local + filtro automático · energia já descontada
-          </span>
-        </div>
-
-        <div className="eq-savings-metric">
-          <span className="eq-savings-label">Você ainda pode economizar</span>
-          <span className="eq-savings-value">
-            {potentialMoreUsd > 0 ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}/mês` : 'No ponto ótimo'}
-          </span>
-          <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
-            {topOpportunity
-              ? topOpportunity.title_pt
-              : 'Suas IAs e GPU local já estão operando em alta eficiência.'}
-          </span>
-        </div>
-
-        <div className="eq-savings-actions">
-          {potentialMoreUsd > 0 && (
-            <button
-              className="eq-btn primary sm"
-              onClick={() => {
-                onNavigate('health');
-                onOpenHealthDrawer(agora && agora.gateway_recoverable_tokens >= 4000 ? 'gateway' : 'economics');
-              }}
-            >
-              <Sparkles size={12} /> Economizar mais
-            </button>
-          )}
-          <button
-            className="eq-btn ghost sm"
-            onClick={() => {
-              onNavigate('health');
-              onOpenHealthDrawer('economics');
-            }}
-          >
-            Detalhes <ArrowRight size={12} />
-          </button>
-        </div>
-      </section>
-
-      {/* 3. PRECISA DE VOCÊ AGORA — Apenas bloqueadores reais, conflitos e divergências do Conselho */}
+      {/* 2. PRECISA DE VOCÊ AGORA — Urgências e divergências do Conselho SEMPRE acima de economia */}
       {agora && agora.blockers.length > 0 && (
-        <section className="st-section">
+        <section className="st-section" aria-label="Atenção imediata">
           <div className="st-section-head">
             <span className="st-section-label">Precisa de você agora ({agora.blockers.length})</span>
           </div>
@@ -486,7 +480,10 @@ export function NowView({
                     if (b.kind === 'collision') {
                       onNavigate('flow');
                     } else {
-                      const match = agora.projects.find((p) => p.project === b.project);
+                      const match =
+                        agora.projects.find((p) => b.project_key && projKey(p) === b.project_key) ??
+                        agora.projects.find((p) => b.repo_path && p.repo_path === b.repo_path) ??
+                        agora.projects.find((p) => p.project === b.project);
                       if (match) {
                         openProjectDrawer(match, b.kind === 'review' ? 'review' : 'summary');
                       }
@@ -501,12 +498,81 @@ export function NowView({
         </section>
       )}
 
+      {/* 3. ECONOMIA SIMPLES ESTILO APPLE — 2 números claros e honestos + 1 ação (zero jargão!) */}
+      <section className="eq-savings-bar" aria-label="Resumo de economia">
+        <div className="eq-savings-metric">
+          <span className="eq-savings-label">Economia estimada (30 dias)</span>
+          <span className={`eq-savings-value ${savedMonthlyUsd >= 0 ? 'green' : ''}`}>
+            {econStatus === 'loading'
+              ? 'Calculando…'
+              : econStatus === 'error'
+                ? 'Indisponível'
+                : fmtMoney(savedMonthlyUsd, currency, usdToBrl)}
+          </span>
+          <span className="eq-savings-hint">
+            Valor API evitado (GPU local + filtro) · energia descontada
+          </span>
+        </div>
+
+        <div className="eq-savings-metric">
+          <span className="eq-savings-label">Você ainda pode economizar</span>
+          <span className="eq-savings-value">
+            {econStatus === 'loading'
+              ? 'Calculando…'
+              : econStatus === 'error'
+                ? '—'
+                : potentialMoreUsd > 0
+                  ? `+${fmtMoney(potentialMoreUsd, currency, usdToBrl)}/mês`
+                  : 'No ponto ótimo'}
+          </span>
+          <span className="eq-savings-hint" title={topOpportunity?.title_pt || ''}>
+            {econStatus === 'loading'
+              ? 'Analisando assinaturas e consumo recente…'
+              : econStatus === 'error'
+                ? 'Não foi possível ler os dados financeiros agora.'
+                : topOpportunity
+                  ? topOpportunity.title_pt
+                  : 'Suas IAs e GPU local já estão operando em alta eficiência.'}
+          </span>
+        </div>
+
+        <div className="eq-savings-actions">
+          {econStatus === 'ready' && potentialMoreUsd > 0 && (
+            <button
+              className="eq-btn primary sm"
+              onClick={() => {
+                onNavigate('health');
+                onOpenHealthDrawer(topOpportunity?.action_kind === 'gateway' ? 'gateway' : 'economics');
+              }}
+            >
+              <Sparkles size={12} /> Economizar mais
+            </button>
+          )}
+          <button
+            className="eq-btn ghost sm"
+            onClick={() => {
+              onNavigate('health');
+              onOpenHealthDrawer('economics');
+            }}
+          >
+            Detalhes <ArrowRight size={12} />
+          </button>
+        </div>
+      </section>
+
       {/* 4. PAINEL UNIFICADO: TODOS OS PROJETOS × PROVIDERS EM PARALELO (Flight-Status Board) */}
       <section className="st-section">
         <div className="st-section-head" style={{ gap: 10, flexWrap: 'wrap' }}>
-          <span className="st-section-label">
-            Projetos × IAs em paralelo {summarizing ? '· resumindo na GPU…' : `(${allProjects.length})`}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span className="st-section-label" style={{ whiteSpace: 'nowrap' }}>
+              Projetos × IAs ({allProjects.length})
+            </span>
+            {summarizing && (
+              <span className="eq-pill gray" style={{ fontSize: 11 }}>
+                Atualizando resumos…
+              </span>
+            )}
+          </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {allProjects.length > 3 && (
               <input
@@ -551,12 +617,21 @@ export function NowView({
 
             {visibleProjects.map((p) => {
               const lanes = fallbackLanes(p);
-              const isBusyCouncil = councilBusyProject === p.project;
+              const key = projKey(p);
+              const isBusyCouncil = councilBusyProject === key;
               return (
                 <div
-                  key={p.repo_path || p.project}
+                  key={key}
                   className={`eq-matrix-row ${p.state === 'attention' ? 'is-attention' : ''}`}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => openProjectDrawer(p, 'summary')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openProjectDrawer(p, 'summary');
+                    }
+                  }}
                 >
                   <div className="eq-matrix-proj">
                     <div className="eq-matrix-proj-top">
@@ -572,9 +647,11 @@ export function NowView({
                         }`}
                       />
                       <FolderGit2 size={13} color="var(--eq-ink-3)" style={{ flexShrink: 0 }} />
-                      <span className="eq-matrix-proj-name">{p.project}</span>
+                      <span className="eq-matrix-proj-name" title={p.repo_path || p.project}>
+                        {p.project}
+                      </span>
                       {p.dirty_files_count > 0 && (
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', flexShrink: 0 }}>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
                           {p.dirty_files_count} arq.
                         </span>
                       )}
@@ -587,13 +664,14 @@ export function NowView({
                   {lanes.map((lane) => (
                     <div key={lane.provider} title={lane.detail_pt || lane.status_pt} style={{ minWidth: 0 }}>
                       <span className={`eq-lane-chip ${lane.state}`}>
+                        <span className="eq-lane-mob-label">{lane.label}:</span>
                         {lane.state !== 'none' && <span className={`eq-lane-dot ${lane.state}`} />}
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{lane.status_pt}</span>
                       </span>
                     </div>
                   ))}
 
-                  <div onClick={(e) => e.stopPropagation()}>
+                  <div onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                     <button
                       className="eq-btn soft sm"
                       disabled={!p.repo_path || isBusyCouncil}
@@ -701,7 +779,7 @@ export function NowView({
           SLIDE-OVER EXECUTIVE PROJECT DRAWER (All technical depth lives cleanly here!)
           ========================================================= */}
       {selectedProject && (
-        <div className="st-backdrop" onClick={() => setSelectedProjName(null)}>
+        <div className="st-backdrop" onClick={() => setSelectedProjKey(null)}>
           <div className="st-drawer" role="dialog" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div style={{ minWidth: 0 }}>
@@ -710,7 +788,7 @@ export function NowView({
                   {selectedProject.providers.join(' · ')} · {selectedProject.state_label_pt}
                 </div>
               </div>
-              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setSelectedProjName(null)}>
+              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setSelectedProjKey(null)}>
                 <X size={14} />
               </button>
             </div>
@@ -835,11 +913,18 @@ export function NowView({
 
                   {councilResult && (
                     <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span className="st-section-label">Votos independentes (somente leitura)</span>
-                        {councilResult.notified_author && (
-                          <span className="eq-pill blue">Autor avisado na Inbox</span>
-                        )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className="st-section-label">
+                          Votos isolados (somente leitura) · {councilResult.coverage_pct ?? 100}% do diff
+                        </span>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {councilResult.deduplicated && (
+                            <span className="eq-pill gray">Cache 10m ($0)</span>
+                          )}
+                          {councilResult.notified_author && (
+                            <span className="eq-pill blue">Autor avisado na Inbox</span>
+                          )}
+                        </div>
                       </div>
                       <div className="eq-council-votes">
                         {councilResult.votes.map((v) => (
@@ -901,7 +986,16 @@ export function NowView({
                         </div>
                       )}
 
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                        {!liveReview.approved && liveReview.verdict !== 'safe' && (
+                          <button
+                            className="eq-btn soft sm"
+                            disabled={busyDrawer === 'req_fix'}
+                            onClick={() => handleRequestFix(liveReview.id)}
+                          >
+                            <Send size={12} /> {busyDrawer === 'req_fix' ? 'Enviando…' : 'Pedir correção ao autor'}
+                          </button>
+                        )}
                         {liveReview.approved ? (
                           <span className="eq-pill green"><Check size={12} /> Aprovado</span>
                         ) : (
@@ -913,7 +1007,7 @@ export function NowView({
                     </div>
                   ) : (
                     <div className="eq-empty">
-                      Clique em "Revisar diff na GPU ($0)" para receber um resumo executivo de 3 bullets antes de ler qualquer diff cru.
+                      Clique em "Conselho Adversarial (2 IAs)" para obter uma revisão independente e isolada (somente leitura) antes de commitar.
                     </div>
                   )}
                 </>

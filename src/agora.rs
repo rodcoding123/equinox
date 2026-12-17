@@ -15,6 +15,8 @@ pub struct AgoraBlocker {
     /// "collision" | "needs_you" | "review"
     pub kind: String,
     pub project: String,
+    #[serde(default)]
+    pub project_key: Option<String>,
     pub title_pt: String,
     pub detail_pt: String,
     pub action_label: String,
@@ -36,6 +38,8 @@ pub struct ProviderLanePulse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectPulse {
+    /// Canonical identity key (normalized repo path or project key) — prevents same-name repo collisions!
+    pub project_key: String,
     pub project: String,
     pub repo_path: Option<String>,
     pub providers: Vec<String>,
@@ -53,6 +57,8 @@ pub struct ProjectPulse {
     pub wiki_exists: bool,
     pub last_active_label: String,
     pub raw_sig: String,
+    /// Internal backend-only context for GPU summarization (omitted from HTTP JSON to keep /api/agora < 20 KB)
+    #[serde(skip_serializing, default)]
     pub raw_context_for_gpu: String,
     pub pending_handoff: Option<SessionHandoff>,
     pub latest_review: Option<ReviewCard>,
@@ -103,7 +109,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         .into_iter()
         .filter(|h| h.status != "completed")
         .collect();
-    let reviews = db.list_review_cards(None, 20).unwrap_or_default();
+    let unresolved_reviews = db.list_unresolved_review_cards(100).unwrap_or_default();
+    let recent_reviews = db.list_review_cards(None, 30).unwrap_or_default();
     let cutoff_24h = (Utc::now() - Duration::hours(24)).to_rfc3339();
     let deliveries: Vec<WorkOrder> = db
         .list_work_orders(30)
@@ -159,8 +166,15 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         entry
     }
 
-    for ag in radar.agents {
+    for mut ag in radar.agents {
         let repo = ag.repo_path.clone();
+        // Keep payload lightweight (<20 KB): trim long titles & reasons
+        if ag.title.chars().count() > 110 {
+            ag.title = format!("{}…", ag.title.chars().take(110).collect::<String>());
+        }
+        if ag.state_reason.chars().count() > 100 {
+            ag.state_reason = format!("{}…", ag.state_reason.chars().take(100).collect::<String>());
+        }
         let b = ensure_bucket(&mut buckets, &ag.project, repo);
         b.sessions.push(ag);
     }
@@ -168,13 +182,30 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         let b = ensure_bucket(&mut buckets, &col.project, Some(col.repo_path.clone()));
         b.has_collision = true;
     }
-    for hf in handoffs {
+    for mut hf in handoffs {
+        // Strip heavy resume_prompt / git_diff_stat blobs from /api/agora (fetched live via handoffClaim!)
+        hf.resume_prompt = String::new();
+        hf.git_diff_stat = None;
+        if hf.completed_summary.chars().count() > 220 {
+            hf.completed_summary = format!("{}…", hf.completed_summary.chars().take(220).collect::<String>());
+        }
+        if hf.pending_next_steps.chars().count() > 360 {
+            hf.pending_next_steps = format!("{}…", hf.pending_next_steps.chars().take(360).collect::<String>());
+        }
+        hf.touched_files.truncate(8);
         let b = ensure_bucket(&mut buckets, &hf.project, Some(hf.repo_path.clone()));
         if b.handoff.is_none() {
             b.handoff = Some(hf);
         }
     }
-    for rv in reviews {
+    // H7: Unresolved non-safe reviews ALWAYS take precedence over newer safe cards (zero hidden blockers!)
+    for rv in unresolved_reviews {
+        let b = ensure_bucket(&mut buckets, &rv.project, Some(rv.repo_path.clone()));
+        if b.review.is_none() {
+            b.review = Some(rv);
+        }
+    }
+    for rv in recent_reviews {
         let b = ensure_bucket(&mut buckets, &rv.project, Some(rv.repo_path.clone()));
         if b.review.is_none() {
             b.review = Some(rv);
@@ -187,14 +218,12 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             .unwrap_or("Projeto")
             .to_string();
         let b = ensure_bucket(&mut buckets, &proj, Some(wo.repo_path.clone()));
-        if b.deliveries.len() < 4 {
+        if b.deliveries.len() < 3 {
             // Strip heavy git_diff / spec / verify_output blobs so /api/agora stays lightweight (<20 KB)
             let mut slim = wo;
             slim.git_diff = None;
             slim.verify_output = None;
-            if slim.spec.len() > 240 {
-                slim.spec = format!("{}…", slim.spec.chars().take(240).collect::<String>());
-            }
+            slim.spec = String::new();
             b.deliveries.push(slim);
         }
     }
@@ -224,13 +253,29 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             }
         }
 
-        let needs_att = b.has_collision || b.sessions.iter().any(|s| s.state == "needs_attention");
+        let has_unresolved_review = b
+            .review
+            .as_ref()
+            .map(|r| !r.approved && r.verdict != "safe")
+            .unwrap_or(false);
+        let needs_att = b.has_collision
+            || has_unresolved_review
+            || b.sessions.iter().any(|s| s.state == "needs_attention");
         let is_working = b.sessions.iter().any(|s| s.state == "working")
             || b.deliveries.iter().any(|w| w.status == "running");
         let has_handoff = b.handoff.is_some();
 
         let (state, state_label_pt) = if needs_att {
-            ("attention", if b.has_collision { "Conflito potencial" } else { "Precisa de você" })
+            (
+                "attention",
+                if b.has_collision {
+                    "Conflito potencial"
+                } else if has_unresolved_review {
+                    "Revisão pendente"
+                } else {
+                    "Precisa de você"
+                },
+            )
         } else if is_working {
             ("working", "Em andamento")
         } else if has_handoff {
@@ -400,6 +445,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         .collect();
 
         projects.push(ProjectPulse {
+            project_key: key,
             project: b.display_name,
             repo_path: b.repo_path,
             providers,
@@ -447,10 +493,12 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         } else {
             col.dirty_files_preview.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
         };
+        let (col_key, _) = canonical_bucket_key(&col.project, Some(&col.repo_path));
         blockers.push(AgoraBlocker {
-            id: format!("col:{}", col.project),
+            id: format!("col:{col_key}"),
             kind: "collision".to_string(),
             project: col.project.clone(),
+            project_key: Some(col_key),
             title_pt,
             detail_pt: format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
             action_label: "Proteger arquivos".to_string(),
@@ -464,6 +512,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 id: format!("att:{}", s.id),
                 kind: "needs_you".to_string(),
                 project: p.project.clone(),
+                project_key: Some(p.project_key.clone()),
                 title_pt: format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
                 detail_pt: clean_short_line(&s.state_reason, 110),
                 action_label: "Inspecionar".to_string(),
@@ -477,6 +526,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     id: format!("rev:{}", rv.id),
                     kind: "review".to_string(),
                     project: p.project.clone(),
+                    project_key: Some(p.project_key.clone()),
                     title_pt: format!("Revisão pendente em {}: {}", p.project, rv.headline_pt),
                     detail_pt: rv
                         .risks_pt
@@ -600,7 +650,7 @@ pub async fn summarize_agora_with_gpu(
                             .unwrap_or("");
                         if !title.is_empty() {
                             let _ = db.upsert_session_summary(&SessionSummaryRow {
-                                cache_key: format!("proj:{}", p.project.to_ascii_lowercase()),
+                                cache_key: format!("proj:{}", p.project_key),
                                 source_sig: p.raw_sig.clone(),
                                 human_title: clean_short_line(title, 82),
                                 human_status: if status.is_empty() {

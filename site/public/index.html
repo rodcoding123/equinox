@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.15.3" />
+    <link rel="stylesheet" href="/styles.css?v=5.15.4" />
   </head>
   <body>
     <div class="ambient-grid" aria-hidden="true"></div>
@@ -80,22 +80,24 @@
 
             <div class="onboard-box" role="region" aria-label="Zero-friction onboarding">
               <div class="onboard-tabs" role="tablist" aria-label="Install method">
-                <button class="onboard-tab active" type="button" role="tab" aria-selected="true" data-onboard-tab="prompt">
+                <button id="tab-prompt" class="onboard-tab active" type="button" role="tab" aria-selected="true" aria-controls="onboard-panel" tabindex="0" data-onboard-tab="prompt">
                   1-Prompt Setup (No Installer)
                 </button>
-                <button class="onboard-tab" type="button" role="tab" aria-selected="false" data-onboard-tab="source">
+                <button id="tab-source" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="source">
                   Build From MIT Source
                 </button>
-                <button class="onboard-tab" type="button" role="tab" aria-selected="false" data-onboard-tab="undo">
+                <button id="tab-undo" class="onboard-tab" type="button" role="tab" aria-selected="false" aria-controls="onboard-panel" tabindex="-1" data-onboard-tab="undo">
                   1-Command Undo
                 </button>
               </div>
-              <div class="install-bar">
-                <code id="hero-cmd">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</code>
-                <button class="copy-btn" type="button" data-copy-target="hero-cmd">Copy Prompt</button>
-              </div>
-              <div class="onboard-note" id="onboard-note">
-                Paste straight into <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Antigravity</strong> — zero manual JSON editing, SHA-256 verified, automatic <code>.equinox.bak</code> backups.
+              <div id="onboard-panel" role="tabpanel" aria-labelledby="tab-prompt">
+                <div class="install-bar">
+                  <code id="hero-cmd">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</code>
+                  <button class="copy-btn" type="button" data-copy-target="hero-cmd">Copy Prompt</button>
+                </div>
+                <div class="onboard-note" id="onboard-note">
+                  Paste straight into <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Antigravity</strong> — zero manual JSON editing, SHA-256 verified, immutable <code>.equinox.orig.bak</code> backups.
+                </div>
               </div>
             </div>
 
@@ -616,6 +618,6 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.15.3" defer></script>
+    <script src="/app.js?v=5.15.4" defer></script>
   </body>
 </html>

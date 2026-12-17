@@ -163,44 +163,48 @@ pub async fn run_subscription_cli(
     Ok(if !stdout.is_empty() { stdout } else { stderr })
 }
 
-/// Strictly READ-ONLY subscription CLI runner for adversarial peer reviews.
-/// Guarantees peer reviewers (Claude, Codex, Gemini) CANNOT edit files or execute destructive commands.
+/// Strictly isolated, tool-disabled READ-ONLY subscription CLI runner for adversarial peer reviews.
+/// Guarantees peer reviewers CANNOT mutate files, invoke MCP tools, persist sessions, or access the repo cwd.
+/// Fails closed on any provider whose CLI does not guarantee tool-disabled/read-only isolation.
 fn build_readonly_review_cli_args(
     provider: &str,
-    is_agy: bool,
-    cwd: Option<&str>,
+    _is_agy: bool,
+    sandbox_dir: &str,
+    empty_mcp_cfg: Option<&str>,
 ) -> Result<Vec<String>> {
     match provider {
-        "claude" => Ok(vec![
-            "-p".into(),
-            "--tools".into(),
-            "Read,Glob,Grep".into(),
-            "--permission-mode".into(),
-            "bypassPermissions".into(),
-            "--output-format".into(),
-            "text".into(),
-        ]),
-        "codex" => {
+        "claude" => {
             let mut args = vec![
-                "exec".into(),
-                "-s".into(),
-                "read-only".into(),
-                "--skip-git-repo-check".into(),
+                "-p".into(),
+                "--tools".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+                "--permission-mode".into(),
+                "plan".into(),
+                "--no-session-persistence".into(),
+                "--disable-slash-commands".into(),
+                "--output-format".into(),
+                "text".into(),
             ];
-            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
-                args.push("-C".into());
-                args.push(dir.to_string());
+            if let Some(mcp_path) = empty_mcp_cfg {
+                args.push("--mcp-config".into());
+                args.push(mcp_path.to_string());
             }
-            args.push("-".into());
             Ok(args)
         }
-        "gemini" => {
-            if is_agy {
-                Ok(vec!["-p".into(), "--mode".into(), "plan".into()])
-            } else {
-                Ok(vec!["-p".into(), String::new()])
-            }
-        }
+        "codex" => Ok(vec![
+            "exec".into(),
+            "-s".into(),
+            "read-only".into(),
+            "--ignore-user-config".into(),
+            "--skip-git-repo-check".into(),
+            "-C".into(),
+            sandbox_dir.to_string(),
+            "-".into(),
+        ]),
+        "gemini" => Err(anyhow!(
+            "Revisão adversarial isolada recusou `gemini` (fail-closed): CLI Gemini/AGY não expõe isolamento tool-disabled/no-MCP verificado. Use Claude, Codex ou GPU local."
+        )),
         other => Err(anyhow!("Unsupported read-only review provider: {other}")),
     }
 }
@@ -216,12 +220,7 @@ pub fn available_review_peers(cfg: &EquinoxConfig, exclude_author: Option<&str>)
     if excl != "codex" && which_binary(&cfg.providers.codex_bin).is_some() {
         out.push("codex".to_string());
     }
-    if excl != "gemini"
-        && excl != "antigravity"
-        && (which_binary("agy").is_some() || which_binary(&cfg.providers.gemini_bin).is_some())
-    {
-        out.push("gemini".to_string());
-    }
+    // Fail-closed: generic `gemini`/`agy` CLI is NOT included until verified tool-disabled + no-MCP flags exist.
     out
 }
 
@@ -229,7 +228,7 @@ pub async fn run_readonly_review_cli(
     cfg: &EquinoxConfig,
     provider: &str,
     prompt: &str,
-    cwd: Option<&str>,
+    _cwd: Option<&str>,
     timeout_secs: u64,
 ) -> Result<String> {
     let (bin_path, is_agy) = match provider {
@@ -244,27 +243,36 @@ pub async fn run_readonly_review_cli(
             false,
         ),
         "gemini" => {
-            if let Some(p) = which_binary("agy") {
-                (p, true)
-            } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
-                (p, false)
-            } else {
-                return Err(anyhow!("CLI `agy`/`{}` não encontrado no PATH.", cfg.providers.gemini_bin));
-            }
+            return Err(anyhow!(
+                "Revisão adversarial isolada recusou `gemini` (fail-closed): CLI sem modo tool-disabled/no-MCP verificado."
+            ));
         }
         other => return Err(anyhow!("Unsupported read-only review provider: {other}")),
     };
 
-    let args_owned = build_readonly_review_cli_args(provider, is_agy, cwd)?;
+    // Execute inside an empty ephemeral sandbox directory (NEVER the user's real repository!).
+    let sandbox_dir = std::env::temp_dir().join(format!("eq_review_sandbox_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&sandbox_dir).context("Falha ao criar sandbox temporário de revisão")?;
+    let empty_mcp = sandbox_dir.join("empty_mcp.json");
+    std::fs::write(&empty_mcp, r#"{"mcpServers":{}}"#).context("Falha ao gravar empty_mcp.json")?;
+    let sandbox_str = sandbox_dir.to_string_lossy().to_string();
+    let empty_mcp_str = empty_mcp.to_string_lossy().to_string();
+
+    let args_owned = build_readonly_review_cli_args(
+        provider,
+        is_agy,
+        &sandbox_str,
+        if provider == "claude" { Some(empty_mcp_str.as_str()) } else { None },
+    )?;
     let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
     let mut cmd = build_os_command(&bin_path, &arg_refs);
-    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir()) {
-        cmd.current_dir(dir);
-    }
+    cmd.current_dir(&sandbox_dir);
 
-    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, timeout_secs.clamp(15, 180))
-        .await
-        .map_err(|e| anyhow!("Read-only reviewer `{provider}` falhou: {e}"))?;
+    let res = spawn_and_pipe_stdin(cmd, prompt, timeout_secs.clamp(15, 180)).await;
+    let _ = std::fs::remove_dir_all(&sandbox_dir);
+
+    let (ok, stdout, stderr) =
+        res.map_err(|e| anyhow!("Read-only reviewer `{provider}` falhou: {e}"))?;
 
     if !ok {
         return Err(anyhow!(
@@ -602,16 +610,22 @@ async fn spawn_and_pipe_stdin(
 ) -> Result<(bool, String, String)> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd.spawn().context("Falha ao iniciar CLI do provedor")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_payload.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| anyhow!("Timeout após {timeout_secs}s na chamada do provedor"))?
-        .context("Falha aguardando saída do CLI do provedor")?;
+    let payload_bytes = stdin_payload.as_bytes().to_vec();
+
+    // Enforce one strict timeout covering BOTH stdin delivery AND child completion, killing on drop/timeout.
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&payload_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| anyhow!("Timeout após {timeout_secs}s na chamada do provedor (processo encerrado)"))?
+    .context("Falha aguardando saída do CLI do provedor")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1094,5 +1108,25 @@ mod tests {
         let agy_args = build_subscription_cli_args("gemini", true, None).unwrap();
         assert!(agy_args.contains(&"--mode".to_string()));
         assert!(agy_args.contains(&"accept-edits".to_string()));
+    }
+
+    #[test]
+    fn readonly_review_cli_enforces_strict_isolation_and_fails_closed_for_gemini() {
+        let claude = build_readonly_review_cli_args("claude", false, "/tmp/sandbox", Some("/tmp/empty.json")).unwrap();
+        assert!(claude.contains(&"--strict-mcp-config".to_string()));
+        assert!(claude.contains(&"plan".to_string()));
+        assert!(claude.contains(&"--no-session-persistence".to_string()));
+        assert!(!claude.contains(&"bypassPermissions".to_string()));
+        let tools_idx = claude.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(claude[tools_idx + 1], "");
+
+        let codex = build_readonly_review_cli_args("codex", false, "/tmp/sandbox", None).unwrap();
+        assert!(codex.contains(&"read-only".to_string()));
+        assert!(codex.contains(&"--ignore-user-config".to_string()));
+        assert!(codex.contains(&"/tmp/sandbox".to_string()));
+
+        // Gemini must FAIL CLOSED until verified tool-disabled + no-MCP isolation exists
+        assert!(build_readonly_review_cli_args("gemini", false, "/tmp/sandbox", None).is_err());
+        assert!(build_readonly_review_cli_args("gemini", true, "/tmp/sandbox", None).is_err());
     }
 }

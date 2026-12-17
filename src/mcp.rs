@@ -780,10 +780,15 @@ async fn dispatch_tool_call(
                         .get("notify_author")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
+                    local_only: args
+                        .get("local_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 },
             )
             .await
             .map_err(|e| (-32000, e.to_string()))?;
+            crate::warm_cache::evict_prefix("agora");
             Ok(tool_text_ok(&serde_json::to_string_pretty(&result).unwrap()))
         }
         "equinox_arena_curate" => {

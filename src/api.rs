@@ -24,8 +24,8 @@ use crate::telemetry::{self, CaptureHandoffReq};
 use crate::warm_cache;
 use crate::wiki;
 use crate::worker::{self, DispatchWorkOrderReq};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -36,11 +36,13 @@ use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -55,9 +57,25 @@ pub struct AppState {
     pub install_job: Arc<RwLock<InstallJobState>>,
 }
 
+fn is_loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let host_part = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or("");
+    if host_part.is_empty() {
+        return false;
+    }
+    let authority = host_part.split('/').next().unwrap_or("");
+    remote::is_loopback_host(Some(authority))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin, _| is_loopback_origin(origin)))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -163,6 +181,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/reviews/generate", post(generate_review_api))
         .route("/api/reviews/council", post(generate_council_review_api))
         .route("/api/reviews/{id}/approve", post(approve_review_api))
+        .route("/api/reviews/{id}/request-fix", post(request_fix_review_api))
         // Equinox v5.1: AI Economics & ROI Ledger ($)
         .route("/api/economics", get(get_economics_report))
         .route("/api/economics/config", post(update_economics_config))
@@ -229,29 +248,47 @@ pub fn build_router(state: AppState) -> Router {
         // Embedded Web UI
         .fallback(serve_embedded_ui)
         .layer(middleware::from_fn_with_state(state.clone(), remote_auth_guard))
+        .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)
 }
 
-/// Zero-friction on desktop loopback (127.0.0.1 / localhost); enforces Bearer token for LAN/Tailscale mobile requests.
+/// Zero-friction ONLY for verified loopback peer sockets & loopback Origin;
+/// enforces Bearer token + Origin validation on BOTH `/api/*` and `/mcp` (per MCP 2025-11-25 spec).
 async fn remote_auth_guard(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if !path.starts_with("/api/") || path == "/api/remote/pair" {
+    let is_protected = path.starts_with("/api/") || path == "/mcp";
+    if !is_protected || path == "/api/remote/pair" {
         return next.run(req).await;
     }
-    let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    if remote::is_loopback_host(host_hdr) {
+
+    // 1. Validate peer IP from kernel socket when available (cannot be spoofed via Host header!)
+    let peer_is_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or_else(|| {
+            let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+            remote::is_loopback_host(host_hdr)
+        });
+
+    // 2. Validate Origin header strictly on /api/* and /mcp to defeat DNS rebinding & cross-site browser attacks
+    let origin_hdr = req.headers().get(header::ORIGIN);
+    let origin_is_loopback = origin_hdr.map(is_loopback_origin).unwrap_or(true);
+
+    if peer_is_loopback && origin_is_loopback {
         return next.run(req).await;
     }
+
     let cfg = state.cfg.read().await.clone();
     if !cfg.remote.enabled {
         return err_json(
             StatusCode::FORBIDDEN,
-            "Acesso remoto desativado no Equinox desktop.".into(),
+            "Origem ou acesso remoto não autorizado no Equinox desktop.".into(),
         );
     }
     let auth_ok = req
@@ -259,7 +296,7 @@ async fn remote_auth_guard(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|t| t == cfg.remote.token)
+        .map(|t| !cfg.remote.token.is_empty() && t == cfg.remote.token)
         .unwrap_or(false)
         || req
             .uri()
@@ -267,7 +304,7 @@ async fn remote_auth_guard(
             .map(|q| {
                 q.split('&').any(|pair| {
                     pair.strip_prefix("token=")
-                        .map(|t| t == cfg.remote.token)
+                        .map(|t| !cfg.remote.token.is_empty() && t == cfg.remote.token)
                         .unwrap_or(false)
                 })
             })
@@ -275,7 +312,7 @@ async fn remote_auth_guard(
     if auth_ok {
         next.run(req).await
     } else {
-        err_json(StatusCode::UNAUTHORIZED, "Pareamento remoto necessário.".into())
+        err_json(StatusCode::UNAUTHORIZED, "Pareamento remoto ou Bearer token necessário.".into())
     }
 }
 
@@ -1232,9 +1269,17 @@ async fn serve_embedded_ui(uri: Uri) -> Response {
 
     if let Some(file) = WebAssets::get(asset_path) {
         let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
+        let cache_ctl = if asset_path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, mime.as_ref())],
+            [
+                (header::CONTENT_TYPE, mime.as_ref()),
+                (header::CACHE_CONTROL, cache_ctl),
+            ],
             file.data.into_owned(),
         )
             .into_response();
@@ -1244,7 +1289,10 @@ async fn serve_embedded_ui(uri: Uri) -> Response {
     if let Some(index) = WebAssets::get("index.html") {
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
             index.data.into_owned(),
         )
             .into_response();
@@ -2405,7 +2453,10 @@ async fn generate_review_api(
 ) -> impl IntoResponse {
     let cfg = state.cfg.read().await.clone();
     match review::generate_review_card(&state.db, &cfg, &state.engine, &state.tx, req).await {
-        Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
+        Ok(card) => {
+            warm_cache::evict_prefix("agora");
+            (StatusCode::CREATED, Json(card)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -2417,7 +2468,7 @@ async fn generate_council_review_api(
     let cfg = state.cfg.read().await.clone();
     match review::generate_adversarial_council_review(&state.db, &cfg, &state.engine, &state.tx, req).await {
         Ok(res) => {
-            warm_cache::mark_stale_prefix("agora");
+            warm_cache::evict_prefix("agora");
             (StatusCode::CREATED, Json(res)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -2429,8 +2480,38 @@ async fn approve_review_api(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.db.approve_review_card(&id) {
-        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))).into_response(),
+        Ok(ok) => {
+            if ok {
+                warm_cache::evict_prefix("agora");
+                let _ = state.tx.send(json!({"type": "review_updated", "data": {"id": id, "approved": true}}).to_string());
+            }
+            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestFixBody {
+    to_provider: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn request_fix_review_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RequestFixBody>,
+) -> impl IntoResponse {
+    match review::request_fix_from_review_card(
+        &state.db,
+        &state.tx,
+        &id,
+        &body.to_provider,
+        body.note.as_deref(),
+    ) {
+        Ok(msg) => (StatusCode::CREATED, Json(msg)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
