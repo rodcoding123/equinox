@@ -756,10 +756,14 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let alloc_daily_total = allocate_exact_cents(&raw_daily_total, target_api_cents);
 
     for (i, d) in daily.iter_mut().enumerate() {
-        d.claude_usd = round2(d.claude_usd);
-        d.codex_usd = round2(d.codex_usd);
-        d.gemini_usd = round2(d.gemini_usd);
-        d.total_usd = round2(alloc_daily_total[i] as f64 / 100.0);
+        // M2: Allocate each day's exact total cents across its 3 provider components via Hamilton largest-remainder
+        // so `claude_usd + codex_usd + gemini_usd == total_usd` to $0.00 on EVERY SINGLE DAY!
+        let day_total_cents = alloc_daily_total[i];
+        let prov_cents = allocate_exact_cents(&[d.claude_usd, d.codex_usd, d.gemini_usd], day_total_cents);
+        d.claude_usd = round2(prov_cents[0] as f64 / 100.0);
+        d.codex_usd = round2(prov_cents[1] as f64 / 100.0);
+        d.gemini_usd = round2(prov_cents[2] as f64 / 100.0);
+        d.total_usd = round2(day_total_cents as f64 / 100.0);
         d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
     }
 

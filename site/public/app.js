@@ -255,7 +255,10 @@
       const copyEl = document.querySelector('[data-copy-target="hero-cmd"]');
       if (cmdEl) cmdEl.textContent = cfg.cmd;
       if (noteEl) noteEl.textContent = cfg.note;
-      if (copyEl) copyEl.textContent = cfg.btn;
+      if (copyEl) {
+        copyEl.textContent = cfg.btn;
+        copyEl.setAttribute('aria-label', cfg.btn);
+      }
       if (moveFocus) tabBtn.focus();
     }
     tabBtns.forEach((tabBtn, idx) => {

@@ -25,6 +25,7 @@ import {
   PlanComboEvaluation,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
+import { useLocale } from '../i18n';
 import { providerColor } from './providerColor';
 
 interface Props {
@@ -33,13 +34,13 @@ interface Props {
 }
 
 const WEEKDAYS = [
-  { id: 0, label: 'Seg' },
-  { id: 1, label: 'Ter' },
-  { id: 2, label: 'Qua' },
-  { id: 3, label: 'Qui' },
-  { id: 4, label: 'Sex' },
-  { id: 5, label: 'Sáb' },
-  { id: 6, label: 'Dom' },
+  { id: 0, pt: 'Seg', en: 'Mon' },
+  { id: 1, pt: 'Ter', en: 'Tue' },
+  { id: 2, pt: 'Qua', en: 'Wed' },
+  { id: 3, pt: 'Qui', en: 'Thu' },
+  { id: 4, pt: 'Sex', en: 'Fri' },
+  { id: 5, pt: 'Sáb', en: 'Sat' },
+  { id: 6, pt: 'Dom', en: 'Sun' },
 ];
 
 function weeklyPillTone(status: string): string {
@@ -57,14 +58,64 @@ function verdictPillTone(verdict: string): string {
   return 'gray';
 }
 
-function verdictLabel(verdict: string): string {
-  if (verdict === 'otimo') return '★ Ponto ótimo';
-  if (verdict === 'lucrativo') return 'Lucrativo';
-  if (verdict === 'saturado') return 'Saturado';
-  return 'Equilíbrio';
+function verdictLabel(verdict: string, en: boolean): string {
+  if (verdict === 'otimo') return en ? '★ Sweet spot' : '★ Ponto ótimo';
+  if (verdict === 'lucrativo') return en ? 'Profitable' : 'Lucrativo';
+  if (verdict === 'saturado') return en ? 'Saturated' : 'Saturado';
+  return en ? 'Break-even' : 'Equilíbrio';
 }
 
 export function AdaptivePanel({ refreshTick, onToast }: Props) {
+  const { t, locale } = useLocale();
+  const isEn = locale === 'en';
+  const trAdaptive = (raw: string | null | undefined): string => {
+    if (!raw) return '';
+    const cleaned = raw.replace(/\+-(\d+)/g, '-$1');
+    if (!isEn) return cleaned;
+    return cleaned
+      .replace(/Telemetria real/gi, 'Live telemetry')
+      .replace(/Calibrado/gi, 'Calibrated')
+      .replace(/Estimado/gi, 'Estimated')
+      .replace(/Reportado MCP/gi, 'MCP reported')
+      .replace(/Cota crítica/gi, 'Critical quota')
+      .replace(/Poupe cota/gi, 'Save quota')
+      .replace(/Ritmo ok/gi, 'On track')
+      .replace(/Use ou perca/gi, 'Use or lose')
+      .replace(/Folga semanal/gi, 'Weekly surplus')
+      .replace(/Consumo alinhado ao calendário/gi, 'Usage aligned with weekly schedule')
+      .replace(/Recomendado/gi, 'Recommended')
+      .replace(/Mais enxuto/gi, 'Leanest')
+      .replace(/Máx\. por dólar/gi, 'Max per dollar')
+      .replace(/Estratégia/gi, 'Strategy')
+      .replace(/Priorize/gi, 'Prioritize')
+      .replace(/Poupe/gi, 'Save')
+      .replace(/com GPU local \+ passagem de bastão/gi, 'with local GPU + handoffs')
+      .replace(/livre, reset em/gi, 'free, resets in')
+      .replace(/Limite semanal próximo/gi, 'Approaching weekly limit')
+      .replace(/faltando ([^p]+) p\/ reset/gi, 'with $1 until reset')
+      .replace(/delegue à GPU local ou passe bastão para/gi, 'offload to local GPU or hand off to')
+      .replace(/Queimando ([+-]?\d+) pts acima do ritmo da semana/gi, 'Burning $1 pts above weekly pace')
+      .replace(/Ritmo em ([+-]?\d+) pts acima do esperado na semana/gi, 'Pacing $1 pts above weekly target')
+      .replace(/Ritmo em (\d+) pts abaixo do esperado na semana/gi, 'Pacing $1 pts below weekly target')
+      .replace(/sub[a-z]* offload local e desvie tarefas pesadas para/gi, 'increase local offload and route heavy tasks to')
+      .replace(/Reseta em/gi, 'Resets in')
+      .replace(/com (\d+%) da cota semanal livre — PRIORIZE agora para não desperdiçar cota paga!/gi, 'with $1 weekly quota free — PRIORITIZE now to avoid unused quota!')
+      .replace(/\bSeg\b/g, 'Mon')
+      .replace(/\bTer\b/g, 'Tue')
+      .replace(/\bQua\b/g, 'Wed')
+      .replace(/\bQui\b/g, 'Thu')
+      .replace(/\bSex\b/g, 'Fri')
+      .replace(/\bSáb\b/g, 'Sat')
+      .replace(/\bDom\b/g, 'Sun')
+      .replace(/livre/gi, 'free')
+      .replace(/\/mês/gi, '/mo')
+      .replace(/\/ano/gi, '/yr')
+      .replace(/Envelope dentro do teto/gi, 'Within resource budget')
+      .replace(/Ponto ótimo/gi, 'Sweet spot')
+      .replace(/Sondando/gi, 'Probing')
+      .replace(/Estável/gi, 'Stable')
+      .replace(/Trabalhando/gi, 'Working');
+  };
   const [dash, setDash] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
   const [loading, setLoading] = useState(() => !getCached('adaptive'));
   const [busy, setBusy] = useState<string | null>(null);
@@ -255,7 +306,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   if (loading && !dash) {
     return (
       <div className="st-panel" style={{ padding: 28, textAlign: 'center', color: 'var(--eq-ink-3)' }}>
-        Calibrando envelope de recursos e curva de trajetória…
+        {t('Calibrando envelope de recursos e curva de trajetória…', 'Calibrating resource envelope and trajectory curve…')}
       </div>
     );
   }
@@ -271,7 +322,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <div className="st-strip">
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">ROI Líquido Local</span>
+            <span className="st-cell-name">{t('ROI Líquido Local', 'Local Net ROI')}</span>
             <span className={`eq-pill ${tot.total_net_roi_usd >= 0 ? 'green' : 'red'}`}>
               {tot.total_trajectories} jobs
             </span>
@@ -282,34 +333,34 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              Bruto {money(tot.total_gross_usd, 2)} · Revisão -{money(tot.total_review_rework_usd, 2)}
+              {t('Bruto', 'Gross')} {money(tot.total_gross_usd, 2)} · {t('Revisão', 'Review')} -{money(tot.total_review_rework_usd, 2)}
             </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Folga &amp; GPU Ociosa</span>
+            <span className="st-cell-name">{t('Folga & GPU Ociosa', 'Headroom & Idle GPU')}</span>
             <span className={`eq-pill ${env.within_budget ? 'green' : 'amber'}`}>
-              {env.within_budget ? 'Dentro do teto' : 'Pausado'}
+              {env.within_budget ? t('Dentro do teto', 'Within budget') : t('Pausado', 'Paused')}
             </span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 22 }}>
             {env.gpu_idle_opportunity_pct}%
-            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--eq-ink-3)' }}> livre</span>
+            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--eq-ink-3)' }}> {t('livre', 'free')}</span>
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              RAM {env.ram_free_gb.toFixed(1)} GB livre · CPU {env.cpu_load_pct}% · {env.active_ai_sessions} IA(s)
+              RAM {env.ram_free_gb.toFixed(1)} GB {t('livre', 'free')} · CPU {env.cpu_load_pct}% · {env.active_ai_sessions} {t('IA(s)', 'AI(s)')}
             </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Acerto 1ª Passagem</span>
+            <span className="st-cell-name">{t('Acerto 1ª Passagem', 'First-Pass Rate')}</span>
             {tot.rework_events_caught > 0 && (
-              <span className="eq-pill amber">{tot.rework_events_caught} retrab.</span>
+              <span className="eq-pill amber">{tot.rework_events_caught} {t('retrab.', 'rework')}</span>
             )}
           </div>
           <div className="st-hero-num" style={{ fontSize: 22 }}>
@@ -317,21 +368,21 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              Retrabalho real: {tot.overall_rework_pct}% (descontado do ROI)
+              {t(`Retrabalho real: ${tot.overall_rework_pct}% (descontado do ROI)`, `Actual rework: ${tot.overall_rework_pct}% (deducted from ROI)`)}
             </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Relay Semanal</span>
+            <span className="st-cell-name">{t('Relay Semanal', 'Weekly Relay')}</span>
             <span className="eq-pill blue">{wq.distinct_reset_days} resets</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 19 }}>
             {wq.priority_label}
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>Maior folga / prioridade agora</span>
+            <span>{t('Maior folga / prioridade agora', 'Most headroom / priority now')}</span>
           </div>
         </div>
       </div>
@@ -340,7 +391,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <CalendarClock size={13} /> Cotas Semanais (Telemetria Real + MCP)
+            <CalendarClock size={13} /> {t('Cotas Semanais (Telemetria Real + MCP)', 'Weekly Quotas (Live Telemetry + MCP)')}
           </span>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
@@ -352,16 +403,16 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   const res = await api.adaptiveAskProvidersQuota();
                   invalidateCachedPrefix('adaptive');
                   invalidateCachedPrefix('topology');
-                  onToast(res.message || 'Telemetria sincronizada e pedido MCP enviado!');
+                  onToast(t(res.message || 'Telemetria sincronizada e pedido MCP enviado!', 'Telemetry synced and MCP quota request sent!'));
                   await load(true);
                 } catch (err) {
-                  onToast(err instanceof Error ? err.message : 'Erro ao sincronizar cotas.');
+                  onToast(err instanceof Error ? err.message : t('Erro ao sincronizar cotas.', 'Failed to sync quotas.'));
                 } finally {
                   setBusy(null);
                 }
               }}
             >
-              <Radio size={11} /> {busy === 'ask_quota' ? 'Sincronizando…' : 'Sincronizar / Perguntar via MCP'}
+              <Radio size={11} /> {busy === 'ask_quota' ? t('Sincronizando…', 'Syncing…') : t('Sincronizar / Perguntar via MCP', 'Sync / Ask via MCP')}
             </button>
           </div>
         </div>
@@ -381,10 +432,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
             }}
           >
             <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--eq-ink)' }}>
-              {wq.coordinator_headline_pt}
+              {trAdaptive(wq.coordinator_headline_pt)}
             </div>
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-              Atual: {money(wq.total_monthly_usd, 0)}/mês · {wq.distinct_reset_days} resets/sem
+              {t('Atual:', 'Current:')} {money(wq.total_monthly_usd, 0)}{t('/mês', '/mo')} · {wq.distinct_reset_days} {t('resets/sem', 'resets/wk')}
             </span>
           </div>
 
@@ -430,10 +481,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     </span>
                     <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                       <span className={`eq-pill ${srcTone}`} style={{ fontSize: 9.5, padding: '1px 6px' }}>
-                        {wp.data_source_label_pt || 'Estimado'}
+                        {trAdaptive(wp.data_source_label_pt || t('Estimado', 'Estimated'))}
                       </span>
                       <span className={`eq-pill ${weeklyPillTone(wp.status)}`} style={{ fontSize: 10 }}>
-                        {wp.status_label_pt}
+                        {trAdaptive(wp.status_label_pt)}
                       </span>
                     </div>
                   </div>
@@ -441,8 +492,9 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   {/* Independent Tier Selector per Provider */}
                   {providerTiers.length > 0 && (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11.5 }}>
-                      <span style={{ color: 'var(--eq-ink-3)' }}>Plano:</span>
+                      <label htmlFor={`eq-tier-${wp.provider}`} style={{ color: 'var(--eq-ink-3)' }}>{t('Plano:', 'Plan:')}</label>
                       <select
+                        id={`eq-tier-${wp.provider}`}
                         className="eq-input"
                         style={{ padding: '2px 6px', fontSize: 11.5, height: 26, flex: 1, maxWidth: 165 }}
                         value={wp.tier_id || providerTiers[0]?.id}
@@ -455,12 +507,12 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                               : wp.provider === 'codex'
                                 ? { codex_tier: tid }
                                 : { gemini_tier: tid };
-                          applyWeekly(body, `Plano de ${wp.label} atualizado.`);
+                          applyWeekly(body, t(`Plano de ${wp.label} atualizado.`, `${wp.label} plan updated.`));
                         }}
                       >
-                        {providerTiers.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
+                        {providerTiers.map((tier) => (
+                          <option key={tier.id} value={tier.id}>
+                            {isEn ? tier.name.replace(/Grátis/gi, 'Free') : tier.name}
                           </option>
                         ))}
                       </select>
@@ -471,7 +523,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4, fontVariantNumeric: 'tabular-nums' }}>
                       <span>
-                        <strong>{wp.weekly_used_pct}%</strong> usado
+                        <strong>{wp.weekly_used_pct}%</strong> {t('usado', 'used')}
                         {wp.weekly_api_usd_used != null && wp.weekly_api_usd_used > 0 && (
                           <span style={{ color: 'var(--eq-ink-3)' }}>
                             {' '}({money(wp.weekly_api_usd_used, 0)} equiv.)
@@ -497,7 +549,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         }}
                       />
                       <div
-                        title={`Tempo decorrido da semana: ${wp.week_elapsed_pct}%`}
+                        title={t(`Tempo decorrido da semana: ${wp.week_elapsed_pct}%`, `Week elapsed: ${wp.week_elapsed_pct}%`)}
                         style={{
                           position: 'absolute',
                           left: `${Math.min(99, wp.week_elapsed_pct)}%`,
@@ -505,23 +557,24 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                           width: 2,
                           height: 11,
                           borderRadius: 2,
-                          background: '#111111',
-                          opacity: 0.7,
+                          background: 'var(--eq-ink-1)',
+                          opacity: 0.75,
                         }}
                       />
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, fontSize: 11, color: 'var(--eq-ink-3)' }}>
                       <span>
-                        Reseta em <strong>{wp.reset_countdown_pt}</strong> ({wp.reset_exact_label_pt || wp.reset_day_label_pt})
+                        {t('Reseta em', 'Resets in')} <strong>{wp.reset_countdown_pt}</strong> ({trAdaptive(wp.reset_exact_label_pt || wp.reset_day_label_pt)})
                       </span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                         {src !== 'live_telemetry' && (
                           <select
                             className="eq-input"
+                            aria-label={t(`Dia de reset semanal para ${wp.label}`, `Weekly reset day for ${wp.label}`)}
                             style={{ padding: '2px 4px', fontSize: 10.5, height: 22, width: 54 }}
                             value={wp.reset_weekday}
                             disabled={busy === 'weekly'}
-                            title="Dia de reset semanal"
+                            title={t('Dia de reset semanal', 'Weekly reset day')}
                             onChange={(e) => {
                               const day = Number(e.target.value);
                               const body =
@@ -530,12 +583,12 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                                   : wp.provider === 'codex'
                                     ? { codex_reset_weekday: day }
                                     : { gemini_reset_weekday: day };
-                              applyWeekly(body, `Reset de ${wp.label}: ${WEEKDAYS[day]?.label}.`);
+                              applyWeekly(body, t(`Reset de ${wp.label}: ${WEEKDAYS[day]?.pt}.`, `${wp.label} reset: ${WEEKDAYS[day]?.en}.`));
                             }}
                           >
                             {WEEKDAYS.map((d) => (
                               <option key={d.id} value={d.id}>
-                                {d.label}
+                                {isEn ? d.en : d.pt}
                               </option>
                             ))}
                           </select>
@@ -553,7 +606,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                             }
                           }}
                         >
-                          {isCalibrating ? 'Fechar' : 'Calibrar %'}
+                          {isCalibrating ? t('Fechar', 'Close') : t('Calibrar %', 'Calibrate %')}
                         </button>
                       </div>
                     </div>
@@ -571,8 +624,9 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         border: '1px solid var(--eq-line)',
                       }}
                     >
-                      <span style={{ fontSize: 11, color: 'var(--eq-ink-2)' }}>Real (%):</span>
+                      <label htmlFor={`eq-cal-${wp.provider}`} style={{ fontSize: 11, color: 'var(--eq-ink-2)' }}>{t('Real (%):', 'Actual (%):')}</label>
                       <input
+                        id={`eq-cal-${wp.provider}`}
                         type="number"
                         min={0}
                         max={100}
@@ -598,20 +652,20 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                             setCalibratingProv(null);
                             invalidateCachedPrefix('adaptive');
                             invalidateCachedPrefix('topology');
-                            onToast(`Cota real de ${wp.label} calibrada em ${calibratePct}%!`);
+                            onToast(t(`Cota real de ${wp.label} calibrada em ${calibratePct}%!`, `${wp.label} quota calibrated to ${calibratePct}%!`));
                             await load(true);
                           } finally {
                             setBusy(null);
                           }
                         }}
                       >
-                        <Check size={11} /> Salvar
+                        <Check size={11} /> {t('Salvar', 'Save')}
                       </button>
                     </div>
                   )}
 
                   <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
-                    {wp.recommended_action_pt}
+                    {trAdaptive(wp.recommended_action_pt)}
                   </div>
                 </div>
               );
@@ -619,7 +673,16 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           </div>
 
           <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', lineHeight: 1.45 }}>
-            <strong>Como funciona:</strong> o Codex sincroniza automaticamente da telemetria oficial (`rate_limits`); Claude e Antigravity podem responder via tool MCP <code className="mono">equinox_report_quota</code> ou calibração rápida em 1 clique — sem nunca inventar 100% em cima de tokens de cache.
+            <strong>{t('Como funciona:', 'How it works:')}</strong>{' '}
+            {t(
+              'o Codex sincroniza automaticamente da telemetria oficial (`rate_limits`); Claude e Antigravity podem responder via tool MCP',
+              'Codex syncs automatically from official telemetry (`rate_limits`); Claude and Antigravity report via MCP tool'
+            )}{' '}
+            <code className="mono">equinox_report_quota</code>{' '}
+            {t(
+              'ou calibração rápida em 1 clique — sem nunca inventar 100% em cima de tokens de cache.',
+              'or 1-click manual calibration — never inflating 100% usage from cached tokens.'
+            )}
           </div>
         </div>
       </section>
@@ -652,10 +715,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           <section className="st-section">
             <div className="st-section-head">
               <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Coins size={13} /> Otimizador Inteligente de Planos (48 Combinações · Máximo pelo Menor Custo)
+                <Coins size={13} /> {t('Otimizador Inteligente de Planos (48 Combinações · Máximo pelo Menor Custo)', 'Smart Plan Optimizer (48 Combos · Max Value for Lowest Spend)')}
               </span>
               <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                Baseado nos seus {money(opt.measured_30d_api_usd, 0)}/30d reais + {opt.local_gpu_offload_potential_pct}% GPU local
+                {t(`Baseado nos seus ${money(opt.measured_30d_api_usd, 0)}/30d reais + ${opt.local_gpu_offload_potential_pct}% GPU local`, `Based on your ${money(opt.measured_30d_api_usd, 0)}/30d real usage + ${opt.local_gpu_offload_potential_pct}% local GPU`)}
               </span>
             </div>
 
@@ -671,12 +734,12 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   lineHeight: 1.45,
                 }}
               >
-                {opt.summary_pt}
+                {trAdaptive(opt.summary_pt)}
               </div>
 
               {/* Demand Distribution Bar (Real 30d share per provider) */}
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                <span style={{ color: 'var(--eq-ink-3)', fontWeight: 600 }}>Sua demanda real (30d):</span>
+                <span style={{ color: 'var(--eq-ink-3)', fontWeight: 600 }}>{t('Sua demanda real (30d):', 'Your real demand (30d):')}</span>
                 {opt.provider_demands.map((pd) => (
                   <span key={pd.provider} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(pd.provider) }} />
@@ -705,18 +768,18 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                         <span className={`eq-pill ${combo.badge_pt?.includes('Recomendado') ? 'green' : 'blue'}`} style={{ fontSize: 10 }}>
-                          {combo.badge_pt || 'Estratégia'}
+                          {trAdaptive(combo.badge_pt || t('Estratégia', 'Strategy'))}
                         </span>
                         <span style={{ fontSize: 15, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
                           {money(combo.monthly_cost_usd, 0)}
-                          <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/mês</span>
+                          <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--eq-ink-3)' }}>{t('/mês', '/mo')}</span>
                         </span>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                        <div>● <strong>Claude:</strong> {combo.claude_name}</div>
-                        <div>● <strong>Codex:</strong> {combo.codex_name}</div>
-                        <div>● <strong>Google AI:</strong> {combo.gemini_name}</div>
+                        <div>● <strong>Claude:</strong> {isEn ? combo.claude_name.replace(/Grátis/gi, 'Free') : combo.claude_name}</div>
+                        <div>● <strong>Codex:</strong> {isEn ? combo.codex_name.replace(/Grátis/gi, 'Free') : combo.codex_name}</div>
+                        <div>● <strong>Google AI:</strong> {isEn ? combo.gemini_name.replace(/Grátis/gi, 'Free') : combo.gemini_name}</div>
                       </div>
 
                       <div
@@ -730,18 +793,18 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                           fontVariantNumeric: 'tabular-nums',
                         }}
                       >
-                        <span>Cobertura: <strong>{combo.coverage_pct}%</strong></span>
+                        <span>{t('Cobertura:', 'Coverage:')} <strong>{combo.coverage_pct}%</strong></span>
                         <span style={{ color: saves > 0 ? '#15803d' : 'var(--eq-ink-3)', fontWeight: 600 }}>
                           {saves > 0
-                            ? `Poupa ${money(saves, 0)}/mês`
+                            ? t(`Poupa ${money(saves, 0)}/mês`, `Saves ${money(saves, 0)}/mo`)
                             : isCurrent
-                              ? 'Atual'
+                              ? t('Atual', 'Current')
                               : `${combo.effective_roi_multiplier.toFixed(1)}× ROI`}
                         </span>
                       </div>
 
                       <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', lineHeight: 1.35 }}>
-                        {combo.rationale_pt}
+                        {trAdaptive(combo.rationale_pt)}
                       </div>
 
                       <button
@@ -750,7 +813,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         disabled={busy === 'weekly' || isCurrent}
                         onClick={() => applyCombo(combo)}
                       >
-                        {isCurrent ? 'Combo ativo' : `Aplicar (${money(combo.monthly_cost_usd, 0)}/mês)`}
+                        {isCurrent ? t('Combo ativo', 'Active bundle') : t(`Aplicar (${money(combo.monthly_cost_usd, 0)}/mês)`, `Apply (${money(combo.monthly_cost_usd, 0)}/mo)`)}
                       </button>
                     </div>
                   );
@@ -769,14 +832,15 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>
-                      Simulador por teto de orçamento: <span className="mono">{money(budgetSliderUsd, 0)}/mês</span>
-                    </div>
+                    <label htmlFor="eq-budget-slider" style={{ fontSize: 12, fontWeight: 600 }}>
+                      {t('Simulador por teto de orçamento:', 'Budget ceiling simulator:')} <span className="mono">{money(budgetSliderUsd, 0)}{t('/mês', '/mo')}</span>
+                    </label>
                     <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                      Arraste de US$ 20 a US$ 600 para achar o combo ótimo de Pareto
+                      {t('Arraste de US$ 20 a US$ 600 para achar o combo ótimo de Pareto', 'Drag from $20 to $600 to find the Pareto-optimal bundle')}
                     </span>
                   </div>
                   <input
+                    id="eq-budget-slider"
                     type="range"
                     min={20}
                     max={600}
@@ -800,13 +864,13 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   >
                     <div style={{ fontSize: 12 }}>
                       <div style={{ fontWeight: 600 }}>
-                        Melhor combo até {money(budgetSliderUsd, 0)}: {sliderPick.label_pt}
+                        {t(`Melhor combo até ${money(budgetSliderUsd, 0)}:`, `Best bundle up to ${money(budgetSliderUsd, 0)}:`)} {trAdaptive(sliderPick.label_pt)}
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 2 }}>
-                        Custo real: <strong>{money(sliderPick.monthly_cost_usd, 0)}/mês</strong> · Cobertura estimada:{' '}
+                        {t('Custo real:', 'Actual cost:')} <strong>{money(sliderPick.monthly_cost_usd, 0)}{t('/mês', '/mo')}</strong> · {t('Cobertura estimada:', 'Estimated coverage:')}{' '}
                         <strong>{sliderPick.coverage_pct}%</strong> · {sliderPick.effective_roi_multiplier.toFixed(1)}× ROI
                         {sliderPick.savings_vs_current_monthly_usd > 0
-                          ? ` · Economia de ${money(sliderPick.savings_vs_current_annual_usd, 0)}/ano`
+                          ? t(` · Economia de ${money(sliderPick.savings_vs_current_annual_usd, 0)}/ano`, ` · Saves ${money(sliderPick.savings_vs_current_annual_usd, 0)}/yr`)
                           : ''}
                       </div>
                     </div>
@@ -815,7 +879,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                       disabled={busy === 'weekly'}
                       onClick={() => applyCombo(sliderPick)}
                     >
-                      Aplicar combo
+                      {t('Aplicar combo', 'Apply bundle')}
                     </button>
                   </div>
                 </div>
@@ -829,7 +893,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <ShieldCheck size={13} /> Envelope de Recursos do PC (Teto Local)
+            <ShieldCheck size={13} /> {t('Envelope de Recursos do PC (Teto Local)', 'Host Resource Envelope (Local Cap)')}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             {(['gentle', 'balanced', 'turbo'] as const).map((p) => (
@@ -840,18 +904,21 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 onClick={() =>
                   applyBudget(
                     { preset: p },
-                    `Envelope "${p === 'gentle' ? 'Suave' : p === 'turbo' ? 'Turbo' : 'Equilibrado'}" aplicado.`
+                    t(
+                      `Envelope "${p === 'gentle' ? 'Suave' : p === 'turbo' ? 'Turbo' : 'Equilibrado'}" aplicado.`,
+                      `"${p === 'gentle' ? 'Gentle' : p === 'turbo' ? 'Turbo' : 'Balanced'}" envelope applied.`
+                    )
                   )
                 }
               >
-                {p === 'gentle' ? 'Suave' : p === 'turbo' ? 'Turbo' : 'Equilibrado'}
+                {p === 'gentle' ? t('Suave', 'Gentle') : p === 'turbo' ? 'Turbo' : t('Equilibrado', 'Balanced')}
               </button>
             ))}
             <button
               className="eq-btn ghost sm"
               onClick={() => setSlidersOpen((v) => !v)}
             >
-              <SlidersHorizontal size={12} /> {slidersOpen ? 'Ocultar' : 'Ajustar'}
+              <SlidersHorizontal size={12} /> {slidersOpen ? t('Ocultar', 'Hide') : t('Ajustar', 'Tune')}
             </button>
           </div>
         </div>
@@ -859,7 +926,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 12.5, color: env.within_budget ? 'var(--eq-ink-2)' : '#b45309', fontWeight: 500 }}>
-              {env.summary_pt}
+              {trAdaptive(env.summary_pt)}
             </div>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer', fontWeight: 500 }}>
               <input
@@ -870,12 +937,12 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   applyBudget(
                     { adaptive_enabled: e.target.checked },
                     e.target.checked
-                      ? 'Otimização automática ativada!'
-                      : 'Otimização automática pausada (modo conservador).'
+                      ? t('Otimização automática ativada!', 'Auto-optimization enabled!')
+                      : t('Otimização automática pausada (modo conservador).', 'Auto-optimization paused (conservative mode).')
                   )
                 }
               />
-              Otimização automática ativa
+              {t('Otimização automática ativa', 'Auto-optimization enabled')}
             </label>
           </div>
 
@@ -883,30 +950,30 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
             {[
               {
-                label: 'RAM Livre',
+                label: t('RAM Livre', 'Free RAM'),
                 val: `${env.ram_free_gb.toFixed(1)} GB`,
-                cap: `piso ≥ ${dash.budget.min_free_ram_gb.toFixed(1)} GB`,
+                cap: `${t('piso', 'floor')} ≥ ${dash.budget.min_free_ram_gb.toFixed(1)} GB`,
                 pct: Math.min(100, env.ram_used_pct),
                 ok: env.ram_free_gb >= dash.budget.min_free_ram_gb,
               },
               {
-                label: 'VRAM GPU',
+                label: 'GPU VRAM',
                 val: env.vram_used_pct != null ? `${env.vram_used_pct}%` : '—',
-                cap: `teto ≤ ${dash.budget.max_vram_pct}%`,
+                cap: `${t('teto', 'cap')} ≤ ${dash.budget.max_vram_pct}%`,
                 pct: env.vram_used_pct ?? 0,
                 ok: (env.vram_used_pct ?? 0) <= dash.budget.max_vram_pct,
               },
               {
-                label: 'CPU Sistema',
+                label: t('CPU Sistema', 'System CPU'),
                 val: `${env.cpu_load_pct}%`,
-                cap: `teto ≤ ${dash.budget.max_cpu_pct}%`,
+                cap: `${t('teto', 'cap')} ≤ ${dash.budget.max_cpu_pct}%`,
                 pct: env.cpu_load_pct,
                 ok: env.cpu_load_pct <= dash.budget.max_cpu_pct,
               },
               {
-                label: 'GPU Externa',
+                label: t('GPU Externa', 'External GPU'),
                 val: env.gpu_util_pct != null ? `${env.gpu_util_pct}%` : '—',
-                cap: `teto ≤ ${dash.budget.max_gpu_util_pct}%`,
+                cap: `${t('teto', 'cap')} ≤ ${dash.budget.max_gpu_util_pct}%`,
                 pct: env.gpu_util_pct ?? 0,
                 ok: env.local_queue_busy || (env.gpu_util_pct ?? 0) <= dash.budget.max_gpu_util_pct,
               },
@@ -952,10 +1019,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               }}
             >
               <div>
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                  Piso RAM livre: <strong>{ramGb.toFixed(1)} GB</strong>
-                </div>
+                <label htmlFor="eq-ram-slider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                  {t('Piso RAM livre:', 'Free RAM floor:')} <strong>{ramGb.toFixed(1)} GB</strong>
+                </label>
                 <input
+                  id="eq-ram-slider"
                   type="range"
                   min={2}
                   max={16}
@@ -966,10 +1034,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                  Teto VRAM: <strong>{vramPct}%</strong>
-                </div>
+                <label htmlFor="eq-vram-slider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                  {t('Teto VRAM:', 'VRAM cap:')} <strong>{vramPct}%</strong>
+                </label>
                 <input
+                  id="eq-vram-slider"
                   type="range"
                   min={45}
                   max={95}
@@ -980,10 +1049,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                  Teto CPU: <strong>{cpuPct}%</strong>
-                </div>
+                <label htmlFor="eq-cpu-slider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                  {t('Teto CPU:', 'CPU cap:')} <strong>{cpuPct}%</strong>
+                </label>
                 <input
+                  id="eq-cpu-slider"
                   type="range"
                   min={40}
                   max={95}
@@ -994,10 +1064,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                  Teto GPU externa: <strong>{gpuPct}%</strong>
-                </div>
+                <label htmlFor="eq-gpu-slider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                  {t('Teto GPU externa:', 'External GPU cap:')} <strong>{gpuPct}%</strong>
+                </label>
                 <input
+                  id="eq-gpu-slider"
                   type="range"
                   min={35}
                   max={95}
@@ -1008,10 +1079,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                  Degrau máx.: <strong>L{maxLvl}</strong>
-                </div>
+                <label htmlFor="eq-lvl-slider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                  {t('Degrau máx.:', 'Max level:')} <strong>L{maxLvl}</strong>
+                </label>
                 <input
+                  id="eq-lvl-slider"
                   type="range"
                   min={0}
                   max={4}
@@ -1035,11 +1107,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         max_gpu_util_pct: gpuPct,
                         max_level_cap: maxLvl,
                       },
-                      'Envelope de recursos salvo!'
+                      t('Envelope de recursos salvo!', 'Resource envelope saved!')
                     )
                   }
                 >
-                  Salvar limites
+                  {t('Salvar limites', 'Save limits')}
                 </button>
               </div>
             </div>
@@ -1051,14 +1123,14 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Gauge size={13} /> Autonomia por Provedor × <span className="mono">{dash.active_local_model}</span>
+            <Gauge size={13} /> {t('Autonomia por Provedor ×', 'Autonomy by Provider ×')} <span className="mono">{dash.active_local_model}</span>
           </span>
           {historicalCount > 0 && (
             <button
               className="eq-btn ghost sm"
               onClick={() => setShowHistoricalModels((v) => !v)}
             >
-              {showHistoricalModels ? 'Só modelo ativo' : `+${historicalCount} modelo(s) anteriores`}
+              {showHistoricalModels ? t('Só modelo ativo', 'Active model only') : t(`+${historicalCount} modelo(s) anteriores`, `+${historicalCount} previous model(s)`)}
             </button>
           )}
         </div>
@@ -1146,7 +1218,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 </div>
 
                 <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                  <strong>{prof.level_spec.code} · {prof.level_spec.name_pt}</strong>: até {prof.level_spec.max_files} arq, ≤{prof.level_spec.max_file_lines} linhas ({prof.level_spec.examples_pt}).
+                  <strong>{prof.level_spec.code} · {prof.level_spec.name_pt}</strong>:{' '}
+                  {t(
+                    `até ${prof.level_spec.max_files} arq, ≤${prof.level_spec.max_file_lines} linhas (${prof.level_spec.examples_pt}).`,
+                    `up to ${prof.level_spec.max_files} file(s), ≤${prof.level_spec.max_file_lines} lines.`
+                  )}
                 </div>
 
                 <div
@@ -1162,11 +1238,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   }}
                 >
                   <div>
-                    <div style={{ color: 'var(--eq-ink-3)' }}>1ª Passagem</div>
+                    <div style={{ color: 'var(--eq-ink-3)' }}>{t('1ª Passagem', 'First-pass')}</div>
                     <div style={{ fontWeight: 600 }}>{prof.first_pass_rate_pct}% ({prof.total_runs})</div>
                   </div>
                   <div>
-                    <div style={{ color: 'var(--eq-ink-3)' }}>Retrabalho</div>
+                    <div style={{ color: 'var(--eq-ink-3)' }}>{t('Retrabalho', 'Rework')}</div>
                     <div style={{ fontWeight: 600, color: prof.rework_rate_pct > 15 ? '#dc2626' : 'var(--eq-ink)' }}>
                       {prof.rework_rate_pct}%
                     </div>
@@ -1181,7 +1257,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 </div>
 
                 <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', lineHeight: 1.35 }}>
-                  {prof.last_transition_reason}
+                  {trAdaptive(prof.last_transition_reason)}
                 </div>
 
                 {prof.is_active_model && (
@@ -1192,7 +1268,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                       disabled={isBusy || prof.current_level >= dash.budget.max_level_cap}
                       onClick={() => applyProfileAction(prof, 'probe_next')}
                     >
-                      <TrendingUp size={11} /> Sondar L{Math.min(dash.budget.max_level_cap, prof.current_level + 1)}
+                      <TrendingUp size={11} /> {t('Sondar', 'Probe')} L{Math.min(dash.budget.max_level_cap, prof.current_level + 1)}
                     </button>
                     {(prof.manual_override_level != null || prof.cooldown_until != null) && (
                       <button
@@ -1215,11 +1291,11 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Activity size={13} /> Curva Real: Complexidade × ROI Líquido (Benchmark Aplicado)
+            <Activity size={13} /> {t('Curva Real: Complexidade × ROI Líquido (Benchmark Aplicado)', 'Real Curve: Complexity × Net ROI (Applied Benchmark)')}
           </span>
           <div className="eq-seg">
             {[
-              { id: 'all', label: 'Todos' },
+              { id: 'all', label: t('Todos', 'All') },
               { id: 'claude', label: 'Claude' },
               { id: 'codex', label: 'Codex' },
               { id: 'gemini', label: 'Antigravity' },
@@ -1238,7 +1314,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {chartLevels.length === 0 ? (
             <div className="eq-empty" style={{ padding: 20 }}>
-              Ainda sem tarefas registradas para este filtro — assim que os provedores delegarem para a GPU local, a curva Complexidade × ROI aparece automaticamente.
+              {t(
+                'Ainda sem tarefas registradas para este filtro — assim que os provedores delegarem para a GPU local, a curva Complexidade × ROI aparece automaticamente.',
+                'No tasks recorded for this filter yet — once providers offload to the local GPU, the Complexity × ROI curve appears automatically.'
+              )}
             </div>
           ) : (
             <>
@@ -1258,8 +1337,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 return (
                   <div style={{ width: '100%', overflowX: 'auto' }}>
                     <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', maxHeight: 175, display: 'block' }}>
-                      <line x1={padL} y1={padT + plotH} x2={w - 14} y2={padT + plotH} stroke="#e4e4e7" strokeWidth="1" />
-                      <line x1={padL} y1={padT + plotH * 0.5} x2={w - 14} y2={padT + plotH * 0.5} stroke="#f4f4f5" strokeWidth="1" strokeDasharray="4 4" />
+                      <line x1={padL} y1={padT + plotH} x2={w - 14} y2={padT + plotH} stroke="var(--eq-line-strong)" strokeWidth="1" />
+                      <line x1={padL} y1={padT + plotH * 0.5} x2={w - 14} y2={padT + plotH * 0.5} stroke="var(--eq-line)" strokeWidth="1" strokeDasharray="4 4" />
                       {chartLevels.map((c, idx) => {
                         const cx = padL + idx * colW + colW * 0.5;
                         const hGross = Math.max(2, (c.avgGross / maxVal) * plotH);
@@ -1300,7 +1379,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                               textAnchor="middle"
                               fontSize="11"
                               fontWeight="600"
-                              fill="#111111"
+                              fill="var(--eq-ink-1)"
                             >
                               L{c.level}{c.optimal ? ' ★' : ''}
                             </text>
@@ -1309,7 +1388,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                               y={padT + plotH + 25}
                               textAnchor="middle"
                               fontSize="9.5"
-                              fill="#71717a"
+                              fill="var(--eq-ink-3)"
                             >
                               {c.runs} job(s) · {c.okPct}% ok
                             </text>
@@ -1318,9 +1397,9 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                       })}
                     </svg>
                     <div style={{ display: 'flex', gap: 14, justifyContent: 'center', fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
-                      <span><b style={{ color: 'rgba(21,128,61,0.55)' }}>■</b> Economia Bruta / task</span>
-                      <span><b style={{ color: '#d97706' }}>■</b> Custo Revisão + Retrabalho</span>
-                      <span><b style={{ color: '#15803d' }}>■</b> ROI Líquido Real</span>
+                      <span><b style={{ color: 'rgba(21,128,61,0.55)' }}>■</b> {t('Economia Bruta / task', 'Gross Savings / task')}</span>
+                      <span><b style={{ color: '#d97706' }}>■</b> {t('Custo Revisão + Retrabalho', 'Review + Rework Cost')}</span>
+                      <span><b style={{ color: '#15803d' }}>■</b> {t('ROI Líquido Real', 'Actual Net ROI')}</span>
                     </div>
                   </div>
                 );
@@ -1331,14 +1410,14 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid var(--eq-line)', color: 'var(--eq-ink-3)', textAlign: 'left' }}>
-                      <th style={{ padding: '6px 8px' }}>Provedor × Modelo</th>
-                      <th style={{ padding: '6px 8px' }}>Nível</th>
+                      <th style={{ padding: '6px 8px' }}>{t('Provedor × Modelo', 'Provider × Model')}</th>
+                      <th style={{ padding: '6px 8px' }}>{t('Nível', 'Level')}</th>
                       <th style={{ padding: '6px 8px' }}>Jobs</th>
-                      <th style={{ padding: '6px 8px' }}>1ª Pass.</th>
-                      <th style={{ padding: '6px 8px' }}>Bruto</th>
-                      <th style={{ padding: '6px 8px' }}>Revisão</th>
-                      <th style={{ padding: '6px 8px' }}>ROI Líquido</th>
-                      <th style={{ padding: '6px 8px' }}>Veredito</th>
+                      <th style={{ padding: '6px 8px' }}>{t('1ª Pass.', '1st Pass')}</th>
+                      <th style={{ padding: '6px 8px' }}>{t('Bruto', 'Gross')}</th>
+                      <th style={{ padding: '6px 8px' }}>{t('Revisão', 'Review')}</th>
+                      <th style={{ padding: '6px 8px' }}>{t('ROI Líquido', 'Net ROI')}</th>
+                      <th style={{ padding: '6px 8px' }}>{t('Veredito', 'Verdict')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1364,7 +1443,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         </td>
                         <td style={{ padding: '7px 8px' }}>
                           <span className={`eq-pill ${verdictPillTone(pt.verdict)}`} style={{ fontSize: 10.5 }}>
-                            {verdictLabel(pt.verdict)}
+                            {verdictLabel(pt.verdict, isEn)}
                           </span>
                         </td>
                       </tr>
@@ -1382,7 +1461,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         <section className="st-section">
           <div className="st-section-head">
             <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Sparkles size={13} /> Insights da Trajetória Real
+              <Sparkles size={13} /> {t('Insights da Trajetória Real', 'Trajectory Insights')}
             </span>
           </div>
           <div className="st-panel">
@@ -1391,7 +1470,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 <div className="st-row-icon" style={{ background: 'var(--eq-canvas)', border: '1px solid var(--eq-line)' }}>
                   <Cpu size={13} />
                 </div>
-                <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>{ins}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>{trAdaptive(ins)}</div>
               </div>
             ))}
           </div>
@@ -1401,39 +1480,39 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       {dash.trajectory.length > 0 && (
         <section className="st-section">
           <div className="st-section-head">
-            <span className="st-section-label">Últimas execuções medidas ({dash.trajectory.length})</span>
+            <span className="st-section-label">{t(`Últimas execuções medidas (${dash.trajectory.length})`, `Recent measured runs (${dash.trajectory.length})`)}</span>
           </div>
           <div className="st-panel">
-            {dash.trajectory.slice(0, 12).map((t) => (
-              <div key={t.id} className="st-row" style={{ gap: 10 }}>
+            {dash.trajectory.slice(0, 12).map((row) => (
+              <div key={row.id} className="st-row" style={{ gap: 10 }}>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12.5, fontWeight: 600 }}>
-                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(t.provider) }} />
-                    <span>{t.provider}</span>
-                    <span className="eq-pill gray" style={{ fontSize: 10 }}>L{t.level}</span>
+                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(row.provider) }} />
+                    <span>{row.provider}</span>
+                    <span className="eq-pill gray" style={{ fontSize: 10 }}>L{row.level}</span>
                     <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
-                      {t.local_model}
+                      {row.local_model}
                     </span>
-                    {t.rework_detected && (
+                    {row.rework_detected && (
                       <span className="eq-pill red" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                        <AlertTriangle size={10} /> Retrabalho
+                        <AlertTriangle size={10} /> {t('Retrabalho', 'Rework')}
                       </span>
                     )}
                   </div>
                   <div className="st-row-sub">
-                    {t.task_category} · {t.files_count} arq · {(t.duration_ms / 1000).toFixed(1)}s · PC {t.system_load_level} (RAM {t.ram_used_pct}% · CPU {t.cpu_load_pct}%) · {fmtTime(t.created_at)}
+                    {row.task_category} · {row.files_count} {t('arq', 'files')} · {(row.duration_ms / 1000).toFixed(1)}s · PC {row.system_load_level} (RAM {row.ram_used_pct}% · CPU {row.cpu_load_pct}%) · {fmtTime(row.created_at)}
                   </div>
-                  {t.rework_reason && (
-                    <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 2 }}>{t.rework_reason}</div>
+                  {row.rework_reason && (
+                    <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 2 }}>{trAdaptive(row.rework_reason)}</div>
                   )}
                 </div>
                 <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: t.net_roi_usd >= 0 ? '#15803d' : '#dc2626' }}>
-                    {t.net_roi_usd >= 0 ? '+' : ''}
-                    {money(t.net_roi_usd, 3)}
+                  <div style={{ fontSize: 13, fontWeight: 600, color: row.net_roi_usd >= 0 ? '#15803d' : '#dc2626' }}>
+                    {row.net_roi_usd >= 0 ? '+' : ''}
+                    {money(row.net_roi_usd, 3)}
                   </div>
                   <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                    Bruto {money(t.gross_saved_usd, 3)} · Rev -{money(t.spec_review_cost_usd + t.rework_cost_usd, 3)}
+                    {t('Bruto', 'Gross')} {money(row.gross_saved_usd, 3)} · Rev -{money(row.spec_review_cost_usd + row.rework_cost_usd, 3)}
                   </div>
                 </div>
               </div>

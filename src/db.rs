@@ -1014,10 +1014,7 @@ impl Db {
             WHERE kind = 'offload'
               AND tokens_saved > 0
               AND (
-                title LIKE '%(failed)%'
-                OR title LIKE '%(failed_local)%'
-                OR title LIKE '%(cancelled)%'
-                OR (
+                (
                   work_order_id IS NOT NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM work_orders w
@@ -1028,17 +1025,30 @@ impl Db {
                 )
                 OR (
                   work_order_id IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM work_orders w
-                    WHERE w.status IN ('succeeded', 'applied')
-                      AND w.verify_passed = 1
-                      AND events.title IN (
-                        'Work Order ' || w.title || ' (succeeded)',
-                        'Work Order ' || w.title || ' (applied)'
-                      )
+                  AND (
+                    title LIKE '%(failed)%'
+                    OR title LIKE '%(failed_local)%'
+                    OR title LIKE '%(cancelled)%'
+                    OR NOT EXISTS (
+                      SELECT 1 FROM work_orders w
+                      WHERE w.status IN ('succeeded', 'applied')
+                        AND w.verify_passed = 1
+                        AND events.title IN (
+                          'Work Order ' || w.title || ' (succeeded)',
+                          'Work Order ' || w.title || ' (applied)'
+                        )
+                    )
                   )
                 )
               );
+
+            UPDATE adaptive_trajectory
+            SET verify_passed = (
+              SELECT w.verify_passed FROM work_orders w WHERE w.id = adaptive_trajectory.work_order_id
+            )
+            WHERE EXISTS (
+              SELECT 1 FROM work_orders w WHERE w.id = adaptive_trajectory.work_order_id
+            );
 
             UPDATE adaptive_trajectory
             SET first_pass_ok = 0,
@@ -1082,7 +1092,8 @@ impl Db {
                   ) - spec_review_cost_usd - rework_cost_usd - energy_cost_usd,
                   4
                 )
-            WHERE EXISTS (
+            WHERE verify_passed = 1
+              AND EXISTS (
               SELECT 1 FROM work_orders w
               WHERE w.id = adaptive_trajectory.work_order_id
                 AND w.status IN ('succeeded', 'applied')

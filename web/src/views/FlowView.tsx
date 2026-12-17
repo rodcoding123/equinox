@@ -32,6 +32,7 @@ import {
   WorkOrder,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 
@@ -43,21 +44,24 @@ interface Props {
 
 const ENGINE_META: Record<string, { label: string; color: string }> = {
   claude: { label: 'Claude', color: '#c25e2c' },
-  codex: { label: 'Codex', color: '#111111' },
+  codex: { label: 'Codex', color: 'var(--eq-ink-1)' },
   gemini: { label: 'Antigravity', color: '#0066ff' },
   local: { label: 'GPU Local', color: '#15803d' },
 };
 
-function statusLabel(s: string) {
-  if (s === 'done') return 'Concluída';
-  if (s === 'running') return 'Rodando';
-  if (s === 'failed') return 'Falhou';
-  if (s === 'ready') return 'Pronta';
-  return 'Aguardando';
+function statusLabel(s: string, en = false) {
+  if (s === 'done') return en ? 'Done' : 'Concluída';
+  if (s === 'running') return en ? 'Running' : 'Rodando';
+  if (s === 'failed') return en ? 'Failed' : 'Falhou';
+  if (s === 'ready') return en ? 'Ready' : 'Pronta';
+  return en ? 'Waiting' : 'Aguardando';
 }
 
 export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const isEn = locale === 'en';
+  const partiturasRef = useRef<HTMLDivElement>(null);
+  const [expandedMsgs, setExpandedMsgs] = useState<Record<string, boolean>>({});
   const [sub, setSub] = useState<'map' | 'relay' | 'routines' | 'runs'>('map');
   const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
   const [templates, setTemplates] = useState<MissionTemplate[]>(
@@ -80,6 +84,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
 
   // Popovers & Drawers (ZERO exposed forms on the canvas!)
   const [partiturasOpen, setPartiturasOpen] = useState(false);
+  useFocusTrap(partiturasRef, partiturasOpen, () => setPartiturasOpen(false));
   const [selectedTpl, setSelectedTpl] = useState<MissionTemplate | null>(null);
   const [tplRepo, setTplRepo] = useState('');
   const [tplGoal, setTplGoal] = useState('');
@@ -721,9 +726,123 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     gpu?.vram_free_mb != null ? (gpu.vram_free_mb / 1024).toFixed(1) : null;
                   const ramFreeGb = gpu ? (gpu.ram_free_mb / 1024).toFixed(1) : null;
 
+                  const translateNodeActivity = (raw: string | null | undefined, fallbackEn: string) => {
+                    if (!raw) return isEn ? fallbackEn : '';
+                    if (!isEn) return raw;
+                    return raw
+                      .replace(/ativo agora · clique para inspecionar\.?/gi, 'active now · click to inspect.')
+                      .replace(/Sem sessões ativas/gi, 'No active sessions')
+                      .replace(/Carregando sessões…/gi, 'Loading sessions…')
+                      .replace(/Pesquisa & visual/gi, 'Research & visual')
+                      .replace(/Edições & testes/gi, 'Edits & tests')
+                      .replace(/Arquitetura & código/gi, 'Architecture & code');
+                  };
+
                   return (
-                    <div style={{ position: 'relative', width: 868, height: 392, margin: '0 auto' }}>
+                    <>
+                      {/* MOBILE-FIRST VERTICAL TOPOLOGY (Zero dangling horizontal SVG cables on <=760px!) */}
+                      <div className="st-topo-mobile">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          {provNodes.slice(0, 3).map((pn) => {
+                            const em = ENGINE_META[pn.provider] ?? { label: pn.label, color: 'var(--eq-ink-2)' };
+                            const pillClass = pn.state === 'working' ? 'blue' : pn.state === 'attention' ? 'amber' : 'gray';
+                            const pillText =
+                              pn.state === 'working'
+                                ? pn.active_count > 1
+                                  ? t(`${pn.active_count} ativas`, `${pn.active_count} active`)
+                                  : t('Trabalhando', 'Working')
+                                : pn.state === 'attention'
+                                  ? t('Atenção', 'Attention')
+                                  : t('Livre', 'Idle');
+                            return (
+                              <div
+                                key={`mob-${pn.provider}`}
+                                className="st-node-card"
+                                style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
+                                onClick={() => setInspectedProvider(pn.provider)}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
+                                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: em.color }} />
+                                    {pn.label}
+                                  </span>
+                                  <span className={`eq-pill ${pillClass}`} style={{ fontSize: 10.5 }}>{pillText}</span>
+                                </div>
+                                <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                                  {pn.current_project
+                                    ? pn.current_project === 'Sessões gerais'
+                                      ? t('Sessões gerais', 'General sessions')
+                                      : pn.current_project
+                                    : translateNodeActivity(pn.meta_pt, 'Synced')}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="st-topo-mob-connector" aria-hidden="true">
+                          ↓ {t('Roteamento MCP & Hooks', 'MCP & Hooks Routing')} ↓
+                        </div>
+
+                        <div
+                          className="st-node-card"
+                          style={{
+                            background: '#16161a',
+                            color: '#f4f4f5',
+                            borderColor: 'var(--eq-line-strong)',
+                            padding: '12px 14px',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 10,
+                          }}
+                          onClick={() => setPartiturasOpen(true)}
+                        >
+                          <div>
+                            <div style={{ fontSize: 13.5, fontWeight: 600 }}>Equinox Hub</div>
+                            <div style={{ fontSize: 11.5, color: 'rgba(244,244,245,0.78)' }}>
+                              {hub
+                                ? t(`${hub.active_ais} IA(s) ativa(s) · ${hub.leases_count} trava(s)`, `${hub.active_ais} active AI(s) · ${hub.leases_count} lock(s)`)
+                                : t('Sincronizando hub…', 'Syncing hub…')}
+                            </div>
+                          </div>
+                          <span style={{ fontSize: 11, color: '#4ade80', fontWeight: 600 }}>
+                            {hub && hub.tokens_saved_total > 0
+                              ? t(`~${fmtTokens(hub.tokens_saved_total)} tok`, `~${fmtTokens(hub.tokens_saved_total)} saved`)
+                              : 'FIFO'}
+                          </span>
+                        </div>
+
+                        <div className="st-topo-mob-connector" aria-hidden="true">
+                          ↓ {t('GPU Local ($0) & Cérebro', 'Local GPU ($0) & Brain')} ↓
+                        </div>
+
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                          <div className="st-node-card" style={{ padding: '10px 12px' }} onClick={() => setGpuInspectorOpen(true)}>
+                            <div style={{ fontWeight: 600, fontSize: 12.5 }}>{t('GPU Local', 'Local GPU')}</div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {gpu?.model || t('Inativa', 'Offline')}
+                            </div>
+                            <div style={{ fontSize: 10.5, color: 'var(--eq-green)', marginTop: 4 }}>
+                              {gpuBusy ? t('Executando', 'Running') : t('Livre · $0', 'Idle · $0')}
+                            </div>
+                          </div>
+                          <div className="st-node-card" style={{ padding: '10px 12px' }} onClick={openNotesDrawer}>
+                            <div style={{ fontWeight: 600, fontSize: 12.5 }}>{t('Notas & Memória', 'Notes & Memory')}</div>
+                            <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', marginTop: 2 }}>
+                              {hub ? `${hub.memories_count} mem · ${hub.notes_count} .md` : 'SQLite'}
+                            </div>
+                            <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+                              {t('Abrir editor', 'Open editor')}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* DESKTOP LIVE WIRED TOPOLOGY */}
+                      <div className="st-topo-desktop" style={{ position: 'relative', width: 868, height: 392, margin: '0 auto' }}>
                       <svg
+                        className="st-topo-cables-desktop"
                         width={868}
                         height={392}
                         style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
@@ -770,14 +889,14 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         <path
                           d={`M 514 ${hubCenterY} C 550 ${hubCenterY}, 550 ${notesCenterY}, 584 ${notesCenterY}`}
                           fill="none"
-                          stroke={(hub?.leases_count ?? 0) > 0 ? '#0066ff' : 'rgba(17,17,17,0.16)'}
+                          stroke={(hub?.leases_count ?? 0) > 0 ? 'var(--eq-blue)' : 'var(--eq-cable-muted)'}
                           strokeWidth={(hub?.leases_count ?? 0) > 0 ? 1.8 : 1.4}
                           strokeDasharray="6 5"
                           className={(hub?.leases_count ?? 0) > 0 ? 'st-cable-animated' : ''}
                         />
-                        <circle cx={584} cy={notesCenterY} r={3.5} fill="#71717a" />
-                        <circle cx={338} cy={hubCenterY} r={3.5} fill="#111111" />
-                        <circle cx={514} cy={hubCenterY} r={3.5} fill="#111111" />
+                        <circle cx={584} cy={notesCenterY} r={3.5} fill="var(--eq-ink-3)" />
+                        <circle cx={338} cy={hubCenterY} r={3.5} fill="var(--eq-ink-1)" />
+                        <circle cx={514} cy={hubCenterY} r={3.5} fill="var(--eq-ink-1)" />
                       </svg>
 
                       {/* LEFT COLUMN: Live Claude / Codex / Antigravity Nodes */}
@@ -874,7 +993,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                   ? pn.current_project === 'Sessões gerais'
                                     ? t('Sessões gerais', 'General sessions')
                                     : pn.current_project
-                                  : pn.meta_pt}
+                                  : translateNodeActivity(pn.meta_pt, 'Synced')}
                               </div>
                               <div
                                 style={{
@@ -886,7 +1005,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                   marginTop: 1,
                                 }}
                               >
-                                {pn.current_activity_pt}
+                                {translateNodeActivity(pn.current_activity_pt, 'Ready')}
                               </div>
                             </div>
 
@@ -904,7 +1023,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               }}
                             >
                               <span style={{ color: 'var(--eq-ink-2)', fontWeight: 600 }}>
-                                {planUsd > 0 ? fmtMoney(planUsd, cur, fx, { decimals: 0 }) : 'Grátis'}
+                                {planUsd > 0 ? fmtMoney(planUsd, cur, fx, { decimals: 0 }) : t('Grátis', 'Free')}
                                 <span style={{ color: 'var(--eq-ink-3)', fontWeight: 400 }}>
                                   {tok30 > 0 ? ` · ${fmtTokens(tok30)}` : ''}
                                 </span>
@@ -943,16 +1062,17 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           top: 131,
                           width: 176,
                           height: 128,
-                          background: '#111111',
-                          color: '#ffffff',
-                          borderColor: '#111111',
+                          background: '#16161a',
+                          color: '#f4f4f5',
+                          borderColor: 'var(--eq-line-strong)',
+                          boxShadow: 'var(--eq-shadow-float)',
                           padding: '13px 14px',
                           display: 'flex',
                           flexDirection: 'column',
                           justifyContent: 'space-between',
                         }}
                         onClick={() => setPartiturasOpen(true)}
-                        title="Abrir Partituras de Missão"
+                        title={t('Abrir Partituras de Missão', 'Open Mission Templates')}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <span style={{ fontSize: 13.5, fontWeight: 600 }}>Equinox Hub</span>
@@ -1178,7 +1298,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           {t('Clique para abrir e editar notas Markdown compartilhadas', 'Click to open and edit shared Markdown notes')}
                         </div>
                       </div>
-                    </div>
+                      </div>
+                    </>
                   );
                 })()
               )}
@@ -1234,30 +1355,55 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   {t('+ Recado', '+ Note')}
                 </button>
               </div>
-              {orch?.messages.slice(0, 4).map((m) => (
-                <div key={m.id} className="st-row">
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13, fontWeight: 500 }}>
-                      {m.subject}{' '}
-                      <span style={{ color: 'var(--eq-ink-3)', fontSize: 11.5 }}>
-                        ({m.from_provider} → {m.to_provider})
-                      </span>
+              {orch?.messages.slice(0, 4).map((m) => {
+                const isLong = m.body.length > 140;
+                const isExpanded = Boolean(expandedMsgs[m.id]);
+                return (
+                  <div key={m.id} className="st-row">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: 13, fontWeight: 500 }}>
+                        {m.subject}{' '}
+                        <span style={{ color: 'var(--eq-ink-3)', fontSize: 11.5 }}>
+                          ({m.from_provider} → {m.to_provider})
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--eq-ink-3)',
+                          marginTop: 2,
+                          whiteSpace: isExpanded ? 'pre-wrap' : 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {isExpanded || !isLong ? m.body : `${m.body.slice(0, 140).replace(/\s+/g, ' ')}…`}
+                      </div>
+                      {isLong && (
+                        <button
+                          type="button"
+                          className="eq-btn ghost sm"
+                          style={{ padding: '1px 6px', fontSize: 11, marginTop: 4 }}
+                          onClick={() => setExpandedMsgs((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                        >
+                          {isExpanded ? t('Recolher', 'Show less') : t('Expandir recado', 'Show more')}
+                        </button>
+                      )}
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>{m.body}</div>
+                    {m.status === 'unread' && (
+                      <button
+                        className="eq-btn ghost sm"
+                        onClick={async () => {
+                          await api.orchestratorMessageAck(m.id);
+                          await loadAll();
+                        }}
+                      >
+                        {t('Lido', 'Read')}
+                      </button>
+                    )}
                   </div>
-                  {m.status === 'unread' && (
-                    <button
-                      className="eq-btn ghost sm"
-                      onClick={async () => {
-                        await api.orchestratorMessageAck(m.id);
-                        await loadAll();
-                      }}
-                    >
-                      {t('Lido', 'Read')}
-                    </button>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </>
@@ -1285,51 +1431,62 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
           <div className="st-row">
             <div className="st-row-left">
               <div>
-                <div className="st-row-title">Rotinas agendadas</div>
-                <div className="st-row-sub">Automações rodando por script ou GPU local antes de acionar modelos pagos.</div>
+                <div className="st-row-title">{t('Rotinas agendadas', 'Scheduled routines')}</div>
+                <div className="st-row-sub">
+                  {t(
+                    'Automações rodando por script ou GPU local antes de acionar modelos pagos.',
+                    'Automations running via scripts or local GPU before invoking paid models.'
+                  )}
+                </div>
               </div>
             </div>
             <button
               className="eq-btn soft sm"
               onClick={async () => {
                 const res = await api.tasksImport();
-                onToast(`${res.imported} rotina(s) importada(s) do Claude/Codex.`);
+                onToast(
+                  t(
+                    `${res.imported} rotina(s) importada(s) do Claude/Codex.`,
+                    `${res.imported} routine(s) imported from Claude/Codex.`
+                  )
+                );
                 await loadAll();
               }}
             >
-              Importar do Claude/Codex
+              {t('Importar do Claude/Codex', 'Import from Claude/Codex')}
             </button>
           </div>
           {tasks.length === 0 ? (
-            <div className="eq-empty">Nenhuma rotina cadastrada ainda.</div>
+            <div className="eq-empty">{t('Nenhuma rotina cadastrada ainda.', 'No scheduled routines yet.')}</div>
           ) : (
-            tasks.map((t) => (
-              <div key={t.id} className="st-row">
+            tasks.map((task) => (
+              <div key={task.id} className="st-row">
                 <div className="st-row-left">
                   <button
-                    className={`eq-switch ${t.enabled ? 'on' : ''}`}
+                    className={`eq-switch ${task.enabled ? 'on' : ''}`}
+                    aria-label={t(`Alternar ${task.name}`, `Toggle ${task.name}`)}
                     onClick={async () => {
-                      await api.taskToggle(t.id, !t.enabled);
+                      await api.taskToggle(task.id, !task.enabled);
                       await loadAll();
                     }}
                   />
                   <div style={{ minWidth: 0 }}>
-                    <div className="st-row-title">{t.name}</div>
+                    <div className="st-row-title">{task.name}</div>
                     <div className="st-row-sub">
-                      {fmtCronHuman(t.schedule)} · {t.provider}
-                      {t.last_status ? ` · último: ${t.last_status}` : ''}
+                      {fmtCronHuman(task.schedule, locale)} · {task.provider}
+                      {task.last_status ? ` · ${t('último', 'last')}: ${task.last_status}` : ''}
                     </div>
                   </div>
                 </div>
                 <button
                   className="eq-btn soft sm"
                   onClick={async () => {
-                    await api.taskRun(t.id);
-                    onToast(`Rotina "${t.name}" iniciada.`);
+                    await api.taskRun(task.id);
+                    onToast(t(`Rotina "${task.name}" iniciada.`, `Routine "${task.name}" started.`));
                     await loadAll();
                   }}
                 >
-                  <Play size={12} /> Rodar
+                  <Play size={12} /> {t('Rodar', 'Run')}
                 </button>
               </div>
             ))
@@ -1341,7 +1498,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       {sub === 'runs' && (
         <div className="st-panel">
           {workOrders.length === 0 ? (
-            <div className="eq-empty">Nenhuma execução registrada ainda.</div>
+            <div className="eq-empty">{t('Nenhuma execução registrada ainda.', 'No runs recorded yet.')}</div>
           ) : (
             workOrders.slice(0, 20).map((wo) => (
               <div key={wo.id} className="st-row">
@@ -1349,7 +1506,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   <div className="st-row-title">{wo.title}</div>
                   <div className="st-row-sub">
                     {wo.assigned_engine} · {fmtTime(wo.created_at)}
-                    {wo.frontier_tokens_saved > 0 ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} tok poupados` : ''}
+                    {wo.frontier_tokens_saved > 0
+                      ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('tok poupados', 'tok saved')}`
+                      : ''}
                   </div>
                 </div>
                 <span
@@ -1372,15 +1531,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       {/* MODAL: PARTITURAS (Reusable Squad Blueprints) */}
       {partiturasOpen && (
         <div className="st-backdrop center" onClick={() => setPartiturasOpen(false)}>
-          <div className="st-modal wide" role="dialog" aria-label="Partituras de Missão" style={{ height: 'auto' }} onClick={(e) => e.stopPropagation()}>
+          <div ref={partiturasRef} className="st-modal wide" role="dialog" aria-modal="true" aria-label={t('Partituras de Missão', 'Mission Templates')} style={{ height: 'auto' }} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div>
-                <h3 className="st-drawer-title">Partituras de Missão</h3>
+                <h3 className="st-drawer-title">{t('Partituras de Missão', 'Mission Templates')}</h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  Squads prontos de múltiplas IAs reutilizáveis em 1 clique.
+                  {t('Squads prontos de múltiplas IAs reutilizáveis em 1 clique.', 'Ready-to-run multi-AI squads launched in 1 click.')}
                 </div>
               </div>
-              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setPartiturasOpen(false)}>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setPartiturasOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -1664,7 +1823,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 <h3 className="st-drawer-title">{selectedNode.title}</h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                   Motor: {ENGINE_META[selectedNode.assigned_engine]?.label ?? selectedNode.assigned_engine} ·{' '}
-                  {statusLabel(selectedNode.status)}
+                  {statusLabel(selectedNode.status, isEn)}
                 </div>
               </div>
               <button className="st-icon-btn" onClick={() => setSelectedNode(null)}><X size={14} /></button>

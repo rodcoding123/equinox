@@ -995,7 +995,7 @@ fn normalize_trajectory_rows(
                 cfg.economics.electricity_kwh_usd,
             );
             t.verify_passed = wo.verify_passed;
-            t.first_pass_ok = verified_ok && !t.rework_detected;
+            t.first_pass_ok = verified_ok && !t.rework_detected && (wo.quality_score == 0 || wo.quality_score >= 70);
             t.gross_saved_usd = gross;
             t.spec_review_cost_usd = review;
             t.rework_cost_usd = rework;
@@ -1007,6 +1007,33 @@ fn normalize_trajectory_rows(
             t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
         }
     }
+}
+
+/// Persists canonical trajectory accounting (gross, review, rework, energy, net ROI, verify_passed, first_pass_ok)
+/// directly into SQLite on daemon startup so SQLite and runtime agree to $0.0000 on every single row!
+pub fn reconcile_adaptive_trajectories_in_db(db: &Db, cfg: &EquinoxConfig) -> usize {
+    let Ok(orig) = db.list_adaptive_trajectory(10_000) else {
+        return 0;
+    };
+    if orig.is_empty() {
+        return 0;
+    }
+    let mut normalized = orig.clone();
+    normalize_trajectory_rows(db, cfg, &mut normalized);
+    let mut updated = 0usize;
+    for (before, after) in orig.iter().zip(normalized.iter()) {
+        let changed = before.verify_passed != after.verify_passed
+            || before.first_pass_ok != after.first_pass_ok
+            || (before.gross_saved_usd - after.gross_saved_usd).abs() > 0.00005
+            || (before.spec_review_cost_usd - after.spec_review_cost_usd).abs() > 0.00005
+            || (before.rework_cost_usd - after.rework_cost_usd).abs() > 0.00005
+            || (before.energy_cost_usd - after.energy_cost_usd).abs() > 0.00005
+            || (before.net_roi_usd - after.net_roi_usd).abs() > 0.00005;
+        if changed && db.upsert_adaptive_trajectory(after).is_ok() {
+            updated += 1;
+        }
+    }
+    updated
 }
 
 /// Core AIMD / Economic Hill-Climbing state machine per `(provider, local_model)`.
@@ -1596,9 +1623,15 @@ fn compute_weekly_coordinator_inner(
             }
             "hot" => {
                 if let Some((ref pid, ref plbl, pfree)) = best_peer {
+                    let delta = rows[i].pacing_delta_pct;
+                    let delta_str = if delta >= 0 {
+                        format!("+{delta} pts acima")
+                    } else {
+                        format!("{} pts abaixo", delta.abs())
+                    };
                     format!(
-                        "Queimando +{} pts acima do ritmo da semana — suba offload local e desvie tarefas pesadas para {} (`target_engine=\"{pid}\"`, {pfree}% livre).",
-                        rows[i].pacing_delta_pct, plbl
+                        "Ritmo em {delta_str} do esperado na semana — suba offload local e desvie tarefas pesadas para {} (`target_engine=\"{pid}\"`, {pfree}% livre).",
+                        plbl
                     )
                 } else {
                     format!(

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   ArrowRight,
   BookOpen,
@@ -52,7 +53,7 @@ interface Props {
 
 const PROVIDER_DOT: Record<string, string> = {
   Claude: '#c25e2c',
-  Codex: '#111111',
+  Codex: 'var(--eq-ink-1)',
   Antigravity: '#0066ff',
   'GPU Local': '#15803d',
 };
@@ -100,8 +101,13 @@ export function NowView({
   const [councilResult, setCouncilResult] = useState<CouncilReviewResult | null>(null);
   const [councilBusyProject, setCouncilBusyProject] = useState<string | null>(null);
   const [guardStatus, setGuardStatus] = useState<GuardHookStatus | null>(null);
+  const [guardStatusState, setGuardStatusState] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [guardReport, setGuardReport] = useState<GuardReport | null>(null);
   const [guardBusy, setGuardBusy] = useState(false);
+  const guardReqGenRef = useRef(0);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const askModalRef = useRef<HTMLDivElement>(null);
+  const handoffModalRef = useRef<HTMLDivElement>(null);
   const [projFilter, setProjFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'attention'>('all');
   const [showIdleProjects, setShowIdleProjects] = useState(false);
@@ -186,8 +192,17 @@ export function NowView({
   const selectedProject: ProjectPulse | null =
     agora?.projects.find((p) => projKey(p) === selectedProjKey) ?? null;
 
+  useFocusTrap(drawerRef, Boolean(selectedProject) && !askOpen && !handoffOpen, () => setSelectedProjKey(null));
+  useFocusTrap(askModalRef, askOpen, () => setAskOpen(false));
+  useFocusTrap(handoffModalRef, handoffOpen, () => {
+    setHandoffOpen(false);
+    setHfSessionId(undefined);
+  });
+
   function openProjectDrawer(proj: ProjectPulse, initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary') {
     const reqKey = projKey(proj);
+    const gGen = ++guardReqGenRef.current;
+    activeProjKeyRef.current = reqKey;
     setSelectedProjKey(reqKey);
     setDrawerTab(initialTab);
     setLiveReview(proj.latest_review);
@@ -197,23 +212,34 @@ export function NowView({
     setSymQuery('');
     setGuardStatus(null);
     setGuardReport(null);
+    setGuardBusy(false);
     if (proj.repo_path) {
+      setGuardStatusState('checking');
       api
         .wikiList(proj.repo_path)
         .then((r) => {
-          if (activeProjKeyRef.current !== reqKey) return;
+          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
           setWikiPages(r.pages);
           setActiveWikiPage(r.pages[0]?.name ?? 'index.md');
         })
-        .catch(() => setWikiPages([]));
+        .catch(() => {
+          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+          setWikiPages([]);
+        });
       api
         .guardStatus(proj.repo_path)
         .then((st) => {
-          if (activeProjKeyRef.current !== reqKey) return;
+          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
           setGuardStatus(st);
+          setGuardStatusState('ready');
         })
-        .catch(() => setGuardStatus(null));
+        .catch(() => {
+          if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+          setGuardStatus(null);
+          setGuardStatusState('error');
+        });
     } else {
+      setGuardStatusState('idle');
       setWikiPages([]);
     }
   }
@@ -221,14 +247,16 @@ export function NowView({
   async function handleToggleGuardHook() {
     if (!selectedProject?.repo_path || guardBusy) return;
     const reqKey = projKey(selectedProject);
+    const gGen = ++guardReqGenRef.current;
     setGuardBusy(true);
     try {
       const installing = !(guardStatus?.installed && guardStatus?.reachable);
       const res = installing
         ? await api.guardInstall(selectedProject.repo_path)
         : await api.guardUninstall(selectedProject.repo_path);
-      if (activeProjKeyRef.current !== reqKey) return;
+      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
       setGuardStatus(res.status);
+      setGuardStatusState('ready');
       if (installing) {
         if (res.status.installed && res.status.reachable) {
           onToast(t('Pre-commit Guard ativado neste repositório.', 'Pre-commit Guard enabled for this repository.'));
@@ -244,19 +272,24 @@ export function NowView({
         onToast(t('Pre-commit Guard removido (demais hooks preservados).', 'Pre-commit Guard removed (other hooks preserved).'));
       }
     } catch (err) {
+      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
+      setGuardStatusState('error');
       onToast(err instanceof Error ? err.message : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.'));
     } finally {
-      setGuardBusy(false);
+      if (guardReqGenRef.current === gGen) {
+        setGuardBusy(false);
+      }
     }
   }
 
   async function handleQuickGuardScan() {
     if (!selectedProject?.repo_path || guardBusy) return;
     const reqKey = projKey(selectedProject);
+    const gGen = ++guardReqGenRef.current;
     setGuardBusy(true);
     try {
       const rep = await api.guardScan(selectedProject.repo_path, false);
-      if (activeProjKeyRef.current !== reqKey) return;
+      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
       setGuardReport(rep);
       const cov = rep.coverage_complete
         ? t('cobertura completa', 'complete coverage')
@@ -277,9 +310,12 @@ export function NowView({
         );
       }
     } catch (err) {
+      if (guardReqGenRef.current !== gGen || activeProjKeyRef.current !== reqKey) return;
       onToast(err instanceof Error ? err.message : t('Falha ao rodar scan do Guard.', 'Failed to run Guard scan.'));
     } finally {
-      setGuardBusy(false);
+      if (guardReqGenRef.current === gGen) {
+        setGuardBusy(false);
+      }
     }
   }
 
@@ -413,8 +449,12 @@ export function NowView({
         notify_author: true,
       });
       if (openDrawerAfter) {
-        setSelectedProjKey(key);
-        setDrawerTab('review');
+        // Route project switches through `openProjectDrawer` so Guard status/report & Wiki ALWAYS reset & fetch cleanly!
+        if (activeProjKeyRef.current !== key) {
+          openProjectDrawer(proj, 'review');
+        } else {
+          setDrawerTab('review');
+        }
         setLiveReview(res.card);
         setCouncilResult(res);
       } else if (activeProjKeyRef.current === key) {
@@ -1213,7 +1253,7 @@ export function NowView({
           ========================================================= */}
       {selectedProject && (
         <div className="st-backdrop" onClick={() => setSelectedProjKey(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={selectedProject.project} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div style={{ minWidth: 0 }}>
                 <h3 className="st-drawer-title">
@@ -1271,18 +1311,26 @@ export function NowView({
                         <span>Pre-commit Guard</span>
                         <span
                           className={`eq-pill ${
-                            guardStatus?.installed && guardStatus?.reachable
-                              ? 'green'
-                              : guardStatus?.installed
-                                ? 'amber'
-                                : 'gray'
+                            guardStatusState === 'checking'
+                              ? 'blue'
+                              : guardStatusState === 'error'
+                                ? 'red'
+                                : guardStatus?.installed && guardStatus?.reachable
+                                  ? 'green'
+                                  : guardStatus?.installed
+                                    ? 'amber'
+                                    : 'gray'
                           }`}
                         >
-                          {guardStatus?.installed && guardStatus?.reachable
-                            ? t('Ativo ($0)', 'Active ($0)')
-                            : guardStatus?.installed
-                              ? t('Inalcançável', 'Unreachable')
-                              : t('Inativo', 'Off')}
+                          {guardStatusState === 'checking'
+                            ? t('Verificando…', 'Checking…')
+                            : guardStatusState === 'error'
+                              ? t('Erro', 'Error')
+                              : guardStatus?.installed && guardStatus?.reachable
+                                ? t('Ativo ($0)', 'Active ($0)')
+                                : guardStatus?.installed
+                                  ? t('Inalcançável', 'Unreachable')
+                                  : t('Inativo', 'Off')}
                         </span>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
@@ -1378,9 +1426,21 @@ export function NowView({
               {drawerTab === 'summary' && (
                 <>
                   <div className="st-panel-pad">
-                    <div style={{ fontSize: 15, fontWeight: 600 }}>{selectedProject.headline_pt}</div>
+                    <div style={{ fontSize: 15, fontWeight: 600 }}>
+                      {t(
+                        selectedProject.headline_pt,
+                        selectedProject.state === 'attention'
+                          ? `${selectedProject.project} needs attention`
+                          : selectedProject.state === 'handoff'
+                            ? `${selectedProject.project} — handoff ready`
+                            : `${selectedProject.project} — ${selectedProject.providers.join(', ')} active`
+                      )}
+                    </div>
                     <div style={{ fontSize: 13, color: 'var(--eq-ink-2)', marginTop: 4 }}>
-                      {selectedProject.status_pt}
+                      {t(
+                        selectedProject.status_pt,
+                        `${selectedProject.sessions.length} live session(s) · ${selectedProject.recent_deliveries.length} local GPU delivery(ies)`
+                      )}
                     </div>
                     {selectedProject.repo_path && (
                       <div className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginTop: 8 }}>
@@ -1393,13 +1453,13 @@ export function NowView({
                     <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <span className="st-section-label">
-                          Bastão ({selectedProject.pending_handoff.source_provider} → {selectedProject.pending_handoff.target_provider})
+                          {t('Bastão', 'Handoff')} ({selectedProject.pending_handoff.source_provider} → {selectedProject.pending_handoff.target_provider})
                         </span>
                         <button
                           className="eq-btn primary sm"
                           onClick={() => handleClaimHandoff(selectedProject.pending_handoff!.id)}
                         >
-                          <Copy size={12} /> Copiar retomada
+                          <Copy size={12} /> {t('Copiar retomada', 'Copy resume prompt')}
                         </button>
                       </div>
                       <pre className="eq-code-box" style={{ maxHeight: 220 }}>
@@ -1677,10 +1737,10 @@ export function NowView({
       {/* MODAL: Ask All AIs */}
       {askOpen && (
         <div className="st-backdrop center" onClick={() => setAskOpen(false)}>
-          <div className="st-modal" role="dialog" aria-label="Perguntar às suas IAs" onClick={(e) => e.stopPropagation()}>
+          <div ref={askModalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Perguntar às suas IAs', 'Ask your AIs')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Perguntar às suas IAs</h3>
-              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setAskOpen(false)}>
+              <h3 className="st-drawer-title">{t('Perguntar às suas IAs', 'Ask your AIs')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setAskOpen(false)}>
                 <X size={14} />
               </button>
             </div>
@@ -1694,9 +1754,9 @@ export function NowView({
                     onClick={() => setAskMode(m)}
                   >
                     {m === 'auto'
-                      ? 'Automático'
+                      ? t('Automático', 'Auto')
                       : m === 'local'
-                        ? 'GPU Local'
+                        ? t('GPU Local', 'Local GPU')
                         : m === 'gemini'
                           ? 'Antigravity'
                           : m[0].toUpperCase() + m.slice(1)}
@@ -1714,8 +1774,8 @@ export function NowView({
                         padding: '9px 12px',
                         borderRadius: 11,
                         fontSize: 13,
-                        background: msg.role === 'user' ? '#111111' : 'var(--eq-subtle)',
-                        color: msg.role === 'user' ? '#ffffff' : 'var(--eq-ink-1)',
+                        background: msg.role === 'user' ? 'var(--eq-btn-primary-bg)' : 'var(--eq-subtle)',
+                        color: msg.role === 'user' ? 'var(--eq-btn-primary-ink)' : 'var(--eq-ink-1)',
                         whiteSpace: 'pre-wrap',
                       }}
                     >
@@ -1744,7 +1804,7 @@ export function NowView({
       {/* MODAL: Capture Session Handoff */}
       {handoffOpen && (
         <div className="st-backdrop center" onClick={closeHandoffModal}>
-          <div className="st-modal" role="dialog" aria-label={t('Passar o bastão', 'Hand off session')} onClick={(e) => e.stopPropagation()}>
+          <div ref={handoffModalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Passar o bastão', 'Hand off session')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Passar o bastão para outra IA', 'Hand off session to another AI')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={closeHandoffModal}>

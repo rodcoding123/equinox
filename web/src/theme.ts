@@ -9,9 +9,13 @@ function readInitialTheme(): ThemeMode {
   try {
     const stored = localStorage.getItem('equinox_theme');
     if (stored === 'light' || stored === 'dark') return stored;
+  } catch {
+    // ignore storage restriction and still honor OS dark-mode preference
+  }
+  try {
     if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark';
   } catch {
-    // ignore storage restriction
+    // ignore matchMedia unavailability
   }
   return 'light';
 }

@@ -887,16 +887,25 @@ pub async fn execute_work_order(
                     effective_ws
                 }
                 Err(e) => {
+                    let msg = format!(
+                        "Falha ao isolar git worktree (execução abortada para proteger o repositório principal): {e}"
+                    );
                     let _ = db.add_work_order_step(
                         &wo.id,
                         0,
                         "harness",
                         Some("git_worktree"),
                         "Attempted isolated git worktree",
-                        &format!("Worktree skipped (fallback to repo dir): {e}"),
+                        &msg,
                         0,
                     );
-                    repo.clone()
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
+                    wo.error = Some(msg);
+                    wo.finished_at = Some(Utc::now().to_rfc3339());
+                    db.update_work_order(&wo)?;
+                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    return Ok(wo);
                 }
             }
         } else {
@@ -1466,10 +1475,29 @@ Rules:
 
     if is_git {
         if let Some(ref wt_str) = wo.worktree_path {
-            wo.git_diff = capture_git_diff(Path::new(wt_str)).ok();
+            match capture_git_diff(Path::new(wt_str)) {
+                Ok(d) => wo.git_diff = Some(d),
+                Err(e) => {
+                    wo.git_diff = None;
+                    if wo.error.is_none() {
+                        wo.error = Some(format!("Falha ao capturar git diff da worktree: {e}"));
+                        wo.verify_passed = Some(false);
+                    }
+                }
+            }
         } else {
-            // In-place run: never run `git add -N .` or leak unrelated dirty repo changes
-            wo.git_diff = capture_scoped_in_place_diff(&workspace_dir, &touched_files).ok();
+            // In-place run: never run `git add -N .` or leak unrelated dirty repo changes;
+            // H1: propagate capture failures so uncaptured patches NEVER earn `succeeded`!
+            match capture_scoped_in_place_diff(&workspace_dir, &touched_files) {
+                Ok(d) => wo.git_diff = Some(d),
+                Err(e) => {
+                    wo.git_diff = None;
+                    if wo.error.is_none() {
+                        wo.error = Some(format!("Falha ao capturar git diff escopado in-place: {e}"));
+                        wo.verify_passed = Some(false);
+                    }
+                }
+            }
         }
     }
 
@@ -1744,17 +1772,25 @@ async fn execute_peer_work_order(
             }
             if is_git {
                 let touched: HashSet<String> = wo.files_hint.iter().cloned().collect();
-                wo.git_diff = if touched.is_empty() {
-                    capture_git_diff(&repo).ok()
+                let cap_res = if touched.is_empty() {
+                    capture_git_diff(&repo)
                 } else {
-                    capture_scoped_in_place_diff(&repo, &touched).ok()
+                    capture_scoped_in_place_diff(&repo, &touched)
                 };
+                match cap_res {
+                    Ok(d) => wo.git_diff = Some(d),
+                    Err(e) => {
+                        wo.git_diff = None;
+                        wo.error = Some(format!("Falha ao capturar git diff do peer: {e}"));
+                        wo.verify_passed = Some(false);
+                    }
+                }
             }
             let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
             wo.diff_lines_added = added;
             wo.diff_lines_removed = removed;
             wo.duration_ms = t0.elapsed().as_millis() as i64;
-            let passed = wo.verify_passed.unwrap_or(true);
+            let passed = wo.error.is_none() && wo.verify_passed.unwrap_or(true);
             wo.status = if passed { "succeeded".into() } else { "failed".into() };
             wo.quality_score = compute_work_order_quality_score(
                 &wo.status,
@@ -1785,13 +1821,14 @@ async fn execute_peer_work_order(
     wo.finished_at = Some(Utc::now().to_rfc3339());
     db.update_work_order(&wo)?;
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
-    let _ = db.log_event(
+    let _ = db.log_event_with_wo(
         "offload",
         &provider,
         &format!("Peer Work Order {} ({})", wo.title, wo.status),
         wo.summary.as_deref().or(wo.error.as_deref()).unwrap_or("done"),
         0,
         0,
+        Some(&wo.id),
     );
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
     crate::telemetry::invalidate_metrics_cache();
@@ -1946,13 +1983,14 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     if let Ok(cfg_live) = EquinoxConfig::load_or_init() {
         crate::adaptive::record_work_order_applied(db, &cfg_live, &wo);
     }
-    let _ = db.log_event(
+    let _ = db.log_event_with_wo(
         "offload",
         "equinox",
         &format!("Applied worktree diff: {}", wo.title),
         &format!("Applied cleanly to {}", wo.repo_path),
         0,
         0,
+        Some(&wo.id),
     );
     Ok(wo)
 }

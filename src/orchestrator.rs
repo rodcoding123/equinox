@@ -124,6 +124,59 @@ fn is_path_within(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+fn glob_matches_path(pattern: &str, path: &str) -> bool {
+    if is_repo_wide_wildcard(pattern) {
+        return true;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return is_path_within(path, pattern);
+    }
+    // Simple backtracking wildcard matcher where `**` crosses `/` and single `*` matches any chars within a path segment
+    // (or across segments when pattern ends in `/**` or `/*`).
+    let p_bytes = pattern.as_bytes();
+    let s_bytes = path.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si: usize = 0;
+    let mut star_cross_slash = false;
+    while si < s_bytes.len() {
+        if pi < p_bytes.len() && p_bytes[pi] == b'*' {
+            let is_double = pi + 1 < p_bytes.len() && p_bytes[pi + 1] == b'*';
+            star_cross_slash = is_double;
+            while pi < p_bytes.len() && p_bytes[pi] == b'*' {
+                pi += 1;
+            }
+            if is_double && pi < p_bytes.len() && p_bytes[pi] == b'/' {
+                // `**/` can match zero directory segments
+                star_pi = Some(pi);
+                star_si = si;
+                if glob_matches_path(&pattern[pi + 1..], &path[si..]) {
+                    return true;
+                }
+            } else {
+                star_pi = Some(pi);
+                star_si = si;
+            }
+        } else if pi < p_bytes.len() && (p_bytes[pi] == b'?' && s_bytes[si] != b'/' || p_bytes[pi] == s_bytes[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            if !star_cross_slash && s_bytes[star_si] == b'/' {
+                return false;
+            }
+            star_si += 1;
+            si = star_si;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_bytes.len() && p_bytes[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p_bytes.len()
+}
+
 fn patterns_overlap(a: &str, b: &str) -> bool {
     let ka = normalize_path_key(a);
     let kb = normalize_path_key(b);
@@ -133,6 +186,9 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     if is_repo_wide_wildcard(&ka) || is_repo_wide_wildcard(&kb) {
         return true;
     }
+    if ka == kb || glob_matches_path(&ka, &kb) || glob_matches_path(&kb, &ka) {
+        return true;
+    }
     let (pa, wa) = strip_wildcard_prefix(&ka);
     let (pb, wb) = strip_wildcard_prefix(&kb);
     if (wa && pa.is_empty()) || (wb && pb.is_empty()) {
@@ -140,6 +196,13 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     }
     if pa == pb {
         return true;
+    }
+    // Check directory containment AND filename-prefix glob overlap (e.g. `src/foo*.rs` vs `src/foobar.rs` or `src/foo*` vs `src/foobaz*`)
+    if wa && wb {
+        return is_path_within(&pb, &pa)
+            || is_path_within(&pa, &pb)
+            || pb.starts_with(&pa)
+            || pa.starts_with(&pb);
     }
     (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
@@ -162,10 +225,18 @@ pub fn acquire_file_leases(
     let now = Utc::now();
     let expires_at = (now + Duration::minutes(ttl)).to_rfc3339();
     let repo_norm = normalize_path_key(&req.repo_path);
+    // H3: When `holder_session` is omitted, mint a distinct per-caller synthetic session ID
+    // so two independent callers never silently share one identity and bypass each other's file leases!
     let holder_session = req
         .holder_session
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-session", req.holder_provider));
+        .unwrap_or_else(|| {
+            format!(
+                "{}-anon-{}",
+                req.holder_provider,
+                &Uuid::new_v4().simple().to_string()[..8]
+            )
+        });
     let reason = req.reason.unwrap_or_default();
 
     let candidates: Vec<AgentFileLease> = cleaned_files
@@ -1748,6 +1819,10 @@ mod lease_wildcard_tests {
         assert!(patterns_overlap("src/*", "src/worker.rs"));
         assert!(patterns_overlap("src/**", "src/nested/file.rs"));
         assert!(!patterns_overlap("src/*", "src2/worker.rs"));
+        // Codex H3 Cycle 9: Filename-prefix globs (`src/foo*.rs` vs `src/foobar.rs`) MUST overlap!
+        assert!(patterns_overlap("src/foo*.rs", "src/foobar.rs"));
+        assert!(patterns_overlap("src/foobar.rs", "src/foo*.rs"));
+        assert!(!patterns_overlap("src/foo*.rs", "src/barfoo.rs"));
         // Exact files respect boundaries (no prefix false-positive on `app.ts` vs `app.ts.bak`)
         assert!(patterns_overlap("src/app.ts", "./src/app.ts"));
         assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));

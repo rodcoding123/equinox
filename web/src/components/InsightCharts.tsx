@@ -720,7 +720,12 @@ export function KaizenWeeklyChart({ weeks }: { weeks: KaizenWeekPoint[] }) {
               {fmtTokens(wk.avg_tokens_per_task)} · Q{Math.round(wk.avg_quality)}
             </text>
             <text x={cx} y={h - 8} textAnchor="middle" fontSize={10} fill="var(--eq-ink-2)">
-              {wk.week_label}
+              {t(
+                wk.week_label,
+                wk.week_label === 'Esta semana'
+                  ? 'This week'
+                  : wk.week_label.replace(/^Sem\s*/, 'Wk ')
+              )}
             </text>
           </g>
         );

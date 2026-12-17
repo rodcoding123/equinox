@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Command, Globe, Moon, Settings, Smartphone, Sun } from 'lucide-react';
+import { Command, Globe, Moon, Settings, Sun } from 'lucide-react';
 import {
   api,
   getRemoteToken,
@@ -293,10 +293,16 @@ export default function App() {
       {/* Floating Maestri-Inspired Frosted Pill Topbar */}
       <div className="st-top-wrap">
         <header className="st-float-bar">
-          <div className="st-brand" onClick={() => setTab('now')}>
+          <button
+            type="button"
+            className="st-brand"
+            style={{ background: 'none', border: 'none', padding: '2px 4px', borderRadius: 8 }}
+            onClick={() => setTab('now')}
+            aria-label={t('Equinox — voltar para Agora', 'Equinox — return to Now')}
+          >
             <div className="st-brand-mark" aria-hidden="true" />
             <span className="st-brand-name">Equinox</span>
-          </div>
+          </button>
 
           <nav className="st-nav" aria-label={t('Navegação principal', 'Primary navigation')}>
             <button
@@ -357,17 +363,10 @@ export default function App() {
             </button>
 
             <button
-              className="st-icon-btn st-qr-btn"
-              onClick={() => setSettingsTab('remote')}
-              title={t('Parear celular (QR Code)', 'Pair phone (QR Code)')}
-            >
-              <Smartphone size={14} />
-            </button>
-
-            <button
               className="st-icon-btn"
               onClick={() => setSettingsTab('connections')}
-              title={t('Ajustes (Conexões, Memória, Regras)', 'Settings (Connections, Memory, Rules)')}
+              title={t('Ajustes (Conexões, Celular QR, Memória, Regras)', 'Settings (Connections, Mobile QR, Memory, Rules)')}
+              aria-label={t('Ajustes', 'Settings')}
             >
               <Settings size={14} />
             </button>

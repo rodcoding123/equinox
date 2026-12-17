@@ -158,7 +158,11 @@ fn redact_regexes() -> &'static RedactRegexes {
             // Complete OR incomplete/truncated PEM private key blocks (stops at END marker, next diff header, or EOF)
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\ndiff --git |$)",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-            // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack / JWT / Bearer / Basic tokens
+            // C2: Run FULL-VALUE Bearer & Basic redaction FIRST (before provider/JWT patterns!) so inner patterns
+            // can NEVER slice a Bearer/Basic token mid-stream and leave an unredacted suffix!
+            r#"(?i)\bBearer\s+[^\s"'`<>\\;,\[\]]{6,}"#,
+            r"(?i)\bBasic\s+[A-Za-z0-9+/=_\-]{12,}",
+            // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack / JWT tokens
             r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
             r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
             r"\bsk-[A-Za-z0-9_\-]{20,}\b",
@@ -170,19 +174,17 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"\bnpm_[A-Za-z0-9]{16,}\b",
             r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-            // Consume COMPLETE Bearer & Basic values of ANY length (zero >512-char suffix leakage!)
-            r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{6,}=*",
-            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("valid direct redaction regex"))
         .collect();
 
         // Unified credential keyword core + assignment operator (supports JS/TS/Rust/Python type annotations
-        // like `const token: string = "..."` AND multiline assignments including unified diff `+` continuations!).
+        // like `const token: string = // rotated\n "..."` AND multiline assignments including unified diff `+` continuations!).
         const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
-        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|[ \t]*(?:\r?\n[+\- \t]*)+))"#;
-        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|[ \t]*(?:\r?\n[+\- \t]*)+))";
+        const CMT: &str = r"(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?";
+        const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*)+))"#;
+        const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|/\*[^*\r\n]*\*/[ \t]*))?(?:\r?\n[+\- \t]*)+))";
 
         let url_pw = Regex::new(
             r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
@@ -230,8 +232,8 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b",
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-            r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{6,}=*",
-            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
+            r#"(?i)\bBearer\s+[^\s"'`<>\\;,\[\]]{6,}"#,
+            r"(?i)\bBasic\s+[A-Za-z0-9+/=_\-]{12,}",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("unresolved marker"))
@@ -245,7 +247,7 @@ fn redact_regexes() -> &'static RedactRegexes {
         ))
         .expect("unresolved_trunc");
         let decl_pending = Regex::new(&format!(
-            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*(?::\s*[^=\r\n"'`{{;]{{1,64}}\s*=|[:=])[ \t]*$"#
+            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*(?::\s*[^=\r\n"'`{{;]{{1,64}}\s*=|[:=])[ \t]*{CMT}$"#
         ))
         .expect("decl_pending");
         let cont_dq = Regex::new(r#"^([+\- \t]*")((?:\\.|[^"\\\r\n]){4,})(")"#).expect("cont_dq");
@@ -1883,21 +1885,30 @@ pub fn guard_hook_status(repo_path: &str) -> Result<GuardHookStatus> {
                 let before = &content[..s];
                 let block_body = &content[s..e];
                 let after = &content[e + GUARD_HOOK_END.len()..];
-                let shadowed = before.lines().any(|l| {
-                    let t = l.trim();
-                    !t.is_empty()
-                        && !t.starts_with('#')
-                        && (t.starts_with("exit ") || t == "exit" || t.starts_with("exec "))
-                });
+                let shadowed = before.lines().any(shell_line_has_early_exit);
                 let mut bin: Option<String> = None;
                 let mut has_guard_invocation = false;
                 for l in block_body.lines() {
                     let t = l.trim();
-                    if t.contains(" guard ") && t.contains("--staged") {
+                    if t.is_empty()
+                        || t.starts_with('#')
+                        || t.starts_with("false ")
+                        || t.starts_with("false;")
+                        || t.starts_with("false&&")
+                        || t.starts_with(": ")
+                    {
+                        continue;
+                    }
+                    let code = strip_shell_comment(t);
+                    if code.contains(" guard ") && code.contains("--staged") {
+                        // Reject disabled compound lines like `false && equinox guard --staged` or `exit 0; equinox guard --staged`
+                        if shell_line_has_early_exit(code) || code.trim_start().starts_with("false") {
+                            continue;
+                        }
                         has_guard_invocation = true;
-                        if let Some(rest) = t.strip_prefix('"') {
+                        if let Some(rest) = code.trim_start().strip_prefix('"') {
                             bin = rest.split('"').next().map(|s| s.to_string());
-                        } else if let Some(first) = t.split_whitespace().next() {
+                        } else if let Some(first) = code.split_whitespace().next() {
                             bin = Some(first.to_string());
                         }
                         break;
@@ -1905,7 +1916,16 @@ pub fn guard_hook_status(repo_path: &str) -> Result<GuardHookStatus> {
                 }
                 let bin_ok = bin
                     .as_deref()
-                    .map(|p| Path::new(p).is_file() || p == "equinox")
+                    .map(|p| {
+                        let candidate = Path::new(p);
+                        if candidate.is_file() {
+                            true
+                        } else if !p.contains('/') && !p.contains('\\') {
+                            crate::config::which_binary(p).is_some()
+                        } else {
+                            false
+                        }
+                    })
                     .unwrap_or(false);
                 let other = format!("{before}\n{after}")
                     .lines()
@@ -2058,13 +2078,95 @@ pub fn uninstall_guard_hook(repo_path: &str) -> Result<String> {
     }
 }
 
-/// Strips SQL inline `-- ...` comments ONLY outside single-quoted string literals (`'foo--bar'` stays intact!).
+/// Strips trailing `# ...` comments outside single/double quotes in POSIX shell lines.
+fn strip_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b';' | b'&' | b'|')) {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Detects `exit` or `exec` commands at the start of a POSIX shell line OR inside compound commands
+/// (`foo && exit 0`, `bar; exit`, `baz || exec other`), ignoring `#` comments.
+fn shell_line_has_early_exit(line: &str) -> bool {
+    let code = strip_shell_comment(line).trim();
+    if code.is_empty() {
+        return false;
+    }
+    for segment in code.split(&[';', '&', '|', '{', '}', '(', ')'][..]) {
+        let seg = segment.trim();
+        if seg == "exit" || seg.starts_with("exit ") || seg.starts_with("exit\t") || seg.starts_with("exec ") || seg.starts_with("exec\t") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Helper to parse a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `bytes[idx] == b'$'`.
+fn parse_dollar_tag(bytes: &[u8], idx: usize) -> Option<usize> {
+    if idx >= bytes.len() || bytes[idx] != b'$' {
+        return None;
+    }
+    let mut j = idx + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some(j + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strips SQL inline `-- ...` comments ONLY outside single-quoted literals (`'foo--bar'`),
+/// double-quoted identifiers (`"col--name"`), and PostgreSQL dollar-quoted strings (`$$--$$` / `$tag$--$tag$`).
 fn strip_sql_inline_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_sq = false;
+    let mut in_dq = false;
+    let mut dollar_tag: Option<&[u8]> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if let Some(tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_sq {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
@@ -2077,8 +2179,24 @@ fn strip_sql_inline_comment(line: &str) -> &str {
                 }
                 in_sq = false;
             }
+        } else if in_dq {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_dq = false;
+            }
         } else if b == b'\'' {
             in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'$' {
+            if let Some(end) = parse_dollar_tag(bytes, i) {
+                dollar_tag = Some(&bytes[i..end]);
+                i = end;
+                continue;
+            }
         } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             return &line[..i];
         }
@@ -2087,16 +2205,27 @@ fn strip_sql_inline_comment(line: &str) -> &str {
     line
 }
 
-/// Splits a SQL line on `;` outside single-quoted string literals (honoring `''` and `\'` escapes),
+/// Splits a SQL string on `;` outside single-quoted literals, double-quoted identifiers, and dollar-quoted blocks,
 /// keeping the trailing `;` attached to each completed statement slice.
 fn split_sql_statements_outside_quotes(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut in_sq = false;
+    let mut in_dq = false;
+    let mut dollar_tag: Option<&[u8]> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if let Some(tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_sq {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
@@ -2109,8 +2238,24 @@ fn split_sql_statements_outside_quotes(s: &str) -> Vec<&str> {
                 }
                 in_sq = false;
             }
+        } else if in_dq {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_dq = false;
+            }
         } else if b == b'\'' {
             in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'$' {
+            if let Some(end) = parse_dollar_tag(bytes, i) {
+                dollar_tag = Some(&bytes[i..end]);
+                i = end;
+                continue;
+            }
         } else if b == b';' {
             parts.push(&s[start..=i]);
             start = i + 1;
@@ -2124,12 +2269,36 @@ fn split_sql_statements_outside_quotes(s: &str) -> Vec<&str> {
 }
 
 fn strip_js_inline_comment(line: &str) -> &str {
-    // Strip `// ...` when not preceded by `:` (so URLs like `https://...` remain intact)
+    // Strip `// ...` ONLY outside single, double, and backtick string literals (preserves URLs & `"foo // bar"`)
     let bytes = line.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'/' && bytes[i + 1] == b'/' && (i == 0 || bytes[i - 1] != b':') {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq || in_dq || in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if in_sq && b == b'\'' {
+                in_sq = false;
+            } else if in_dq && b == b'"' {
+                in_dq = false;
+            } else if in_bt && b == b'`' {
+                in_bt = false;
+            }
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'`' {
+            in_bt = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             return &line[..i];
         }
+        i += 1;
     }
     line
 }
@@ -2708,5 +2877,40 @@ mod tests {
         assert!(!is_posix_shell_hook("#!/usr/bin/env node\nconsole.log(1)\n"));
         assert!(is_posix_shell_hook("#!/usr/bin/env bash\necho ok\n"));
         assert!(is_posix_shell_hook("#!/bin/sh\necho ok\n"));
+    }
+
+    #[test]
+    fn cycle9_inline_comment_decl_overlapping_bearer_compound_shell_and_sql_quotes() {
+        // 1. Codex C1: Unchanged multiline declaration WITH inline comment (`// rotated`)
+        let hunk = "@@ -1,3 +1,3 @@\n const token: string = // rotated\n-  \"old_secret_aaaa\"\n+  \"new_secret_bbbb\"\n";
+        let red = redact_secrets_in_diff(hunk);
+        assert!(!red.contains("old_secret_aaaa"), "Leaked old value under inline-comment decl:\n{red}");
+        assert!(!red.contains("new_secret_bbbb"), "Leaked new value under inline-comment decl:\n{red}");
+        assert!(!has_unresolved_secret_marker(&red), "Redacted hunk must pass detector:\n{red}");
+        assert!(has_unresolved_secret_marker(hunk), "Raw inline-comment hunk must trigger detector");
+        let added = extract_added_diff_lines(hunk);
+        assert_ne!(redact_secrets_in_diff(&added), added, "Guard must catch inline-comment multiline secret");
+
+        // 2. Codex C2: Overlapping Bearer + provider prefix (`Bearer sk-ant-...` + 500-char tail)
+        let overlap = format!("Authorization: Bearer sk-ant-secret1234567890_{}", "Z".repeat(500));
+        let red_overlap = redact_secrets_in_diff(&overlap);
+        assert!(!red_overlap.contains("ZZZZZZ"), "Overlapping Bearer leaked suffix:\n{red_overlap}");
+        assert!(!has_unresolved_secret_marker(&red_overlap));
+
+        // 3. Codex H4: Compound shell early-exit detection
+        assert!(shell_line_has_early_exit("npm test && exit 0"));
+        assert!(shell_line_has_early_exit("echo done; exit 1"));
+        assert!(shell_line_has_early_exit("true || exec other_hook"));
+        assert!(!shell_line_has_early_exit("echo ok # exit 0"));
+
+        // 4. Codex M6 + Claude L3: Double-quoted SQL identifiers, dollar-quoted blocks, and JS string `//`
+        assert_eq!(strip_sql_inline_comment("SELECT \"col--name\" FROM t -- real comment"), "SELECT \"col--name\" FROM t ");
+        assert_eq!(strip_sql_inline_comment("SELECT $$body--keep$$ -- real"), "SELECT $$body--keep$$ ");
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE users SET bio = $$foo--bar$$ WHERE id = 1; DELETE FROM logs;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva"))
+        );
+        assert_eq!(strip_js_inline_comment("const u = 'foo // bar'; // real"), "const u = 'foo // bar'; ");
     }
 }

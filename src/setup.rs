@@ -2045,13 +2045,20 @@ fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<()> {
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        let _ = f.sync_all();
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!(
+                "Falha ao gravar e sincronizar arquivo temporário para {}: {e}",
+                path.display()
+            ));
+        }
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        // On Windows rename over existing open/locked targets may fail; copy verified temp bytes cleanly then delete temp
-        std::fs::write(path, content)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!(
+            "Falha ao substituir atomicamente {} (nenhum overwrite parcial foi feito): {e}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -2069,12 +2076,18 @@ fn upsert_codex_mcp_toml(raw: &str, exe: &str) -> Result<String> {
     let servers = doc["mcp_servers"]
         .as_table_like_mut()
         .ok_or_else(|| anyhow!("`mcp_servers` em config.toml não é uma tabela válida — abortado."))?;
-    // Preserve any user-added custom keys inside `[mcp_servers.equinox]` (e.g. `env`, `startup_timeout_sec`)!
-    let mut eq = servers
-        .get("equinox")
-        .and_then(|i| i.as_table())
-        .cloned()
-        .unwrap_or_default();
+    // Preserve any user-added custom keys inside `[mcp_servers.equinox]` — BOTH standard tables AND inline tables!
+    let mut eq = match servers.get("equinox") {
+        Some(item) if item.as_table().is_some() => item.as_table().unwrap().clone(),
+        Some(item) if item.as_inline_table().is_some() => {
+            let mut tbl = toml_edit::Table::new();
+            for (k, v) in item.as_inline_table().unwrap().iter() {
+                tbl.insert(k, toml_edit::Item::Value(v.clone()));
+            }
+            tbl
+        }
+        _ => toml_edit::Table::new(),
+    };
     eq["command"] = toml_edit::value(exe);
     let mut args = toml_edit::Array::new();
     args.push("mcp");
@@ -3420,6 +3433,12 @@ mod tests {
             read_installed_manifest_command(&pre_existing_toml).as_deref(),
             Some("D:/bin/equinox.exe")
         );
+
+        // 13. Cycle 9 M5: Inline TOML table custom fields are preserved on reconnect!
+        let inline_raw = "[mcp_servers]\nequinox = { command = \"old\", args = [\"mcp\"], startup_timeout_sec = 45 }\n";
+        let updated_inline = upsert_codex_mcp_toml(inline_raw, "D:/bin/equinox.exe").unwrap();
+        assert!(updated_inline.contains("startup_timeout_sec = 45"), "Inline table custom key was dropped!\n{updated_inline}");
+        assert!(updated_inline.contains("D:/bin/equinox.exe"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

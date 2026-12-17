@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
@@ -19,7 +19,12 @@ import {
   SetupStatus,
   SsotRule,
 } from '../api';
-import { LocalModelExplorer } from './LocalModelExplorer';
+import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useLocale } from '../i18n';
+
+const LocalModelExplorer = lazy(() =>
+  import('./LocalModelExplorer').then((m) => ({ default: m.LocalModelExplorer }))
+);
 
 export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote';
 
@@ -38,8 +43,12 @@ export function StudioSettingsModal({
   onRefresh,
   onToast,
 }: Props) {
+  const { t } = useLocale();
+  const modalRef = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
+
+  useFocusTrap(modalRef, true, onClose);
 
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [memQuery, setMemQuery] = useState('');
@@ -56,15 +65,6 @@ export function StudioSettingsModal({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
-
-  // Escape key closes modal cleanly (WAI-ARIA dialog pattern)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   useEffect(() => {
     if (tab === 'memory') {
@@ -106,21 +106,21 @@ equinox filter -- git status`;
 
   return (
     <div className="st-backdrop center" onClick={onClose}>
-      <div className="st-modal wide" role="dialog" aria-modal="true" aria-label="Ajustes do Equinox" onClick={(e) => e.stopPropagation()}>
+      <div ref={modalRef} className="st-modal wide" role="dialog" aria-modal="true" aria-label={t('Ajustes do Equinox', 'Equinox Settings')} onClick={(e) => e.stopPropagation()}>
         <div className="st-drawer-head">
-          <h3 className="st-drawer-title">Ajustes do Equinox</h3>
-          <button className="st-icon-btn" aria-label="Fechar" onClick={onClose}><X size={14} /></button>
+          <h3 className="st-drawer-title">{t('Ajustes do Equinox', 'Equinox Settings')}</h3>
+          <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={onClose}><X size={14} /></button>
         </div>
 
         <div className="st-prefs-grid">
           <aside className="st-prefs-rail">
             {(
               [
-                ['connections', 'Conexões', Plug],
-                ['local', 'GPU Local', Cpu],
-                ['memory', 'Memória', Brain],
-                ['rules', 'Regras', BookOpen],
-                ['remote', 'Celular (QR)', Smartphone],
+                ['connections', t('Conexões', 'Connections'), Plug],
+                ['local', t('GPU Local', 'Local GPU'), Cpu],
+                ['memory', t('Memória', 'Memory'), Brain],
+                ['rules', t('Regras', 'Rules'), BookOpen],
+                ['remote', t('Celular (QR)', 'Mobile (QR)'), Smartphone],
               ] as const
             ).map(([id, label, Icon]) => (
               <button
@@ -266,9 +266,18 @@ equinox filter -- git status`;
               </div>
             )}
 
-            {/* TAB 2: LOCAL GPU INTELLIGENCE & HIDDEN-GEM EXPLORER */}
+            {/* TAB 2: LOCAL GPU INTELLIGENCE & HIDDEN-GEM EXPLORER (Lazy-split!) */}
             {tab === 'local' && (
-              <LocalModelExplorer setup={setup} onRefresh={onRefresh} onToast={onToast} />
+              <Suspense
+                fallback={
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 8 }}>
+                    <div className="eq-skeleton" style={{ height: 48, borderRadius: 12 }} />
+                    <div className="eq-skeleton" style={{ height: 180, borderRadius: 12 }} />
+                  </div>
+                }
+              >
+                <LocalModelExplorer setup={setup} onRefresh={onRefresh} onToast={onToast} />
+              </Suspense>
             )}
 
             {/* TAB 3: SHARED MEMORY */}

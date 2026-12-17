@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Brain,
@@ -14,6 +14,7 @@ import {
   Terminal,
   Workflow,
 } from 'lucide-react';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 import { useTheme } from '../theme';
 import { HealthDrawer } from '../views/HealthView';
@@ -36,8 +37,11 @@ export function CommandPalette({
 }: Props) {
   const { t } = useLocale();
   const { isDark, toggle: toggleTheme } = useTheme();
+  const modalRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
+
+  useFocusTrap(modalRef, open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -160,10 +164,12 @@ export function CommandPalette({
       )
     : actions;
   const clampedIdx = filtered.length > 0 ? Math.min(activeIdx, filtered.length - 1) : 0;
+  const activeOptionId = filtered[clampedIdx] ? `eq-cmd-opt-${filtered[clampedIdx].id}` : undefined;
 
   return (
     <div className="st-backdrop center" onClick={onClose}>
       <div
+        ref={modalRef}
         className="st-modal"
         role="dialog"
         aria-modal="true"
@@ -179,9 +185,15 @@ export function CommandPalette({
             borderBottom: '1px solid var(--eq-line)',
           }}
         >
-          <Search size={15} color="var(--eq-ink-3)" />
+          <Search size={15} color="var(--eq-ink-3)" aria-hidden="true" />
           <input
             autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="eq-cmd-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
+            aria-label={t('Buscar comando', 'Search command')}
             style={{
               border: 'none',
               outline: 'none',
@@ -189,6 +201,7 @@ export function CommandPalette({
               fontSize: 14,
               fontFamily: 'inherit',
               background: 'transparent',
+              color: 'var(--eq-ink-1)',
             }}
             placeholder={t('Ir para tela, ação ou ajuste…', 'Jump to a screen, action, or setting…')}
             value={query}
@@ -213,17 +226,25 @@ export function CommandPalette({
           <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>ESC</span>
         </div>
 
-        <div style={{ maxHeight: 340, overflowY: 'auto' }}>
+        <div
+          id="eq-cmd-listbox"
+          role="listbox"
+          aria-label={t('Ações rápidas', 'Quick actions')}
+          style={{ maxHeight: 340, overflowY: 'auto' }}
+        >
           {filtered.map((a, idx) => {
             const Icon = a.icon;
             const isSelected = idx === clampedIdx;
             return (
               <div
+                id={`eq-cmd-opt-${a.id}`}
                 key={a.id}
+                role="option"
+                aria-selected={isSelected}
                 className="st-row clickable"
                 style={{
                   padding: '11px 16px',
-                  background: isSelected ? 'var(--eq-surface-2, rgba(0,0,0,0.035))' : undefined,
+                  background: isSelected ? 'var(--eq-subtle)' : undefined,
                 }}
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {
@@ -232,7 +253,7 @@ export function CommandPalette({
                 }}
               >
                 <div className="st-row-left">
-                  <Icon size={14} color="var(--eq-ink-2)" />
+                  <Icon size={14} color="var(--eq-ink-2)" aria-hidden="true" />
                   <span style={{ fontSize: 13.5, fontWeight: 500 }}>{a.label}</span>
                 </div>
                 <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>{a.hint}</span>

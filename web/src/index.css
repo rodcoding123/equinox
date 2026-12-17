@@ -13,12 +13,12 @@
   --eq-canvas-dot: rgba(15, 23, 42, 0.11);
   --eq-cable-muted: rgba(17, 17, 19, 0.18);
 
-  /* 4-Level Ink Hierarchy */
+  /* 4-Level Ink Hierarchy (WCAG AA >= 4.5:1 on card/canvas) */
   --eq-ink: #111113;
   --eq-ink-1: #111113;
-  --eq-ink-2: #52525b;
-  --eq-ink-3: #7c7c86;
-  --eq-ink-4: #a8a8b2;
+  --eq-ink-2: #484852;
+  --eq-ink-3: #5d5d67;
+  --eq-ink-4: #686873;
 
   /* Whisper-Quiet Hairlines */
   --eq-line: rgba(15, 23, 42, 0.075);
@@ -75,9 +75,9 @@
 
   --eq-ink: #f4f4f5;
   --eq-ink-1: #f4f4f5;
-  --eq-ink-2: #a1a1aa;
-  --eq-ink-3: #7c7c87;
-  --eq-ink-4: #52525b;
+  --eq-ink-2: #b4b4be;
+  --eq-ink-3: #9e9ea9;
+  --eq-ink-4: #8c8c99;
 
   --eq-line: rgba(255, 255, 255, 0.08);
   --eq-line-strong: rgba(255, 255, 255, 0.15);
@@ -121,6 +121,12 @@ body,
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Global WCAG 2.4.7 crisp focus-visible outline across ALL interactive controls */
+:where(button, a, input, select, textarea, [role='button'], [tabindex]:not([tabindex='-1'])):focus-visible {
+  outline: 2px solid var(--eq-blue);
+  outline-offset: 2px;
 }
 
 .mono {
@@ -673,7 +679,7 @@ body,
   padding: 0 14px;
   border-radius: var(--eq-r-pill);
   border: 1px solid var(--eq-line-strong);
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--eq-glass);
   backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   box-shadow: var(--eq-shadow-float);
@@ -967,7 +973,7 @@ body,
   height: 22px;
   border-radius: var(--eq-r-pill);
   border: none;
-  background: #d4d4d8;
+  background: var(--eq-line-strong);
   cursor: pointer;
   padding: 0;
   transition: background 0.18s ease;
@@ -975,7 +981,7 @@ body,
 }
 
 .eq-switch.on {
-  background: var(--eq-ink-1);
+  background: var(--eq-blue);
 }
 
 .eq-switch::after {
@@ -1646,8 +1652,8 @@ body,
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: var(--eq-ink-1);
-  color: #ffffff;
+  background: var(--eq-btn-primary-bg);
+  color: var(--eq-btn-primary-ink);
   font-size: 11px;
   font-weight: 700;
   display: inline-flex;
@@ -1677,6 +1683,44 @@ body,
 
 .eq-ctx-pill:hover {
   background: #fef3c7;
+}
+
+/* Mobile Flow Topology vertical connectors (prevents dangling desktop horizontal SVG cables on <760px) */
+.st-topo-desktop {
+  display: block;
+}
+.st-topo-mobile {
+  display: none;
+}
+.st-topo-mob-connector {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 2px 0;
+  color: var(--eq-ink-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+.st-topo-mob-connector::before,
+.st-topo-mob-connector::after {
+  content: '';
+  flex: 1;
+  max-width: 56px;
+  height: 1px;
+  border-top: 1.5px dashed var(--eq-cable-muted);
+}
+
+@media (max-width: 760px) {
+  .st-topo-desktop,
+  .st-topo-cables-desktop {
+    display: none !important;
+  }
+  .st-topo-mobile {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
 }
 
 /* Mobile Responsive (Equinox Remote PWA!) */

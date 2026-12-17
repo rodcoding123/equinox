@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Coins,
@@ -16,6 +16,7 @@ import {
   fmtTokens,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 import { providerColor } from './providerColor';
 
@@ -41,11 +42,14 @@ export function EconomicsPanel({
   onToast,
 }: Props) {
   const { t } = useLocale();
+  const planModalRef = useRef<HTMLDivElement>(null);
   const [report, setReport] = useState<EconomicsReport | null>(() => getCached(`economics:${days}`));
   const [loading, setLoading] = useState(() => !getCached(`economics:${days}`));
   const [ledgerTab, setLedgerTab] = useState<'projects' | 'models'>('projects');
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  useFocusTrap(planModalRef, planModalOpen, () => setPlanModalOpen(false));
 
   // Plan editor state (only rendered inside modal when user clicks "Planos")
   const [claudeUsd, setClaudeUsd] = useState(200);
@@ -323,7 +327,7 @@ export function EconomicsPanel({
                   <b style={{ color: '#15803d' }}>●</b> Cache {report.cost_mix.cache_read_pct.toFixed(0)}% ({money(report.cost_mix.cache_read_usd)})
                 </span>
                 <span>
-                  <b style={{ color: '#111111' }}>●</b> {t('Saída', 'Output')} {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
+                  <b style={{ color: 'var(--eq-ink-1)' }}>●</b> {t('Saída', 'Output')} {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
                 </span>
               </div>
             </div>
@@ -344,7 +348,7 @@ export function EconomicsPanel({
                 <div style={{ width: `${report.cost_mix.cache_read_pct}%`, background: '#15803d' }} />
               )}
               {report.cost_mix.output_pct > 0 && (
-                <div style={{ width: `${report.cost_mix.output_pct}%`, background: '#111111' }} />
+                <div style={{ width: `${report.cost_mix.output_pct}%`, background: 'var(--eq-ink-1)' }} />
               )}
             </div>
           </div>
@@ -562,7 +566,7 @@ export function EconomicsPanel({
             )
           ) : report.models.length === 0 ? (
             <div className="eq-empty" style={{ padding: 24 }}>
-              Nenhum modelo medido neste período.
+              {t('Nenhum modelo medido neste período.', 'No models measured in this window.')}
             </div>
           ) : (
             report.models.slice(0, 10).map((m) => {
@@ -577,7 +581,7 @@ export function EconomicsPanel({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className="st-row-title mono" style={{ fontSize: 13 }}>{m.model}</span>
                         <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                          {m.tasks} tarefas · {fmtTokens(m.billable_tokens)} tok · cache {fmtTokens(m.cache_read_tokens)}
+                          {m.tasks} {t(m.tasks === 1 ? 'tarefa' : 'tarefas', m.tasks === 1 ? 'task' : 'tasks')} · {fmtTokens(m.billable_tokens)} tok · cache {fmtTokens(m.cache_read_tokens)}
                         </span>
                       </div>
                       <div className="st-track" style={{ marginTop: 6, maxWidth: 340 }}>
@@ -597,7 +601,7 @@ export function EconomicsPanel({
                         {money(m.api_equivalent_usd)}
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                        {money(m.cost_per_task_usd, 2)}/tarefa
+                        {money(m.cost_per_task_usd, 2)}/{t('tarefa', 'task')}
                       </div>
                     </div>
                   </div>
@@ -611,7 +615,7 @@ export function EconomicsPanel({
       {/* Clean Plan & FX Settings Modal (on-demand only!) */}
       {planModalOpen && (
         <div className="st-backdrop center" onClick={() => setPlanModalOpen(false)}>
-          <div className="st-modal" role="dialog" aria-modal="true" aria-label={t('Suas assinaturas mensais (USD)', 'Monthly subscriptions (USD)')} style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+          <div ref={planModalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Suas assinaturas mensais (USD)', 'Monthly subscriptions (USD)')} style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Coins size={15} />

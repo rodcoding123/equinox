@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy, Gauge, Play, Radio, RefreshCw, Send, ShieldCheck, X } from 'lucide-react';
 import { ActiveEconomyStatus, api, fmtTime, MasterRelayStatus, SpawnedSession } from '../api';
+import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useLocale } from '../i18n';
 
 interface Props {
   refreshTick: number;
@@ -23,29 +25,34 @@ function sessTone(st: string): 'green' | 'blue' | 'amber' | 'red' | 'gray' {
   return 'gray';
 }
 
-function sessLabel(st: string): string {
+function sessLabel(st: string, en: boolean): string {
   switch (st) {
     case 'running':
-      return 'Rodando';
+      return en ? 'Running' : 'Rodando';
     case 'queued':
-      return 'Na fila Relay';
+      return en ? 'Queued in Relay' : 'Na fila Relay';
     case 'dispatched_to_app':
-      return 'Aberta no App';
+      return en ? 'Opened in App' : 'Aberta no App';
     case 'succeeded':
-      return 'Concluída';
+      return en ? 'Completed' : 'Concluída';
     case 'failed':
-      return 'Falhou';
+      return en ? 'Failed' : 'Falhou';
     default:
       return st;
   }
 }
 
 export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) {
+  const { t, locale } = useLocale();
+  const isEn = locale === 'en';
+  const modalRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<MasterRelayStatus | null>(null);
   const [economy, setEconomy] = useState<ActiveEconomyStatus | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
+
+  useFocusTrap(modalRef, modalOpen, () => setModalOpen(false));
 
   const [target, setTarget] = useState<'gemini' | 'codex' | 'claude' | 'local'>('gemini');
   const [model, setModel] = useState('gemini-4-neon-xhigh');
@@ -85,11 +92,11 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
       setStatus(next);
       onToast(
         next.auto_wake_enabled
-          ? 'Watchdog Proativo ativado — recados sem resposta acordam a IA alvo automaticamente.'
-          : 'Watchdog Proativo pausado.'
+          ? t('Watchdog Proativo ativado — recados sem resposta acordam a IA alvo automaticamente.', 'Proactive Watchdog enabled — unread notes wake target AIs automatically.')
+          : t('Watchdog Proativo pausado.', 'Proactive Watchdog paused.')
       );
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Erro ao alternar Watchdog.');
+      onToast(e instanceof Error ? e.message : t('Erro ao alternar Watchdog.', 'Failed to toggle Watchdog.'));
     } finally {
       setBusy(null);
     }
@@ -112,11 +119,11 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
       if (nextAe) setEconomy(nextAe);
       onToast(
         enteringQuiet
-          ? 'Modo Benchmark ativado — GPU local (Shadow Copilot) e Auto-Wake silenciados para medição limpa.'
-          : 'Modo Benchmark encerrado — Shadow Copilot e Watchdog Proativo reativados.'
+          ? t('Modo Benchmark ativado — GPU local (Shadow Copilot) e Auto-Wake silenciados para medição limpa.', 'Benchmark Mode enabled — Local GPU (Shadow Copilot) and Auto-Wake silenced for clean measurements.')
+          : t('Modo Benchmark encerrado — Shadow Copilot e Watchdog Proativo reativados.', 'Benchmark Mode ended — Shadow Copilot and Proactive Watchdog re-enabled.')
       );
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Erro ao alternar Modo Benchmark.');
+      onToast(e instanceof Error ? e.message : t('Erro ao alternar Modo Benchmark.', 'Failed to toggle Benchmark Mode.'));
     } finally {
       setBusy(null);
     }
@@ -127,9 +134,9 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
     try {
       const next = await api.masterTriggerPatrol();
       setStatus(next);
-      onToast(next.last_action_pt || 'Patrulha concluída — travas expiradas limpas e inbox sincronizada.');
+      onToast(t(next.last_action_pt || 'Patrulha concluída — travas expiradas limpas e inbox sincronizada.', 'Patrol complete — expired leases cleaned and inbox synced.'));
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Erro na patrulha.');
+      onToast(e instanceof Error ? e.message : t('Erro na patrulha.', 'Patrol failed.'));
     } finally {
       setBusy(null);
     }
@@ -139,16 +146,16 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
     if (!status?.antigravity_relay_prompt) return;
     try {
       await navigator.clipboard.writeText(status.antigravity_relay_prompt);
-      onToast('Prompt do Antigravity Relay Daemon copiado! Cole em uma aba do Antigravity para acordar sessões sozinho.');
+      onToast(t('Prompt do Antigravity Relay Daemon copiado! Cole em uma aba do Antigravity para acordar sessões sozinho.', 'Antigravity Relay Daemon prompt copied! Paste in an Antigravity tab to auto-wake sessions.'));
     } catch {
-      onToast('Não foi possível copiar para a área de transferência.');
+      onToast(t('Não foi possível copiar para a área de transferência.', 'Could not copy to clipboard.'));
     }
   }
 
   async function handleSpawn(e: React.FormEvent) {
     e.preventDefault();
     if (!repoPath.trim() || !title.trim() || !prompt.trim()) {
-      onToast('Preencha repositório, título e instruções da missão.');
+      onToast(t('Preencha repositório, título e instruções da missão.', 'Fill in repository, title, and mission instructions.'));
       return;
     }
     setBusy('spawn');
@@ -165,10 +172,15 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
       setModalOpen(false);
       setTitle('');
       setPrompt('');
-      onToast(`Sessão ${res.id} despachada para ${res.target_provider.toUpperCase()} (${sessLabel(res.status)}).`);
+      onToast(
+        t(
+          `Sessão ${res.id} despachada para ${res.target_provider.toUpperCase()} (${sessLabel(res.status, false)}).`,
+          `Session ${res.id} dispatched to ${res.target_provider.toUpperCase()} (${sessLabel(res.status, true)}).`
+        )
+      );
       await load();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Falha ao despachar sessão.');
+      onToast(err instanceof Error ? err.message : t('Falha ao despachar sessão.', 'Failed to dispatch session.'));
     } finally {
       setBusy(null);
     }
@@ -191,31 +203,32 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-              <span>Orquestrador Master &amp; Watchdog Proativo</span>
+              <span>{t('Orquestrador Master & Watchdog Proativo', 'Master Orchestrator & Proactive Watchdog')}</span>
               {benchmarkQuiet ? (
                 <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
-                  Modo Benchmark (GPU + Watchdog silenciados)
+                  {t('Modo Benchmark (GPU + Watchdog silenciados)', 'Benchmark Mode (GPU + Watchdog silenced)')}
                 </span>
               ) : (
                 <span className={`eq-pill ${status?.auto_wake_enabled ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
-                  {status?.auto_wake_enabled ? 'Auto-Wake ativo (45s)' : 'Pausado'}
+                  {status?.auto_wake_enabled ? t('Auto-Wake ativo (45s)', 'Auto-Wake active (45s)') : t('Pausado', 'Paused')}
                 </span>
               )}
               {(status?.pending_dispatch_count ?? 0) > 0 && (
                 <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
-                  {status?.pending_dispatch_count} na fila Relay
+                  {status?.pending_dispatch_count} {t('na fila Relay', 'in Relay queue')}
                 </span>
               )}
               {(status?.expiring_soon_leases ?? 0) > 0 && (
                 <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
-                  {status?.expiring_soon_leases} trava(s) expirando &lt;20m
+                  {status?.expiring_soon_leases} {t('trava(s) expirando <20m', 'lease(s) expiring <20m')}
                 </span>
               )}
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
-              {status?.last_action_pt
-                ? status.last_action_pt
-                : 'Injeta recados urgentes no meio do turno (hooks), limpa travas expiradas e acorda IAs ociosas automaticamente.'}
+              {t(
+                status?.last_action_pt || 'Injeta recados urgentes no meio do turno (hooks), limpa travas expiradas e acorda IAs ociosas automaticamente.',
+                'Injects urgent cross-AI messages mid-turn via hooks, clears expired locks, and auto-wakes idle AIs.'
+              )}
             </div>
           </div>
         </div>
@@ -226,18 +239,18 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
             className="eq-btn ghost sm"
             disabled={busy !== null}
             onClick={handlePatrolNow}
-            title="Rodar verificação proativa agora (travas + inbox + auto-wake)"
+            title={t('Rodar verificação proativa agora (travas + inbox + auto-wake)', 'Run proactive check now (leases + inbox + auto-wake)')}
           >
-            <RefreshCw size={12} /> Checar agora
+            <RefreshCw size={12} /> {t('Checar agora', 'Check now')}
           </button>
           <button
             type="button"
             className="eq-btn soft sm"
             disabled={busy !== null}
             onClick={handleToggleBenchmarkQuiet}
-            title="Silencia GPU local (Shadow Copilot) + Watchdog Auto-Wake em 1 clique para benchmarks de FPS ou builds exclusivos"
+            title={t('Silencia GPU local (Shadow Copilot) + Watchdog Auto-Wake em 1 clique para benchmarks de FPS ou builds exclusivos', 'Silence local GPU (Shadow Copilot) + Watchdog Auto-Wake in 1 click for exclusive builds or benchmarks')}
           >
-            <Gauge size={12} /> {benchmarkQuiet ? 'Sair do Benchmark' : 'Modo Benchmark'}
+            <Gauge size={12} /> {benchmarkQuiet ? t('Sair do Benchmark', 'Exit Benchmark') : t('Modo Benchmark', 'Benchmark Mode')}
           </button>
           <button
             type="button"
@@ -245,14 +258,14 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
             disabled={busy !== null}
             onClick={handleToggleWatchdog}
           >
-            <ShieldCheck size={12} /> {status?.auto_wake_enabled ? 'Pausar Watchdog' : 'Ativar Watchdog'}
+            <ShieldCheck size={12} /> {status?.auto_wake_enabled ? t('Pausar Watchdog', 'Pause Watchdog') : t('Ativar Watchdog', 'Enable Watchdog')}
           </button>
           <button
             type="button"
             className="eq-btn primary sm"
             onClick={() => setModalOpen(true)}
           >
-            <Play size={12} /> Abrir / Despachar Sessão
+            <Play size={12} /> {t('Abrir / Despachar Sessão', 'Open / Dispatch Session')}
           </button>
         </div>
       </div>
@@ -274,26 +287,26 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
         >
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <span className={`eq-pill ${ch.claude_cli ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
-              Claude CLI: {ch.claude_cli ? 'pronto' : 'ausente'}
+              Claude CLI: {ch.claude_cli ? t('pronto', 'ready') : t('ausente', 'missing')}
             </span>
             <span className={`eq-pill ${ch.codex_cli ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
-              Codex CLI: {ch.codex_cli ? 'pronto' : 'ausente'}
+              Codex CLI: {ch.codex_cli ? t('pronto', 'ready') : t('ausente', 'missing')}
             </span>
             <span
               className={`eq-pill ${ch.agy_cli || ch.antigravity_relay_online ? 'green' : 'amber'}`}
               style={{ fontSize: 10.5 }}
               title={
                 ch.agy_cli
-                  ? 'Antigravity CLI (agy) detectado no PATH'
+                  ? t('Antigravity CLI (agy) detectado no PATH', 'Antigravity CLI (agy) detected on PATH')
                   : ch.antigravity_relay_online
-                    ? 'Antigravity Relay Daemon conectado e ouvindo a fila'
-                    : 'Instale `agy` CLI ou cole o prompt do Relay Daemon em 1 aba do Antigravity para auto-abertura 100% automática'
+                    ? t('Antigravity Relay Daemon conectado e ouvindo a fila', 'Antigravity Relay Daemon connected and polling queue')
+                    : t('Instale `agy` CLI ou cole o prompt do Relay Daemon em 1 aba do Antigravity para auto-abertura 100% automática', 'Install `agy` CLI or paste the Relay Daemon prompt in an Antigravity tab for automatic session waking')
               }
             >
-              Antigravity: {ch.agy_cli ? 'agy CLI pronto' : ch.antigravity_relay_online ? 'Relay online' : 'Fila App (ative Relay ou agy CLI)'}
+              Antigravity: {ch.agy_cli ? t('agy CLI pronto', 'agy CLI ready') : ch.antigravity_relay_online ? 'Relay online' : t('Fila App (ative Relay ou agy CLI)', 'App Queue (enable Relay or agy CLI)')}
             </span>
             <span style={{ color: 'var(--eq-ink-3)' }}>
-              · {status?.auto_wakes_triggered ?? 0} auto-wake(s) · {status?.expired_leases_cleaned ?? 0} trava(s) limpa(s)
+              · {status?.auto_wakes_triggered ?? 0} auto-wake(s) · {status?.expired_leases_cleaned ?? 0} {t('trava(s) limpa(s)', 'expired lease(s) cleared')}
             </span>
           </div>
           {!ch.agy_cli && (
@@ -302,9 +315,9 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
               className="eq-btn ghost sm"
               style={{ fontSize: 11, padding: '2px 8px' }}
               onClick={handleCopyRelay}
-              title="Copia o comando para manter 1 aba Relay Daemon no Antigravity abrindo sessões automaticamente para Codex/Claude"
+              title={t('Copia o comando para manter 1 aba Relay Daemon no Antigravity abrindo sessões automaticamente para Codex/Claude', 'Copy the prompt to keep an Antigravity Relay Daemon tab waking sessions automatically')}
             >
-              <Copy size={11} /> Copiar Relay Antigravity
+              <Copy size={11} /> {t('Copiar Relay Antigravity', 'Copy Antigravity Relay')}
             </button>
           )}
         </div>
@@ -336,7 +349,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                     </div>
                   </div>
                   <span className={`eq-pill ${sessTone(s.status)}`} style={{ fontSize: 10.5 }}>
-                    {sessLabel(s.status)}
+                    {sessLabel(s.status, isEn)}
                   </span>
                 </div>
                 {open && (
@@ -354,29 +367,29 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
 
       {/* Master Dispatch Modal (cleanly hidden at rest!) */}
       {modalOpen && (
-        <div className="eq-modal-backdrop" onClick={() => setModalOpen(false)}>
-          <div className="eq-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+        <div className="st-backdrop center" onClick={() => setModalOpen(false)}>
+          <div ref={modalRef} className="st-modal" role="dialog" aria-modal="true" aria-label={t('Orquestrador Master — Despachar Sessão', 'Master Orchestrator — Dispatch Session')} style={{ maxWidth: 540, padding: 20 }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <div style={{ fontWeight: 600, fontSize: 15 }}>Orquestrador Master — Despachar Sessão</div>
-              <button className="st-icon-btn" onClick={() => setModalOpen(false)}>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>{t('Orquestrador Master — Despachar Sessão', 'Master Orchestrator — Dispatch Session')}</div>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setModalOpen(false)}>
                 <X size={14} />
               </button>
             </div>
             <form onSubmit={handleSpawn} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div>
-                <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 5 }}>Provedor alvo</div>
+                <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 5 }}>{t('Provedor alvo', 'Target provider')}</div>
                 <div className="eq-seg" style={{ width: '100%' }}>
-                  {TARGETS.map((t) => (
+                  {TARGETS.map((tgt) => (
                     <button
-                      key={t.id}
+                      key={tgt.id}
                       type="button"
-                      className={`eq-seg-btn ${target === t.id ? 'active' : ''}`}
+                      className={`eq-seg-btn ${target === tgt.id ? 'active' : ''}`}
                       onClick={() => {
-                        setTarget(t.id);
-                        setModel(t.defaultModel);
+                        setTarget(tgt.id);
+                        setModel(tgt.defaultModel);
                       }}
                     >
-                      {t.label}
+                      {tgt.id === 'local' ? t('GPU Local ($0)', 'Local GPU ($0)') : tgt.label}
                     </button>
                   ))}
                 </div>
@@ -384,7 +397,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
 
               <div className="eq-grid-2">
                 <div>
-                  <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>Repositório</label>
+                  <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>{t('Repositório', 'Repository')}</label>
                   <input
                     className="eq-input mono"
                     value={repoPath}
@@ -399,7 +412,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                   </datalist>
                 </div>
                 <div>
-                  <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>Modelo (opcional)</label>
+                  <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>{t('Modelo (opcional)', 'Model (optional)')}</label>
                   <input
                     className="eq-input mono"
                     value={model}
@@ -410,23 +423,23 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
               </div>
 
               <div>
-                <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>Título da missão</label>
+                <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>{t('Título da missão', 'Mission title')}</label>
                 <input
                   className="eq-input"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Ex: Lote K — Áudio, Gráficos e HUD de Brasília"
+                  placeholder={t('Ex: Lote K — Áudio, Gráficos e HUD', 'e.g. Wave K — Audio, Graphics & HUD')}
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>Instruções / Prompt</label>
+                <label style={{ fontSize: 11.5, fontWeight: 600, display: 'block', marginBottom: 4 }}>{t('Instruções / Prompt', 'Instructions / Prompt')}</label>
                 <textarea
                   className="eq-input"
                   rows={4}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="Descreva a frente, arquivos permitidos/exclusões e critério de conclusão…"
+                  placeholder={t('Descreva a frente, arquivos permitidos/exclusões e critério de conclusão…', 'Describe the track, allowed/excluded files, and definition of done…')}
                 />
               </div>
 
@@ -436,15 +449,15 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                   checked={keepListening}
                   onChange={(e) => setKeepListening(e.target.checked)}
                 />
-                Modo contínuo / madrugada (instrui o agente a monitorar a inbox do Equinox e responder automaticamente)
+                {t('Modo contínuo / madrugada (instrui o agente a monitorar a inbox do Equinox e responder automaticamente)', 'Continuous / overnight mode (instructs the agent to monitor Equinox inbox and respond automatically)')}
               </label>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
                 <button type="button" className="eq-btn soft" onClick={() => setModalOpen(false)}>
-                  Cancelar
+                  {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busy === 'spawn'}>
-                  <Send size={12} /> {busy === 'spawn' ? 'Despachando…' : 'Despachar agora'}
+                  <Send size={12} /> {busy === 'spawn' ? t('Despachando…', 'Dispatching…') : t('Despachar agora', 'Dispatch now')}
                 </button>
               </div>
             </form>

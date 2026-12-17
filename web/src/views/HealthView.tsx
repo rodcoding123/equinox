@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
 import {
   Activity,
@@ -108,8 +109,27 @@ export function HealthView({
     }
   }, [requestedDrawer, onClearRequestedDrawer]);
 
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const loadGenRef = useRef(0);
+  const drawerRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(drawerRef, Boolean(drawer), () => setDrawer(null));
+
+  function formatEnText(raw: string): string {
+    if (locale !== 'en') return raw;
+    return raw
+      .replace(/Maior salto no Turno #(\d+) \(([^)]+)\), elevando o contexto para ([^.]+)\.?/gi, 'Largest jump on Turn #$1 ($2), pushing context to $3.')
+      .replace(/lidera em qualidade/gi, 'leads in quality')
+      .replace(/tarefas reais/gi, 'real tasks')
+      .replace(/sessão\(ões\) obesa\(s\)/gi, 'oversized session(s)')
+      .replace(/Loops de erro recorrentes/gi, 'Recurring error loops')
+      .replace(/Contexto acima de/gi, 'Context above')
+      .replace(/tokens poupados/gi, 'tokens saved')
+      .replace(/por tarefa/gi, 'per task')
+      .replace(/em média/gi, 'on average')
+      .replace(/nos últimos/gi, 'over the last')
+      .replace(/dias/gi, 'days');
+  }
 
   async function loadAll(force = false) {
     // Strictly <=3 requests on Eficiência mount: benchmarks, context_diet, AND filter_stats (so terminal switch is always accurate!)
@@ -129,16 +149,6 @@ export function HealthView({
     if (d) setDiet(d);
     if (f) setFilterStats(f);
   }
-
-  // Escape key closes any open diagnostic drawer cleanly
-  useEffect(() => {
-    if (!drawer) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDrawer(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [drawer]);
 
   // Lazy-fetch drawer-only telemetry when opened
   useEffect(() => {
@@ -569,7 +579,7 @@ export function HealthView({
       {/* DRAWER 1: Gateway */}
       {drawer === 'gateway' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Conexões leves sob demanda', 'On-demand lean connections')} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Conexões leves sob demanda', 'On-demand lean connections')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <div>
                 <h3 className="st-drawer-title">{t('Conexões leves sob demanda', 'On-demand lean connections')}</h3>
@@ -642,7 +652,7 @@ export function HealthView({
       {/* DRAWER 2: Terminal Filter */}
       {drawer === 'filter' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Modo enxuto no terminal', 'Lean terminal mode')} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Modo enxuto no terminal', 'Lean terminal mode')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Modo enxuto no terminal', 'Lean terminal mode')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -685,7 +695,7 @@ export function HealthView({
       {/* DRAWER 3: Waterfall X-Ray */}
       {drawer === 'waterfall' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Raio-X de conversas pesadas', 'Heavy conversation X-Ray')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -721,7 +731,7 @@ export function HealthView({
                     {waterfall.provider} · {t('pico', 'peak')} {fmtTokens(waterfall.peak_context_tokens)}
                   </div>
                   <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
-                    {waterfall.culprit_summary}
+                    {formatEnText(waterfall.culprit_summary)}
                   </div>
                   <Suspense fallback={<div className="eq-empty">{t('Carregando gráfico…', 'Loading chart…')}</div>}>
                     <SessionWaterfallChart turns={waterfall.turns} />
@@ -736,7 +746,7 @@ export function HealthView({
       {/* DRAWER 4: Kaizen + Distiller + Brain Hygiene */}
       {drawer === 'kaizen' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -836,7 +846,7 @@ export function HealthView({
       {/* DRAWER 5: Editorial Insights Report */}
       {drawer === 'report' && (
         <div className="st-backdrop" onClick={() => setDrawer(null)}>
-          <div className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Relatório completo da IA local', 'Full local-AI report')} onClick={(e) => e.stopPropagation()}>
+          <div ref={drawerRef} className="st-drawer" role="dialog" aria-modal="true" aria-label={t('Relatório completo da IA local', 'Full local-AI report')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
               <h3 className="st-drawer-title">{t('Relatório completo da IA local', 'Full local-AI report')}</h3>
               <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setDrawer(null)}><X size={14} /></button>
@@ -874,10 +884,10 @@ export function HealthView({
 
               {insights?.latest ? (
                 <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div style={{ fontSize: 16, fontWeight: 600 }}>{insights.latest.narrative.headline}</div>
+                  <div style={{ fontSize: 16, fontWeight: 600 }}>{formatEnText(insights.latest.narrative.headline)}</div>
                   {insights.latest.narrative.at_a_glance.length > 0 && (
                     <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)', lineHeight: 1.55 }}>
-                      {insights.latest.narrative.at_a_glance.join(' · ')}
+                      {insights.latest.narrative.at_a_glance.map(formatEnText).join(' · ')}
                     </div>
                   )}
                   {insights.latest.narrative.friction_patterns.length > 0 && (
@@ -885,7 +895,7 @@ export function HealthView({
                       <div className="st-section-label" style={{ marginBottom: 6 }}>{t('Principais gargalos', 'Top bottlenecks')}</div>
                       {insights.latest.narrative.friction_patterns.slice(0, 4).map((fp, idx) => (
                         <div key={idx} style={{ fontSize: 13, marginBottom: 6 }}>
-                          <strong>{fp.title}:</strong> <span style={{ color: 'var(--eq-ink-2)' }}>{fp.detail}</span>
+                          <strong>{formatEnText(fp.title)}:</strong> <span style={{ color: 'var(--eq-ink-2)' }}>{formatEnText(fp.detail)}</span>
                         </div>
                       ))}
                     </div>

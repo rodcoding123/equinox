@@ -2899,16 +2899,21 @@ export function fmtTokens(n: number): string {
   return String(n);
 }
 
-export function fmtCronHuman(cron: string): string {
-  if (!cron || cron === 'manual') return 'Quando você pedir';
+export function fmtCronHuman(cron: string, locale: 'pt' | 'en' = 'pt'): string {
+  const en = locale === 'en';
+  if (!cron || cron === 'manual') return en ? 'On demand' : 'Quando você pedir';
   const parts = cron.trim().split(/\s+/);
   if (parts.length !== 5) return cron;
   const [min, hour, dom, mon, dow] = parts;
   if (dom === '*' && mon === '*' && dow === '*' && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
-    return `Todo dia às ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
+    return en
+      ? `Daily at ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`
+      : `Todo dia às ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
   }
   if (hour === '*' && dom === '*' && mon === '*' && dow === '*' && /^\d+$/.test(min)) {
-    return `A cada hora (minuto ${min.padStart(2, '0')})`;
+    return en
+      ? `Hourly (minute ${min.padStart(2, '0')})`
+      : `A cada hora (minuto ${min.padStart(2, '0')})`;
   }
   return cron;
 }

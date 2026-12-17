@@ -341,6 +341,7 @@ async fn main() -> Result<()> {
 
             let db = Db::open(&EquinoxConfig::db_path())?;
             brain::seed_defaults_if_empty(&db)?;
+            let _ = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
             if let Ok(reaped) = db.reap_orphaned_work_orders() {
                 if reaped > 0 {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
