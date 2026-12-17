@@ -1,6 +1,6 @@
 [package]
 name = "equinox"
-version = "5.14.1"
+version = "5.14.2"
 edition = "2024"
 description = "Universal lean AI orchestration hub & local Harness² offload daemon (Claude/Codex/Gemini <-> Local LLM)"
 
@@ -35,6 +35,6 @@ walkdir = "2"
 
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = true

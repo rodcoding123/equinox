@@ -162,6 +162,11 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
                   {status?.pending_dispatch_count} na fila Relay
                 </span>
               )}
+              {(status?.expiring_soon_leases ?? 0) > 0 && (
+                <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
+                  {status?.expiring_soon_leases} trava(s) expirando &lt;20m
+                </span>
+              )}
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
               {status?.last_action_pt

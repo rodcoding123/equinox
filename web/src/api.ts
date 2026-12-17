@@ -843,6 +843,7 @@ export interface MasterRelayStatus {
   last_patrol_at: string | null;
   auto_wakes_triggered: number;
   expired_leases_cleaned: number;
+  expiring_soon_leases?: number;
   urgent_unread_peer_messages: number;
   pending_dispatch_count: number;
   recent_sessions: SpawnedSession[];

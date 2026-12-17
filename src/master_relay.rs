@@ -106,6 +106,7 @@ pub struct MasterRelayStatus {
     pub last_patrol_at: Option<String>,
     pub auto_wakes_triggered: u64,
     pub expired_leases_cleaned: u64,
+    pub expiring_soon_leases: usize,
     pub urgent_unread_peer_messages: usize,
     pub pending_dispatch_count: usize,
     pub recent_sessions: Vec<SpawnedSession>,
@@ -347,12 +348,32 @@ pub fn build_antigravity_relay_prompt() -> String {
     "Atue como o Equinox Antigravity Relay Daemon (standing background automation). Arme um `schedule(CronExpression=\"*/2 * * * *\", IsDaemon=true, Prompt=\"Verifique GET http://127.0.0.1:7420/api/orchestrator/dispatch-queue?provider=gemini. Para cada item com status=queued, abra uma nova conversa via ConversationService/CreateConversation no projeto correspondente usando o modelo solicitado (padrão gemini-4-neon-xhigh) passando o prompt da missão + instrução de responder ao remetente via equinox_agent_send, e confirme com POST http://127.0.0.1:7420/api/orchestrator/sessions/{id}/ack {status:'dispatched_to_app', external_session_id:'<conv_id>'}.\")` e rode a primeira checagem imediatamente agora.".to_string()
 }
 
-pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
-    let claude_cli = which_binary(&cfg.providers.claude_bin).is_some();
-    let codex_cli = which_binary(&cfg.providers.codex_bin).is_some();
-    let agy_cli = which_binary("agy").is_some();
-    let gemini_cli = which_binary(&cfg.providers.gemini_bin).is_some();
+fn cached_cli_channels(cfg: &EquinoxConfig) -> (bool, bool, bool, bool) {
+    static CACHE: OnceLock<Mutex<Option<(Instant, (bool, bool, bool, bool))>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, vals)) = *g {
+            if ts.elapsed() < Duration::from_secs(300) {
+                return vals;
+            }
+        }
+    }
+    let vals = (
+        which_binary(&cfg.providers.claude_bin).is_some(),
+        which_binary(&cfg.providers.codex_bin).is_some(),
+        which_binary("agy").is_some(),
+        which_binary(&cfg.providers.gemini_bin).is_some(),
+    );
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), vals));
+    }
+    vals
+}
 
+pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
+    let (claude_cli, codex_cli, agy_cli, gemini_cli) = cached_cli_channels(cfg);
+
+    let now = Utc::now();
     let recent_sessions = db.list_spawned_sessions(20).unwrap_or_default();
     let pending_dispatch_count = recent_sessions.iter().filter(|s| s.status == "queued").count();
     let urgent_unread_peer_messages = db
@@ -360,6 +381,35 @@ pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
         .map(|msgs| {
             msgs.into_iter()
                 .filter(|m| m.status == "unread" && is_peer_provider(&m.from_provider))
+                .filter(|m| !m.from_provider.eq_ignore_ascii_case(&m.to_provider))
+                .filter(|m| {
+                    let age = chrono::DateTime::parse_from_rfc3339(&m.created_at)
+                        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                        .unwrap_or(0);
+                    let max_age = if m.to_provider.eq_ignore_ascii_case("all") {
+                        2700
+                    } else {
+                        AUTO_WAKE_MAX_AGE_SECS
+                    };
+                    age <= max_age
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let expiring_soon_leases = db
+        .list_active_leases(None)
+        .map(|leases| {
+            leases
+                .into_iter()
+                .filter(|l| {
+                    chrono::DateTime::parse_from_rfc3339(&l.expires_at)
+                        .map(|dt| {
+                            let rem = (dt.with_timezone(&Utc) - now).num_seconds();
+                            rem > 0 && rem <= 20 * 60
+                        })
+                        .unwrap_or(false)
+                })
                 .count()
         })
         .unwrap_or(0);
@@ -383,6 +433,7 @@ pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
         last_patrol_at: g.last_patrol_at.clone(),
         auto_wakes_triggered: g.auto_wakes_triggered,
         expired_leases_cleaned: g.expired_leases_cleaned,
+        expiring_soon_leases,
         urgent_unread_peer_messages,
         pending_dispatch_count,
         recent_sessions,
