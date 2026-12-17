@@ -160,15 +160,15 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
                           }`}
                         />
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {item.title}
+                          {t(item.title, item.title_en || item.title)}
                         </span>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginLeft: 13 }}>
-                        {item.detail}
+                        {t(item.detail, item.detail_en || item.detail)}
                       </div>
                     </div>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', flexShrink: 0 }}>
-                      {item.age_label}
+                      {t(item.age_label, item.age_label_en || item.age_label)}
                     </span>
                   </div>
                 ))}

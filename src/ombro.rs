@@ -17,8 +17,14 @@ pub struct OmbroItem {
     /// "needs_you" | "running" | "ready" | "inbox" | "lease"
     pub state: String,
     pub title: String,
+    #[serde(default)]
+    pub title_en: String,
     pub detail: String,
+    #[serde(default)]
+    pub detail_en: String,
     pub age_label: String,
+    #[serde(default)]
+    pub age_label_en: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +64,17 @@ fn fmt_age_secs(secs: i64) -> String {
     let mins = (secs.max(0) / 60) as u64;
     if mins < 1 {
         "agora".to_string()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else {
+        format!("{}h", mins / 60)
+    }
+}
+
+fn fmt_age_secs_en(secs: i64) -> String {
+    let mins = (secs.max(0) / 60) as u64;
+    if mins < 1 {
+        "now".to_string()
     } else if mins < 60 {
         format!("{mins}m")
     } else {
@@ -118,14 +135,27 @@ pub async fn build_ombro_snapshot(
         } else {
             s.title.clone()
         };
+        let detail_en = if !s.state_reason_en.trim().is_empty() {
+            s.state_reason_en.clone()
+        } else {
+            s.title.clone()
+        };
+        let proj_en = if s.project == "Sessões gerais" {
+            "General sessions"
+        } else {
+            s.project.as_str()
+        };
         items.push(OmbroItem {
             id: format!("sess:{}", s.id),
             provider: s.provider.clone(),
             project: s.project.clone(),
             state: mapped_state.to_string(),
             title: format!("{} · {}", provider_label(&s.provider), s.project),
+            title_en: format!("{} · {proj_en}", provider_label(&s.provider)),
             detail,
+            detail_en,
             age_label: fmt_age_secs(s.idle_seconds),
+            age_label_en: fmt_age_secs_en(s.idle_seconds),
         });
     }
 
@@ -140,13 +170,25 @@ pub async fn build_ombro_snapshot(
                 provider_label(&msg.from_provider),
                 provider_label(&msg.to_provider)
             ),
+            title_en: format!(
+                "Message {} → {}",
+                provider_label(&msg.from_provider),
+                provider_label(&msg.to_provider)
+            ),
             detail: msg.subject.clone(),
+            detail_en: msg.subject.clone(),
             age_label: "novo".to_string(),
+            age_label_en: "new".to_string(),
         });
     }
 
     for wo in recent_wos.iter().take(2) {
-        if (wo.status == "succeeded" || wo.status == "applied") && wo.frontier_tokens_saved > 0 {
+        let realized = crate::db::realized_work_order_tokens_saved(
+            &wo.status,
+            wo.verify_passed,
+            wo.frontier_tokens_saved,
+        );
+        if realized > 0 {
             items.push(OmbroItem {
                 id: format!("wo:{}", wo.id),
                 provider: wo.assigned_engine.clone(),
@@ -157,8 +199,11 @@ pub async fn build_ombro_snapshot(
                     .to_string(),
                 state: "ready".to_string(),
                 title: format!("Entrega local · {}", wo.title),
-                detail: format!("Economizou ~{} tokens de assinatura.", wo.frontier_tokens_saved),
+                title_en: format!("Local delivery · {}", wo.title),
+                detail: format!("Economizou ~{realized} tokens de assinatura."),
+                detail_en: format!("Saved ~{realized} frontier tokens."),
                 age_label: "pronto".to_string(),
+                age_label_en: "ready".to_string(),
             });
         }
     }

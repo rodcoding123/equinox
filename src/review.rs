@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -127,99 +128,184 @@ fn contains_pem_private_key(raw: &str) -> bool {
     lower.contains("-----begin ") && lower.contains("private key-----")
 }
 
-/// Redacts secrets, tokens, JWTs, Basic auth, PEM private keys (complete OR truncated),
-/// JSON/JS/code credentials (single/double/mixed quotes & escaped quotes), DB URLs, and `.env` assignments.
-pub fn redact_secrets_in_diff(diff: &str) -> String {
-    let patterns = [
-        // Complete OR incomplete/truncated PEM private key blocks (stops at END marker, next diff header, or EOF)
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\ndiff --git |$)",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-        // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack / JWT / Bearer / Basic tokens
-        r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
-        r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
-        r"\bsk-[A-Za-z0-9_\-]{20,}\b",
-        r"(?i)\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b",
-        r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
-        r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b",
-        r"\bAIza[0-9A-Za-z\-_]{20,}\b",
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        r"\bnpm_[A-Za-z0-9]{16,}\b",
-        r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b",
-        r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-        r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*",
-        r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
-    ];
-    let mut out = diff.to_string();
-    for pat in patterns {
-        if let Ok(re) = Regex::new(pat) {
-            out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
+/// Precompiled centralized redaction regexes (`OnceLock` — zero per-call compilation overhead!).
+struct RedactRegexes {
+    direct: Vec<Regex>,
+    url_pw: Regex,
+    json_dq: Regex,
+    json_sq: Regex,
+    code_dq: Regex,
+    code_sq: Regex,
+    code_bt: Regex,
+    trunc_kv: Regex,
+    env_dq: Regex,
+    env_sq: Regex,
+    env_unquoted: Regex,
+    unresolved_markers: Vec<Regex>,
+    unresolved_kv: Regex,
+    unresolved_trunc: Regex,
+}
+
+fn redact_regexes() -> &'static RedactRegexes {
+    static RE: OnceLock<RedactRegexes> = OnceLock::new();
+    RE.get_or_init(|| {
+        let direct = [
+            // Complete OR incomplete/truncated PEM private key blocks (stops at END marker, next diff header, or EOF)
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\ndiff --git |$)",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+            // OpenAI / Anthropic / Stripe / GitHub / Google / AWS / npm / Slack / JWT / Bearer / Basic tokens
+            r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
+            r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
+            r"\bsk-[A-Za-z0-9_\-]{20,}\b",
+            r"(?i)\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b",
+            r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
+            r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b",
+            r"\bAIza[0-9A-Za-z\-_]{20,}\b",
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            r"\bnpm_[A-Za-z0-9]{16,}\b",
+            r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b",
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
+            r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*",
+            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("valid direct redaction regex"))
+        .collect();
+
+        // Unified credential keyword core shared identically across JSON, JS/TS/Rust/Python code, .env, AND post-redaction checks!
+        const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
+
+        let url_pw = Regex::new(
+            r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
+        )
+        .expect("url_pw");
+        let json_dq = Regex::new(&format!(
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']\s*:\s*")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+        ))
+        .expect("json_dq");
+        let json_sq = Regex::new(&format!(
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']\s*:\s*')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+        ))
+        .expect("json_sq");
+        let code_dq = Regex::new(&format!(
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+        ))
+        .expect("code_dq");
+        let code_sq = Regex::new(&format!(
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+        ))
+        .expect("code_sq");
+        let code_bt = Regex::new(&format!(
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*\s*[:=]\s*`)((?:\\.|[^`\\\r\n]){{4,}})(`)"#
+        ))
+        .expect("code_bt");
+        // Handles truncated/unclosed credential string literals at end-of-line (e.g. truncated JSON diffs!)
+        let trunc_kv = Regex::new(&format!(
+            r#"(?im)(["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*["'`])([^\r\n"'`]{{4,}})$"#
+        ))
+        .expect("trunc_kv");
+        let env_dq = Regex::new(
+            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){4,})(")"#,
+        )
+        .expect("env_dq");
+        let env_sq = Regex::new(
+            r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){4,})(')",
+        )
+        .expect("env_sq");
+        let env_unquoted = Regex::new(
+            r##"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*)([^\s'"#;\r\n]{4,})"##,
+        )
+        .expect("env_unquoted");
+        let unresolved_markers = [
+            r"\bnpm_[A-Za-z0-9]{16,}\b",
+            r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b",
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
+            r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("unresolved marker"))
+        .collect();
+        let unresolved_kv = Regex::new(&format!(
+            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*(?:"((?:\\.|[^"\\\r\n]){{4,}})"|'((?:\\.|[^'\\\r\n]){{4,}})'|`((?:\\.|[^`\\\r\n]){{4,}})`)"#
+        ))
+        .expect("unresolved_kv");
+        let unresolved_trunc = Regex::new(&format!(
+            r#"(?im)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*[:=]\s*["'`]([^\r\n"'`]{{4,}})$"#
+        ))
+        .expect("unresolved_trunc");
+
+        RedactRegexes {
+            direct,
+            url_pw,
+            json_dq,
+            json_sq,
+            code_dq,
+            code_sq,
+            code_bt,
+            trunc_kv,
+            env_dq,
+            env_sq,
+            env_unquoted,
+            unresolved_markers,
+            unresolved_kv,
+            unresolved_trunc,
         }
+    })
+}
+
+/// Redacts secrets, tokens, JWTs, Basic auth, PEM private keys (complete OR truncated),
+/// JSON/JS/code credentials (double/single/backtick/mixed/escaped/truncated quotes), DB URLs, and `.env` assignments.
+pub fn redact_secrets_in_diff(diff: &str) -> String {
+    let re = redact_regexes();
+    let mut out = diff.to_string();
+    for pat in &re.direct {
+        out = pat.replace_all(&out, "[REDACTED_SECRET]").into_owned();
     }
-    // Redact database/broker URLs containing embedded passwords (`postgres://user:pass@host` AND `redis://:pass@host`)
-    if let Ok(url_re) = Regex::new(
-        r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
-    ) {
-        out = url_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    // Redact quoted JSON/JS/Python/YAML credential properties with ANY quote combo (`"`, `'`, or mixed)
-    // and proper escaped-quote handling (`\"` / `\'`), down to 4+ char secret values.
-    if let Ok(json_dq_val) = Regex::new(
-        r#"(?i)(["'][A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|refresh_?token|bearer_?token|private_?key|client_?secret|signing_?key|jwt|session|cookie|authorization|token)["']\s*:\s*")((?:\\.|[^"\\\r\n]){4,})(")"#,
-    ) {
-        out = json_dq_val
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    if let Ok(json_sq_val) = Regex::new(
-        r#"(?i)(["'][A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|refresh_?token|bearer_?token|private_?key|client_?secret|signing_?key|jwt|session|cookie|authorization|token)["']\s*:\s*')((?:\\.|[^'\\\r\n]){4,})(')"#,
-    ) {
-        out = json_sq_val
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    // Redact code variable/field literal assignments (`const apiKey = "supersecret"`, `password: '12345'`)
-    if let Ok(code_dq_re) = Regex::new(
-        r#"(?i)(\b[A-Za-z0-9_]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|refresh_?token|bearer_?token|private_?key|client_?secret|signing_?key|jwt|authorization)\s*[:=]\s*")((?:\\.|[^"\\\r\n]){4,})(")"#,
-    ) {
-        out = code_dq_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    if let Ok(code_sq_re) = Regex::new(
-        r#"(?i)(\b[A-Za-z0-9_]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|refresh_?token|bearer_?token|private_?key|client_?secret|signing_?key|jwt|authorization)\s*[:=]\s*')((?:\\.|[^'\\\r\n]){4,})(')"#,
-    ) {
-        out = code_sq_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    // Redact .env / config secret key=value assignments (quoted with escapes/spaces AND unquoted including `&`)
-    if let Ok(env_quoted_re) = Regex::new(
-        r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION)[A-Z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){4,})(")"#,
-    ) {
-        out = env_quoted_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    if let Ok(env_sq_re) = Regex::new(
-        r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION)[A-Z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){4,})(')",
-    ) {
-        out = env_sq_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
-            .into_owned();
-    }
-    if let Ok(env_re) = Regex::new(
-        r##"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION)[A-Z0-9_]*\s*[:=]\s*)([^\s'"#;\r\n]{4,})"##,
-    ) {
-        out = env_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]")
-            .into_owned();
-    }
+    out = re
+        .url_pw
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .json_dq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .json_sq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .code_dq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .code_sq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .code_bt
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .trunc_kv
+        .replace_all(&out, "${1}[REDACTED_SECRET]")
+        .into_owned();
+    out = re
+        .env_dq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .env_sq
+        .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+        .into_owned();
+    out = re
+        .env_unquoted
+        .replace_all(&out, "${1}[REDACTED_SECRET]")
+        .into_owned();
     out
 }
 
-/// Belt-and-suspenders post-redaction check synchronized with `redact_secrets_in_diff`.
+/// Belt-and-suspenders post-redaction check synchronized 1:1 with `redact_secrets_in_diff`.
 /// Fails closed if ANY unresolved token, JWT, Basic auth, PEM, or unredacted credential assignment survives,
 /// while avoiding false positives on ordinary identifiers like `npm_config_cache`.
 pub fn has_unresolved_secret_marker(text: &str) -> bool {
@@ -237,33 +323,27 @@ pub fn has_unresolved_secret_marker(text: &str) -> bool {
     {
         return true;
     }
-    let marker_patterns = [
-        r"\bnpm_[A-Za-z0-9]{16,}\b",
-        r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b",
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b",
-        r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}",
-    ];
-    for pat in marker_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if re.is_match(text) {
-                return true;
-            }
+    let re = redact_regexes();
+    for pat in &re.unresolved_markers {
+        if pat.is_match(text) {
+            return true;
         }
     }
-    // Check whether any literal credential assignment survived redaction without `[REDACTED_SECRET]`
-    if let Ok(surviving_re) = Regex::new(
-        r#"(?i)\b(?:password|passwd|api_?key|access_?token|auth_?token|private_?key|client_?secret|signing_?key|jwt|authorization)\s*["']?\s*[:=]\s*(?:"((?:\\.|[^"\\\r\n]){4,})"|'((?:\\.|[^'\\\r\n]){4,})')"#,
-    ) {
-        for cap in surviving_re.captures_iter(text) {
-            let val = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            if !val.contains("[REDACTED_SECRET]") {
-                return true;
-            }
+    for cap in re.unresolved_kv.captures_iter(text) {
+        let val = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .or_else(|| cap.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if !val.contains("[REDACTED_SECRET]") {
+            return true;
+        }
+    }
+    for cap in re.unresolved_trunc.captures_iter(text) {
+        let val = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if !val.contains("[REDACTED_SECRET]") {
+            return true;
         }
     }
     false
@@ -439,14 +519,14 @@ fn extract_diff(
         .unwrap_or(false);
 
     let (stat_tracked, numstat_raw, mut diff) = if has_head {
-        let st = run_git_checked_str(&canonical_repo, &["diff", "--stat", "HEAD"])?;
-        let ns = run_git_checked_str(&canonical_repo, &["diff", "--numstat", "HEAD"])?;
-        let df = run_git_checked_str(&canonical_repo, &["diff", "HEAD"])?;
+        let st = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "HEAD"])?;
+        let ns = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"])?;
         (st, ns, df)
     } else {
-        let st = run_git_checked_str(&canonical_repo, &["diff", "--cached", "--stat"])?;
-        let ns = run_git_checked_str(&canonical_repo, &["diff", "--cached", "--numstat"])?;
-        let df = run_git_checked_str(&canonical_repo, &["diff", "--cached"])?;
+        let st = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", "--stat"])?;
+        let ns = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--numstat"])?;
+        let df = run_git_checked_str(&canonical_repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"])?;
         (st, ns, df)
     };
 
@@ -1399,15 +1479,29 @@ fn parse_diff_metrics(diff: &str) -> (i64, i64, i64, Vec<String>) {
     (files.len() as i64, added, removed, files)
 }
 
-/// Deterministic offline pre-commit / CI guard (`<20ms`, 0 tokens):
-/// checks staged or working-tree diff for secrets, destructive SQL, shell hazards, and test-weakening ("agent cheating").
+/// Deterministic offline pre-commit / CI guard (0 tokens):
+/// checks staged or working-tree changes (including untracked files) using `--no-ext-diff --no-textconv --no-color`,
+/// cross-checking `--numstat` for coverage gaps/binaries, and checking secrets ONLY on added lines so removing a secret passes cleanly.
 #[derive(Debug, Clone, Serialize)]
 pub struct GuardReport {
     pub passed: bool,
     pub staged_only: bool,
     pub files_scanned: i64,
     pub risks: Vec<String>,
+    pub warnings: Vec<String>,
     pub has_secrets: bool,
+    pub incomplete_coverage: bool,
+}
+
+fn extract_added_diff_lines(diff: &str) -> String {
+    let mut out = String::new();
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport> {
@@ -1420,8 +1514,16 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
     if inside.trim() != "true" {
         return Err(anyhow!("Diretório `{canonical_repo}` não é uma worktree Git válida."));
     }
-    let diff = if staged_only {
-        run_git_checked_str(&canonical_repo, &["diff", "--cached"])?
+    let (numstat_raw, mut diff) = if staged_only {
+        let ns = run_git_checked_str(
+            &canonical_repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--numstat"],
+        )?;
+        let df = run_git_checked_str(
+            &canonical_repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"],
+        )?;
+        (ns, df)
     } else {
         let has_head = Command::new("git")
             .args(["-C", &canonical_repo, "rev-parse", "--verify", "HEAD"])
@@ -1429,34 +1531,209 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
             .map(|o| o.status.success())
             .unwrap_or(false);
         if has_head {
-            run_git_checked_str(&canonical_repo, &["diff", "HEAD"])?
+            let ns = run_git_checked_str(
+                &canonical_repo,
+                &["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD"],
+            )?;
+            let df = run_git_checked_str(
+                &canonical_repo,
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"],
+            )?;
+            (ns, df)
         } else {
-            run_git_checked_str(&canonical_repo, &["diff", "--cached"])?
+            let ns = run_git_checked_str(
+                &canonical_repo,
+                &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--numstat"],
+            )?;
+            let df = run_git_checked_str(
+                &canonical_repo,
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"],
+            )?;
+            (ns, df)
         }
     };
-    let (files_scanned, _, _, _) = parse_diff_metrics(&diff);
-    let mut risks = static_risk_scan(&diff);
-    let raw_had_pem = contains_pem_private_key(&diff);
-    let redacted = redact_secrets_in_diff(&diff);
-    let has_secrets = raw_had_pem || redacted != diff || has_unresolved_secret_marker(&redacted);
-    if has_secrets && !risks.iter().any(|r| r.contains("segredo") || r.contains("chave")) {
-        risks.push("Segredo/credencial detectado no diff — remova antes de commitar.".into());
+
+    let (numstat_files, _, _, _, tracked_binaries) = parse_numstat(&numstat_raw);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut incomplete_coverage = false;
+
+    if !tracked_binaries.is_empty() {
+        incomplete_coverage = true;
+        warnings.push(format!(
+            "Cobertura incompleta: {} arquivo(s) binário(s) não inspecionáveis ({}).",
+            tracked_binaries.len(),
+            tracked_binaries.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
+
+    let mut untracked_scanned = 0i64;
+    if !staged_only {
+        if let Ok(porcelain_z) = run_git_checked(&canonical_repo, &["status", "--porcelain=v1", "-z", "-uall"]) {
+            for entry in porcelain_z.split(|b| *b == 0) {
+                if entry.len() > 3 && &entry[0..3] == b"?? " {
+                    let rel = String::from_utf8_lossy(&entry[3..]).to_string();
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    match read_bounded_regular_file(root, &rel, 128_000) {
+                        Ok((bytes, _, truncated, _)) => {
+                            if bytes.contains(&0) {
+                                incomplete_coverage = true;
+                                warnings.push(format!("Cobertura incompleta: arquivo novo binário `{rel}`."));
+                            } else {
+                                if truncated {
+                                    incomplete_coverage = true;
+                                    warnings.push(format!("Cobertura parcial: arquivo novo `{rel}` excedeu 128 KB."));
+                                }
+                                untracked_scanned += 1;
+                                diff.push_str(&format!("\ndiff --git a/{rel} b/{rel}\n+++ b/{rel}\n"));
+                                for line in String::from_utf8_lossy(&bytes).lines() {
+                                    diff.push('+');
+                                    diff.push_str(line);
+                                    diff.push('\n');
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            incomplete_coverage = true;
+                            warnings.push(format!("Cobertura incompleta: `{rel}` ({reason})."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (text_files_scanned, _, _, _) = parse_diff_metrics(&diff);
+    let files_scanned = numstat_files.max(text_files_scanned) + untracked_scanned;
+    let mut risks = static_risk_scan(&diff);
+
+    // Fail closed if numstat proves non-binary files changed yet textual diff came back empty!
+    let expected_text_files = numstat_files.saturating_sub(tracked_binaries.len() as i64);
+    let unexplained_gap = expected_text_files > 0 && text_files_scanned == 0;
+    if unexplained_gap {
+        incomplete_coverage = true;
+        risks.push(format!(
+            "Lacuna de cobertura no git diff: {expected_text_files} arquivo(s) alterados em --numstat sem conteúdo textual revisável."
+        ));
+    }
+
+    // Check secrets STRICTLY on added lines (`+...`) so DELETING a hardcoded secret passes cleanly!
+    let added_only = extract_added_diff_lines(&diff);
+    let raw_had_pem = contains_pem_private_key(&added_only);
+    let redacted_added = redact_secrets_in_diff(&added_only);
+    let has_secrets =
+        raw_had_pem || redacted_added != added_only || has_unresolved_secret_marker(&redacted_added);
+    if has_secrets && !risks.iter().any(|r| r.contains("segredo") || r.contains("chave")) {
+        risks.push("Segredo/credencial detectado em linha adicionada — remova antes de commitar.".into());
+    }
+
     let has_blocking = has_secrets
+        || unexplained_gap
         || risks.iter().any(|r| {
             r.contains("SQL destrutiva")
                 || r.contains("Comando destrutivo")
                 || r.contains("enfraquecimento")
                 || r.contains("XSS")
                 || r.contains("segredo")
+                || r.contains("Lacuna de cobertura")
         });
     Ok(GuardReport {
         passed: !has_blocking,
         staged_only,
         files_scanned,
         risks,
+        warnings,
         has_secrets,
+        incomplete_coverage,
     })
+}
+
+const GUARD_HOOK_BEGIN: &str = "# EQUINOX-GUARD:BEGIN";
+const GUARD_HOOK_END: &str = "# EQUINOX-GUARD:END";
+
+/// Safely installs a reversible fenced pre-commit hook block into the repository's Git hooks dir
+/// (works in regular repos AND linked worktrees via `git rev-parse --git-path hooks/pre-commit`),
+/// preserving 100% of any existing pre-commit hook (Husky, Lefthook, custom scripts).
+pub fn install_guard_hook(repo_path: &str) -> Result<String> {
+    let canonical_repo = canonicalize_repo_path(repo_path);
+    let hook_rel = run_git_checked_str(&canonical_repo, &["rev-parse", "--git-path", "hooks/pre-commit"])?
+        .trim()
+        .to_string();
+    let hook_path = if Path::new(&hook_rel).is_absolute() {
+        std::path::PathBuf::from(&hook_rel)
+    } else {
+        Path::new(&canonical_repo).join(&hook_rel)
+    };
+    if let Some(parent) = hook_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| "equinox".to_string());
+    let block = format!(
+        "{GUARD_HOOK_BEGIN}\n\"{exe}\" guard --staged \".\" || exit $?\n{GUARD_HOOK_END}\n"
+    );
+    let existing = std::fs::read_to_string(&hook_path).unwrap_or_default();
+    let updated = if let (Some(s), Some(e)) = (existing.find(GUARD_HOOK_BEGIN), existing.find(GUARD_HOOK_END)) {
+        let after_end = e + GUARD_HOOK_END.len();
+        let tail = existing[after_end..].trim_start_matches('\n').trim_start_matches('\r');
+        format!("{}{}{}", &existing[..s], block, tail)
+    } else if existing.trim().is_empty() {
+        format!("#!/bin/sh\n{block}")
+    } else {
+        let sep = if existing.ends_with('\n') { "" } else { "\n" };
+        format!("{existing}{sep}\n{block}")
+    };
+    std::fs::write(&hook_path, updated)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(format!(
+        "Hook pré-commit instalado com segurança em {} (bloco isolado; hooks existentes preservados). Remova a qualquer hora com `equinox guard uninstall`.",
+        hook_path.display()
+    ))
+}
+
+pub fn uninstall_guard_hook(repo_path: &str) -> Result<String> {
+    let canonical_repo = canonicalize_repo_path(repo_path);
+    let hook_rel = run_git_checked_str(&canonical_repo, &["rev-parse", "--git-path", "hooks/pre-commit"])?
+        .trim()
+        .to_string();
+    let hook_path = if Path::new(&hook_rel).is_absolute() {
+        std::path::PathBuf::from(&hook_rel)
+    } else {
+        Path::new(&canonical_repo).join(&hook_rel)
+    };
+    if !hook_path.is_file() {
+        return Ok("Nenhum hook pré-commit do Equinox encontrado.".to_string());
+    }
+    let existing = std::fs::read_to_string(&hook_path)?;
+    let (Some(s), Some(e)) = (existing.find(GUARD_HOOK_BEGIN), existing.find(GUARD_HOOK_END)) else {
+        return Ok("Nenhum bloco gerenciado pelo Equinox encontrado no hook pré-commit (hook do usuário preservado).".to_string());
+    };
+    let after_end = e + GUARD_HOOK_END.len();
+    let cleaned = format!(
+        "{}{}",
+        existing[..s].trim_end_matches('\n').trim_end_matches('\r'),
+        &existing[after_end..]
+    );
+    let non_shebang = cleaned
+        .lines()
+        .any(|l| !l.trim().is_empty() && !l.trim().starts_with("#!"));
+    if !non_shebang {
+        std::fs::remove_file(&hook_path)?;
+        Ok(format!("Hook pré-commit do Equinox removido de {}.", hook_path.display()))
+    } else {
+        std::fs::write(&hook_path, format!("{}\n", cleaned.trim_end()))?;
+        Ok(format!(
+            "Bloco do Equinox removido de {} (demais comandos pré-commit do usuário preservados).",
+            hook_path.display()
+        ))
+    }
 }
 
 fn strip_sql_inline_comment(line: &str) -> &str {
@@ -1466,17 +1743,65 @@ fn strip_sql_inline_comment(line: &str) -> &str {
     }
 }
 
+fn strip_js_inline_comment(line: &str) -> &str {
+    // Strip `// ...` when not preceded by `:` (so URLs like `https://...` remain intact)
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' && (i == 0 || bytes[i - 1] != b':') {
+            return &line[..i];
+        }
+    }
+    line
+}
+
 fn is_comment_only_line(trimmed: &str) -> bool {
     trimmed.starts_with("//")
         || trimmed.starts_with("/*")
         || trimmed.starts_with('*')
         || trimmed.starts_with("--")
-        || trimmed.starts_with('#')
+        || (trimmed.starts_with('#')
             && !trimmed.starts_with("#[")
-            && !trimmed.to_ascii_lowercase().contains("pragma: no cover")
+            && !trimmed.to_ascii_lowercase().contains("pragma: no cover"))
+}
+
+struct RiskRegexes {
+    sql_start: Regex,
+    sql_from: Regex,
+    sql_set: Regex,
+    sql_where: Regex,
+    sql_drop: Regex,
+    sql_single_str: Regex,
+    test_skip_focus: Regex,
+    x_f_test: Regex,
+    lint_cheat: Regex,
+}
+
+fn risk_regexes() -> &'static RiskRegexes {
+    static RE: OnceLock<RiskRegexes> = OnceLock::new();
+    RE.get_or_init(|| RiskRegexes {
+        sql_start: Regex::new(r#"(?i)\b(?:delete\b|update\s+[A-Za-z0-9_."`]+)"#).expect("sql_start"),
+        sql_from: Regex::new(r"(?i)\bdelete\s+from\b").expect("sql_from"),
+        sql_set: Regex::new(r"(?i)\bset\b").expect("sql_set"),
+        sql_where: Regex::new(r"(?i)\bwhere\b").expect("sql_where"),
+        sql_drop: Regex::new(r"(?i)\b(?:drop|truncate)\s+table\b").expect("sql_drop"),
+        sql_single_str: Regex::new(r"'(?:''|\\.|[^'\\])*'").expect("sql_single_str"),
+        test_skip_focus: Regex::new(
+            r"(?i)(?:^|[^A-Za-z0-9_])(?:describe|it|test|context|suite)\.(?:skip|only)(?:\.each)?\s*\(",
+        )
+        .expect("test_skip_focus"),
+        x_f_test: Regex::new(
+            r"(?i)(?:^|[^A-Za-z0-9_\.])(?:xit|xdescribe|xtest|fit|fdescribe|ftest)(?:\.each)?\s*\(",
+        )
+        .expect("x_f_test"),
+        lint_cheat: Regex::new(
+            r"(?i)(?:#\[ignore\b|@pytest\.mark\.skip\b|@unittest\.skip\b|@ts-ignore\b|@ts-nocheck\b|@ts-expect-error\b|eslint-disable\b|istanbul\s+ignore\b|c8\s+ignore\b|#\s*pragma:\s*no\s*cover\b)",
+        )
+        .expect("lint_cheat"),
+    })
 }
 
 pub fn static_risk_scan(diff: &str) -> Vec<String> {
+    let re = risk_regexes();
     let mut risks = Vec::new();
     let mut has_console_log = false;
     let mut has_unsafe_sql = false;
@@ -1485,36 +1810,16 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     let mut has_agent_cheating = false;
     let mut has_secret_hint = false;
 
-    let sql_start_re =
-        Regex::new(r#"(?i)\b(?:delete\s+from\s+[A-Za-z0-9_."`]+|update\s+[A-Za-z0-9_."`]+)\b"#).ok();
-    let sql_set_re = Regex::new(r"(?i)\bset\b").ok();
-    let sql_where_re = Regex::new(r"(?i)\bwhere\b").ok();
-    let sql_drop_re = Regex::new(r"(?i)\b(?:drop|truncate)\s+table\b").ok();
-    let test_skip_focus_re = Regex::new(
-        r"(?i)(?:^|[^A-Za-z0-9_])(?:describe|it|test|context|suite)\.(?:skip|only)\s*\(",
-    )
-    .ok();
-    let x_f_test_re = Regex::new(
-        r"(?i)(?:^|[^A-Za-z0-9_\.])(?:xit|xdescribe|xtest|fit|fdescribe|ftest)\s*\(",
-    )
-    .ok();
-    let lint_cheat_re = Regex::new(
-        r"(?i)(?:#\[ignore\b|@pytest\.mark\.skip\b|@unittest\.skip\b|@ts-ignore\b|@ts-nocheck\b|@ts-expect-error\b|eslint-disable\b|istanbul\s+ignore\b|c8\s+ignore\b|#\s*pragma:\s*no\s*cover\b)",
-    )
-    .ok();
-
     let flush_sql = |buf: &mut String, unsafe_flag: &mut bool| {
         if buf.is_empty() {
             return;
         }
-        let lower = buf.to_ascii_lowercase();
-        let is_delete = lower.contains("delete from ");
-        let is_update = lower.contains("update ")
-            && sql_set_re.as_ref().map(|r| r.is_match(buf)).unwrap_or(false);
-        let has_where = sql_where_re
-            .as_ref()
-            .map(|r| r.is_match(buf))
-            .unwrap_or(false);
+        // Strip SQL string literals (`'where are you'`) BEFORE checking `\bwhere\b` so a string literal can never disguise a missing WHERE!
+        let stripped = re.sql_single_str.replace_all(buf, "''");
+        let is_delete = re.sql_from.is_match(&stripped);
+        let is_update = stripped.to_ascii_lowercase().contains("update ")
+            && re.sql_set.is_match(&stripped);
+        let has_where = re.sql_where.is_match(&stripped);
         if (is_delete || is_update) && !has_where {
             *unsafe_flag = true;
         }
@@ -1522,25 +1827,62 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     };
 
     let mut sql_buf = String::new();
+    let mut hunk_has_sql_dml = false;
+    let mut hunk_removed_where = false;
+    let mut hunk_added_where = false;
+
+    let flush_hunk = |hunk_dml: &mut bool, rem_w: &mut bool, add_w: &mut bool, unsafe_flag: &mut bool| {
+        if *hunk_dml && *rem_w && !*add_w {
+            *unsafe_flag = true;
+        }
+        *hunk_dml = false;
+        *rem_w = false;
+        *add_w = false;
+    };
 
     for line in diff.lines() {
         if line.starts_with("diff --git ") || line.starts_with("@@") {
             flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+            flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
             continue;
         }
-        if !line.starts_with('+') || line.starts_with("+++") {
+        if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
-        let added = &line[1..];
+        // Track removed WHERE clauses inside SQL hunks (`-WHERE id = 1` without a replacement `+WHERE ...`)
+        if let Some(removed) = line.strip_prefix('-') {
+            let trimmed = removed.trim();
+            if !is_comment_only_line(trimmed) {
+                let code = strip_sql_inline_comment(trimmed);
+                let stripped = re.sql_single_str.replace_all(code, "''");
+                if re.sql_where.is_match(&stripped) {
+                    hunk_removed_where = true;
+                }
+                if re.sql_start.is_match(&stripped) {
+                    hunk_has_sql_dml = true;
+                }
+            }
+            continue;
+        }
+        // Context lines (` `) inside a hunk can carry `UPDATE`/`DELETE` while a `-` line removes its `WHERE`!
+        if let Some(ctx) = line.strip_prefix(' ') {
+            let trimmed = ctx.trim();
+            if !is_comment_only_line(trimmed) {
+                let code = strip_sql_inline_comment(trimmed);
+                if re.sql_start.is_match(code) {
+                    hunk_has_sql_dml = true;
+                }
+            }
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
         let trimmed = added.trim();
         let lower = added.to_ascii_lowercase();
 
-        // Deterministic "Agent Cheating" / Test-Focus / Lint-Bypass Detector (0 tokens, identifier-bounded!)
-        // Runs even on comment directives (`@ts-ignore`, `eslint-disable`, `/* istanbul ignore */`, `# pragma: no cover`).
-        if test_skip_focus_re.as_ref().map(|r| r.is_match(added)).unwrap_or(false)
-            || x_f_test_re.as_ref().map(|r| r.is_match(added)).unwrap_or(false)
-            || lint_cheat_re.as_ref().map(|r| r.is_match(added)).unwrap_or(false)
-        {
+        // Lint-bypass / coverage-suppression directives live inside comments (`@ts-ignore`, `eslint-disable`, `istanbul ignore`, `# pragma: no cover`)
+        if re.lint_cheat.is_match(added) {
             has_agent_cheating = true;
         }
 
@@ -1548,24 +1890,37 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             continue;
         }
 
+        // Test skip/focus calls ONLY on executable code (NOT inside comments like `// avoid test.only(...)`)
+        let code_no_inline_comment = strip_js_inline_comment(added);
+        if re.test_skip_focus.is_match(code_no_inline_comment)
+            || re.x_f_test.is_match(code_no_inline_comment)
+        {
+            has_agent_cheating = true;
+        }
+
         if lower.contains("console.log(") {
             has_console_log = true;
         }
 
-        // Multiline SQL hazard tracking (strips inline `--` comments so `-- where` cannot disguise an unrestricted UPDATE!)
+        // Multiline statement-aware SQL hazard tracking (strips `--` comments AND `'...'` string literals!)
         let sql_code = strip_sql_inline_comment(trimmed);
-        if sql_drop_re.as_ref().map(|r| r.is_match(sql_code)).unwrap_or(false) {
+        if re.sql_drop.is_match(sql_code) {
             has_unsafe_sql = true;
+        }
+        let stripped_line = re.sql_single_str.replace_all(sql_code, "''");
+        if re.sql_where.is_match(&stripped_line) {
+            hunk_added_where = true;
         }
         if !sql_buf.is_empty() {
             sql_buf.push(' ');
             sql_buf.push_str(sql_code);
-            if sql_code.contains(';') || sql_code.ends_with('"') || sql_code.ends_with('`') || sql_code.ends_with('\'') {
+            if sql_code.contains(';') {
                 flush_sql(&mut sql_buf, &mut has_unsafe_sql);
             }
-        } else if sql_start_re.as_ref().map(|r| r.is_match(sql_code)).unwrap_or(false) {
+        } else if re.sql_start.is_match(&stripped_line) {
+            hunk_has_sql_dml = true;
             sql_buf.push_str(sql_code);
-            if sql_code.contains(';') || sql_code.ends_with('"') || sql_code.ends_with('`') || sql_code.ends_with('\'') {
+            if sql_code.contains(';') {
                 flush_sql(&mut sql_buf, &mut has_unsafe_sql);
             }
         }
@@ -1592,6 +1947,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
         }
     }
     flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+    flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
 
     if has_unsafe_sql {
         risks.push("Detectada operação SQL destrutiva (`DELETE`/`UPDATE` sem `WHERE`, `DROP TABLE` ou `TRUNCATE`) em linha adicionada.".into());
@@ -1728,6 +2084,49 @@ mod tests {
             assert!(!clean.contains(leaked), "Leaked `{leaked}` in:\n{clean}");
         }
         assert!(!has_unresolved_secret_marker(&clean));
+    }
+
+    #[test]
+    fn redacts_cycle6_code_backtick_header_and_truncated_secrets_plus_sql_and_cheat_edge_cases() {
+        let adv = concat!(
+            "+const token = \"sensitive_tail_1\";\n",
+            "+const cookie = \"connect.sid=sensitive_tail_2\";\n",
+            "+const session = \"s%3Asensitive_tail_3\";\n",
+            "+const apiKey = `sensitive_tail_4`;\n",
+            "+{\"x-api-key\":\"sensitive_tail_5\"}\n",
+            "+const secretKey = \"sensitive_tail_6\";\n",
+            "+{\"password\":\"truncated_secret_7\n",
+        );
+        let clean = redact_secrets_in_diff(adv);
+        for leaked in [
+            "sensitive_tail_1",
+            "sensitive_tail_2",
+            "sensitive_tail_3",
+            "sensitive_tail_4",
+            "sensitive_tail_5",
+            "sensitive_tail_6",
+            "truncated_secret_7",
+        ] {
+            assert!(!clean.contains(leaked), "Leaked `{leaked}` in:\n{clean}");
+        }
+        assert!(!has_unresolved_secret_marker(&clean));
+
+        // Codex M3 SQL & anti-cheating fixtures:
+        // 1. DELETE and FROM on separate lines -> BLOCK
+        assert!(static_risk_scan("+++ b/a.sql\n+DELETE\n+FROM users;\n").iter().any(|r| r.contains("SQL destrutiva")));
+        // 2. Literal 'where' inside string -> BLOCK
+        assert!(static_risk_scan("+++ b/a.sql\n+UPDATE users SET note = 'where are you';\n").iter().any(|r| r.contains("SQL destrutiva")));
+        // 3. Removing an existing WHERE clause -> BLOCK
+        assert!(static_risk_scan("@@ -1,3 +1,2 @@\n UPDATE users SET active = 0\n-WHERE id = 1;\n").iter().any(|r| r.contains("SQL destrutiva")));
+        // 4. Quoted assignment followed by valid WHERE on next line -> PASS
+        assert!(static_risk_scan("+++ b/a.sql\n+UPDATE users\n+SET name = 'alice'\n+WHERE id = 1;\n").is_empty());
+        // 5. test.skip.each(...) -> BLOCK
+        assert!(static_risk_scan("+++ b/a.test.ts\n+test.skip.each([1,2])('x', () => {});\n").iter().any(|r| r.contains("enfraquecimento")));
+        // 6. Comment documenting test.only(...) -> PASS
+        assert!(static_risk_scan("+++ b/a.test.ts\n+// Never commit test.only('foo') in CI\n").is_empty());
+        // 7. Deleting a hardcoded password -> added-only extractor sees empty string -> PASS
+        let del_only = extract_added_diff_lines("--- a/a.env\n+++ b/a.env\n-PASSWORD=supersecret99\n");
+        assert!(del_only.is_empty());
     }
 
     #[test]

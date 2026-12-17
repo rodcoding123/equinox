@@ -769,24 +769,28 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
         .unwrap_or_else(|| default_profile(provider, model));
     let task_level = inferred_lvl.max(profile.current_level.min(inferred_lvl + 1));
 
-    let succeeded = matches!(wo.status.as_str(), "succeeded" | "applied");
+    let verified_ok =
+        matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
     let applied = wo.status == "applied" || (wo.status == "succeeded" && !wo.use_worktree);
-    let first_pass_ok = succeeded
-        && wo.verify_passed != Some(false)
-        && (wo.quality_score == 0 || wo.quality_score >= 70);
+    let first_pass_ok = verified_ok && (wo.quality_score == 0 || wo.quality_score >= 70);
 
     let existing = db.get_adaptive_trajectory_by_wo(&wo.id).ok().flatten();
     let already_rework = existing.as_ref().map(|e| e.rework_detected).unwrap_or(false);
     let rework_reason = existing.as_ref().and_then(|e| e.rework_reason.clone());
 
     let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+    let realized_tokens = crate::db::realized_work_order_tokens_saved(
+        &wo.status,
+        wo.verify_passed,
+        wo.frontier_tokens_saved,
+    );
     let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
         provider,
-        wo.frontier_tokens_saved,
+        realized_tokens,
         wo.spec.len(),
         diff_lines,
         wo.duration_ms,
-        succeeded,
+        verified_ok,
         already_rework,
         diff_lines as usize,
         cfg.economics.electricity_kwh_usd,
@@ -1929,7 +1933,47 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
         cfg.local_engine.model.clone()
     };
 
-    let all_traj = db.list_adaptive_trajectory(250).unwrap_or_default();
+    let mut all_traj = db.list_adaptive_trajectory(250).unwrap_or_default();
+    // Re-normalize historical trajectories to the SINGLE canonical pricing policy & verified-only ledger!
+    let wo_lookup: HashMap<String, WorkOrder> = db
+        .list_work_orders_since("1970-01-01T00:00:00Z", 50_000)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| (w.id.clone(), w))
+        .collect();
+    for t in &mut all_traj {
+        if let Some(wo) = wo_lookup.get(&t.work_order_id) {
+            let realized_tok = crate::db::realized_work_order_tokens_saved(
+                &wo.status,
+                wo.verify_passed,
+                wo.frontier_tokens_saved,
+            );
+            let verified_ok =
+                matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
+            let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+            let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
+                &t.provider,
+                realized_tok,
+                t.spec_chars,
+                diff_lines,
+                t.duration_ms,
+                verified_ok,
+                t.rework_detected,
+                diff_lines as usize,
+                cfg.economics.electricity_kwh_usd,
+            );
+            t.verify_passed = wo.verify_passed;
+            t.gross_saved_usd = gross;
+            t.spec_review_cost_usd = review;
+            t.rework_cost_usd = rework;
+            t.energy_cost_usd = energy;
+            t.net_roi_usd = net_roi;
+        } else if t.verify_passed != Some(true) {
+            // Standalone unverified trajectory without matching verified WO earns $0 realized gross savings
+            t.gross_saved_usd = 0.0;
+            t.net_roi_usd = round4(-(t.spec_review_cost_usd + t.rework_cost_usd + t.energy_cost_usd));
+        }
+    }
     let stored_profiles = db.list_adaptive_profiles().unwrap_or_default();
 
     // Ensure the 3 core frontier providers always have a visible card on the active local model
@@ -2332,6 +2376,7 @@ mod tests {
             tool_errors: 0,
             quality_score: if status == "failed" { 20 } else { 94 },
             audit_report: None,
+            verified_patch_sha256: None,
             created_at: now.clone(),
             started_at: Some(now.clone()),
             finished_at: Some(now),

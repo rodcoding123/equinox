@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AgoraBlocker,
   AgoraSnapshot,
   api,
   ChatMessage,
@@ -33,7 +34,7 @@ import {
   SetupStatus,
   WikiPage,
 } from '../api';
-import { fetchCached, getCached, setCached } from '../cache';
+import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import { useLocale } from '../i18n';
 
 interface Props {
@@ -181,15 +182,50 @@ export function NowView({
   }
 
   async function handleManualSummarize() {
+    const gen = ++agoraGenRef.current;
     setSummarizing(true);
     try {
       const next = await api.agoraSummarize();
+      if (agoraGenRef.current !== gen) return;
+      setCached('agora', next);
       setAgora(next);
-      onToast('Resumos atualizados na GPU local.');
+      onToast(t('Resumos atualizados na GPU local.', 'Summaries updated on local GPU.'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Não foi possível resumir agora.');
+      onToast(err instanceof Error ? err.message : t('Não foi possível resumir agora.', 'Could not refresh summaries right now.'));
     } finally {
       setSummarizing(false);
+    }
+  }
+
+  async function handleProtectCollision(b: AgoraBlocker) {
+    if (!b.repo_path) {
+      onNavigate('flow');
+      return;
+    }
+    const match =
+      agora?.projects.find((p) => b.project_key && projKey(p) === b.project_key) ??
+      agora?.projects.find((p) => b.repo_path && p.repo_path === b.repo_path);
+    const holder = match?.sessions[0]?.provider?.toLowerCase() || 'claude';
+    try {
+      await api.orchestratorLeaseAcquire({
+        repo_path: b.repo_path,
+        files: ['*'],
+        holder_provider: holder,
+        reason: `Equinox 1-click collision guard (${b.project})`,
+        ttl_mins: 20,
+      });
+      invalidateCachedPrefix('agora');
+      invalidateCachedPrefix('topology');
+      onToast(
+        t(
+          `Arquivos de ${b.project} protegidos para ${holder} (20 min).`,
+          `Files in ${b.project} leased for ${holder} (20 min).`
+        )
+      );
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Não foi possível proteger arquivos.', 'Could not acquire file lease.'));
+      onNavigate('flow');
     }
   }
 
@@ -412,6 +448,17 @@ export function NowView({
   const shortMobileLabel = (provider: string) =>
     provider === 'gemini' ? 'AGY' : provider === 'local' ? 'GPU' : provider === 'claude' ? 'Claude' : 'Codex';
 
+  function closeHandoffModal() {
+    setHandoffOpen(false);
+    setHfSessionId(undefined);
+  }
+
+  function openManualHandoff() {
+    setHfSessionId(undefined);
+    setHfDone('');
+    setHfNext('');
+    setHandoffOpen(true);
+  }
   function openCleanHandoffForProject(p: ProjectPulse) {
     // Reset stale draft fields whenever switching projects so instructions NEVER leak across repos!
     setHfDone('');
@@ -536,12 +583,12 @@ export function NowView({
             className="st-icon-btn"
             onClick={handleManualSummarize}
             disabled={summarizing}
-            title="Atualizar resumos na GPU local ($0)"
-            aria-label="Atualizar resumos"
+            title={t('Atualizar resumos na GPU local ($0)', 'Refresh summaries on local GPU')}
+            aria-label={t('Atualizar resumos', 'Refresh summaries')}
           >
             <RefreshCw size={13} className={summarizing ? 'spin' : ''} />
           </button>
-          <button className="eq-btn soft sm" onClick={() => setHandoffOpen(true)}>
+          <button className="eq-btn soft sm" onClick={openManualHandoff}>
             {t('+ Bastão', '+ Handoff')}
           </button>
           <button className="eq-btn primary sm" onClick={openAskModal}>
@@ -639,7 +686,7 @@ export function NowView({
                   className="eq-btn soft sm"
                   onClick={() => {
                     if (b.kind === 'collision') {
-                      onNavigate('flow');
+                      handleProtectCollision(b);
                     } else {
                       const match =
                         agora.projects.find((p) => b.project_key && projKey(p) === b.project_key) ??
@@ -846,7 +893,10 @@ export function NowView({
                   {lanes.map((lane) => (
                     <div
                       key={lane.provider}
-                      title={lane.detail_pt || lane.status_pt}
+                      title={
+                        t(lane.detail_pt, lane.detail_en || lane.detail_pt) ||
+                        translateLaneStatus(lane.status_pt)
+                      }
                       style={{ minWidth: 0, cursor: 'pointer' }}
                       onClick={() => openProjectDrawer(p, 'summary')}
                     >
@@ -1357,13 +1407,13 @@ export function NowView({
               <form onSubmit={handleAsk} style={{ display: 'flex', gap: 8 }}>
                 <input
                   className="eq-input"
-                  placeholder="Peça uma explicação, revisão ou ideia…"
+                  placeholder={t('Peça uma explicação, revisão ou ideia…', 'Ask for an explanation, review, or idea…')}
                   value={askPrompt}
                   onChange={(e) => setAskPrompt(e.target.value)}
                   autoFocus
                 />
                 <button className="eq-btn primary" type="submit" disabled={asking}>
-                  <Send size={13} /> {asking ? '…' : 'Enviar'}
+                  <Send size={13} /> {asking ? '…' : t('Enviar', 'Send')}
                 </button>
               </form>
             </div>
@@ -1373,38 +1423,75 @@ export function NowView({
 
       {/* MODAL: Capture Session Handoff */}
       {handoffOpen && (
-        <div className="st-backdrop center" onClick={() => setHandoffOpen(false)}>
-          <div className="st-modal" role="dialog" aria-label="Passar o bastão" onClick={(e) => e.stopPropagation()}>
+        <div className="st-backdrop center" onClick={closeHandoffModal}>
+          <div className="st-modal" role="dialog" aria-label={t('Passar o bastão', 'Hand off session')} onClick={(e) => e.stopPropagation()}>
             <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Passar o bastão para outra IA</h3>
-              <button className="st-icon-btn" aria-label="Fechar" onClick={() => setHandoffOpen(false)}>
+              <h3 className="st-drawer-title">{t('Passar o bastão para outra IA', 'Hand off session to another AI')}</h3>
+              <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={closeHandoffModal}>
                 <X size={14} />
               </button>
             </div>
             <form onSubmit={handleSaveHandoff} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <input className="eq-input" placeholder="Projeto (ex: Equinox)" value={hfProj} onChange={(e) => setHfProj(e.target.value)} required />
-                <input className="eq-input mono" placeholder="Pasta do repo" value={hfRepo} onChange={(e) => setHfRepo(e.target.value)} required />
+                <input
+                  className="eq-input"
+                  placeholder={t('Projeto (ex: Equinox)', 'Project (e.g. Equinox)')}
+                  value={hfProj}
+                  onChange={(e) => {
+                    setHfProj(e.target.value);
+                    setHfSessionId(undefined);
+                  }}
+                  required
+                />
+                <input
+                  className="eq-input mono"
+                  placeholder={t('Pasta do repo', 'Repository path')}
+                  value={hfRepo}
+                  onChange={(e) => {
+                    setHfRepo(e.target.value);
+                    setHfSessionId(undefined);
+                  }}
+                  required
+                />
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <select className="eq-input" value={hfFrom} onChange={(e) => setHfFrom(e.target.value)}>
-                  <option value="claude">Saindo de: Claude</option>
-                  <option value="codex">Saindo de: Codex</option>
-                  <option value="gemini">Saindo de: Antigravity</option>
+                <select
+                  className="eq-input"
+                  value={hfFrom}
+                  onChange={(e) => {
+                    setHfFrom(e.target.value);
+                    setHfSessionId(undefined);
+                  }}
+                >
+                  <option value="claude">{t('Saindo de: Claude', 'From: Claude')}</option>
+                  <option value="codex">{t('Saindo de: Codex', 'From: Codex')}</option>
+                  <option value="gemini">{t('Saindo de: Antigravity', 'From: Antigravity')}</option>
                 </select>
                 <select className="eq-input" value={hfTo} onChange={(e) => setHfTo(e.target.value)}>
-                  <option value="codex">Continuar em: Codex</option>
-                  <option value="claude">Continuar em: Claude</option>
-                  <option value="gemini">Continuar em: Antigravity</option>
-                  <option value="any">Qualquer IA</option>
+                  <option value="codex">{t('Continuar em: Codex', 'Continue on: Codex')}</option>
+                  <option value="claude">{t('Continuar em: Claude', 'Continue on: Claude')}</option>
+                  <option value="gemini">{t('Continuar em: Antigravity', 'Continue on: Antigravity')}</option>
+                  <option value="any">{t('Qualquer IA', 'Any AI')}</option>
                 </select>
               </div>
-              <input className="eq-input" placeholder="Título curto do progresso" value={hfDone} onChange={(e) => setHfDone(e.target.value)} />
-              <textarea className="eq-textarea" placeholder="Próximo passo exato para a outra IA" value={hfNext} onChange={(e) => setHfNext(e.target.value)} />
+              <input
+                className="eq-input"
+                placeholder={t('Título curto do progresso', 'Short progress summary')}
+                value={hfDone}
+                onChange={(e) => setHfDone(e.target.value)}
+              />
+              <textarea
+                className="eq-textarea"
+                placeholder={t('Próximo passo exato para a outra IA', 'Exact next step for the receiving AI')}
+                value={hfNext}
+                onChange={(e) => setHfNext(e.target.value)}
+              />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setHandoffOpen(false)}>Cancelar</button>
+                <button type="button" className="eq-btn soft" onClick={closeHandoffModal}>
+                  {t('Cancelar', 'Cancel')}
+                </button>
                 <button type="submit" className="eq-btn primary" disabled={savingHf}>
-                  <Check size={13} /> {savingHf ? 'Salvando…' : 'Salvar bastão'}
+                  <Check size={13} /> {savingHf ? t('Salvando…', 'Saving…') : t('Salvar bastão', 'Save handoff')}
                 </button>
               </div>
             </form>

@@ -1764,9 +1764,45 @@ fn pristine_absent_marker_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Checks whether an existing JSON `mcpServers.equinox` entry is a standard Equinox-managed registration
-/// (only `command` containing `equinox` and `args == ["mcp"]`), or has user-owned customizations (e.g. extra `env`/flags).
-fn is_standard_equinox_json_entry(entry: &Value) -> bool {
+fn installed_manifest_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".equinox.installed.json");
+    path.with_file_name(name)
+}
+
+fn record_installed_manifest(path: &std::path::Path, exe: &str) {
+    let manifest = installed_manifest_path(path);
+    let body = json!({ "command": exe, "args": ["mcp"] }).to_string();
+    let _ = std::fs::write(&manifest, body);
+}
+
+fn read_installed_manifest_command(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(installed_manifest_path(path)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("command").and_then(|v| v.as_str()).map(String::from)
+}
+
+fn norm_cmd_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn is_exact_equinox_binary_cmd(cmd: &str, expected_exe: Option<&str>) -> bool {
+    if let Some(exp) = expected_exe {
+        return norm_cmd_path(cmd) == norm_cmd_path(exp);
+    }
+    // Fallback when no manifest exists: accept ONLY exact binary filename `equinox` or `equinox.exe`
+    // (NEVER custom wrapper scripts like `/opt/custom-equinox-wrapper`!).
+    let norm = cmd.trim().replace('\\', "/");
+    let fname = norm.rsplit('/').next().unwrap_or("");
+    fname.eq_ignore_ascii_case("equinox") || fname.eq_ignore_ascii_case("equinox.exe")
+}
+
+/// Checks whether an existing JSON `mcpServers.equinox` entry is strictly Equinox-managed
+/// (exact installed command/args and ZERO extra user-owned keys like `env` or custom flags).
+fn is_standard_equinox_json_entry(entry: &Value, expected_exe: Option<&str>) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
     };
@@ -1776,7 +1812,7 @@ fn is_standard_equinox_json_entry(entry: &Value) -> bool {
     let cmd_ok = obj
         .get("command")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_lowercase().contains("equinox"))
+        .map(|s| is_exact_equinox_binary_cmd(s, expected_exe))
         .unwrap_or(false);
     let args_ok = obj
         .get("args")
@@ -1786,7 +1822,7 @@ fn is_standard_equinox_json_entry(entry: &Value) -> bool {
     cmd_ok && args_ok
 }
 
-fn is_standard_equinox_toml_entry(item: &toml_edit::Item) -> bool {
+fn is_standard_equinox_toml_entry(item: &toml_edit::Item, expected_exe: Option<&str>) -> bool {
     let Some(tbl) = item.as_table_like() else {
         return false;
     };
@@ -1796,7 +1832,7 @@ fn is_standard_equinox_toml_entry(item: &toml_edit::Item) -> bool {
     let cmd_ok = tbl
         .get("command")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_lowercase().contains("equinox"))
+        .map(|s| is_exact_equinox_binary_cmd(s, expected_exe))
         .unwrap_or(false);
     let args_ok = tbl
         .get("args")
@@ -1831,11 +1867,12 @@ fn file_contains_equinox_registration(path: &std::path::Path) -> bool {
     false
 }
 
-/// Retires sidecar lifecycle markers (`.equinox.absent` and `.equinox.orig.bak`) after a clean uninstall/restore
-/// so future independent user configurations are never suppressed or overwritten by stale markers.
+/// Retires sidecar lifecycle markers (`.equinox.absent`, `.equinox.orig.bak`, and `.equinox.installed.json`)
+/// after a clean uninstall/restore so future independent user configurations are never suppressed or overwritten.
 fn retire_lifecycle_markers(path: &std::path::Path) {
     let _ = std::fs::remove_file(pristine_absent_marker_path(path));
     let _ = std::fs::remove_file(pristine_backup_path(path));
+    let _ = std::fs::remove_file(installed_manifest_path(path));
 }
 
 /// Atomic, verified write-once pristine backup + generation-safe original-absence tracking.
@@ -2007,6 +2044,18 @@ fn remove_or_restore_codex_mcp_toml(
         .parse::<toml_edit::DocumentMut>()
         .context("config.toml contém TOML inválido — remoção abortada para proteger suas configurações.")?;
 
+    // 3-way conflict protection BEFORE restore or removal:
+    // if the user customized `[mcp_servers.equinox]` (added env/custom keys or wrapper command), NEVER overwrite it!
+    if let Some(existing) = doc
+        .get("mcp_servers")
+        .and_then(|s| s.as_table_like())
+        .and_then(|t| t.get("equinox"))
+    {
+        if !is_standard_equinox_toml_entry(existing, None) {
+            return Ok((doc.to_string(), false, false));
+        }
+    }
+
     let orig_equinox_item = orig_bak_raw
         .and_then(|b| b.parse::<toml_edit::DocumentMut>().ok())
         .and_then(|d| {
@@ -2029,12 +2078,7 @@ fn remove_or_restore_codex_mcp_toml(
     }
 
     let removed = if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
-        // Conflict protection: if user customized `[mcp_servers.equinox]` (added custom keys/env or non-Equinox command), preserve it!
-        match servers.get("equinox") {
-            Some(existing) if !is_standard_equinox_toml_entry(existing) => false,
-            Some(_) => servers.remove("equinox").is_some(),
-            None => false,
-        }
+        servers.remove("equinox").is_some()
     } else {
         false
     };
@@ -2102,6 +2146,7 @@ fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
     eq_obj.insert("args".to_string(), json!(["mcp"]));
     root["mcpServers"]["equinox"] = Value::Object(eq_obj);
     atomic_write_text(path, &serde_json::to_string_pretty(&root)?)?;
+    record_installed_manifest(path, exe);
     Ok(())
 }
 
@@ -2120,6 +2165,19 @@ fn remove_or_restore_json_mcp_server(
             path.display()
         )
     })?;
+
+    let expected_exe = read_installed_manifest_command(path);
+    // 3-way conflict protection BEFORE restore or removal:
+    // if user customized `mcpServers.equinox` (added `env`/flags or pointed to custom wrapper), NEVER overwrite!
+    if let Some(existing) = root
+        .get("mcpServers")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("equinox"))
+    {
+        if !is_standard_equinox_json_entry(existing, expected_exe.as_deref()) {
+            return Ok((false, false));
+        }
+    }
 
     if restore_preexisting {
         let bak = pristine_backup_path(path);
@@ -2143,12 +2201,7 @@ fn remove_or_restore_json_mcp_server(
     }
 
     let removed = if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-        // Conflict protection: preserve user-customized `mcpServers.equinox` (custom env/flags/command)
-        match servers.get("equinox") {
-            Some(existing) if !is_standard_equinox_json_entry(existing) => false,
-            Some(_) => servers.remove("equinox").is_some(),
-            None => false,
-        }
+        servers.remove("equinox").is_some()
     } else {
         false
     };
@@ -3252,6 +3305,35 @@ mod tests {
         let (rem_del, res_del) = remove_or_restore_json_mcp_server(&del_json, true).unwrap();
         assert!(rem_del && !res_del);
         assert!(!std::fs::read_to_string(&del_json).unwrap().contains("/ancient/old"));
+
+        // 9. Codex H5: 3-way conflict check BEFORE restore — user adds env AFTER install -> restore MUST NOT overwrite!
+        let env_restore = dir.join("env_before_restore.json");
+        std::fs::write(
+            &env_restore,
+            r#"{"mcpServers":{"equinox":{"command":"/pre/existing/equinox","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        upsert_json_mcp_server(&env_restore, "D:/bin/equinox.exe").unwrap();
+        // User manually adds custom env after install
+        std::fs::write(
+            &env_restore,
+            r#"{"mcpServers":{"equinox":{"command":"D:/bin/equinox.exe","args":["mcp"],"env":{"MY_SECRET":"1"}}}}"#,
+        )
+        .unwrap();
+        let (changed_env, restored_env) = remove_or_restore_json_mcp_server(&env_restore, true).unwrap();
+        assert!(!changed_env && !restored_env, "restore must NOT discard post-install user env customizations!");
+        assert!(std::fs::read_to_string(&env_restore).unwrap().contains("MY_SECRET"));
+
+        // 10. Codex H5: Custom wrapper script `/opt/my-equinox-wrapper` is NOT Equinox-owned and MUST be preserved!
+        let wrapper_json = dir.join("custom_wrapper.json");
+        std::fs::write(
+            &wrapper_json,
+            r#"{"mcpServers":{"equinox":{"command":"/opt/my-equinox-wrapper","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let (removed_wrap, _) = remove_or_restore_json_mcp_server(&wrapper_json, false).unwrap();
+        assert!(!removed_wrap, "custom wrapper containing 'equinox' substring must NOT be deleted!");
+        assert!(std::fs::read_to_string(&wrapper_json).unwrap().contains("my-equinox-wrapper"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

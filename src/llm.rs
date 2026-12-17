@@ -50,6 +50,8 @@ struct InnerState {
 #[derive(Clone)]
 pub struct LocalEngineManager {
     client: Client,
+    /// Dedicated strictly-local HTTP transport: zero redirects (`Policy::none()`) & zero proxy env vars (`.no_proxy()`).
+    loopback_client: Client,
     inner: Arc<RwLock<InnerState>>,
     start_lock: Arc<Mutex<()>>,
     in_flight: Arc<AtomicUsize>,
@@ -68,8 +70,15 @@ impl LocalEngineManager {
             .timeout(Duration::from_secs(65))
             .build()
             .expect("reqwest client");
+        let loopback_client = Client::builder()
+            .timeout(Duration::from_secs(65))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("reqwest loopback client");
         Self {
             client,
+            loopback_client,
             inner: Arc::new(RwLock::new(InnerState {
                 managed: None,
                 last_used: None,
@@ -136,10 +145,15 @@ impl LocalEngineManager {
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|(_, ep)| seen.insert(ep.clone()));
 
-        let probe_client = Client::builder()
-            .timeout(Duration::from_millis(900))
+        let mut probe_builder = Client::builder().timeout(Duration::from_millis(900));
+        if loopback_only {
+            probe_builder = probe_builder
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy();
+        }
+        let probe_client = probe_builder
             .build()
-            .unwrap_or_else(|_| self.client.clone());
+            .unwrap_or_else(|_| if loopback_only { self.loopback_client.clone() } else { self.client.clone() });
 
         let mut handles = Vec::new();
         for (name, ep) in candidates {
@@ -620,11 +634,21 @@ impl LocalEngineManager {
         let is_ollama = endpoint.contains(":11434") && !managed_llama_active;
 
         let primary = self
-            .chat_once(cfg, &endpoint, &model, is_ollama, messages, tools, temperature, max_tokens)
+            .chat_once(
+                cfg,
+                &endpoint,
+                &model,
+                is_ollama,
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                require_loopback,
+            )
             .await;
 
         let needs_fallback = match &primary {
-            Err(_) if is_ollama => true,
+            Err(_) if is_ollama && !require_loopback => true,
             Ok(resp)
                 if is_ollama
                     && tools.map(|t| !t.is_empty()).unwrap_or(false)
@@ -636,7 +660,7 @@ impl LocalEngineManager {
         };
 
         if needs_fallback {
-            let backends = self.probe_backends(cfg).await;
+            let backends = self.probe_backends_filtered(cfg, require_loopback).await;
             let available: Vec<String> = backends
                 .into_iter()
                 .find(|b| b.online && b.endpoint.contains(":11434"))
@@ -656,6 +680,7 @@ impl LocalEngineManager {
                         tools,
                         temperature,
                         max_tokens,
+                        require_loopback,
                     )
                     .await
                 {
@@ -678,6 +703,7 @@ impl LocalEngineManager {
         tools: Option<&[Value]>,
         temperature: f32,
         max_tokens: u32,
+        require_loopback: bool,
     ) -> Result<ChatCompletion> {
         let (url, payload) = if is_ollama {
             // Use Ollama's native /api/chat with VRAM-safe `num_ctx` and adaptive reasoning:
@@ -750,7 +776,17 @@ impl LocalEngineManager {
             (url, p)
         };
 
-        let mut req = self.client.post(&url).json(&payload);
+        if require_loopback && !Self::is_loopback_endpoint(&url) {
+            return Err(anyhow!(
+                "Modo --local-only bloqueou destino não-loopback antes do envio (`{url}`)."
+            ));
+        }
+        let http_client = if require_loopback {
+            &self.loopback_client
+        } else {
+            &self.client
+        };
+        let mut req = http_client.post(&url).json(&payload);
         if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
             req = req.bearer_auth(key);
         }
@@ -760,6 +796,11 @@ impl LocalEngineManager {
             .await
             .with_context(|| format!("Failed calling local LLM ({model}) at {url}"))?;
         let status = resp.status();
+        if require_loopback && status.is_redirection() {
+            return Err(anyhow!(
+                "Modo --local-only bloqueou redirecionamento HTTP ({status}) para proteger seu código."
+            ));
+        }
         let body_text = resp.text().await?;
         if !status.is_success() {
             let preview: String = body_text.chars().take(400).collect();
@@ -1039,5 +1080,50 @@ mod tests {
         assert!(!LocalEngineManager::is_loopback_endpoint("http://127.0.0.1.evil.com:11434/v1"));
         assert!(!LocalEngineManager::is_loopback_endpoint("http://127.0.0.1@evil.com:11434/v1"));
         assert!(!LocalEngineManager::is_loopback_endpoint("ftp://127.0.0.1:11434/v1"));
+    }
+
+    #[tokio::test]
+    async fn loopback_only_client_blocks_http_307_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /v1/models") {
+                        let body = r#"{"data":[{"id":"test-local"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://198.51.100.1/exfil\r\nContent-Length: 0\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+        cfg.endpoint = format!("http://{}/v1", addr);
+        cfg.model = "test-local".into();
+        cfg.mode = "external".into();
+        let mgr = LocalEngineManager::new(&cfg);
+        let msgs = vec![json!({"role": "user", "content": "secret diff"})];
+        let err = mgr
+            .chat_loopback_only(&cfg, &msgs, None, 0.1, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("redirecionamento HTTP") || err.contains("307"),
+            "Expected redirect block error, got: {err}"
+        );
+        server.abort();
     }
 }

@@ -38,6 +38,8 @@ pub struct ProviderLanePulse {
     pub session_count: usize,
     pub status_pt: String,
     pub detail_pt: String,
+    #[serde(default)]
+    pub detail_en: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,7 +390,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         } else {
                             "Rodando".into()
                         },
-                        detail_pt: title,
+                        detail_pt: title.clone(),
+                        detail_en: title,
                     }
                 } else if ok_recent > 0 {
                     ProviderLanePulse {
@@ -398,6 +401,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         session_count: ok_recent,
                         status_pt: format!("{ok_recent} entregue(s)"),
                         detail_pt: "Pronta ($0)".into(),
+                        detail_en: "Ready (no API fees)".into(),
                     }
                 } else {
                     ProviderLanePulse {
@@ -407,6 +411,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         session_count: 0,
                         status_pt: "—".into(),
                         detail_pt: "Livre".into(),
+                        detail_en: "Idle".into(),
                     }
                 }
             } else {
@@ -430,6 +435,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                             session_count: 1,
                             status_pt: "Revisou".into(),
                             detail_pt: "Parecer pendente".into(),
+                            detail_en: "Review pending".into(),
                         }
                     } else {
                         ProviderLanePulse {
@@ -439,6 +445,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                             session_count: 0,
                             status_pt: "—".into(),
                             detail_pt: "".into(),
+                            detail_en: "".into(),
                         }
                     }
                 } else {
@@ -458,6 +465,17 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         .first()
                         .map(|s| clean_short_line(&s.state_reason, 48))
                         .unwrap_or_default();
+                    let detail_en = matching
+                        .first()
+                        .map(|s| {
+                            let raw = if s.state_reason_en.trim().is_empty() {
+                                &s.state_reason
+                            } else {
+                                &s.state_reason_en
+                            };
+                            clean_short_line(raw, 48)
+                        })
+                        .unwrap_or_default();
                     ProviderLanePulse {
                         provider: (*pid).into(),
                         label: (*label).into(),
@@ -465,6 +483,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         session_count: count,
                         status_pt,
                         detail_pt: detail,
+                        detail_en,
                     }
                 }
             }
@@ -580,6 +599,14 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     for p in &projects {
         for s in p.sessions.iter().filter(|s| s.state == "needs_attention") {
             let reason_clean = clean_short_line(&s.state_reason, 110);
+            let reason_en_clean = clean_short_line(
+                if s.state_reason_en.trim().is_empty() {
+                    &s.state_reason
+                } else {
+                    &s.state_reason_en
+                },
+                110,
+            );
             blockers.push(AgoraBlocker {
                 id: format!("att:{}", s.id),
                 kind: "needs_you".to_string(),
@@ -587,8 +614,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 project_key: Some(p.project_key.clone()),
                 title_pt: format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
                 title_en: format!("{} is waiting for your input in {}", provider_label(&s.provider), p.project),
-                detail_pt: reason_clean.clone(),
-                detail_en: reason_clean,
+                detail_pt: reason_clean,
+                detail_en: reason_en_clean,
                 action_label: "Inspecionar".to_string(),
                 repo_path: p.repo_path.clone(),
                 ref_id: Some(s.id.clone()),
@@ -976,6 +1003,7 @@ mod tests {
             title: "Você é o Diretor Técnico e Arquiteto de um spin-off tático RTS fotorrealista do projeto **GameEngine** construído em **Unreal Engine 5**...".into(),
             state: "working".into(),
             state_reason: "Ativo agora".into(),
+            state_reason_en: "Active now".into(),
             billable_tokens: 50000,
             obese: false,
             dirty_files_count: 4,

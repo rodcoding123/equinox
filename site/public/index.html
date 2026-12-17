@@ -6,7 +6,7 @@
     <title>Equinox — Local Rust Hub for Claude, Codex, Gemini & Your GPU</title>
     <meta
       name="description"
-      content="One ~8 MB local Rust hub connecting Claude Code, Codex, and Gemini with your own GPU working for $0. MIT source, offline Ed25519 commercial binaries, live GPU benchmark leaderboard."
+      content="One ~8 MB local Rust hub connecting Claude Code, Codex, and Gemini with zero-GPU log filtering and your own GPU at zero extra API fees. MIT source, offline Ed25519 commercial binaries, live GPU benchmark leaderboard."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.15.7" />
+    <link rel="stylesheet" href="/styles.css?v=5.15.8" />
   </head>
   <body>
     <div class="ambient-grid" aria-hidden="true"></div>
@@ -66,7 +66,7 @@
             <p class="hero-sub">
               Equinox is a single native Rust hub (~8 MB binary, ~30 MB RAM) that connects
               <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Gemini</strong> over a shared SQLite brain
-              with file leases &amp; handoffs — and routes compression, log filtering, and atomic code slices straight to your local GPU.
+              with file leases &amp; handoffs — strips noisy CLI logs with zero-GPU deterministic filtering, and routes compression and atomic code slices straight to your local GPU.
             </p>
 
             <div class="hero-cta-row">
@@ -618,6 +618,6 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.15.7" defer></script>
+    <script src="/app.js?v=5.15.8" defer></script>
   </body>
 </html>

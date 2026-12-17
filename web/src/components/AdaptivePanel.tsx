@@ -71,6 +71,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const [slidersOpen, setSlidersOpen] = useState(false);
   const slidersOpenRef = useRef(false);
   const slidersDirtyRef = useRef(false);
+  const slidersEditSeqRef = useRef(0);
   useEffect(() => {
     slidersOpenRef.current = slidersOpen;
     if (!slidersOpen) {
@@ -92,21 +93,23 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const [gpuPct, setGpuPct] = useState(70);
   const [maxLvl, setMaxLvl] = useState(4);
 
-  async function load(force = false, forceSyncSliders = false) {
+  async function load(force = false, expectedEditSeq?: number) {
     try {
       const d = await fetchCached('adaptive', () => api.adaptiveDashboard(), {
         maxAgeMs: 18_000,
         force,
       });
       setDash(d);
-      // Protect unsaved dirty slider edits from background refreshes, while ALWAYS syncing explicit preset/save actions!
-      if (forceSyncSliders || !slidersOpenRef.current || !slidersDirtyRef.current) {
+      // Protect unsaved slider edits — EVEN edits made while an explicit save/preset request was in flight!
+      const canForceSync =
+        expectedEditSeq !== undefined && slidersEditSeqRef.current === expectedEditSeq;
+      if (canForceSync || !slidersOpenRef.current || !slidersDirtyRef.current) {
         setRamGb(d.budget.min_free_ram_gb);
         setVramPct(d.budget.max_vram_pct);
         setCpuPct(d.budget.max_cpu_pct);
         setGpuPct(d.budget.max_gpu_util_pct);
         setMaxLvl(d.budget.max_level_cap);
-        if (forceSyncSliders) {
+        if (canForceSync) {
           slidersDirtyRef.current = false;
         }
       }
@@ -131,13 +134,16 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const money = (usd: number, decimals = 2) => fmtMoney(usd, cur, fx, { decimals });
 
   async function applyBudget(patch: Parameters<typeof api.adaptiveUpdateBudget>[0], toastMsg: string) {
+    const seqAtStart = slidersEditSeqRef.current;
     setBusy('budget');
     try {
       await api.adaptiveUpdateBudget(patch);
       invalidateCachedPrefix('adaptive');
-      slidersDirtyRef.current = false;
+      if (slidersEditSeqRef.current === seqAtStart) {
+        slidersDirtyRef.current = false;
+      }
       onToast(toastMsg);
-      await load(true, true);
+      await load(true, seqAtStart);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao salvar limites de recursos.');
     } finally {
@@ -955,7 +961,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   max={16}
                   step={0.5}
                   value={ramGb}
-                  onChange={(e) => { slidersDirtyRef.current = true; setRamGb(Number(e.target.value)); }}
+                  onChange={(e) => { slidersEditSeqRef.current += 1; slidersDirtyRef.current = true; setRamGb(Number(e.target.value)); }}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -969,7 +975,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   max={95}
                   step={5}
                   value={vramPct}
-                  onChange={(e) => { slidersDirtyRef.current = true; setVramPct(Number(e.target.value)); }}
+                  onChange={(e) => { slidersEditSeqRef.current += 1; slidersDirtyRef.current = true; setVramPct(Number(e.target.value)); }}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -983,7 +989,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   max={95}
                   step={5}
                   value={cpuPct}
-                  onChange={(e) => { slidersDirtyRef.current = true; setCpuPct(Number(e.target.value)); }}
+                  onChange={(e) => { slidersEditSeqRef.current += 1; slidersDirtyRef.current = true; setCpuPct(Number(e.target.value)); }}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -997,7 +1003,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   max={95}
                   step={5}
                   value={gpuPct}
-                  onChange={(e) => { slidersDirtyRef.current = true; setGpuPct(Number(e.target.value)); }}
+                  onChange={(e) => { slidersEditSeqRef.current += 1; slidersDirtyRef.current = true; setGpuPct(Number(e.target.value)); }}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -1011,7 +1017,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   max={4}
                   step={1}
                   value={maxLvl}
-                  onChange={(e) => { slidersDirtyRef.current = true; setMaxLvl(Number(e.target.value)); }}
+                  onChange={(e) => { slidersEditSeqRef.current += 1; slidersDirtyRef.current = true; setMaxLvl(Number(e.target.value)); }}
                   style={{ width: '100%' }}
                 />
               </div>

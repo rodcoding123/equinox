@@ -145,6 +145,10 @@ pub struct BenchmarkSummary {
     pub total_sessions: u64,
     pub total_billable_tokens: u64,
     pub total_tokens_saved: u64,
+    #[serde(default)]
+    pub work_order_tokens_saved: u64,
+    #[serde(default)]
+    pub mcp_context_tokens_saved: u64,
     pub est_usd_saved: f64,
     pub overall_savings_pct: f64,
     pub overall_friction_pct: f64,
@@ -216,6 +220,8 @@ pub struct AttentionAgentItem {
     pub title: String,
     pub state: String, // "needs_attention" | "working" | "ready"
     pub state_reason: String,
+    #[serde(default)]
+    pub state_reason_en: String,
     pub billable_tokens: u64,
     pub obese: bool,
     pub dirty_files_count: usize,
@@ -754,6 +760,8 @@ pub fn compute_benchmark_report(
     let total_billable: u64 = providers.iter().map(|p| p.billable_tokens).sum();
     let total_saved: u64 = providers.iter().map(|p| p.tokens_saved).sum::<u64>()
         + savings_by_provider.get("local").map(|x| x.0).unwrap_or(0);
+    let work_order_tokens_saved: u64 = daily_series.iter().map(|d| d.saved_tokens).sum();
+    let mcp_context_tokens_saved: u64 = total_saved.saturating_sub(work_order_tokens_saved);
     let est_usd_saved: f64 = round2(providers.iter().map(|p| p.est_usd_saved).sum());
     let total_friction: u64 = providers.iter().map(|p| p.friction_loops).sum();
     let denom = total_billable + total_saved;
@@ -797,6 +805,8 @@ pub fn compute_benchmark_report(
             total_sessions,
             total_billable_tokens: total_billable,
             total_tokens_saved: total_saved,
+            work_order_tokens_saved,
+            mcp_context_tokens_saved,
             est_usd_saved,
             overall_savings_pct,
             overall_friction_pct: if total_tasks > 0 {
@@ -1906,22 +1916,27 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             || summary_lower.contains("aprove")
             || summary_lower.contains("aguardando");
 
-        let (state, reason) = if idle_secs <= 90 {
-            ("working".to_string(), "Ativo agora".to_string())
+        let (state, reason, reason_en) = if idle_secs <= 90 {
+            ("working".to_string(), "Ativo agora".to_string(), "Active now".to_string())
         } else if asks_user && idle_secs <= 3600 {
+            let mins = (idle_secs / 60).max(1);
             (
                 "needs_attention".to_string(),
-                format!("Aguardando sua resposta há {} min", (idle_secs / 60).max(1)),
+                format!("Aguardando sua resposta há {mins} min"),
+                format!("Waiting for your reply ({mins}m ago)"),
             )
         } else if obese && idle_secs <= 1800 {
             (
                 "needs_attention".to_string(),
                 "Sessão pesada — ideal compactar ou passar bastão".to_string(),
+                "High usage session — consider compacting or handoff".to_string(),
             )
         } else {
+            let mins = (idle_secs / 60).max(1);
             (
                 "ready".to_string(),
-                format!("Última atividade há {} min", (idle_secs / 60).max(1)),
+                format!("Última atividade há {mins} min"),
+                format!("Last active {mins}m ago"),
             )
         };
 
@@ -1942,6 +1957,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             title: s.title.clone(),
             state,
             state_reason: reason,
+            state_reason_en: reason_en,
             billable_tokens: s.billable_tokens,
             obese,
             dirty_files_count: s.dirty_files_count,
@@ -3341,6 +3357,8 @@ mod tests {
                 total_sessions: 5,
                 total_billable_tokens: 840_000,
                 total_tokens_saved: 320_000,
+                work_order_tokens_saved: 320_000,
+                mcp_context_tokens_saved: 0,
                 est_usd_saved: 2.1,
                 overall_savings_pct: 27.6,
                 overall_friction_pct: 5.0,

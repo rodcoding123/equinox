@@ -220,11 +220,15 @@ enum Commands {
         #[arg(long)]
         local_only: bool,
     },
-    /// Zero-token deterministic pre-commit guard (<20ms): blocks secrets, destructive SQL, and test-weakening (.skip/.only/@ts-ignore)
+    /// Offline zero-token pre-commit guard: blocks added secrets, destructive SQL, and test-weakening (.skip/.only/@ts-ignore); supports `install`/`uninstall`
     Guard {
+        /// Optional sub-action (`install` | `uninstall`) or repository path (default `.`)
+        #[arg(default_value = ".")]
+        target: String,
+        /// Repository path when using `equinox guard install [repo]` or `equinox guard uninstall [repo]`
         #[arg(default_value = ".")]
         repo: String,
-        /// Check only staged changes (`git diff --cached`, ideal for git pre-commit hooks)
+        /// Check only staged changes (`git diff --cached`, used by git pre-commit hooks)
         #[arg(long)]
         staged: bool,
     },
@@ -857,27 +861,41 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Guard { repo, staged } => {
-            let rep = review::run_guard_scan(&repo, staged)?;
-            if rep.passed {
-                println!(
-                    "[EQUINOX GUARD PASS] {} arquivo(s) escaneado(s) ({}) — 0 bloqueadores.",
-                    rep.files_scanned,
-                    if rep.staged_only { "staged" } else { "working tree" }
-                );
-                for r in &rep.risks {
-                    println!("  (aviso) {r}");
-                }
+        Commands::Guard { target, repo, staged } => {
+            if target.eq_ignore_ascii_case("install") {
+                let msg = review::install_guard_hook(&repo)?;
+                println!("{msg}");
+            } else if target.eq_ignore_ascii_case("uninstall") {
+                let msg = review::uninstall_guard_hook(&repo)?;
+                println!("{msg}");
             } else {
-                eprintln!(
-                    "[EQUINOX GUARD BLOCKED] {} risco(s) crítico(s) em {} arquivo(s):",
-                    rep.risks.len(),
-                    rep.files_scanned
-                );
-                for r in &rep.risks {
-                    eprintln!("  ! {r}");
+                let rep = review::run_guard_scan(&target, staged)?;
+                if rep.passed {
+                    println!(
+                        "[EQUINOX GUARD PASS] {} arquivo(s) escaneado(s) ({}) — 0 bloqueadores.",
+                        rep.files_scanned,
+                        if rep.staged_only { "staged" } else { "working tree" }
+                    );
+                    for w in &rep.warnings {
+                        println!("  (cobertura) {w}");
+                    }
+                    for r in &rep.risks {
+                        println!("  (aviso) {r}");
+                    }
+                } else {
+                    eprintln!(
+                        "[EQUINOX GUARD BLOCKED] {} risco(s) crítico(s) em {} arquivo(s):",
+                        rep.risks.len(),
+                        rep.files_scanned
+                    );
+                    for w in &rep.warnings {
+                        eprintln!("  (cobertura) {w}");
+                    }
+                    for r in &rep.risks {
+                        eprintln!("  ! {r}");
+                    }
+                    std::process::exit(2);
                 }
-                std::process::exit(2);
             }
         }
         Commands::Onboard { apply } => {

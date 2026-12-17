@@ -1451,6 +1451,7 @@ mod tests {
             tool_errors: 0,
             quality_score: 0,
             audit_report: None,
+            verified_patch_sha256: None,
             created_at: now.clone(),
             started_at: Some(now.clone()),
             finished_at: None,

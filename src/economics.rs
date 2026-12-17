@@ -94,6 +94,10 @@ pub struct ProjectEconomics {
     pub cost_per_task_usd: f64,
     pub top_provider: String,
     pub local_savings_usd: f64,
+    #[serde(default)]
+    pub is_other_bucket: bool,
+    #[serde(default)]
+    pub other_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,7 +579,8 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         output_pct: round1((total_output_usd / safe_total) * 100.0),
     };
 
-    // Sort unrounded project accumulators BEFORE rounding so project totals & remainder reconcile to the EXACT cent!
+    // Sort unrounded project accumulators BEFORE rounding, then allocate exact integer cents (Hamilton largest-remainder)
+    // so displayed rows ALWAYS sum to the EXACT global total cent — even when all rows are tiny fractions like 12×$0.006!
     let mut raw_projects: Vec<(String, ProjAcc)> = proj_map.into_iter().collect();
     raw_projects.sort_by(|a, b| {
         (b.1.api_usd + b.1.local_saved_usd)
@@ -583,89 +588,110 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let target_api_total = round2(api_equivalent_usd);
-    let target_saved_total = round2(local_gpu_savings_usd);
+    let target_api_cents = (api_equivalent_usd * 100.0).round() as i64;
+    let target_saved_cents = (local_gpu_savings_usd * 100.0).round() as i64;
 
-    let mut projects: Vec<ProjectEconomics> = Vec::new();
     let tail = if raw_projects.len() > 12 {
         raw_projects.split_off(12)
     } else {
         Vec::new()
     };
 
-    for (project, acc) in raw_projects {
-        let top_provider = acc
-            .by_provider
-            .into_iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| "local".into());
-        projects.push(ProjectEconomics {
-            project,
-            api_equivalent_usd: round2(acc.api_usd),
-            share_pct: round1((acc.api_usd / safe_total) * 100.0),
-            tasks_count: acc.tasks,
-            sessions_count: acc.sessions,
-            cost_per_task_usd: if acc.tasks > 0 {
-                round2(acc.api_usd / acc.tasks as f64)
-            } else {
-                0.0
-            },
-            top_provider,
-            local_savings_usd: round2(acc.local_saved_usd),
-        });
+    struct PendingRow {
+        project: String,
+        raw_api: f64,
+        raw_saved: f64,
+        tasks: u64,
+        sessions: u64,
+        top_provider: String,
+        is_other_bucket: bool,
+        other_count: usize,
     }
+
+    let mut pending: Vec<PendingRow> = raw_projects
+        .into_iter()
+        .map(|(project, acc)| {
+            let top_provider = acc
+                .by_provider
+                .into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| "local".into());
+            PendingRow {
+                project,
+                raw_api: acc.api_usd,
+                raw_saved: acc.local_saved_usd,
+                tasks: acc.tasks,
+                sessions: acc.sessions,
+                top_provider,
+                is_other_bucket: false,
+                other_count: 0,
+            }
+        })
+        .collect();
 
     if !tail.is_empty() {
         let rest_count = tail.len();
+        let mut rest_api = 0.0;
+        let mut rest_saved = 0.0;
         let mut rest_tasks = 0u64;
         let mut rest_sess = 0u64;
         let mut rest_by_prov: HashMap<String, f64> = HashMap::new();
         for (_, acc) in tail {
+            rest_api += acc.api_usd;
+            rest_saved += acc.local_saved_usd;
             rest_tasks += acc.tasks;
             rest_sess += acc.sessions;
             for (p, v) in acc.by_provider {
                 *rest_by_prov.entry(p).or_default() += v;
             }
         }
-        let top_sum_api: f64 = projects.iter().map(|p| p.api_equivalent_usd).sum();
-        let top_sum_saved: f64 = projects.iter().map(|p| p.local_savings_usd).sum();
-        let exact_rest_api = round2((target_api_total - top_sum_api).max(0.0));
-        let exact_rest_saved = round2((target_saved_total - top_sum_saved).max(0.0));
         let rest_top_provider = rest_by_prov
             .into_iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(p, _)| p)
             .unwrap_or_else(|| "local".into());
-        projects.push(ProjectEconomics {
+        pending.push(PendingRow {
             project: format!("Outros projetos ({rest_count})"),
-            api_equivalent_usd: exact_rest_api,
-            share_pct: round1((exact_rest_api / safe_total) * 100.0),
-            tasks_count: rest_tasks,
-            sessions_count: rest_sess,
-            cost_per_task_usd: if rest_tasks > 0 {
-                round2(exact_rest_api / rest_tasks as f64)
-            } else {
-                0.0
-            },
+            raw_api: rest_api,
+            raw_saved: rest_saved,
+            tasks: rest_tasks,
+            sessions: rest_sess,
             top_provider: rest_top_provider,
-            local_savings_usd: exact_rest_saved,
+            is_other_bucket: true,
+            other_count: rest_count,
         });
-    } else if !projects.is_empty() {
-        // Reconcile any 1-cent rounding residual deterministically onto the largest row
-        let sum_api: f64 = projects.iter().map(|p| p.api_equivalent_usd).sum();
-        let api_delta = round2(target_api_total - sum_api);
-        if api_delta.abs() >= 0.005 {
-            projects[0].api_equivalent_usd = round2((projects[0].api_equivalent_usd + api_delta).max(0.0));
-        }
-        let sum_saved: f64 = projects.iter().map(|p| p.local_savings_usd).sum();
-        let saved_delta = round2(target_saved_total - sum_saved);
-        if saved_delta.abs() >= 0.005 {
-            if let Some(row) = projects.iter_mut().max_by(|a, b| a.local_savings_usd.total_cmp(&b.local_savings_usd)) {
-                row.local_savings_usd = round2((row.local_savings_usd + saved_delta).max(0.0));
-            }
-        }
     }
+
+    let raw_api_vec: Vec<f64> = pending.iter().map(|r| r.raw_api).collect();
+    let raw_saved_vec: Vec<f64> = pending.iter().map(|r| r.raw_saved).collect();
+    let alloc_api_cents = allocate_exact_cents(&raw_api_vec, target_api_cents);
+    let alloc_saved_cents = allocate_exact_cents(&raw_saved_vec, target_saved_cents);
+
+    let projects: Vec<ProjectEconomics> = pending
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let api_usd = (alloc_api_cents[idx] as f64) / 100.0;
+            let saved_usd = (alloc_saved_cents[idx] as f64) / 100.0;
+            ProjectEconomics {
+                project: row.project,
+                api_equivalent_usd: api_usd,
+                share_pct: round1((row.raw_api / safe_total) * 100.0),
+                tasks_count: row.tasks,
+                sessions_count: row.sessions,
+                cost_per_task_usd: if row.tasks > 0 {
+                    round2(row.raw_api / row.tasks as f64)
+                } else {
+                    0.0
+                },
+                top_provider: row.top_provider,
+                local_savings_usd: saved_usd,
+                is_other_bucket: row.is_other_bucket,
+                other_count: row.other_count,
+            }
+        })
+        .collect();
 
     let mut models: Vec<ModelEconomics> = model_map
         .into_iter()
@@ -742,6 +768,46 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Deterministic integer-cent largest-remainder (Hamilton) allocation:
+/// guarantees `sum(output) == target_cents` with zero clamping drift even for adversarial fractional rows (e.g. 12×$0.006 + $0.001).
+fn allocate_exact_cents(values_usd: &[f64], target_cents: i64) -> Vec<i64> {
+    if values_usd.is_empty() {
+        return Vec::new();
+    }
+    let target = target_cents.max(0);
+    let mut floors: Vec<i64> = Vec::with_capacity(values_usd.len());
+    let mut remainders: Vec<(usize, f64)> = Vec::with_capacity(values_usd.len());
+    let mut floor_sum: i64 = 0;
+    for (idx, &v) in values_usd.iter().enumerate() {
+        let exact = (v.max(0.0)) * 100.0;
+        let fl = exact.floor() as i64;
+        floors.push(fl);
+        floor_sum += fl;
+        remainders.push((idx, exact - fl as f64));
+    }
+    let mut diff = target - floor_sum;
+    if diff > 0 {
+        remainders.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let n = floors.len();
+        for step in 0..(diff as usize) {
+            let idx = remainders[step % n].0;
+            floors[idx] += 1;
+        }
+    } else if diff < 0 {
+        remainders.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        for &(idx, _) in &remainders {
+            while diff < 0 && floors[idx] > 0 {
+                floors[idx] -= 1;
+                diff += 1;
+            }
+            if diff == 0 {
+                break;
+            }
+        }
+    }
+    floors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,5 +847,18 @@ mod tests {
         assert!((out_u - 3.0).abs() < 0.01);
         // Cache saved 2M * ($3 - $0.30) = $5.40
         assert!((cs_u - 5.40).abs() < 0.01);
+    }
+
+    #[test]
+    fn hamilton_integer_cent_allocation_reconciles_adversarial_fractional_rows() {
+        // Codex M4 adversarial edge case: twelve $0.006 rows + one $0.001 remainder = $0.073 -> 7 cents!
+        let mut vals = vec![0.006; 12];
+        vals.push(0.001);
+        let total: f64 = vals.iter().sum();
+        let target_cents = (total * 100.0).round() as i64;
+        assert_eq!(target_cents, 7);
+        let cents = allocate_exact_cents(&vals, target_cents);
+        assert_eq!(cents.iter().sum::<i64>(), 7);
+        assert!(cents.iter().all(|&c| c >= 0));
     }
 }

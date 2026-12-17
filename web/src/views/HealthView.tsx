@@ -29,12 +29,18 @@ import {
   SystemPerfStats,
 } from '../api';
 import { fetchCached, getCached } from '../cache';
-import {
-  DailyTrendChart,
-  KaizenWeeklyChart,
-  QuadrantScatterChart,
-  SessionWaterfallChart,
-} from '../components/InsightCharts';
+const DailyTrendChart = lazy(() =>
+  import('../components/InsightCharts').then((m) => ({ default: m.DailyTrendChart }))
+);
+const KaizenWeeklyChart = lazy(() =>
+  import('../components/InsightCharts').then((m) => ({ default: m.KaizenWeeklyChart }))
+);
+const QuadrantScatterChart = lazy(() =>
+  import('../components/InsightCharts').then((m) => ({ default: m.QuadrantScatterChart }))
+);
+const SessionWaterfallChart = lazy(() =>
+  import('../components/InsightCharts').then((m) => ({ default: m.SessionWaterfallChart }))
+);
 
 const EconomicsPanel = lazy(() =>
   import('../components/EconomicsPanel').then((m) => ({ default: m.EconomicsPanel }))
@@ -137,8 +143,12 @@ export function HealthView({
     }
   }, [drawer]);
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
-    loadAll(refreshTick > 0);
+    const isManualTick = refreshTick !== lastRefreshTickRef.current;
+    lastRefreshTickRef.current = refreshTick;
+    loadAll(isManualTick);
   }, [days, refreshTick, healthMode]);
 
   async function openWaterfall(provider: string, sessionId: string) {
@@ -259,16 +269,26 @@ export function HealthView({
       {/* Calm Header */}
       <div className="st-page-head">
         <div>
-          <h1 className="st-h1">Saúde</h1>
+          <h1 className="st-h1">{t('Saúde', 'Health')}</h1>
           <p className="st-sub">
             {healthMode === 'economics'
-              ? 'Quanto você economizou, retorno das assinaturas e onde dá para poupar mais.'
+              ? t(
+                  'Quanto você economizou, retorno das assinaturas e onde dá para poupar mais.',
+                  'How much you saved, subscription ROI, and actionable opportunities to save more.'
+                )
               : healthMode === 'adaptive'
-                ? 'Limites de memória da máquina, economia automática e rodízio semanal das suas IAs.'
-                : kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.'}
+                ? t(
+                    'Limites de memória da máquina, economia automática e rodízio semanal das suas IAs.',
+                    'Machine resource limits, automatic savings calibration, and weekly AI rotation.'
+                  )
+                : t(
+                    kaizen?.efficiency_streak_label || 'Qualidade, ritmo de consumo e oportunidades reais de economia.',
+                    'Quality, token burn rate, and real savings opportunities.'
+                  )}
             {sysPerf && (
               <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11.5 }}>
-                · Equinox: {sysPerf.equinox_rss_mb.toFixed(0)} MB RAM · {sysPerf.hit_rate_pct.toFixed(0)}% cache quente
+                · Equinox: {sysPerf.equinox_rss_mb.toFixed(0)} MB RAM · {sysPerf.hit_rate_pct.toFixed(0)}%{' '}
+                {t('cache quente', 'warm cache')}
               </span>
             )}
           </p>
@@ -279,28 +299,28 @@ export function HealthView({
               className={`eq-seg-btn ${healthMode === 'efficiency' ? 'active' : ''}`}
               onClick={() => setHealthMode('efficiency')}
             >
-              Eficiência
+              {t('Eficiência', 'Efficiency')}
             </button>
             <button
               className={`eq-seg-btn ${healthMode === 'economics' ? 'active' : ''}`}
               onClick={() => setHealthMode('economics')}
             >
-              Economia ($)
+              {t('Economia ($)', 'Economics ($)')}
             </button>
             <button
               className={`eq-seg-btn ${healthMode === 'adaptive' ? 'active' : ''}`}
               onClick={() => setHealthMode('adaptive')}
             >
-              Limites
+              {t('Limites', 'Limits')}
             </button>
           </div>
           {healthMode !== 'adaptive' && (
             <div className="eq-seg">
               <button className={`eq-seg-btn ${days === 7 ? 'active' : ''}`} onClick={() => setDays(7)}>
-                7 dias
+                {t('7 dias', '7 days')}
               </button>
               <button className={`eq-seg-btn ${days === 30 ? 'active' : ''}`} onClick={() => setDays(30)}>
-                30 dias
+                {t('30 dias', '30 days')}
               </button>
             </div>
           )}
@@ -308,11 +328,11 @@ export function HealthView({
       </div>
 
       {healthMode === 'adaptive' ? (
-        <Suspense fallback={<div className="eq-empty">Carregando limites e rodízio semanal…</div>}>
+        <Suspense fallback={<div className="eq-empty">{t('Carregando limites e rodízio semanal…', 'Loading limits & weekly rotation…')}</div>}>
           <AdaptivePanel refreshTick={refreshTick} onToast={onToast} />
         </Suspense>
       ) : healthMode === 'economics' ? (
-        <Suspense fallback={<div className="eq-empty">Carregando painel de economia…</div>}>
+        <Suspense fallback={<div className="eq-empty">{t('Carregando painel de economia…', 'Loading economics dashboard…')}</div>}>
           <EconomicsPanel
             days={days}
             refreshTick={refreshTick}
@@ -327,70 +347,74 @@ export function HealthView({
           <div className="st-strip">
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Qualidade média</span>
+            <span className="st-cell-name">{t('Qualidade média', 'Average quality')}</span>
             <span className="eq-pill green">{avgQuality}/100</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 24 }}>{avgQuality}</div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>{bench?.summary.total_tasks ?? 0} tarefas medidas</span>
+            <span>
+              {bench?.summary.total_tasks ?? 0} {t('tarefas medidas', 'measured tasks')}
+            </span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Custo médio por tarefa</span>
+            <span className="st-cell-name">{t('Custo médio por tarefa', 'Avg tokens per task')}</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 24 }}>{fmtTokens(avgTokTask)}</div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>tokens faturáveis / tarefa</span>
+            <span>{t('tokens faturáveis / tarefa', 'billable tokens / task')}</span>
           </div>
         </div>
 
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">Economia acumulada</span>
+            <span className="st-cell-name">{t('Economia acumulada', 'Verified tokens saved')}</span>
           </div>
           <div className="st-hero-num" style={{ fontSize: 24 }}>{fmtTokens(totalSaved)}</div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
-            <span>GPU local + filtro + cache</span>
+            <span>{t('GPU local verificada + contexto', 'Verified local GPU + context')}</span>
           </div>
         </div>
       </div>
 
-      {/* Single Calm Chart Stage (1 chart at a time — ZERO visual noise!) */}
+      {/* Single Calm Chart Stage (1 chart at a time — lazy-loaded!) */}
       <section className="st-section">
         <div className="st-panel-pad">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}>
               {chartTab === 'weekly'
-                ? 'Evolução semanal de eficiência'
+                ? t('Evolução semanal de eficiência', 'Weekly efficiency trend')
                 : chartTab === 'quadrant'
-                  ? 'Qualidade × tokens por tarefa'
-                  : 'Ritmo diário por assinatura'}
+                  ? t('Qualidade × tokens por tarefa', 'Quality × tokens per task')
+                  : t('Ritmo diário por assinatura', 'Daily burn by subscription')}
             </div>
             <div className="eq-seg">
               <button className={`eq-seg-btn ${chartTab === 'weekly' ? 'active' : ''}`} onClick={() => setChartTab('weekly')}>
-                Semanal
+                {t('Semanal', 'Weekly')}
               </button>
               <button className={`eq-seg-btn ${chartTab === 'quadrant' ? 'active' : ''}`} onClick={() => setChartTab('quadrant')}>
-                Qualidade × Custo
+                {t('Qualidade × Custo', 'Quality × Cost')}
               </button>
               <button className={`eq-seg-btn ${chartTab === 'daily' ? 'active' : ''}`} onClick={() => setChartTab('daily')}>
-                Diário
+                {t('Diário', 'Daily')}
               </button>
             </div>
           </div>
 
-          {chartTab === 'weekly' && <KaizenWeeklyChart weeks={kaizen?.weekly_trend ?? []} />}
-          {chartTab === 'quadrant' && <QuadrantScatterChart points={bench?.quadrant_points ?? []} />}
-          {chartTab === 'daily' && <DailyTrendChart series={bench?.daily_series ?? []} />}
+          <Suspense fallback={<div className="eq-empty">{t('Carregando gráfico…', 'Loading chart…')}</div>}>
+            {chartTab === 'weekly' && <KaizenWeeklyChart weeks={kaizen?.weekly_trend ?? []} />}
+            {chartTab === 'quadrant' && <QuadrantScatterChart points={bench?.quadrant_points ?? []} />}
+            {chartTab === 'daily' && <DailyTrendChart series={bench?.daily_series ?? []} />}
+          </Suspense>
         </div>
       </section>
 
       {/* 5 Clean macOS-Style Action & Diagnosis Rows (Click -> Slide-Over Drawer!) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label">Otimizações & diagnósticos</span>
+          <span className="st-section-label">{t('Otimizações & diagnósticos', 'Optimizations & diagnostics')}</span>
         </div>
 
         <div className="st-panel">
@@ -399,11 +423,17 @@ export function HealthView({
             <div className="st-row-left">
               <div className="st-row-icon"><Layers size={15} /></div>
               <div>
-                <div className="st-row-title">Conexões leves sob demanda</div>
+                <div className="st-row-title">{t('Conexões leves sob demanda', 'On-demand lightweight tools')}</div>
                 <div className="st-row-sub">
                   {gateway
-                    ? `${gateway.total_servers} ferramentas detectadas · ~${fmtTokens(gateway.potential_additional_savings)} tok/turno recuperáveis`
-                    : 'Carregue ferramentas só quando precisar, sem gastar o Turno 0.'}
+                    ? t(
+                        `${gateway.total_servers} ferramentas detectadas · ~${fmtTokens(gateway.potential_additional_savings)} tok/turno recuperáveis`,
+                        `${gateway.total_servers} servers detected · ~${fmtTokens(gateway.potential_additional_savings)} tok/turn recoverable`
+                      )
+                    : t(
+                        'Carregue ferramentas só quando precisar, sem gastar o Turno 0.',
+                        'Load external tools only when needed instead of paying Turn-0 schema tax.'
+                      )}
                 </div>
               </div>
             </div>
@@ -420,11 +450,14 @@ export function HealthView({
             <div className="st-row-left">
               <div className="st-row-icon"><Terminal size={15} /></div>
               <div>
-                <div className="st-row-title">Modo enxuto no terminal</div>
+                <div className="st-row-title">{t('Modo enxuto no terminal', 'Lean terminal mode')}</div>
                 <div className="st-row-sub">
-                  Corta 60–90% de ruído em logs de teste e git mantendo 100% dos erros
+                  {t(
+                    'Corta 60–90% de ruído em logs de teste e git preservando erros críticos',
+                    'Strips 60–90% of repetitive build/test/git noise while keeping key errors'
+                  )}
                   {filterStats && filterStats.commands_7d > 0
-                    ? ` · ${filterStats.commands_7d} comandos nos últimos 7d`
+                    ? t(` · ${filterStats.commands_7d} comandos nos últimos 7d`, ` · ${filterStats.commands_7d} commands in last 7d`)
                     : ''}
                 </div>
               </div>
@@ -449,11 +482,17 @@ export function HealthView({
             <div className="st-row-left">
               <div className="st-row-icon"><Activity size={15} /></div>
               <div>
-                <div className="st-row-title">Raio-X de conversas pesadas</div>
+                <div className="st-row-title">{t('Raio-X de conversas pesadas', 'Heavy sessions X-Ray')}</div>
                 <div className="st-row-sub">
                   {obeseCount > 0
-                    ? `${obeseCount} conversa(s) passaram de 120k tokens — veja o turno exato do salto.`
-                    : 'Nenhuma conversa obesa detectada nos últimos dias.'}
+                    ? t(
+                        `${obeseCount} conversa(s) passaram de 120k tokens — veja o turno exato do salto.`,
+                        `${obeseCount} session(s) exceeded 120k tokens — inspect the exact spike turn.`
+                      )
+                    : t(
+                        'Nenhuma conversa obesa detectada nos últimos dias.',
+                        'No oversized sessions detected in the last few days.'
+                      )}
                 </div>
               </div>
             </div>
@@ -468,9 +507,12 @@ export function HealthView({
             <div className="st-row-left">
               <div className="st-row-icon"><FlaskConical size={15} /></div>
               <div>
-                <div className="st-row-title">Melhorias & aprendizado contínuo</div>
+                <div className="st-row-title">{t('Melhorias & aprendizado contínuo', 'Kaizen & continuous learning')}</div>
                 <div className="st-row-sub">
-                  Experimentos Antes × Depois, extrator automático das suas correções e higiene da memória.
+                  {t(
+                    'Experimentos Antes × Depois, extrator automático das suas correções e higiene da memória.',
+                    'Before × After experiments, automatic correction distiller, and memory hygiene.'
+                  )}
                 </div>
               </div>
             </div>
@@ -485,11 +527,14 @@ export function HealthView({
             <div className="st-row-left">
               <div className="st-row-icon"><FileSpreadsheet size={15} /></div>
               <div>
-                <div className="st-row-title">Relatório completo da IA local</div>
+                <div className="st-row-title">{t('Relatório completo da IA local', 'Full local AI editorial report')}</div>
                 <div className="st-row-sub">
                   {insights?.latest
                     ? insights.latest.narrative.headline
-                    : 'Análise editorial gerada gratuitamente no tempo ocioso da sua GPU.'}
+                    : t(
+                        'Análise editorial gerada gratuitamente no tempo ocioso da sua GPU.',
+                        'Editorial analysis generated during your local GPU idle time (zero API fees).'
+                      )}
                 </div>
               </div>
             </div>
@@ -657,7 +702,9 @@ export function HealthView({
                   <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginBottom: 12 }}>
                     {waterfall.culprit_summary}
                   </div>
-                  <SessionWaterfallChart turns={waterfall.turns} />
+                  <Suspense fallback={<div className="eq-empty">{t('Carregando gráfico…', 'Loading chart…')}</div>}>
+                    <SessionWaterfallChart turns={waterfall.turns} />
+                  </Suspense>
                 </div>
               )}
             </div>

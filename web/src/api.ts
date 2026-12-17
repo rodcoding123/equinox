@@ -1304,8 +1304,11 @@ export interface OmbroItem {
   project: string;
   state: 'needs_you' | 'running' | 'ready' | 'inbox' | 'lease' | string;
   title: string;
+  title_en?: string;
   detail: string;
+  detail_en?: string;
   age_label: string;
+  age_label_en?: string;
 }
 
 export interface OmbroSnapshot {
@@ -1405,6 +1408,7 @@ export interface ProviderLanePulse {
   session_count: number;
   status_pt: string;
   detail_pt: string;
+  detail_en?: string;
 }
 
 export interface PeerReviewVote {

@@ -39,13 +39,13 @@ pub struct NewMemory {
 }
 
 /// Single authoritative realized-savings rule across ALL Equinox views, ledgers, MCP tools, and APIs:
-/// ONLY work orders with `status IN ('succeeded', 'applied')` AND `verify_passed != Some(false)` earn realized savings.
+/// ONLY POSITIVELY VERIFIED (`verify_passed == Some(true)`) work orders with `status IN ('succeeded', 'applied')` earn realized savings!
 pub fn realized_work_order_tokens_saved(
     status: &str,
     verify_passed: Option<bool>,
     raw_tokens: i64,
 ) -> i64 {
-    if (status == "succeeded" || status == "applied") && verify_passed != Some(false) {
+    if (status == "succeeded" || status == "applied") && verify_passed == Some(true) {
         raw_tokens.max(0)
     } else {
         0
@@ -93,6 +93,9 @@ pub struct WorkOrder {
     pub quality_score: i64,
     #[serde(default)]
     pub audit_report: Option<String>,
+    /// SHA-256 hex digest of the full untruncated git diff at the exact moment verification passed (TOCTOU apply guard).
+    #[serde(default)]
+    pub verified_patch_sha256: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -992,6 +995,7 @@ impl Db {
             "ALTER TABLE work_orders ADD COLUMN tool_errors INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
+            "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT",
             "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
         ] {
             let _ = conn.execute(alter, []);
@@ -1151,9 +1155,9 @@ impl Db {
                 status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
                 frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                 local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
-                tool_errors, quality_score, audit_report,
+                tool_errors, quality_score, audit_report, verified_patch_sha256,
                 created_at, started_at, finished_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
             params![
                 wo.id,
                 wo.title,
@@ -1186,6 +1190,7 @@ impl Db {
                 wo.tool_errors,
                 wo.quality_score,
                 wo.audit_report,
+                wo.verified_patch_sha256,
                 wo.created_at,
                 wo.started_at,
                 wo.finished_at
@@ -1204,8 +1209,8 @@ impl Db {
                 git_diff = ?12, summary = ?13, error = ?14,
                 local_model = ?15, task_category = ?16, duration_ms = ?17,
                 diff_lines_added = ?18, diff_lines_removed = ?19, tool_errors = ?20,
-                quality_score = ?21, audit_report = ?22,
-                started_at = ?23, finished_at = ?24
+                quality_score = ?21, audit_report = ?22, verified_patch_sha256 = ?23,
+                started_at = ?24, finished_at = ?25
              WHERE id = ?1",
             params![
                 wo.id,
@@ -1230,6 +1235,7 @@ impl Db {
                 wo.tool_errors,
                 wo.quality_score,
                 wo.audit_report,
+                wo.verified_patch_sha256,
                 wo.started_at,
                 wo.finished_at
             ],
@@ -1246,7 +1252,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, verified_patch_sha256
              FROM work_orders WHERE id = ?1",
             params![id],
             map_work_order_row,
@@ -1264,7 +1270,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, verified_patch_sha256
              FROM work_orders ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_work_order_row)?;
@@ -1284,7 +1290,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, verified_patch_sha256
              FROM work_orders WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![since_iso, limit as i64], map_work_order_row)?;
@@ -1732,14 +1738,23 @@ impl Db {
              FROM events ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let kind: String = r.get(1)?;
+            let title: String = r.get(3)?;
+            let raw_saved: i64 = r.get(6)?;
+            // Historical failed offload events must NEVER surface legacy estimated tokens as realized savings!
+            let tokens_saved = if kind == "offload" && title.to_ascii_lowercase().contains("(failed)") {
+                0
+            } else {
+                raw_saved
+            };
             Ok(TransitEvent {
                 id: r.get(0)?,
-                kind: r.get(1)?,
+                kind,
                 provider: r.get(2)?,
-                title: r.get(3)?,
+                title,
                 detail: r.get(4)?,
                 tokens_local: r.get(5)?,
-                tokens_saved: r.get(6)?,
+                tokens_saved,
                 created_at: r.get(7)?,
             })
         })?;
@@ -1756,14 +1771,15 @@ impl Db {
             conn.query_row(
                 "SELECT
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') AND verify_passed = 1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'escalated' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(local_tokens_in + local_tokens_out), 0),
-                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN frontier_tokens_saved ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'applied') AND verify_passed = 1 THEN frontier_tokens_saved ELSE 0 END), 0)
                  FROM work_orders",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
+        // Note: `task_runs` schema has no `applied`/`verify_passed` columns — `status = 'succeeded'` is its exact verified completion state.
         let (total_runs, t0_t1, t2_t3, run_local_tok, run_saved_tok): (i64, i64, i64, i64, i64) =
             conn.query_row(
                 "SELECT
@@ -1845,12 +1861,12 @@ impl Db {
             ensure_row(&mut map, p);
         }
 
-        // 1. Work Orders (authoritative rule: ONLY verified succeeded/applied jobs earn realized saved tokens!)
+        // 1. Work Orders (authoritative rule: ONLY positively verified `verify_passed = 1` succeeded/applied jobs earn realized savings!)
         {
             let mut stmt = conn.prepare(
                 "SELECT requested_by, local_tokens_in + local_tokens_out,
-                        CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN frontier_tokens_saved ELSE 0 END,
-                        CASE WHEN status IN ('succeeded', 'applied') AND COALESCE(verify_passed, 1) != 0 THEN 1 ELSE 0 END
+                        CASE WHEN status IN ('succeeded', 'applied') AND verify_passed = 1 THEN frontier_tokens_saved ELSE 0 END,
+                        CASE WHEN status IN ('succeeded', 'applied') AND verify_passed = 1 THEN 1 ELSE 0 END
                  FROM work_orders
                  WHERE created_at >= ?1",
             )?;
@@ -1914,6 +1930,7 @@ impl Db {
                 [since_iso],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            // `task_runs` schema has no `applied`/`verify_passed` columns; `status = 'succeeded'` is its exact verified state.
             let (run_local, run_saved): (i64, i64) = conn.query_row(
                 "SELECT COALESCE(SUM(local_tokens), 0),
                         COALESCE(SUM(CASE WHEN status = 'succeeded' THEN frontier_tokens_saved ELSE 0 END), 0)
@@ -4066,6 +4083,7 @@ fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
         tool_errors: r.get::<_, i64>(28).unwrap_or(0),
         quality_score: r.get::<_, i64>(29).unwrap_or(0),
         audit_report: r.get::<_, Option<String>>(30).unwrap_or(None),
+        verified_patch_sha256: r.get::<_, Option<String>>(34).unwrap_or(None),
         created_at: r.get(31)?,
         started_at: r.get(32)?,
         finished_at: r.get(33)?,
@@ -4173,6 +4191,7 @@ mod tests {
             tool_errors: 0,
             quality_score: 0,
             audit_report: None,
+            verified_patch_sha256: None,
             created_at: now.clone(),
             started_at: Some(now),
             finished_at: None,

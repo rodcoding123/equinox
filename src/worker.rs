@@ -764,6 +764,7 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         tool_errors: 0,
         quality_score: 0,
         audit_report: None,
+        verified_patch_sha256: None,
         created_at: now,
         started_at: None,
         finished_at: None,
@@ -1447,9 +1448,20 @@ Rules:
         }
     }
 
-    // Authoritative realized-savings policy: failed or unverified work orders earn ZERO saved tokens!
+    // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
     wo.frontier_tokens_saved =
         crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
+
+    // Bind verified worktree patch digest (SHA-256 of full untruncated diff) so apply_worktree_to_repo rejects post-verify TOCTOU mutations!
+    if wo.status == "succeeded" && wo.verify_passed == Some(true) {
+        if let Some(ref wt_str) = wo.worktree_path {
+            if let Ok(full_diff) = capture_full_worktree_diff_raw(Path::new(wt_str)) {
+                if !full_diff.trim().is_empty() {
+                    wo.verified_patch_sha256 = Some(sha256_hex(&full_diff));
+                }
+            }
+        }
+    }
 
     let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
     wo.diff_lines_added = added;
@@ -1732,9 +1744,9 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     let mut wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
-    if wo.status != "succeeded" || wo.verify_passed == Some(false) {
+    if wo.status != "succeeded" || wo.verify_passed != Some(true) {
         return Err(anyhow!(
-            "Recusado: Work Order `{wo_id}` não pode ser aplicado porque falhou ou não passou na verificação (status=`{}`, verify_passed={:?}). Corrija e re-verifique antes de aplicar.",
+            "Recusado: Work Order `{wo_id}` só pode ser aplicado após verificação positiva (`status=succeeded` e `verify_passed=true`; atual: status=`{}`, verify_passed={:?}).",
             wo.status,
             wo.verify_passed
         ));
@@ -1748,10 +1760,24 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     let repo_root = git_toplevel(repo_raw).unwrap_or_else(|| repo_raw.to_path_buf());
     let repo = repo_root.as_path();
 
-    // Stage and commit inside worktree so we can merge cleanly or export patch
-    let diff = capture_git_diff(wt)?;
+    // Capture full untruncated deterministic patch and verify SHA-256 matches the exact verified snapshot (zero TOCTOU!)
+    let diff = capture_full_worktree_diff_raw(wt)?;
     if diff.trim().is_empty() {
         return Err(anyhow!("Worktree has no changes to apply"));
+    }
+    let live_sha = sha256_hex(&diff);
+    match wo.verified_patch_sha256.as_deref() {
+        Some(expected) if expected == live_sha => {}
+        Some(_) => {
+            return Err(anyhow!(
+                "Recusado (TOCTOU): o patch na worktree de `{wo_id}` foi modificado após a verificação. Re-verifique antes de aplicar."
+            ));
+        }
+        None => {
+            return Err(anyhow!(
+                "Recusado: Work Order `{wo_id}` não possui hash de patch verificado (`verified_patch_sha256`). Re-verifique antes de aplicar."
+            ));
+        }
     }
 
     let patch_file = std::env::temp_dir().join(format!("{}.patch", wo.id));
@@ -2895,7 +2921,14 @@ fn strip_tool_call_xml(text: &str) -> String {
         .to_string()
 }
 
-fn capture_git_diff(dir: &Path) -> Result<String> {
+fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn capture_full_worktree_diff_raw(dir: &Path) -> Result<String> {
     // Include untracked files in diff via temporary intent-to-add (`git add -N .`) inside isolated worktree
     let _ = Command::new("git")
         .arg("-C")
@@ -2905,9 +2938,13 @@ fn capture_git_diff(dir: &Path) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["diff", "--no-color"])
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
         .output()?;
-    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn capture_git_diff(dir: &Path) -> Result<String> {
+    let diff = capture_full_worktree_diff_raw(dir)?;
     Ok(truncate(&diff, 32_000))
 }
 
@@ -2940,17 +2977,25 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
                 if !diff.is_empty() && !diff.ends_with('\n') {
                     diff.push('\n');
                 }
-                if let Ok(content) = std::fs::read_to_string(&full) {
-                    let lines: Vec<&str> = content.lines().collect();
-                    diff.push_str(&format!(
-                        "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                        lines.len()
-                    ));
-                    for line in lines {
-                        diff.push('+');
-                        diff.push_str(line);
-                        diff.push('\n');
+                if let Ok(bytes) = std::fs::read(&full) {
+                    if !bytes.contains(&0) {
+                        if let Ok(content) = String::from_utf8(bytes) {
+                            let lines: Vec<&str> = content.lines().collect();
+                            diff.push_str(&format!(
+                                "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                                lines.len()
+                            ));
+                            for line in lines {
+                                diff.push('+');
+                                diff.push_str(line);
+                                diff.push('\n');
+                            }
+                            continue;
+                        }
                     }
+                    diff.push_str(&format!(
+                        "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
+                    ));
                 } else {
                     diff.push_str(&format!(
                         "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n"
