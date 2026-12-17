@@ -5,6 +5,7 @@ mod adaptive;
 mod agora;
 mod api;
 mod arena;
+mod arena_verifier;
 mod bootstrap;
 mod brain;
 mod catalog;

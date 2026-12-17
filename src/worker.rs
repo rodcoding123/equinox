@@ -1331,6 +1331,31 @@ Rules:
                 finished_summary.unwrap_or_default()
             ));
         } else {
+            // Fast 35ms auto syntax gate for plain JS/MJS/CJS files when caller omitted verify_cmd
+            if wo.verify_passed.is_none() && crate::arena_verifier::node_available() {
+                for tf in &touched_files {
+                    let low = tf.to_ascii_lowercase();
+                    if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+                        let abs = workspace_dir.join(tf);
+                        if abs.is_file() {
+                            if let Ok(out) = Command::new("node")
+                                .args(["--check", &abs.to_string_lossy()])
+                                .output()
+                            {
+                                if !out.status.success() {
+                                    let err_txt = String::from_utf8_lossy(&out.stderr);
+                                    wo.verify_passed = Some(false);
+                                    wo.verify_output = Some(format!(
+                                        "Auto syntax gate (`node --check {tf}`) falhou:\n{}",
+                                        err_txt.chars().take(400).collect::<String>()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let passed = wo.verify_passed.unwrap_or(true);
             wo.status = if passed {
                 "succeeded".to_string()
@@ -1749,11 +1774,11 @@ pub fn count_diff_lines(diff: &str) -> (i64, i64) {
     (added, removed)
 }
 
-/// Transparent empirical quality score (0..=100) for a local Work Order:
-/// - 45% verify_cmd pass rate
-/// - 25% real code delivery (non-empty diff when edits expected, not failed)
-/// - 20% execution efficiency (low tool errors & reasonable step count)
-/// - 10% clean application/completion bonus
+/// Equinox Unified 4-Pillar Quality Score (0..=100) — exact same scale as Arena & Insights:
+/// - 50% Corretude Verificada (`verify_cmd` pass = 50, fail = 0 [hard cap <=38], unverified = 25 [hard cap <=75])
+/// - 25% Conformidade / Entrega (non-empty diff = 15 + zero tool errors = 10)
+/// - 15% Resiliência / Status Final (`applied` = 15, `succeeded` = 12, `escalated` = 5, `failed` = 0)
+/// - 10% Eficiência de Passos (`steps_taken / max_steps`)
 pub fn compute_work_order_quality_score(
     status: &str,
     verify_passed: Option<bool>,
@@ -1766,46 +1791,63 @@ pub fn compute_work_order_quality_score(
     if status == "queued" || status == "running" {
         return 0;
     }
-    let verify_pts: f64 = match verify_passed {
-        Some(true) => 45.0,
-        Some(false) => 5.0,
+    // Pillar 1: Corretude Verificada (50%)
+    let correctness_pts: f64 = match verify_passed {
+        Some(true) => 50.0,
+        Some(false) => 0.0,
         None => {
             if status == "succeeded" || status == "applied" {
-                32.0
+                25.0
             } else {
-                8.0
+                5.0
             }
         }
     };
+    // Pillar 2: Conformidade / Entrega (25% = 15 diff + 10 clean tools)
     let delivery_pts: f64 = if diff_lines > 0 {
-        25.0
+        15.0
     } else if !expected_edits && (status == "succeeded" || status == "applied") {
-        20.0
+        12.0
     } else {
         0.0
     };
+    let err_penalty = (tool_errors as f64 * 3.5).min(10.0);
+    let compliance_pts = delivery_pts + (10.0 - err_penalty).max(0.0);
+
+    // Pillar 3: Resiliência / Conclusão (15%)
+    let resilience_pts = match status {
+        "applied" => 15.0,
+        "succeeded" => 12.0,
+        "escalated" => 5.0,
+        _ => 0.0,
+    };
+
+    // Pillar 4: Eficiência (10%)
     let step_ratio = if max_steps > 0 {
         (steps_taken as f64) / (max_steps as f64)
     } else {
         0.5
     };
-    let step_penalty = if step_ratio >= 0.95 { 10.0 } else if step_ratio > 0.75 { 5.0 } else { 0.0 };
-    let err_penalty = (tool_errors as f64 * 3.5).min(14.0);
-    let efficiency_pts = (20.0 - step_penalty - err_penalty).max(0.0);
-    let completion_pts = match status {
-        "applied" => 10.0,
-        "succeeded" => 8.0,
-        "escalated" => 4.0,
-        _ => 0.0,
+    let efficiency_pts = if step_ratio <= 0.55 {
+        10.0
+    } else if step_ratio <= 0.80 {
+        7.0
+    } else {
+        3.0
     };
-    let mut total = (verify_pts + delivery_pts + efficiency_pts + completion_pts).round() as i64;
-    if status == "failed" {
-        total = total.min(48);
+
+    let mut total = (correctness_pts + compliance_pts + resilience_pts + efficiency_pts).round() as i64;
+    // Honest anti-inflation caps matching Arena & Insights!
+    if matches!(verify_passed, Some(false)) || status == "failed" {
+        total = total.min(38);
+    } else if verify_passed.is_none() {
+        // Never inflate unverified deliveries to 85-98/100!
+        total = total.min(75);
     }
     total.clamp(0, 100)
 }
 
-/// Backfills newly added v2.0 quality/category/diff metrics on historical Work Orders once on boot.
+/// Backfills & recalibrates Work Order quality scores to the Unified v2 4-Pillar Rubric on boot.
 pub fn backfill_historical_work_orders(db: &Db, default_model: &str) -> Result<usize> {
     let all = db.list_work_orders(500)?;
     let mut updated = 0usize;
@@ -1813,7 +1855,10 @@ pub fn backfill_historical_work_orders(db: &Db, default_model: &str) -> Result<u
         if wo.status == "running" || wo.status == "queued" {
             continue;
         }
-        let needs_score = wo.quality_score == 0;
+        let inflated_unverified = wo.verify_passed.is_none() && wo.quality_score > 75;
+        let inflated_failed = (matches!(wo.verify_passed, Some(false)) || wo.status == "failed")
+            && wo.quality_score > 38;
+        let needs_score = wo.quality_score == 0 || inflated_unverified || inflated_failed;
         let needs_model = wo.local_model.trim().is_empty();
         let needs_cat = wo.task_category.trim().is_empty() || wo.task_category == "other";
         if !needs_score && !needs_model && !needs_cat {

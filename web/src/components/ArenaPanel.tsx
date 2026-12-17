@@ -73,6 +73,28 @@ function scoreTone(score: number): 'green' | 'amber' | 'red' {
   return 'red';
 }
 
+function verifierLabel(v?: string): { text: string; tone: 'green' | 'blue' | 'amber' | 'gray' } | null {
+  if (!v) return null;
+  switch (v) {
+    case 'aider_patch+node_exec':
+      return { text: 'Aider Patch + Node.js', tone: 'green' };
+    case 'node_exec':
+      return { text: 'Node.js Sandbox', tone: 'green' };
+    case 'mutation_test':
+      return { text: 'Mutação (4 bugs)', tone: 'green' };
+    case 'bfcl_schema':
+      return { text: 'BFCL Schema Estrito', tone: 'blue' };
+    case 'ifeval_strict':
+      return { text: 'IFEval Estrito', tone: 'blue' };
+    case 'aider_patch':
+      return { text: 'Aider Patch', tone: 'amber' };
+    case 'json_parse':
+      return { text: 'JSON Parse', tone: 'blue' };
+    default:
+      return { text: 'Rubrica Estática', tone: 'gray' };
+  }
+}
+
 function curatedBadge(curatedBy?: string): { label: string; tone: 'blue' | 'green' | 'amber' | 'gray' } | null {
   const c = (curatedBy || '').trim().toLowerCase();
   if (!c || c === 'builtin') return null;
@@ -100,7 +122,7 @@ function isFlippedPair(runId: string, taskId: string): boolean {
 
 export function ArenaPanel({ onRefresh, onToast }: Props) {
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
-  const [selectedSuite, setSelectedSuite] = useState<string>('codigo_tools');
+  const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   const [selectedModels, setSelectedModels] = useState<string[]>(() => {
     const cached = getCached<ArenaOverview>('arena');
     return cached?.installed_models ?? [];
@@ -110,7 +132,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       getCached<ArenaOverview>('arena')?.progress ?? {
         running: false,
         run_id: null,
-        suite: 'codigo_tools',
+        suite: 'harness_pro',
         current_model: null,
         current_task_title: null,
         completed_steps: 0,
@@ -784,6 +806,31 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               </button>
             ))}
           </div>
+          <div
+            style={{
+              marginTop: 8,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+              fontSize: 11,
+              color: 'var(--eq-ink-3)',
+            }}
+          >
+            <span>
+              <strong>Régua Unificada Equinox (Arena · Work Orders · Saúde):</strong> 50% Corretude Verificada · 25% Formato/Schema · 15% Edge-Cases/Retrabalho · 10% Velocidade
+            </span>
+            {data?.node_runtime_available ? (
+              <span className="eq-pill green" style={{ fontSize: 10, padding: '1px 7px' }}>
+                Execução real Node.js ativa
+              </span>
+            ) : (
+              <span className="eq-pill amber" style={{ fontSize: 10, padding: '1px 7px' }}>
+                Modo estático (instale Node.js p/ sandbox)
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Live Progress Strip (ONLY while running) */}
@@ -1145,6 +1192,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                 Reaproveitado{mr.tested_at ? ` · ${fmtTime(mr.tested_at)}` : ''}
                               </span>
                             )}
+                            {activeRun.rubric_version === 'v2_unified_50_25_15_10' && mr.tasks.length > 0 && (
+                              <span
+                                className={`eq-pill ${scoreTone(mr.strict_pass_rate_pct ?? 0)}`}
+                                style={{ fontFamily: 'inherit', fontSize: 10.5 }}
+                                title="Taxa estrita pass@1 (só conta como aprovado se Corretude >= 80 e Formato >= 70)"
+                              >
+                                pass@1: {mr.strict_pass_count ?? 0}/{mr.tasks.length} ({Math.round(mr.strict_pass_rate_pct ?? 0)}%)
+                              </span>
+                            )}
                             {jScore != null && (
                               <span className="eq-pill blue" style={{ fontFamily: 'inherit' }}>
                                 Juiz: {Math.round(jScore)}/100
@@ -1168,7 +1224,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             )}
                           </div>
                           <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                            Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                            {activeRun.rubric_version === 'v2_unified_50_25_15_10' ? (
+                              <>
+                                Corretude <strong>{Math.round(mr.correctness_avg ?? 0)}%</strong> · Formato {Math.round(mr.compliance_avg ?? 0)}% · Edge {Math.round(mr.resilience_avg ?? 0)}% · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                              </>
+                            ) : (
+                              <>
+                                Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                              </>
+                            )}
                           </div>
                           {mCtx && (
                             <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1295,7 +1359,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                   }}
                                   onClick={() => setInspectedCell({ model: mr.model, outcome: cell })}
                                 >
-                                  {cell.total_score} · {cell.tokens_per_sec.toFixed(0)} t/s
+                                  {activeRun.rubric_version === 'v2_unified_50_25_15_10'
+                                    ? `${cell.strict_passed ? '✓' : '✗'} ${cell.total_score} · ${cell.tokens_per_sec.toFixed(0)} t/s`
+                                    : `${cell.total_score} · ${cell.tokens_per_sec.toFixed(0)} t/s`}
                                 </button>
                               </td>
                             );
@@ -1316,10 +1382,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         border: '1px solid var(--eq-line)',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          <span className="mono">{inspectedCell.model}</span> — {inspectedCell.outcome.task_title}
-                          <span style={{ marginLeft: 8, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="mono">{inspectedCell.model}</span>
+                          <span>— {inspectedCell.outcome.task_title}</span>
+                          {(() => {
+                            const vb = verifierLabel(inspectedCell.outcome.verified_by);
+                            return vb ? (
+                              <span className={`eq-pill ${vb.tone}`} style={{ fontSize: 10 }}>
+                                {vb.text}
+                              </span>
+                            ) : null;
+                          })()}
+                          <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)' }}>
                             {inspectedCell.outcome.tokens_per_sec} tok/s · {(inspectedCell.outcome.duration_ms / 1000).toFixed(1)}s
                           </span>
                         </div>
@@ -1327,6 +1402,23 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           <X size={13} />
                         </button>
                       </div>
+
+                      {inspectedCell.outcome.verified_by && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                          <span className={`eq-pill ${scoreTone(inspectedCell.outcome.correctness_score ?? 0)}`}>
+                            Corretude (50%): {inspectedCell.outcome.correctness_score ?? 0}
+                          </span>
+                          <span className={`eq-pill ${scoreTone(inspectedCell.outcome.compliance_score ?? 0)}`}>
+                            Formato (25%): {inspectedCell.outcome.compliance_score ?? 0}
+                          </span>
+                          <span className={`eq-pill ${scoreTone(inspectedCell.outcome.resilience_score ?? 0)}`}>
+                            Edge-Cases (15%): {inspectedCell.outcome.resilience_score ?? 0}
+                          </span>
+                          <span className="eq-pill gray">
+                            Eficiência (10%): {inspectedCell.outcome.efficiency_score ?? 0}
+                          </span>
+                        </div>
+                      )}
 
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                         {inspectedCell.outcome.checks.map((c) => (

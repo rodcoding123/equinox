@@ -1577,8 +1577,11 @@ fn parse_gemini_facet(
 /// Transparent deterministic quality/fluidity score (0..=100) for a frontier AI session:
 /// - 40% tool execution accuracy (1 - error_rate)
 /// - 30% low friction (penalizes 3+ consecutive error loops)
-/// - 20% context & cache efficiency (high cache hit + disciplined billable tokens/task)
-/// - 10% ecosystem collaboration (shared memory / offload / hooks used)
+/// Equinox Unified 4-Pillar Quality Score (0..=100) for Frontier Sessions — same 50/25/15/10 scale as Arena & Work Orders:
+/// - 50% Corretude (low tool execution error rate)
+/// - 25% Conformidade (zero friction / retry loops per task)
+/// - 15% Resiliência (disciplined token budget without bloated sessions)
+/// - 10% Eficiência (prompt cache hit ratio + ecosystem reuse)
 pub fn compute_frontier_quality_score(
     billable_tokens: u64,
     cache_read_tokens: u64,
@@ -1591,30 +1594,37 @@ pub fn compute_frontier_quality_score(
     let err_rate = if tool_calls > 0 {
         (tool_errors as f64 / tool_calls as f64).min(1.0)
     } else {
-        0.05
+        0.08
     };
-    let accuracy_pts = (1.0 - err_rate) * 40.0;
+    // Pillar 1: Corretude (50%)
+    let correctness_pts = (1.0 - err_rate) * 50.0;
 
+    // Pillar 2: Conformidade / Zero Fricção (25%)
     let friction_ratio = (friction_loops as f64 / real_tasks.max(1) as f64).min(1.0);
-    let friction_pts = (1.0 - friction_ratio) * 30.0;
+    let compliance_pts = (1.0 - friction_ratio) * 25.0;
 
+    // Pillar 3: Resiliência / Disciplina de Escopo (15%)
+    let avg_tok = billable_tokens / real_tasks.max(1);
+    let resilience_pts = if avg_tok <= 120_000 {
+        15.0
+    } else if avg_tok <= 350_000 {
+        11.0
+    } else if avg_tok <= 800_000 {
+        6.0
+    } else {
+        2.0
+    };
+
+    // Pillar 4: Eficiência de Cache & Reuso (10%)
     let cache_ratio = if billable_tokens + cache_read_tokens > 0 {
         cache_read_tokens as f64 / (billable_tokens + cache_read_tokens) as f64
     } else {
-        0.5
+        0.4
     };
-    let avg_tok = billable_tokens / real_tasks.max(1);
-    let bloat_penalty = if avg_tok > 800_000 {
-        8.0
-    } else if avg_tok > 300_000 {
-        4.0
-    } else {
-        0.0
-    };
-    let efficiency_pts = ((cache_ratio * 20.0) - bloat_penalty).clamp(2.0, 20.0);
-    let eco_pts = if used_equinox { 10.0 } else { 4.0 };
+    let eco_bonus = if used_equinox { 2.0 } else { 0.0 };
+    let efficiency_pts = (cache_ratio * 8.0 + eco_bonus).clamp(0.0, 10.0);
 
-    (accuracy_pts + friction_pts + efficiency_pts + eco_pts)
+    (correctness_pts + compliance_pts + resilience_pts + efficiency_pts)
         .round()
         .clamp(0.0, 100.0) as u64
 }

@@ -1470,6 +1470,12 @@ mod tests {
                 system_context: None,
                 tested_at: None,
                 reused_from_run_id: None,
+                correctness_avg: 96.0,
+                compliance_avg: 95.0,
+                resilience_avg: 95.0,
+                efficiency_avg: 90.0,
+                strict_pass_count: 2,
+                strict_pass_rate_pct: 100.0,
             }],
             blind_votes,
             judge_verdict: None,
@@ -1477,6 +1483,7 @@ mod tests {
             system_context: None,
             fresh_models_count: 1,
             reused_models_count: 0,
+            rubric_version: "v2_unified_50_25_15_10".into(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         db.insert_arena_run(

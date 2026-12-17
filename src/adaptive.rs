@@ -905,6 +905,12 @@ pub fn record_possible_rework(
 
         let _ = db.upsert_adaptive_trajectory(&trj);
 
+        // Sync rework penalty straight back to the Work Order's quality_score so every screen speaks 1 truth!
+        if let Ok(Some(mut wo)) = db.get_work_order(&trj.work_order_id) {
+            wo.quality_score = wo.quality_score.saturating_sub(28).min(55);
+            let _ = db.update_work_order(&wo);
+        }
+
         let mut profile = db
             .get_adaptive_profile(&trj.provider, &trj.local_model)
             .ok()

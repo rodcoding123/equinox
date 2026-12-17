@@ -83,6 +83,21 @@ pub struct ArenaTaskOutcome {
     pub output_tokens: u64,
     pub output_preview: String,
     pub error: Option<String>,
+    /// Unified 4-Pillar Rubric (50% correctness, 25% compliance, 15% resilience, 10% efficiency)
+    #[serde(default)]
+    pub correctness_score: u8,
+    #[serde(default)]
+    pub compliance_score: u8,
+    #[serde(default)]
+    pub resilience_score: u8,
+    #[serde(default)]
+    pub efficiency_score: u8,
+    /// Strict pass@1 gate (correctness >= 80 && compliance >= 70)
+    #[serde(default)]
+    pub strict_passed: bool,
+    /// Verification engine: "aider_patch+node_exec" | "node_exec" | "bfcl_schema" | "mutation_test" | "ifeval_strict" | "static_rubric"
+    #[serde(default)]
+    pub verified_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +134,19 @@ pub struct ArenaModelResult {
     pub tested_at: Option<String>,
     #[serde(default)]
     pub reused_from_run_id: Option<String>,
+    /// Unified 4-pillar weighted averages + strict pass@1 count
+    #[serde(default)]
+    pub correctness_avg: f32,
+    #[serde(default)]
+    pub compliance_avg: f32,
+    #[serde(default)]
+    pub resilience_avg: f32,
+    #[serde(default)]
+    pub efficiency_avg: f32,
+    #[serde(default)]
+    pub strict_pass_count: usize,
+    #[serde(default)]
+    pub strict_pass_rate_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +182,8 @@ pub struct ArenaRunResult {
     pub fresh_models_count: usize,
     #[serde(default)]
     pub reused_models_count: usize,
+    #[serde(default)]
+    pub rubric_version: String,
     pub created_at: String,
 }
 
@@ -197,6 +227,10 @@ pub struct ArenaOverview {
     /// Maps each suite id -> installed models already tested on that suite's current enabled tasks
     #[serde(default)]
     pub tested_by_suite: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub node_runtime_available: bool,
+    #[serde(default)]
+    pub rubric_version: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -650,7 +684,8 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
     let existing_ids: HashSet<String> = existing.into_iter().map(|t| t.id).collect();
     let now = Utc::now().to_rfc3339();
 
-    let builtins: Vec<ArenaTaskRow> = vec![
+    let mut builtins: Vec<ArenaTaskRow> = crate::arena_verifier::build_harness_pro_tasks(&now);
+    builtins.extend(vec![
         ArenaTaskRow {
             id: "bi_json_tool".into(),
             suite: "codigo_tools".into(),
@@ -838,7 +873,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             created_at: now.clone(),
             updated_at: now.clone(),
         },
-    ];
+    ]);
 
     for t in builtins {
         if !existing_ids.contains(&t.id) {
@@ -1622,7 +1657,11 @@ pub fn record_blind_vote(
     Ok(run)
 }
 
-/// Deterministic, zero-cost, 100% reproducible scorer for any custom or built-in Arena task.
+/// Deterministic, zero-cost, 100% reproducible scorer using the Equinox Unified 4-Pillar Rubric:
+/// - 50% Corretude Verificada (`correctness`) — real execution (Node.js / Aider Patch / BFCL / Mutation / IFEval)
+/// - 25% Conformidade Estrita (`compliance`) — exact format/schema, zero `<think>` leaks
+/// - 15% Edge-Cases & Resiliência (`resilience`) — hidden edge cases & negative rules
+/// - 10% Eficiência & Prontidão (`efficiency`) — tok/s + latency + conciseness
 pub fn score_arena_output(
     task: &ArenaTaskRow,
     raw_output: &str,
@@ -1630,17 +1669,37 @@ pub fn score_arena_output(
     tokens_per_sec: f32,
     output_tokens: u64,
 ) -> ArenaTaskOutcome {
+    // 1. Prefer real execution / strict schema verifier whenever registered for this task!
+    if let Some(exec_outcome) = crate::arena_verifier::try_verify_task(
+        task,
+        raw_output,
+        duration_ms,
+        tokens_per_sec,
+        output_tokens,
+    ) {
+        return exec_outcome;
+    }
+
+    // 2. Unified 4-pillar heuristic fallback for custom / natural-language / personal prompts
     let trimmed = raw_output.trim();
     let lower = trimmed.to_ascii_lowercase();
     let words = trimmed.split_whitespace().count();
 
     let mut checks: Vec<ArenaCheckResult> = Vec::new();
+    let mut core_hits = 0usize;
+    let mut core_total = 0usize;
+    let mut comp_hits = 0usize;
+    let mut comp_total = 0usize;
+    let mut res_hits = 0usize;
+    let mut res_total = 0usize;
 
     let non_empty = trimmed.len() >= 8;
     checks.push(ArenaCheckResult {
         label: "Resposta válida (não vazia)".into(),
         passed: non_empty,
     });
+    core_total += 1;
+    if non_empty { core_hits += 1; }
 
     let leaked_think = trimmed.contains("<think>")
         || lower.starts_with("thinking process:")
@@ -1649,6 +1708,8 @@ pub fn score_arena_output(
         label: "Sem vazamento de <think>".into(),
         passed: !leaked_think,
     });
+    comp_total += 1;
+    if !leaked_think { comp_hits += 1; }
 
     if task.require_json {
         let json_ok = serde_json::from_str::<Value>(trimmed).is_ok();
@@ -1656,6 +1717,12 @@ pub fn score_arena_output(
             label: "JSON 100% válido (parseável)".into(),
             passed: json_ok,
         });
+        core_total += 1;
+        comp_total += 1;
+        if json_ok {
+            core_hits += 1;
+            comp_hits += 1;
+        }
     }
 
     for needle in &task.must_contain {
@@ -1668,6 +1735,8 @@ pub fn score_arena_output(
             label: format!("Contém `{n}`"),
             passed: hit,
         });
+        core_total += 1;
+        if hit { core_hits += 1; }
     }
 
     for bad in &task.must_not_contain {
@@ -1680,6 +1749,8 @@ pub fn score_arena_output(
             label: format!("Evita `{b}`"),
             passed: clean,
         });
+        res_total += 1;
+        if clean { res_hits += 1; }
     }
 
     if let Some(max_w) = task.max_words {
@@ -1689,45 +1760,54 @@ pub fn score_arena_output(
                 label: format!("Enxuto (<= {max_w} palavras · deu {words})"),
                 passed: ok,
             });
+            comp_total += 1;
+            if ok { comp_hits += 1; }
         }
     }
 
     let total_checks = checks.len().max(1);
     let passed_checks = checks.iter().filter(|c| c.passed).count();
 
-    let mut quality = ((passed_checks as f32 / total_checks as f32) * 100.0).round();
+    let mut correctness = if !non_empty {
+        0u8
+    } else {
+        ((core_hits as f32 / core_total.max(1) as f32) * 100.0).round() as u8
+    };
+    let mut compliance = if !non_empty {
+        0u8
+    } else {
+        ((comp_hits as f32 / comp_total.max(1) as f32) * 100.0).round() as u8
+    };
     if leaked_think {
-        quality = (quality - 18.0).max(0.0);
+        compliance = compliance.saturating_sub(35);
+        correctness = correctness.saturating_sub(15);
     }
-    if !non_empty {
-        quality = 0.0;
-    }
-    let quality_score = quality.clamp(0.0, 100.0) as u8;
-
-    let tps_pts = if tokens_per_sec >= 90.0 {
-        100.0
-    } else if tokens_per_sec >= 55.0 {
-        80.0 + ((tokens_per_sec - 55.0) / 35.0) * 20.0
-    } else if tokens_per_sec >= 25.0 {
-        55.0 + ((tokens_per_sec - 25.0) / 30.0) * 25.0
-    } else if tokens_per_sec > 0.0 {
-        (tokens_per_sec / 25.0) * 55.0
+    let resilience = if !non_empty {
+        0u8
+    } else if res_total > 0 {
+        ((res_hits as f32 / res_total as f32) * 100.0).round() as u8
     } else {
-        40.0
+        // Without negative/edge checks, mirror correctness gently
+        correctness
     };
-    let lat_penalty = if duration_ms > 20_000 {
-        22.0
-    } else if duration_ms > 10_000 {
-        10.0
-    } else {
-        0.0
-    };
-    let speed_score = (tps_pts - lat_penalty).clamp(10.0, 100.0).round() as u8;
+    let efficiency = crate::arena_verifier::compute_efficiency_score(
+        duration_ms,
+        tokens_per_sec,
+        words,
+        task.max_words,
+    );
 
-    let total_score = ((quality_score as f32 * 0.75) + (speed_score as f32 * 0.25))
+    let pillars = crate::arena_verifier::UnifiedPillarScores {
+        correctness,
+        compliance,
+        resilience,
+        efficiency,
+    };
+    let total_score = pillars.weighted_total();
+    let quality_score = ((correctness as f32 * 50.0 + compliance as f32 * 25.0 + resilience as f32 * 15.0)
+        / 90.0)
         .round()
         .clamp(0.0, 100.0) as u8;
-
     let preview: String = trimmed.chars().take(750).collect();
 
     ArenaTaskOutcome {
@@ -1736,7 +1816,7 @@ pub fn score_arena_output(
         category: task.category.clone(),
         weight: task.weight,
         quality_score,
-        speed_score,
+        speed_score: efficiency,
         total_score,
         passed_checks,
         total_checks,
@@ -1746,11 +1826,18 @@ pub fn score_arena_output(
         output_tokens,
         output_preview: preview,
         error: None,
+        correctness_score: correctness,
+        compliance_score: compliance,
+        resilience_score: resilience,
+        efficiency_score: efficiency,
+        strict_passed: pillars.strict_passed(),
+        verified_by: if task.require_json { "json_parse" } else { "static_rubric" }.into(),
     }
 }
 
 fn suite_label(suite: &str) -> &'static str {
     match suite {
+        "harness_pro" => "Harness² Pro (Execução Real)",
         "personal" => "Meu Stack Real",
         "codigo_tools" => "Código & Tool Calling",
         "raciocinio" => "Raciocínio & Debug",
@@ -1761,8 +1848,8 @@ fn suite_label(suite: &str) -> &'static str {
     }
 }
 
-/// Deterministic FNV-1a fingerprint of the exact task list so incremental runs only reuse
-/// results that ran on the exact same prompts & checks.
+/// Deterministic FNV-1a fingerprint of the exact task list + rubric version so incremental runs
+/// never mix legacy saturated v1 scores with v2 execution-based 4-pillar scores.
 pub fn compute_tasks_fingerprint(tasks: &[ArenaTaskRow]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, bytes: &[u8]| {
@@ -1773,6 +1860,7 @@ pub fn compute_tasks_fingerprint(tasks: &[ArenaTaskRow]) -> String {
         *h ^= 0xff;
         *h = h.wrapping_mul(0x100000001b3);
     };
+    mix(&mut h, b"rubric_v2_unified_50_25_15_10");
     for t in tasks {
         mix(&mut h, t.id.as_bytes());
         mix(&mut h, t.prompt.as_bytes());
@@ -1956,7 +2044,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     }
 
     let count_suite = |s: &str| tasks.iter().filter(|t| t.suite == s && t.enabled).count();
-    let suite_ids = ["personal", "codigo_tools", "raciocinio", "velocidade_resumo", "custom"];
+    let suite_ids = ["harness_pro", "personal", "codigo_tools", "raciocinio", "velocidade_resumo", "custom"];
     let mut tested_by_suite: HashMap<String, Vec<String>> = HashMap::new();
     for sid in suite_ids {
         let stasks: Vec<ArenaTaskRow> = tasks
@@ -1981,6 +2069,12 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let current_system_context = Some(capture_system_context(false));
 
     let suites = vec![
+        ArenaSuiteInfo {
+            id: "harness_pro".into(),
+            label_pt: "Harness² Pro (Execução Real)".into(),
+            description_pt: "Aider SEARCH/REPLACE, EvalPlus (10 testes), BFCL armadilha SQL, LiveCodeBench LRU+TTL, Mutação (4 bugs) e IFEval — ~25-40s/modelo.".into(),
+            task_count: count_suite("harness_pro"),
+        },
         ArenaSuiteInfo {
             id: "personal".into(),
             label_pt: "Meu Stack Real".into(),
@@ -2025,6 +2119,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         runs,
         current_system_context,
         tested_by_suite,
+        node_runtime_available: crate::arena_verifier::node_available(),
+        rubric_version: "v2_unified_50_25_15_10".into(),
     }
 }
 
@@ -2050,7 +2146,7 @@ async fn run_single_ollama_prompt(
             }
         ],
         "options": {
-            "temperature": 0.1,
+            "temperature": 0.0,
             "num_predict": max_tokens
         }
     });
@@ -2108,7 +2204,7 @@ pub async fn start_arena_run(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("codigo_tools")
+        .unwrap_or("harness_pro")
         .to_string();
 
     let all_tasks = if suite == "personal" && !all_tasks.iter().any(|t| t.suite == "personal") {
@@ -2296,7 +2392,12 @@ pub async fn start_arena_run(
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
 
-                let outcome = match run_single_ollama_prompt(&client, model, &task.prompt, 512).await {
+                let max_tok = if crate::arena_verifier::has_dedicated_verifier(&task.id) {
+                    900
+                } else {
+                    512
+                };
+                let outcome = match run_single_ollama_prompt(&client, model, &task.prompt, max_tok).await {
                     Ok((text, dur_ms, tps, out_tok)) => {
                         if let Ok(mut g) = live_progress().lock() {
                             g.last_tps = Some((tps * 10.0).round() / 10.0);
@@ -2322,6 +2423,12 @@ pub async fn start_arena_run(
                         output_tokens: 0,
                         output_preview: String::new(),
                         error: Some(e.to_string()),
+                        correctness_score: 0,
+                        compliance_score: 0,
+                        resilience_score: 0,
+                        efficiency_score: 0,
+                        strict_passed: false,
+                        verified_by: "error".into(),
                     },
                 };
 
@@ -2341,6 +2448,32 @@ pub async fn start_arena_run(
                     .map(|o| o.quality_score as f32 * o.weight as f32)
                     .sum::<f32>()
                     / weight_sum;
+                let correctness_avg = outcomes
+                    .iter()
+                    .map(|o| o.correctness_score as f32 * o.weight as f32)
+                    .sum::<f32>()
+                    / weight_sum;
+                let compliance_avg = outcomes
+                    .iter()
+                    .map(|o| o.compliance_score as f32 * o.weight as f32)
+                    .sum::<f32>()
+                    / weight_sum;
+                let resilience_avg = outcomes
+                    .iter()
+                    .map(|o| o.resilience_score as f32 * o.weight as f32)
+                    .sum::<f32>()
+                    / weight_sum;
+                let efficiency_avg = outcomes
+                    .iter()
+                    .map(|o| o.efficiency_score as f32 * o.weight as f32)
+                    .sum::<f32>()
+                    / weight_sum;
+                let strict_pass_count = outcomes.iter().filter(|o| o.strict_passed).count();
+                let strict_pass_rate_pct = if !outcomes.is_empty() {
+                    (strict_pass_count as f32 / outcomes.len() as f32) * 100.0
+                } else {
+                    0.0
+                };
                 let tps_vals: Vec<f32> = outcomes
                     .iter()
                     .filter(|o| o.tokens_per_sec > 0.0)
@@ -2375,6 +2508,12 @@ pub async fn start_arena_run(
                     system_context: Some(model_ctx),
                     tested_at: Some(Utc::now().to_rfc3339()),
                     reused_from_run_id: None,
+                    correctness_avg: (correctness_avg * 10.0).round() / 10.0,
+                    compliance_avg: (compliance_avg * 10.0).round() / 10.0,
+                    resilience_avg: (resilience_avg * 10.0).round() / 10.0,
+                    efficiency_avg: (efficiency_avg * 10.0).round() / 10.0,
+                    strict_pass_count,
+                    strict_pass_rate_pct: (strict_pass_rate_pct * 10.0).round() / 10.0,
                 });
             }
         }
@@ -2402,20 +2541,27 @@ pub async fn start_arena_run(
             };
             if let Some(second) = model_results.get(1) {
                 format!(
-                    "{} venceu com {:.1}/100 ({:.0} tok/s · {}/{} checks), à frente de {} ({:.1}/100 · {:.0} tok/s){incr_suffix}.",
+                    "{} venceu com {:.1}/100 (pass@1: {}/{} · corretude {:.0}% · {:.0} tok/s), à frente de {} ({:.1}/100 · pass@1 {}/{}){incr_suffix}.",
                     top.model,
                     top.overall_score,
+                    top.strict_pass_count,
+                    top.tasks.len(),
+                    top.correctness_avg,
                     top.speed_avg_tps,
-                    top.checks_passed,
-                    top.checks_total,
                     second.model,
                     second.overall_score,
-                    second.speed_avg_tps
+                    second.strict_pass_count,
+                    second.tasks.len()
                 )
             } else {
                 format!(
-                    "{} marcou {:.1}/100 ({:.0} tok/s · {}/{} checks aprovados){incr_suffix}.",
-                    top.model, top.overall_score, top.speed_avg_tps, top.checks_passed, top.checks_total
+                    "{} marcou {:.1}/100 (pass@1: {}/{} · corretude {:.0}% · {:.0} tok/s){incr_suffix}.",
+                    top.model,
+                    top.overall_score,
+                    top.strict_pass_count,
+                    top.tasks.len(),
+                    top.correctness_avg,
+                    top.speed_avg_tps
                 )
             }
         } else {
@@ -2440,6 +2586,7 @@ pub async fn start_arena_run(
             system_context: Some(run_system_ctx),
             fresh_models_count: fresh_count,
             reused_models_count: reused_count,
+            rubric_version: "v2_unified_50_25_15_10".into(),
             created_at: created_at.clone(),
         };
 
@@ -2638,10 +2785,22 @@ mod tests {
                     output_tokens: 40,
                     output_preview: "ok".into(),
                     error: None,
+                    correctness_score: 95,
+                    compliance_score: 95,
+                    resilience_score: 95,
+                    efficiency_score: 90,
+                    strict_passed: true,
+                    verified_by: "static_rubric".into(),
                 }],
                 system_context: Some(sys_ctx.clone()),
                 tested_at: Some(now.clone()),
                 reused_from_run_id: None,
+                correctness_avg: 95.0,
+                compliance_avg: 95.0,
+                resilience_avg: 95.0,
+                efficiency_avg: 90.0,
+                strict_pass_count: 1,
+                strict_pass_rate_pct: 100.0,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
@@ -2649,6 +2808,7 @@ mod tests {
             system_context: Some(sys_ctx),
             fresh_models_count: 1,
             reused_models_count: 0,
+            rubric_version: "v2_unified_50_25_15_10".into(),
             created_at: now,
         };
 

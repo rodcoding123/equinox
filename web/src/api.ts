@@ -1830,6 +1830,12 @@ export interface ArenaTaskOutcome {
   output_tokens: number;
   output_preview: string;
   error: string | null;
+  correctness_score?: number;
+  compliance_score?: number;
+  resilience_score?: number;
+  efficiency_score?: number;
+  strict_passed?: boolean;
+  verified_by?: string;
 }
 
 export interface ArenaSystemContext {
@@ -1860,6 +1866,12 @@ export interface ArenaModelResult {
   system_context?: ArenaSystemContext | null;
   tested_at?: string | null;
   reused_from_run_id?: string | null;
+  correctness_avg?: number;
+  compliance_avg?: number;
+  resilience_avg?: number;
+  efficiency_avg?: number;
+  strict_pass_count?: number;
+  strict_pass_rate_pct?: number;
 }
 
 export interface ArenaJudgeVerdict {
@@ -1887,6 +1899,7 @@ export interface ArenaRunResult {
   system_context?: ArenaSystemContext | null;
   fresh_models_count?: number;
   reused_models_count?: number;
+  rubric_version?: string;
   created_at: string;
 }
 
@@ -1936,6 +1949,8 @@ export interface ArenaOverview {
   runs: ArenaRunResult[];
   current_system_context?: ArenaSystemContext | null;
   tested_by_suite?: Record<string, string[]>;
+  node_runtime_available?: boolean;
+  rubric_version?: string;
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
