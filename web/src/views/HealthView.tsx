@@ -425,6 +425,9 @@ export function HealthView({
             </div>
             <div className="st-row-right" onClick={(e) => e.stopPropagation()}>
               <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(filterStats?.cli_filter_enabled)}
                 className={`eq-switch ${filterStats?.cli_filter_enabled ? 'on' : ''}`}
                 disabled={!filterStats || busy === 'filter_toggle'}
                 onClick={() => filterStats && handleToggleFilter(!filterStats.cli_filter_enabled)}

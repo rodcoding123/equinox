@@ -820,6 +820,12 @@ async fn main() -> Result<()> {
                     println!("  → Autor notificado na Equinox Inbox.");
                 }
             } else {
+                if local_only && !rev_engine.eq_ignore_ascii_case("local") {
+                    anyhow::bail!(
+                        "Conflito de privacidade: `--local-only` não permite `--engine {rev_engine}`. Use `--engine local` ou remova `--engine`."
+                    );
+                }
+                let effective_engine = if local_only { "local".to_string() } else { rev_engine };
                 let card = review::generate_review_card(
                     &db,
                     &cfg,
@@ -829,7 +835,7 @@ async fn main() -> Result<()> {
                         repo_path: canonical_repo,
                         project: None,
                         work_order_id: None,
-                        reviewer_engine: Some(rev_engine),
+                        reviewer_engine: Some(effective_engine),
                     },
                 )
                 .await?;

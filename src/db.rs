@@ -1745,7 +1745,7 @@ impl Db {
                     COALESCE(SUM(CASE WHEN assigned_engine = 'local' AND status IN ('succeeded', 'applied') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'escalated' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(local_tokens_in + local_tokens_out), 0),
-                    COALESCE(SUM(frontier_tokens_saved), 0)
+                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'applied') THEN frontier_tokens_saved ELSE 0 END), 0)
                  FROM work_orders",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1831,10 +1831,12 @@ impl Db {
             ensure_row(&mut map, p);
         }
 
-        // 1. Work Orders (attributed to requesting frontier provider + local GPU totals)
+        // 1. Work Orders (authoritative rule: ONLY succeeded/applied jobs earn realized saved tokens!)
         {
             let mut stmt = conn.prepare(
-                "SELECT requested_by, local_tokens_in + local_tokens_out, frontier_tokens_saved
+                "SELECT requested_by, local_tokens_in + local_tokens_out,
+                        CASE WHEN status IN ('succeeded', 'applied') THEN frontier_tokens_saved ELSE 0 END,
+                        CASE WHEN status IN ('succeeded', 'applied') THEN 1 ELSE 0 END
                  FROM work_orders
                  WHERE created_at >= ?1",
             )?;
@@ -1843,15 +1845,17 @@ impl Db {
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })?;
             for row in rows.flatten() {
                 let req_by = normalize(&row.0);
                 let local_tok = row.1.max(0);
                 let saved = row.2.max(0);
+                let ok_cnt = row.3.max(0);
                 if matches!(req_by.as_str(), "claude" | "codex" | "gemini") {
                     let entry = ensure_row(&mut map, &req_by);
-                    entry.work_orders_offloaded += 1;
+                    entry.work_orders_offloaded += ok_cnt;
                     entry.tokens_saved += saved;
                 }
                 let loc = ensure_row(&mut map, "local");

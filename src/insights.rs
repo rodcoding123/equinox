@@ -607,8 +607,11 @@ pub fn compute_benchmark_report(
     }
     for w in &wos {
         let day_key = w.created_at.chars().take(10).collect::<String>();
+        let is_realized = w.status == "succeeded" || w.status == "applied";
         if let Some(e) = day_map.get_mut(&day_key) {
-            e.3 += w.frontier_tokens_saved.max(0) as u64;
+            if is_realized {
+                e.3 += w.frontier_tokens_saved.max(0) as u64;
+            }
             e.5 += 1;
         }
     }
@@ -655,7 +658,9 @@ pub fn compute_benchmark_report(
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
         e.3 += 1;
-        e.4 += w.frontier_tokens_saved.max(0) as u64;
+        if w.status == "succeeded" || w.status == "applied" {
+            e.4 += w.frontier_tokens_saved.max(0) as u64;
+        }
     }
     let mut projects: Vec<ProjectBenchmark> = proj_map
         .into_iter()

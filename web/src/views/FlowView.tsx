@@ -56,7 +56,7 @@ function statusLabel(s: string) {
 }
 
 export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
-  const [sub, setSub] = useState<'map' | 'routines' | 'runs'>('map');
+  const [sub, setSub] = useState<'map' | 'relay' | 'routines' | 'runs'>('map');
   const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
   const [templates, setTemplates] = useState<MissionTemplate[]>(
     () => getCached<{ items: MissionTemplate[] }>('templates')?.items ?? []
@@ -73,6 +73,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [gpuInspectorOpen, setGpuInspectorOpen] = useState(false);
   const [refreshingTopo, setRefreshingTopo] = useState(false);
   const flowDebounceRef = useRef<number | null>(null);
+  const lastRefreshTickRef = useRef(refreshTick);
   const [busy, setBusy] = useState<string | null>(null);
 
   // Popovers & Drawers (ZERO exposed forms on the canvas!)
@@ -147,7 +148,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   }, [partiturasOpen]);
 
   useEffect(() => {
-    loadAll(refreshTick > 0);
+    const isActualRefresh = refreshTick !== lastRefreshTickRef.current;
+    lastRefreshTickRef.current = refreshTick;
+    loadAll(isActualRefresh);
   }, [refreshTick, sub]);
 
   // Real-time SSE push updates for live topology & local GPU FIFO queue (debounced 350ms, zero polling!)
@@ -426,6 +429,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
         <div className="eq-seg">
           <button className={`eq-seg-btn ${sub === 'map' ? 'active' : ''}`} onClick={() => setSub('map')}>
             Mapa conectado
+          </button>
+          <button className={`eq-seg-btn ${sub === 'relay' ? 'active' : ''}`} onClick={() => setSub('relay')}>
+            Relay & Watchdog
           </button>
           <button className={`eq-seg-btn ${sub === 'routines' ? 'active' : ''}`} onClick={() => setSub('routines')}>
             Rotinas ({tasks.length})
@@ -1066,7 +1072,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             <>
                               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
                                 <span>Última ({gpuLast.requested_by})</span>
-                                <span>{gpuLast.duration_secs}s · {gpuLast.finished_label}</span>
+                                <span>{Number(gpuLast.duration_secs).toFixed(1)}s · {gpuLast.finished_label}</span>
                               </div>
                               <div style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--eq-ink-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
                                 {gpuLast.title}
@@ -1155,20 +1161,6 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
             </div>
           </div>
 
-          {/* v5.14.0: Master Cross-Provider Orchestrator & Proactive Watchdog */}
-          <MasterRelayPanel
-            refreshTick={refreshTick}
-            defaultRepos={Array.from(
-              new Map(
-                (topology?.providers ?? [])
-                  .flatMap((p) => p.sessions)
-                  .filter((s) => s.repo_path)
-                  .map((s) => [s.repo_path!, { name: s.project, path: s.repo_path! }])
-              ).values()
-            )}
-            onToast={onToast}
-          />
-
           {/* Quiet 2-column Dock: Active File Locks + AI Inbox (ZERO exposed forms!) */}
           <div className="eq-grid-2">
             <div className="st-panel">
@@ -1245,6 +1237,22 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
             </div>
           </div>
         </>
+      )}
+
+      {/* SUB 1.5: MASTER CROSS-PROVIDER RELAY & WATCHDOG (Loaded lazily on demand so Map stays <=2 requests!) */}
+      {sub === 'relay' && (
+        <MasterRelayPanel
+          refreshTick={refreshTick}
+          defaultRepos={Array.from(
+            new Map(
+              (topology?.providers ?? [])
+                .flatMap((p) => p.sessions)
+                .filter((s) => s.repo_path)
+                .map((s) => [s.repo_path!, { name: s.project, path: s.repo_path! }])
+            ).values()
+          )}
+          onToast={onToast}
+        />
       )}
 
       {/* SUB 2: ROUTINES (Clean hairline rows) */}
@@ -2019,7 +2027,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             <div className="st-row-title" style={{ fontSize: 12.5 }}>{r.title}</div>
                             <div className="st-row-sub">
                               {r.project} · via {r.requested_by}
-                              {r.duration_secs > 0 ? ` · ${r.duration_secs}s` : ''}
+                              {r.duration_secs > 0 ? ` · ${Number(r.duration_secs).toFixed(1)}s` : ''}
                               {r.quality_score > 0 ? ` · nota ${r.quality_score}/100` : ' · grátis ($0)'}
                               {` · ${r.finished_label}`}
                               {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}

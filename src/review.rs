@@ -149,34 +149,56 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
             out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
         }
     }
-    // Redact database/broker URLs containing embedded passwords (`postgres://user:pass@host`)
+    // Redact database/broker URLs containing embedded passwords (`postgres://user:pass@host` AND `redis://:pass@host`)
     if let Ok(url_re) = Regex::new(
-        r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]+:)([^@\s/]+)(@)",
+        r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]*:)([^@\s/]+)(@)",
     ) {
         out = url_re
             .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
             .into_owned();
     }
-    // Redact quoted JSON/JS credential properties (`"password": "..."`, `"apiKey": "..."`, etc.)
-    if let Ok(json_re) = Regex::new(
-        r#"(?i)(["'](?:[A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|private_?key|client_?secret|signing_?key))["']\s*:\s*["'])([^"'\r\n]{6,})(["'])"#,
+    // Redact double-quoted JSON/JS credential properties (allows apostrophes inside values, includes standalone `"token"`)
+    if let Ok(json_dq_re) = Regex::new(
+        r#"(?i)("(?:[A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|private_?key|client_?secret|signing_?key)|token)"\s*:\s*")([^"\r\n]{6,})(")"#,
     ) {
-        out = json_re
+        out = json_dq_re
             .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
             .into_owned();
     }
-    // Redact .env / config secret key=value assignments while preserving key names
+    // Redact single-quoted JS/YAML credential properties
+    if let Ok(json_sq_re) = Regex::new(
+        r"(?i)('(?:[A-Za-z0-9_.\-]*(?:password|passwd|secret|api_?key|access_?token|auth_?token|private_?key|client_?secret|signing_?key)|token)'\s*:\s*')([^'\r\n]{6,})(')",
+    ) {
+        out = json_sq_re
+            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+            .into_owned();
+    }
+    // Redact .env / config secret key=value assignments (supports quoted values with spaces AND unquoted tokens!)
+    if let Ok(env_quoted_re) = Regex::new(
+        r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*\s*[:=]\s*)"([^"\r\n]{4,})""#,
+    ) {
+        out = env_quoted_re
+            .replace_all(&out, r#"${1}"[REDACTED_SECRET]""#)
+            .into_owned();
+    }
+    if let Ok(env_sq_re) = Regex::new(
+        r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*\s*[:=]\s*)'([^'\r\n]{4,})'",
+    ) {
+        out = env_sq_re
+            .replace_all(&out, "${1}'[REDACTED_SECRET]'")
+            .into_owned();
+    }
     if let Ok(env_re) = Regex::new(
-        r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*\s*[:=]\s*["']?)([^\s"'#]{6,})(["']?)"#,
+        r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*\s*[:=]\s*)([^\s'&#\r\n]{6,})",
     ) {
         out = env_re
-            .replace_all(&out, "${1}[REDACTED_SECRET]${3}")
+            .replace_all(&out, "${1}[REDACTED_SECRET]")
             .into_owned();
     }
     out
 }
 
-/// Belt-and-suspenders post-redaction check: detects if any known secret prefix survived redaction.
+/// Belt-and-suspenders post-redaction check synchronized with `redact_secrets_in_diff`.
 fn has_unresolved_secret_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("begin rsa private key")
@@ -184,10 +206,15 @@ fn has_unresolved_secret_marker(text: &str) -> bool {
         || lower.contains("begin ec private key")
         || lower.contains("begin private key")
         || lower.contains("sk_live_")
+        || lower.contains("rk_live_")
         || lower.contains("sk-proj-")
         || lower.contains("sk-ant-")
         || lower.contains("github_pat_")
+        || lower.contains("ghp_")
+        || lower.contains("npm_")
+        || lower.contains("xoxb-")
         || text.contains("AKIA")
+        || text.contains("ASIA")
 }
 
 fn sha256_short(input: &str) -> String {
@@ -224,8 +251,9 @@ fn run_git_checked_str(repo_path: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn parse_numstat(numstat: &str) -> (i64, i64, i64, Vec<String>) {
+fn parse_numstat(numstat: &str) -> (i64, i64, i64, Vec<String>, Vec<String>) {
     let mut files = Vec::new();
+    let mut binary_files = Vec::new();
     let mut added = 0i64;
     let mut removed = 0i64;
     for line in numstat.lines() {
@@ -233,14 +261,20 @@ fn parse_numstat(numstat: &str) -> (i64, i64, i64, Vec<String>) {
         if parts.len() < 3 {
             continue;
         }
+        let is_binary = parts[0].trim() == "-" || parts[1].trim() == "-";
         added += parts[0].trim().parse::<i64>().unwrap_or(0);
         removed += parts[1].trim().parse::<i64>().unwrap_or(0);
         let path = parts[2..].join("\t").trim().to_string();
-        if !path.is_empty() && !files.contains(&path) {
-            files.push(path);
+        if !path.is_empty() {
+            if !files.contains(&path) {
+                files.push(path.clone());
+            }
+            if is_binary && !binary_files.contains(&path) {
+                binary_files.push(path);
+            }
         }
     }
-    (files.len() as i64, added, removed, files)
+    (files.len() as i64, added, removed, files, binary_files)
 }
 
 /// Safely reads AT MOST `max_bytes` from a verified regular file strictly inside `repo_root` (NEVER follows symlinks!).
@@ -303,7 +337,8 @@ fn extract_diff(
                 "Work Order `{wo_id}` não possui diff gravado para revisão — nada pode ser aprovado."
             ));
         }
-        let has_wo_trunc = d.contains("...[truncated]") || d.contains("TRUNCATED");
+        let has_wo_trunc =
+            d.contains("…[truncated]") || d.contains("...[truncated]") || d.contains("TRUNCATED");
         let (fc, add, rem, files) = parse_diff_metrics(&d);
         let fp = sha256_short(&format!("{}\n{}", wo.id, d));
         return Ok(ExtractedDiff {
@@ -370,7 +405,7 @@ fn extract_diff(
         }
     }
 
-    let (mut files_changed, mut lines_added, lines_removed, mut changed_files) =
+    let (mut files_changed, mut lines_added, lines_removed, mut changed_files, tracked_binaries) =
         parse_numstat(&numstat_raw);
     if files_changed == 0 && !diff.trim().is_empty() {
         let fallback = parse_diff_metrics(&diff);
@@ -382,6 +417,10 @@ fn extract_diff(
     let mut stat = stat_tracked;
     let mut omitted_files: Vec<String> = Vec::new();
     let mut has_omitted_content = false;
+    for bf in tracked_binaries {
+        omitted_files.push(format!("{bf} (binário rastreado)"));
+        has_omitted_content = true;
+    }
     let mut untracked_fp_meta = String::new();
 
     if !untracked_files.is_empty() {
@@ -1285,6 +1324,7 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
     let mut has_unsafe_sql = false;
     let mut has_destructive_shell = false;
     let mut has_xss_eval = false;
+    let mut has_agent_cheating = false;
     let mut has_secret_hint = false;
     for line in diff.lines() {
         if !line.starts_with('+') || line.starts_with("+++") {
@@ -1295,6 +1335,7 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
             has_console_log = true;
         }
         if (lower.contains("delete from ") && !lower.contains("where "))
+            || (lower.contains("update ") && lower.contains(" set ") && !lower.contains("where "))
             || lower.contains("drop table ")
             || lower.contains("truncate table ")
         {
@@ -1309,6 +1350,17 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
         {
             has_xss_eval = true;
         }
+        // Deterministic "Agent Cheating" / Test-Weakening & Lint-Bypass Detector (0 tokens!)
+        if lower.contains(".skip(")
+            || lower.contains("xit(")
+            || lower.contains("xdescribe(")
+            || lower.contains("#[ignore]")
+            || lower.contains("@ts-ignore")
+            || lower.contains("@ts-nocheck")
+            || lower.contains("eslint-disable")
+        {
+            has_agent_cheating = true;
+        }
         if (lower.contains("api_key = \"")
             || lower.contains("sk_live_")
             || lower.contains("sk-proj-")
@@ -1322,13 +1374,16 @@ fn static_risk_scan(diff: &str) -> Vec<String> {
         }
     }
     if has_unsafe_sql {
-        risks.push("Detectada operação SQL destrutiva (`DELETE` sem `WHERE`, `DROP TABLE` ou `TRUNCATE`) em linha adicionada.".into());
+        risks.push("Detectada operação SQL destrutiva (`DELETE`/`UPDATE` sem `WHERE`, `DROP TABLE` ou `TRUNCATE`) em linha adicionada.".into());
     }
     if has_destructive_shell {
         risks.push("Comando destrutivo/inseguro (`chmod 777` ou `rm -rf`) detectado em linha adicionada.".into());
     }
     if has_xss_eval {
         risks.push("Uso de `eval(` / `innerHTML` / `dangerouslySetInnerHTML` adicionado — revisar vetor XSS/injeção.".into());
+    }
+    if has_agent_cheating {
+        risks.push("Possível enfraquecimento de teste/lint adicionado (`.skip`, `#[ignore]`, `@ts-ignore`, `eslint-disable`) — confirmar se é intencional.".into());
     }
     if has_secret_hint {
         risks.push("Possível segredo/chave hardcoded em linha adicionada — verifique antes de commitar.".into());
@@ -1375,8 +1430,10 @@ mod tests {
             "+const c = 'AKIAIOSFODNN7EXAMPLE';\n",
             "+const d = 'npm_abcdefghijklmnopqrstuvwxyz1234';\n",
             "+STRIPE_SECRET_KEY=whsec_supersecretvalue123\n",
-            "+{\"password\": \"MyUltraSecretPass99\", \"apiKey\": \"super_secret_json_key_123\"}\n",
+            "+DB_PASSWORD=\"my spaced secret pass 99\"\n",
+            "+{\"password\": \"can't_guess_pass_99\", \"token\": \"tok_generic_secret_123\", \"apiKey\": \"super_secret_json_key_123\"}\n",
             "+const db = 'postgres://admin:S3cr3tDbPass@db.internal:5432/prod';\n",
+            "+const rdb = 'redis://:RedisOnlyPass99@127.0.0.1:6379/0';\n",
             "+-----BEGIN PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwTruncatedNoEnd\n",
         );
         assert!(contains_pem_private_key(dirty));
@@ -1386,12 +1443,26 @@ mod tests {
         assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!clean.contains("npm_abc"));
         assert!(!clean.contains("whsec_supersecretvalue123"));
-        assert!(!clean.contains("MyUltraSecretPass99"));
+        assert!(!clean.contains("my spaced secret pass 99"));
+        assert!(!clean.contains("can't_guess_pass_99"));
+        assert!(!clean.contains("tok_generic_secret_123"));
         assert!(!clean.contains("super_secret_json_key_123"));
         assert!(!clean.contains("S3cr3tDbPass"));
+        assert!(!clean.contains("RedisOnlyPass99"));
         assert!(!clean.contains("MIIEvQIBADAN"));
         assert!(!has_unresolved_secret_marker(&clean));
         assert!(clean.contains("[REDACTED_SECRET]"));
+
+        // Tracked binary files in numstat MUST be flagged as omitted binaries (never 100% coverage)
+        let (fc, _, _, _, bins) = parse_numstat("-\t-\tassets/logo.png\n5\t2\tsrc/lib.rs\n");
+        assert_eq!(fc, 2);
+        assert_eq!(bins, vec!["assets/logo.png".to_string()]);
+
+        // Agent cheating + UPDATE without WHERE detection
+        let cheat_diff = "+++ b/src/app.test.ts\n+it.skip('broken auth test', () => {});\n+UPDATE users SET role='admin';\n";
+        let cheat_risks = static_risk_scan(cheat_diff);
+        assert!(cheat_risks.iter().any(|x| x.contains("enfraquecimento")));
+        assert!(cheat_risks.iter().any(|x| x.contains("SQL destrutiva")));
     }
 
     #[test]

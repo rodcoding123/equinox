@@ -357,9 +357,14 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 .and_then(|s| s.to_str())
                 .unwrap_or("Geral")
                 .to_string();
-            if let Some(pe) = proj_map.get_mut(&proj) {
-                pe.local_saved_usd += saved_u;
-            }
+            let pe = proj_map.entry(proj).or_insert(ProjAcc {
+                api_usd: 0.0,
+                tasks: 0,
+                sessions: 0,
+                by_provider: HashMap::new(),
+                local_saved_usd: 0.0,
+            });
+            pe.local_saved_usd += saved_u;
         }
     }
     // ~220W average GPU load during active local inference
@@ -582,8 +587,33 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             }
         })
         .collect();
-    projects.sort_by(|a, b| b.api_equivalent_usd.total_cmp(&a.api_equivalent_usd));
-    projects.truncate(12);
+    projects.sort_by(|a, b| {
+        (b.api_equivalent_usd + b.local_savings_usd)
+            .total_cmp(&(a.api_equivalent_usd + a.local_savings_usd))
+    });
+    // Fold rows beyond top 12 into an explicit remainder row so project totals ALWAYS reconcile 100%!
+    if projects.len() > 12 {
+        let rest = projects.split_off(12);
+        let rest_count = rest.len();
+        let rest_api: f64 = rest.iter().map(|p| p.api_equivalent_usd).sum();
+        let rest_saved: f64 = rest.iter().map(|p| p.local_savings_usd).sum();
+        let rest_tasks: u64 = rest.iter().map(|p| p.tasks_count).sum();
+        let rest_sess: u64 = rest.iter().map(|p| p.sessions_count).sum();
+        projects.push(ProjectEconomics {
+            project: format!("Outros projetos ({rest_count})"),
+            api_equivalent_usd: round2(rest_api),
+            share_pct: round1((rest_api / safe_total) * 100.0),
+            tasks_count: rest_tasks,
+            sessions_count: rest_sess,
+            cost_per_task_usd: if rest_tasks > 0 {
+                round2(rest_api / rest_tasks as f64)
+            } else {
+                0.0
+            },
+            top_provider: "local".to_string(),
+            local_savings_usd: round2(rest_saved),
+        });
+    }
 
     let mut models: Vec<ModelEconomics> = model_map
         .into_iter()

@@ -248,9 +248,19 @@ pub fn build_router(state: AppState) -> Router {
         // Embedded Web UI
         .fallback(serve_embedded_ui)
         .layer(middleware::from_fn_with_state(state.clone(), remote_auth_guard))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(CompressionLayer::new())
         .layer(cors)
         .with_state(state)
+}
+
+/// Applies baseline hardening headers (`nosniff`, `no-referrer`) across ALL responses (HTML, assets, API JSON, and `/mcp`).
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert(HeaderValue::from_static("nosniff"));
+    headers.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("no-referrer"));
+    res
 }
 
 /// Zero-friction ONLY for verified loopback peer sockets & loopback Origin;
@@ -293,14 +303,19 @@ async fn remote_auth_guard(
         }
     }
 
-    // 2. Validate peer IP from kernel socket when available (cannot be spoofed via Host header!).
-    // If ConnectInfo is absent while remote mode is enabled, fail closed to non-loopback.
+    // 2. Validate peer IP strictly from kernel socket ConnectInfo (NEVER trust spoofable Host header!).
     let peer_is_loopback = match req.extensions().get::<ConnectInfo<SocketAddr>>() {
         Some(ci) => ci.0.ip().is_loopback(),
-        None if cfg.remote.enabled => false,
         None => {
-            let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-            remote::is_loopback_host(host_hdr)
+            #[cfg(test)]
+            {
+                let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+                !cfg.remote.enabled && remote::is_loopback_host(host_hdr)
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
         }
     };
 

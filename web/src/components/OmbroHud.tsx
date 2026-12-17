@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, Sparkles, X } from 'lucide-react';
 import { api, OmbroSnapshot } from '../api';
+import { useLocale } from '../i18n';
 
 interface Props {
   refreshTick: number;
@@ -9,6 +10,7 @@ interface Props {
 }
 
 export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
+  const { t } = useLocale();
   const [snap, setSnap] = useState<OmbroSnapshot | null>(null);
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -24,11 +26,14 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
       setSnap(next);
       onToast(
         next.used_local_gpu
-          ? `Ombro atualizado via ${next.model_used ?? 'GPU local'}.`
-          : 'Ombro atualizado.'
+          ? t(
+              `Ombro atualizado via ${next.model_used ?? 'GPU local'}.`,
+              `Ombro updated via ${next.model_used ?? 'local GPU'}.`
+            )
+          : t('Ombro atualizado.', 'Ombro updated.')
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao atualizar Ombro.');
+      onToast(err instanceof Error ? err.message : t('Erro ao atualizar Ombro.', 'Failed to refresh Ombro.'));
     } finally {
       setRefreshing(false);
     }
@@ -41,10 +46,10 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
 
   const shortLabel =
     snap.needs_you_count > 0
-      ? `${snap.needs_you_count} aguardando você`
+      ? t(`${snap.needs_you_count} aguardando você`, `${snap.needs_you_count} waiting on you`)
       : snap.running_count > 0
-        ? `${snap.running_count} trabalhando agora`
-        : 'Tudo calmo';
+        ? t(`${snap.running_count} trabalhando agora`, `${snap.running_count} working now`)
+        : t('Tudo calmo', 'All calm');
 
   return (
     <div className="st-ombro-wrap">
@@ -74,7 +79,7 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
                 style={{ width: 28, height: 28 }}
                 onClick={handleGpuRefresh}
                 disabled={refreshing}
-                title="Resumir momento atual na GPU local ($0)"
+                title={t('Resumir momento atual na GPU local ($0)', 'Summarize current status on local GPU ($0)')}
               >
                 <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
               </button>
@@ -82,7 +87,7 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
                 className="st-icon-btn"
                 style={{ width: 28, height: 28 }}
                 onClick={() => setOpen(false)}
-                title="Fechar"
+                title={t('Fechar', 'Close')}
               >
                 <X size={13} />
               </button>
@@ -161,7 +166,8 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
               }}
             >
               <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                Mais livre: <strong style={{ color: 'var(--eq-ink-1)' }}>{snap.coolest_provider}</strong>
+                {t('Mais livre:', 'Coolest:')}{' '}
+                <strong style={{ color: 'var(--eq-ink-1)' }}>{snap.coolest_provider}</strong>
               </span>
               <button
                 className="eq-btn soft sm"
@@ -170,22 +176,23 @@ export function OmbroHud({ refreshTick, onNavigateFlow, onToast }: Props) {
                   onNavigateFlow();
                 }}
               >
-                <Sparkles size={12} /> Abrir Fluxo
+                <Sparkles size={12} /> {t('Abrir Fluxo', 'Open Flow')}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      <button className="st-ombro-pill" onClick={() => setOpen((v) => !v)}>
+      <button
+        className="st-ombro-fab"
+        onClick={() => setOpen((v) => !v)}
+        title={`Ombro · ${shortLabel}`}
+        aria-label={`Ombro · ${shortLabel}`}
+        aria-expanded={open}
+      >
         <span className={`eq-dot ${dotClass}`} />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          Ombro · {shortLabel}
-        </span>
         {snap.unread_inbox_count > 0 && (
-          <span className="eq-pill blue" style={{ padding: '1px 6px', fontSize: 11 }}>
-            {snap.unread_inbox_count}
-          </span>
+          <span className="st-ombro-badge">{snap.unread_inbox_count}</span>
         )}
       </button>
     </div>

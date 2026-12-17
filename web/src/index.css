@@ -566,13 +566,51 @@ body,
    ========================================================= */
 .st-ombro-wrap {
   position: fixed;
-  left: 20px;
-  bottom: 18px;
+  right: 16px;
+  bottom: 16px;
   z-index: 45;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: flex-end;
   gap: 10px;
+}
+
+.st-ombro-fab {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--eq-line-strong);
+  background: var(--eq-glass);
+  backdrop-filter: blur(14px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--eq-shadow-float);
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.st-ombro-fab:hover {
+  transform: translateY(-1px);
+  background: var(--eq-card);
+}
+
+.st-ombro-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--eq-blue);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .st-ombro-pill {
@@ -1272,6 +1310,27 @@ body,
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex-wrap: wrap;
+}
+
+.eq-matrix-proj-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.eq-matrix-proj-btn:focus-visible {
+  outline: 2px solid var(--eq-blue);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 
 .eq-matrix-proj-name {
@@ -1493,10 +1552,6 @@ body,
     font-size: 11px;
     padding: 4px 7px;
     gap: 4px;
-  }
-  .st-ombro-wrap {
-    left: 12px;
-    bottom: 14px;
   }
   .st-main {
     padding: 14px 14px 96px;

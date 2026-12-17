@@ -51,13 +51,23 @@ export async function fetchCached<T>(
     }
   }
 
-  const startEpoch = epochs.get(key) ?? 0;
-  const p = fetcher()
+  let startEpoch = epochs.get(key) ?? 0;
+  if (opts?.force) {
+    startEpoch += 1;
+    epochs.set(key, startEpoch);
+  }
+  const p: Promise<T> = fetcher()
     .then((data) => {
       if ((epochs.get(key) ?? 0) === startEpoch) {
         store.set(key, { data, ts: Date.now() });
+        return data;
       }
-      return data;
+      const active = inflight.get(key);
+      if (active && active !== p) {
+        return active as Promise<T>;
+      }
+      const newer = store.get(key);
+      return newer ? (newer.data as T) : data;
     })
     .finally(() => {
       if (inflight.get(key) === p) {

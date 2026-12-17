@@ -270,14 +270,14 @@ export function NowView({
     try {
       const res = await api.reviewApprove(id);
       if (!res.ok) {
-        onToast('Não foi possível confirmar a aprovação no servidor.');
+        onToast(t('Não foi possível confirmar a aprovação no servidor.', 'Could not confirm approval on server.'));
         return;
       }
-      setLiveReview((cur) => (cur ? { ...cur, approved: true } : cur));
-      onToast('Revisão marcada como aprovada.');
+      setLiveReview((cur) => (cur && cur.id === id ? { ...cur, approved: true } : cur));
+      onToast(t('Revisão marcada como aprovada.', 'Review marked as approved.'));
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao aprovar.');
+      onToast(err instanceof Error ? err.message : t('Erro ao aprovar.', 'Approval failed.'));
     }
   }
 
@@ -400,14 +400,59 @@ export function NowView({
     provider === 'gemini' ? 'AGY' : provider === 'local' ? 'GPU' : provider === 'claude' ? 'Claude' : 'Codex';
 
   function openCleanHandoffForProject(p: ProjectPulse) {
+    // Reset stale draft fields whenever switching projects so instructions NEVER leak across repos!
+    setHfDone('');
+    setHfNext('');
     setHfProj(p.project);
     setHfRepo(p.repo_path || '');
-    const prov = p.sessions[0]?.provider?.toLowerCase();
+    // Pick the heaviest session (not arbitrarily sessions[0]) as the source provider to rotate off!
+    const heaviest = p.sessions.reduce(
+      (best, cur) => (!best || cur.billable_tokens > best.billable_tokens ? cur : best),
+      p.sessions[0]
+    );
+    const prov = heaviest?.provider?.toLowerCase();
     if (prov && ['claude', 'codex', 'gemini'].includes(prov)) {
       setHfFrom(prov);
-      setHfTo(prov === 'claude' ? 'codex' : 'claude');
+      const coolest = agora?.coolest_provider?.toLowerCase();
+      setHfTo(
+        coolest && coolest !== prov && ['claude', 'codex', 'gemini'].includes(coolest)
+          ? coolest
+          : prov === 'claude'
+            ? 'codex'
+            : 'claude'
+      );
     }
     setHandoffOpen(true);
+  }
+
+  function translateLaneStatus(raw: string): string {
+    if (t('pt', 'en') === 'pt') return raw;
+    if (raw.startsWith('Trabalhando')) return raw.replace('Trabalhando', 'Working');
+    if (raw.startsWith('Aguardando')) return raw.replace('Aguardando', 'Waiting');
+    if (raw.startsWith('Conflito')) return raw.replace('Conflito', 'Conflict');
+    if (raw.startsWith('Pronto')) return raw.replace('Pronto', 'Ready');
+    if (raw.startsWith('Rodando')) return raw.replace('Rodando', 'Running');
+    if (raw === 'Revisou') return 'Reviewed';
+    if (raw.includes('entregue(s)')) return raw.replace('entregue(s)', 'done');
+    if (raw.includes('entrega(s)')) return raw.replace('entrega(s)', 'done');
+    return raw;
+  }
+
+  function translateHeroHeadline(): string {
+    if (!agora) return t('Carregando panorama…', 'Loading workspace overview…');
+    if (t('pt', 'en') === 'pt') return agora.pulse_headline_pt;
+    if (agora.blockers.length > 0) {
+      return agora.blockers.length === 1
+        ? '1 item needs your attention'
+        : `${agora.blockers.length} items need your attention`;
+    }
+    const working = agora.projects.filter((p) => p.state === 'working').length;
+    if (working > 0) {
+      return working === 1 ? '1 project in progress · all flowing' : `${working} projects in progress · all flowing`;
+    }
+    return agora.projects.length > 0
+      ? `${agora.projects.length} projects synced · all calm`
+      : 'All calm · ready to start';
   }
   const findQ = (p: string) => agora?.quotas.find((q) => q.provider === p);
   const claudeQ = findQ('claude');
@@ -454,9 +499,14 @@ export function NowView({
       {/* 1. CABEÇALHO CALMO — Em 2 segundos: tudo bem ou o que precisa de você */}
       <div className="st-page-head">
         <div>
-          <h1 className="st-h1">{agora?.pulse_headline_pt || 'Carregando panorama…'}</h1>
+          <h1 className="st-h1">{translateHeroHeadline()}</h1>
           <p className="st-sub">
-            {agora?.recommended_ai_pt || 'Sincronizando seus projetos e IAs locais…'}
+            {t(
+              agora?.recommended_ai_pt || 'Sincronizando seus projetos e IAs locais…',
+              agora
+                ? `Coolest quota right now: ${agora.coolest_provider} · ${agora.projects.length} synced project(s)`
+                : 'Syncing your projects and local GPU…'
+            )}
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -533,9 +583,11 @@ export function NowView({
 
       {/* 2. PRECISA DE VOCÊ AGORA — Urgências e divergências do Conselho SEMPRE acima de economia */}
       {agora && agora.blockers.length > 0 && (
-        <section className="st-section" aria-label="Atenção imediata">
+        <section className="st-section" aria-label={t('Atenção imediata', 'Immediate attention')}>
           <div className="st-section-head">
-            <span className="st-section-label">Precisa de você agora ({agora.blockers.length})</span>
+            <span className="st-section-label">
+              {t('Precisa de você agora', 'Needs your attention now')} ({agora.blockers.length})
+            </span>
           </div>
           <div className="st-panel">
             {agora.blockers.map((b) => (
@@ -577,7 +629,11 @@ export function NowView({
                     }
                   }}
                 >
-                  {b.action_label}
+                  {b.kind === 'collision'
+                    ? t('Proteger arquivos', 'Protect files')
+                    : b.kind === 'review'
+                      ? t('Revisar em 10s', 'Review in 10s')
+                      : t('Inspecionar', 'Inspect')}
                 </button>
               </div>
             ))}
@@ -694,12 +750,12 @@ export function NowView({
         ) : (
           <div className="eq-matrix">
             <div className="eq-matrix-head">
-              <span>Projeto</span>
+              <span>{t('Projeto', 'Project')}</span>
               <span>Claude</span>
               <span>Codex</span>
               <span>Antigravity</span>
-              <span>GPU Local</span>
-              <span>Conselho</span>
+              <span>{t('GPU Local', 'Local GPU')}</span>
+              <span>{t('Conselho', 'Council')}</span>
             </div>
 
             {visibleProjects.map((p) => {
@@ -710,72 +766,77 @@ export function NowView({
                 <div
                   key={key}
                   className={`eq-matrix-row ${p.state === 'attention' ? 'is-attention' : ''}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => openProjectDrawer(p, 'summary')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      openProjectDrawer(p, 'summary');
-                    }
-                  }}
                 >
                   <div className="eq-matrix-proj">
                     <div className="eq-matrix-proj-top">
-                      <span
-                        className={`eq-dot ${
-                          p.state === 'attention'
-                            ? 'amber'
-                            : p.state === 'working'
-                              ? 'blue'
-                              : p.state === 'handoff'
-                                ? 'green'
-                                : 'gray'
-                        }`}
-                      />
-                      <FolderGit2 size={13} color="var(--eq-ink-3)" style={{ flexShrink: 0 }} />
-                      <span className="eq-matrix-proj-name" title={p.repo_path || p.project}>
-                        {p.project}
-                      </span>
+                      <button
+                        type="button"
+                        className="eq-matrix-proj-btn"
+                        onClick={() => openProjectDrawer(p, 'summary')}
+                        title={p.repo_path || p.project}
+                      >
+                        <span
+                          className={`eq-dot ${
+                            p.state === 'attention'
+                              ? 'amber'
+                              : p.state === 'working'
+                                ? 'blue'
+                                : p.state === 'handoff'
+                                  ? 'green'
+                                  : 'gray'
+                          }`}
+                        />
+                        <FolderGit2 size={13} color="var(--eq-ink-3)" style={{ flexShrink: 0 }} />
+                        <span className="eq-matrix-proj-name">{p.project}</span>
+                      </button>
                       {p.dirty_files_count > 0 && (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
-                          {p.dirty_files_count} arq.
+                          {p.dirty_files_count} {t('arq.', 'files')}
                         </span>
                       )}
-                      {(p.context_health_pct ?? 0) >= 60 && (
+                      {(p.has_obese_session || (p.context_health_pct ?? 0) >= 60) && (
                         <button
                           type="button"
                           className="eq-ctx-pill"
                           title={t(
-                            'Contexto pesado (>60%): clique para gerar um Bastão limpo e evitar perda de foco.',
-                            'Heavy context (>60%): click to generate a clean Handoff and prevent context rot.'
+                            'Sessão longa acumulada: clique para gerar um Bastão limpo e rotacionar sem perda de foco.',
+                            'Heavy accumulated session: click to start a clean Handoff and rotate without context rot.'
                           )}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openCleanHandoffForProject(p);
-                          }}
+                          onClick={() => openCleanHandoffForProject(p)}
                         >
-                          {t('Ctx', 'Ctx')} {p.context_health_pct}%
+                          {t('Sessão longa · Bastão', 'Heavy session · Handoff')}
                         </button>
                       )}
                     </div>
-                    <div className="eq-matrix-proj-sub" title={p.headline_pt}>
+                    <div
+                      className="eq-matrix-proj-sub"
+                      title={p.headline_pt}
+                      onClick={() => openProjectDrawer(p, 'summary')}
+                    >
                       {p.headline_pt}
                     </div>
                   </div>
 
                   {lanes.map((lane) => (
-                    <div key={lane.provider} title={lane.detail_pt || lane.status_pt} style={{ minWidth: 0 }}>
+                    <div
+                      key={lane.provider}
+                      title={lane.detail_pt || lane.status_pt}
+                      style={{ minWidth: 0, cursor: 'pointer' }}
+                      onClick={() => openProjectDrawer(p, 'summary')}
+                    >
                       <span className={`eq-lane-chip ${lane.state}`}>
                         <span className="eq-lane-mob-label">{shortMobileLabel(lane.provider)}:</span>
                         {lane.state !== 'none' && <span className={`eq-lane-dot ${lane.state}`} />}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{lane.status_pt}</span>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {translateLaneStatus(lane.status_pt)}
+                        </span>
                       </span>
                     </div>
                   ))}
 
-                  <div onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                  <div>
                     <button
+                      type="button"
                       className="eq-btn soft sm"
                       disabled={!p.repo_path || isBusyCouncil}
                       title={t(
@@ -795,14 +856,14 @@ export function NowView({
               <div className="eq-matrix-foot">
                 <span>
                   {showIdleProjects
-                    ? `Mostrando todos os ${allProjects.length} projetos`
-                    : `${idleProjects.length} projeto(s) sem atividade recente recolhido(s)`}
+                    ? t(`Mostrando todos os ${allProjects.length} projetos`, `Showing all ${allProjects.length} projects`)
+                    : t(`${idleProjects.length} projeto(s) sem atividade recente recolhido(s)`, `${idleProjects.length} idle project(s) collapsed`)}
                 </span>
                 <button
                   className="eq-btn ghost sm"
                   onClick={() => setShowIdleProjects((v) => !v)}
                 >
-                  {showIdleProjects ? 'Ocultar ociosos' : `Mostrar +${idleProjects.length}`}
+                  {showIdleProjects ? t('Ocultar ociosos', 'Hide idle') : t(`Mostrar +${idleProjects.length}`, `Show +${idleProjects.length}`)}
                 </button>
               </div>
             )}
@@ -813,9 +874,9 @@ export function NowView({
       {/* 5. DISPONIBILIDADE DAS IAS (Compacta, humana, sem jargão de tokens) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label">Disponibilidade das suas IAs</span>
+          <span className="st-section-label">{t('Disponibilidade das suas IAs', 'AI availability')}</span>
           <button className="eq-btn ghost sm" onClick={() => onOpenSettings('connections')}>
-            Gerenciar conexões <ArrowRight size={12} />
+            {t('Gerenciar conexões', 'Manage connections')} <ArrowRight size={12} />
           </button>
         </div>
 
@@ -827,7 +888,7 @@ export function NowView({
               connected: setup.claude_connected,
               pct: claudeQ?.usage_pct ?? 0,
               color: 'var(--eq-claude)',
-              meta: claudeQ?.usage_pct && claudeQ.usage_pct >= 80 ? 'Poupe cota' : setup.claude_connected ? 'Disponível' : 'Desconectado',
+              meta: claudeQ?.usage_pct && claudeQ.usage_pct >= 80 ? t('Poupe cota', 'Save quota') : setup.claude_connected ? t('Disponível', 'Available') : t('Desconectado', 'Disconnected'),
             },
             {
               id: 'codex',
@@ -835,7 +896,7 @@ export function NowView({
               connected: setup.codex_connected,
               pct: codexQ?.usage_pct ?? 0,
               color: 'var(--eq-codex)',
-              meta: codexQ?.usage_pct && codexQ.usage_pct >= 80 ? 'Poupe cota' : setup.codex_connected ? 'Disponível' : 'Desconectado',
+              meta: codexQ?.usage_pct && codexQ.usage_pct >= 80 ? t('Poupe cota', 'Save quota') : setup.codex_connected ? t('Disponível', 'Available') : t('Desconectado', 'Disconnected'),
             },
             {
               id: 'gemini',
@@ -843,15 +904,15 @@ export function NowView({
               connected: setup.gemini_connected,
               pct: geminiQ?.usage_pct ?? 0,
               color: 'var(--eq-gemini)',
-              meta: geminiQ?.usage_pct && geminiQ.usage_pct >= 80 ? 'Poupe cota' : setup.gemini_connected ? 'Disponível' : 'Desconectado',
+              meta: geminiQ?.usage_pct && geminiQ.usage_pct >= 80 ? t('Poupe cota', 'Save quota') : setup.gemini_connected ? t('Disponível', 'Available') : t('Desconectado', 'Disconnected'),
             },
             {
               id: 'local',
-              name: 'GPU Local',
+              name: t('GPU Local', 'Local GPU'),
               connected: localReady,
               pct: localReady ? 100 : 0,
               color: 'var(--eq-local)',
-              meta: localReady ? 'Ativa · $0' : 'Em espera',
+              meta: localReady ? t('Ativa · $0', 'Ready · $0') : t('Em espera', 'Standby'),
             },
           ].map((eng) => (
             <div

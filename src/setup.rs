@@ -194,8 +194,8 @@ pub async fn connect_provider(
             let codex_dir = home.join(".codex");
             std::fs::create_dir_all(&codex_dir)?;
             let path = codex_dir.join("config.toml");
+            backup_pristine_once(&path)?;
             let existing = if path.exists() {
-                backup_pristine_once(&path)?;
                 std::fs::read_to_string(&path)?
             } else {
                 String::new()
@@ -1755,11 +1755,46 @@ fn pristine_backup_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(bak_name)
 }
 
-/// Atomic, verified write-once pristine backup.
-/// Writes and fsyncs a temp file first, verifies byte length == source, then commits atomically via `hard_link`
-/// so a write failure NEVER leaves a 0-byte/partial `.equinox.orig.bak` that later runs would mistakenly trust!
+fn pristine_absent_marker_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".equinox.absent");
+    path.with_file_name(name)
+}
+
+/// Atomic, verified write-once pristine backup + original-absence tracking.
+/// - If the file did NOT exist before Equinox's first install, writes `.equinox.absent` once so a 2nd install
+///   NEVER snapshots the Equinox-created file as a fake "original backup"!
+/// - Otherwise writes & fsyncs a temp file, verifies byte length == source, and commits via `hard_link`.
 fn backup_pristine_once(path: &std::path::Path) -> Result<Option<PathBuf>> {
+    let absent_marker = pristine_absent_marker_path(path);
+    if absent_marker.exists() {
+        return Ok(None);
+    }
     if !path.is_file() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&absent_marker)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = f.write_all(b"absent_before_equinox\n");
+                let _ = f.sync_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(anyhow!(
+                    "Não foi possível gravar marcador de ausência {}: {e}",
+                    absent_marker.display()
+                ));
+            }
+        }
         return Ok(None);
     }
     let bak = pristine_backup_path(path);
@@ -1931,8 +1966,8 @@ fn upsert_json_mcp_server(path: &std::path::Path, exe: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    backup_pristine_once(path)?;
     let mut root: Value = if path.is_file() {
-        backup_pristine_once(path)?;
         let raw = std::fs::read_to_string(path)?;
         serde_json::from_str(&raw).with_context(|| {
             format!(
@@ -3050,6 +3085,19 @@ mod tests {
         assert!(changed && was_orig);
         assert!(restored.contains("/old/custom/equinox"));
         assert!(restored.contains("added_later"));
+
+        // 5. Initially absent config -> install x2 -> NEVER creates fake .orig.bak of Equinox itself!
+        let absent_json = dir.join("initially_absent_mcp.json");
+        assert!(!absent_json.exists());
+        upsert_json_mcp_server(&absent_json, "D:/bin/equinox.exe").unwrap();
+        assert!(pristine_absent_marker_path(&absent_json).exists());
+        assert!(!pristine_backup_path(&absent_json).exists());
+        // Second install MUST STILL respect absence marker and NOT snapshot Equinox as original
+        upsert_json_mcp_server(&absent_json, "D:/bin/equinox.exe").unwrap();
+        assert!(!pristine_backup_path(&absent_json).exists());
+        let (removed_ok, restored_preexisting) = remove_or_restore_json_mcp_server(&absent_json, true).unwrap();
+        assert!(removed_ok && !restored_preexisting);
+        assert!(!std::fs::read_to_string(&absent_json).unwrap().contains("equinox"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -69,6 +69,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const [loading, setLoading] = useState(() => !getCached('adaptive'));
   const [busy, setBusy] = useState<string | null>(null);
   const [slidersOpen, setSlidersOpen] = useState(false);
+  const slidersOpenRef = useRef(false);
+  useEffect(() => {
+    slidersOpenRef.current = slidersOpen;
+  }, [slidersOpen]);
   const [curveFilter, setCurveFilter] = useState<string>('all');
   const [showHistoricalModels, setShowHistoricalModels] = useState(false);
 
@@ -91,8 +95,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         force,
       });
       setDash(d);
-      // Never clobber unsaved user slider edits while the resource editor is open!
-      if (!slidersOpen) {
+      // Use ref so even in-flight requests started BEFORE opening the editor never clobber unsaved sliders!
+      if (!slidersOpenRef.current) {
         setRamGb(d.budget.min_free_ram_gb);
         setVramPct(d.budget.max_vram_pct);
         setCpuPct(d.budget.max_cpu_pct);
