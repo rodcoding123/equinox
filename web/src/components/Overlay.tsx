@@ -1,4 +1,4 @@
-import { CSSProperties, ReactNode, useEffect, useRef } from 'react';
+import { CSSProperties, ReactNode, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 
@@ -12,15 +12,30 @@ export interface OverlayProps {
 }
 
 /**
- * Reference-counted scroll lock & background inert manager (safe under nested & out-of-order dismissal!).
- * Restores `document.body.style.overflow` and clears `#root` `inert`/`aria-hidden` ONLY when the final overlay closes.
+ * INVARIANT (Cycle 12): ALL modal content, sheets, drawers, settings, and command palettes
+ * MUST render through `<Overlay>` so they portal to `document.body` outside `#root.inert`.
+ *
+ * Reference-counted scroll lock & background inert manager stored on `window` (HMR-safe)
+ * and executed in `useLayoutEffect` BEFORE `useFocusTrap` so `#root.inert` is cleared
+ * synchronously BEFORE opener focus is restored on close (Codex L10-01 / M11-04).
  */
-let activeOverlayLocks = 0;
-let savedBodyOverflow = '';
+interface OverlayWindowState {
+  locks: number;
+  savedOverflow: string;
+}
+
+function getLockState(): OverlayWindowState {
+  const w = window as unknown as { __eqxOverlayState?: OverlayWindowState };
+  if (!w.__eqxOverlayState) {
+    w.__eqxOverlayState = { locks: 0, savedOverflow: '' };
+  }
+  return w.__eqxOverlayState;
+}
 
 function acquireOverlayLock() {
-  if (activeOverlayLocks === 0) {
-    savedBodyOverflow = document.body.style.overflow;
+  const st = getLockState();
+  if (st.locks === 0) {
+    st.savedOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const rootEl = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
     if (rootEl) {
@@ -28,13 +43,14 @@ function acquireOverlayLock() {
       rootEl.setAttribute('aria-hidden', 'true');
     }
   }
-  activeOverlayLocks += 1;
+  st.locks += 1;
 }
 
 function releaseOverlayLock() {
-  activeOverlayLocks = Math.max(0, activeOverlayLocks - 1);
-  if (activeOverlayLocks === 0) {
-    document.body.style.overflow = savedBodyOverflow;
+  const st = getLockState();
+  st.locks = Math.max(0, st.locks - 1);
+  if (st.locks === 0) {
+    document.body.style.overflow = st.savedOverflow;
     const rootEl = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
     if (rootEl) {
       rootEl.inert = false;
@@ -43,13 +59,6 @@ function releaseOverlayLock() {
   }
 }
 
-/**
- * Unified Apple/Linear Overlay primitive for EVERY modal & slide-over drawer in Equinox Studio:
- * - Portals cleanly to `document.body` so `#root` becomes truly `inert` while any modal is open
- * - Enforces `role="dialog"` + `aria-modal="true"` + accessible label
- * - Stacked zero-steal focus trap (`useFocusTrap`) with Escape & Tab containment
- * - Reference-counted scroll lock immune to out-of-order nested overlay dismissal
- */
 export function Overlay({
   open,
   onClose,
@@ -59,15 +68,18 @@ export function Overlay({
   children,
 }: OverlayProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(panelRef, open, onClose);
 
-  useEffect(() => {
+  // Registered FIRST in useLayoutEffect so cleanup releases `#root.inert` BEFORE
+  // `useFocusTrap`'s layout cleanup restores focus to the triggering element!
+  useLayoutEffect(() => {
     if (!open) return;
     acquireOverlayLock();
     return () => {
       releaseOverlayLock();
     };
   }, [open]);
+
+  useFocusTrap(panelRef, open, onClose);
 
   if (!open) return null;
 

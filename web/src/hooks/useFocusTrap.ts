@@ -10,13 +10,26 @@ const FOCUSABLE_SELECTOR = [
 ].join(',');
 
 const trapStack: symbol[] = [];
+const nonModalOverlays = new Set<symbol>();
 
 /**
- * Returns true while any modal, drawer, or command palette holds an active focus trap,
+ * Returns true while any modal, drawer, command palette, or open popover menu holds focus,
  * allowing global single-key shortcuts (`1`/`2`/`3`/`?`) to suspend automatically.
  */
 export function hasActiveFocusTrap(): boolean {
-  return trapStack.length > 0;
+  return trapStack.length > 0 || nonModalOverlays.size > 0;
+}
+
+/**
+ * Registers a non-modal popover (like the topbar `[⋯]` menu) so single-key shortcuts pause
+ * without locking `#root` inert or trapping Tab.
+ */
+export function registerNonModalOverlay(): () => void {
+  const id = Symbol('non-modal');
+  nonModalOverlays.add(id);
+  return () => {
+    nonModalOverlays.delete(id);
+  };
 }
 
 /**

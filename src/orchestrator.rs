@@ -107,16 +107,18 @@ fn strip_wildcard_prefix(norm: &str) -> (String, bool) {
     if is_repo_wide_wildcard(norm) {
         return (String::new(), true);
     }
-    if norm.contains('*') {
-        let prefix = norm
-            .split('*')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_string();
+    if let Some(idx) = norm.find(|c| c == '*' || c == '?') {
+        let prefix = norm[..idx].trim_end_matches('/').to_string();
         (prefix, true)
     } else {
         (norm.to_string(), false)
+    }
+}
+
+fn trailing_literal_suffix(norm: &str) -> &str {
+    match norm.rfind(|c| c == '*' || c == '?') {
+        Some(idx) => &norm[idx + 1..],
+        None => norm,
     }
 }
 
@@ -191,16 +193,14 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     }
     let (pa, wa) = strip_wildcard_prefix(&ka);
     let (pb, wb) = strip_wildcard_prefix(&kb);
-    // H10-04 + L10-02: Evaluate provably disjoint LITERAL trailing suffixes (no `?` wildcards) BEFORE the
-    // empty-prefix fallback so `*.rs` vs `*.ts` returns `false`, while `src/foo*.?s` vs `src/foo*.t?`
-    // stays conservative (`true`) because `?` wildcards can still intersect!
+    // H11-03 + L10-02: Evaluate provably disjoint LITERAL trailing suffixes (after the LAST `*` or `?`)
+    // BEFORE the empty-prefix fallback so `*.rs` vs `*.ts` returns `false`, while intersecting `?` patterns
+    // such as `src/a?c.rs` vs `src/ab?.rs` or `src/foo*.?s` vs `src/foo*.t?` stay conservative (`true`).
     if wa && wb {
-        let suf_a = ka.rsplit('*').next().unwrap_or("");
-        let suf_b = kb.rsplit('*').next().unwrap_or("");
+        let suf_a = trailing_literal_suffix(&ka);
+        let suf_b = trailing_literal_suffix(&kb);
         if !suf_a.is_empty()
             && !suf_b.is_empty()
-            && !suf_a.contains('?')
-            && !suf_b.contains('?')
             && !suf_a.ends_with(suf_b)
             && !suf_b.ends_with(suf_a)
         {
@@ -1840,9 +1840,12 @@ mod lease_wildcard_tests {
         assert!(patterns_overlap("src/foobar.rs", "src/foo*.rs"));
         assert!(!patterns_overlap("src/foo*.rs", "src/barfoo.rs"));
         assert!(!patterns_overlap("src/foo*.rs", "src/foo*.ts"));
-        // Codex H10-04 + L10-02 Cycle 11:
+        // Codex H10-04 + L10-02 + H11-03 Cycle 12:
         assert!(!patterns_overlap("*.rs", "*.ts"));
         assert!(patterns_overlap("src/foo*.?s", "src/foo*.t?"));
+        assert!(patterns_overlap("src/a?c.rs", "src/ab?.rs"));
+        assert!(!patterns_overlap("src/a?c.rs", "src/xy?.rs"));
+        assert!(!patterns_overlap("src/a?c.rs", "src/a?c.ts"));
         // Exact files respect boundaries (no prefix false-positive on `app.ts` vs `app.ts.bak`)
         assert!(patterns_overlap("src/app.ts", "./src/app.ts"));
         assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));

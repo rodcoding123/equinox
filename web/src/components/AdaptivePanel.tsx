@@ -794,7 +794,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         }}
                       >
                         <span>{t('Cobertura:', 'Coverage:')} <strong>{combo.coverage_pct}%</strong></span>
-                        <span style={{ color: saves > 0 ? '#15803d' : 'var(--eq-ink-3)', fontWeight: 600 }}>
+                        <span style={{ color: saves > 0 ? 'var(--eq-green)' : 'var(--eq-ink-3)', fontWeight: 600 }}>
                           {saves > 0
                             ? t(`Poupa ${money(saves, 0)}/mês`, `Saves ${money(saves, 0)}/mo`)
                             : isCurrent
@@ -998,7 +998,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     style={{
                       width: `${Math.min(100, g.pct)}%`,
                       height: '100%',
-                      background: g.ok ? '#15803d' : '#d97706',
+                      background: g.ok ? 'var(--eq-green)' : '#d97706',
                     }}
                   />
                 </div>
@@ -1252,7 +1252,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   </div>
                   <div>
                     <div style={{ color: 'var(--eq-ink-3)' }}>ROI / task</div>
-                    <div style={{ fontWeight: 600, color: prof.avg_net_roi_usd >= 0 ? '#15803d' : '#dc2626' }}>
+                    <div style={{ fontWeight: 600, color: prof.avg_net_roi_usd >= 0 ? 'var(--eq-green)' : '#dc2626' }}>
                       {prof.avg_net_roi_usd >= 0 ? '+' : ''}
                       {money(prof.avg_net_roi_usd, 3)}
                     </div>
@@ -1374,7 +1374,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                               width={20}
                               height={hNet}
                               rx={4}
-                              fill={c.avgNet >= 0 ? '#15803d' : '#dc2626'}
+                              fill={c.avgNet >= 0 ? 'var(--eq-green)' : '#dc2626'}
                             />
                             <text
                               x={cx}
@@ -1402,7 +1402,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     <div style={{ display: 'flex', gap: 14, justifyContent: 'center', fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
                       <span><b style={{ color: 'rgba(21,128,61,0.55)' }}>■</b> {t('Economia Bruta / task', 'Gross Savings / task')}</span>
                       <span><b style={{ color: '#d97706' }}>■</b> {t('Custo Revisão + Retrabalho', 'Review + Rework Cost')}</span>
-                      <span><b style={{ color: '#15803d' }}>■</b> {t('ROI Líquido Real', 'Actual Net ROI')}</span>
+                      <span><b style={{ color: 'var(--eq-green)' }}>■</b> {t('ROI Líquido Real', 'Actual Net ROI')}</span>
                     </div>
                   </div>
                 );
@@ -1440,7 +1440,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         <td style={{ padding: '7px 8px' }}>{pt.first_pass_pct}%</td>
                         <td style={{ padding: '7px 8px' }}>{money(pt.avg_gross_usd, 3)}</td>
                         <td style={{ padding: '7px 8px', color: '#b45309' }}>-{money(pt.avg_review_usd, 3)}</td>
-                        <td style={{ padding: '7px 8px', fontWeight: 600, color: pt.avg_net_roi_usd >= 0 ? '#15803d' : '#dc2626' }}>
+                        <td style={{ padding: '7px 8px', fontWeight: 600, color: pt.avg_net_roi_usd >= 0 ? 'var(--eq-green)' : '#dc2626' }}>
                           {pt.avg_net_roi_usd >= 0 ? '+' : ''}
                           {money(pt.avg_net_roi_usd, 3)}
                         </td>
@@ -1510,7 +1510,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   )}
                 </div>
                 <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: row.net_roi_usd >= 0 ? '#15803d' : '#dc2626' }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: row.net_roi_usd >= 0 ? 'var(--eq-green)' : '#dc2626' }}>
                     {row.net_roi_usd >= 0 ? '+' : ''}
                     {money(row.net_roi_usd, 3)}
                   </div>

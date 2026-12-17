@@ -32,6 +32,17 @@ export function setLocale(next: Locale): void {
   listeners.forEach((fn) => fn(next));
 }
 
+export function tn(
+  n: number,
+  pt: [string, string],
+  en: [string, string],
+  locale: Locale = currentLocale
+): string {
+  const formatted = n.toLocaleString(locale === 'en' ? 'en-US' : 'pt-BR');
+  const pair = locale === 'en' ? en : pt;
+  return `${formatted} ${n === 1 ? pair[0] : pair[1]}`;
+}
+
 export function useLocale() {
   const [locale, setLoc] = useState<Locale>(() => currentLocale);
   useEffect(() => {
@@ -43,5 +54,6 @@ export function useLocale() {
   }, []);
   const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
   const toggle = () => setLocale(locale === 'pt' ? 'en' : 'pt');
-  return { locale, setLocale, toggle, t };
+  const plural = (n: number, pt: [string, string], en: [string, string]) => tn(n, pt, en, locale);
+  return { locale, setLocale, toggle, t, tn: plural };
 }

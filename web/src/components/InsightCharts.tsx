@@ -618,7 +618,7 @@ export function SessionWaterfallChart({ turns }: { turns: WaterfallTurn[] }) {
           <div>
             {t('Contexto:', 'Context:')} <b>{fmtTokens(hovered.cumulative_context)}</b> ({t('salto', 'jump')} +{fmtTokens(hovered.delta_tokens)})
           </div>
-          {hovered.had_error && <div style={{ color: '#fca5a5' }}>{t('Teve erro de ferramenta neste turno', 'Tool error occurred on this turn')}</div>}
+          {hovered.had_error && <div style={{ color: 'var(--eq-red)' }}>{t('Teve erro de ferramenta neste turno', 'Tool error occurred on this turn')}</div>}
         </div>
       )}
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
@@ -880,7 +880,7 @@ export function DailyCostChart({
           <>
             <polyline
               fill="none"
-              stroke="#15803d"
+              stroke="var(--eq-green)"
               strokeWidth={2}
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -896,7 +896,7 @@ export function DailyCostChart({
                   cx={cx}
                   cy={cy}
                   r={hoverIdx === i ? 4 : 2.6}
-                  fill="#15803d"
+                  fill="var(--eq-green)"
                   stroke="var(--eq-card)"
                   strokeWidth={1.3}
                 />
@@ -917,7 +917,7 @@ export function DailyCostChart({
           <span className="eq-legend-swatch" style={{ background: '#0066ff' }} /> Antigravity
         </span>
         <span className="eq-legend-item">
-          <span className="eq-legend-swatch" style={{ background: '#15803d' }} /> {t('Economia Equinox (linha)', 'Equinox savings (line)')}
+          <span className="eq-legend-swatch" style={{ background: 'var(--eq-green)' }} /> {t('Economia Equinox (linha)', 'Equinox savings (line)')}
         </span>
       </div>
     </div>

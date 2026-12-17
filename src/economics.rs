@@ -773,9 +773,17 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         d.saved_usd = round2(alloc_daily_saved[i] as f64 / 100.0);
     }
 
-    // Reconcile provider cards against exact daily integer-cent sums AND allocate each card's billing components
-    // (`input_usd + cache_read_usd + output_usd == api_equivalent_usd`) + dependent metrics (`projected_30d_api_usd`,
-    // `roi_multiplier`, `cost_per_task_usd`) from the SAME canonical integer cents so every single view matches to $0.00!
+    // M11-02: Establish canonical integer-cent totals FIRST, allocate provider cards (API equiv, billing components,
+    // window subscriptions, AND 30d projection) deterministically via Hamilton largest-remainder, then derive ALL
+    // consolidated report totals (`api_equivalent_usd`, `projected_30d_api_usd`, `window_subscriptions_usd`,
+    // `cost_mix`, `roi_multiplier`, `net_value_usd`) strictly from those reconciled provider cents ($0.00 drift!).
+    let target_win_sub_cents = (round2(window_subscriptions_usd) * 100.0).round() as i64;
+    let raw_win_subs: Vec<f64> = providers.iter().map(|p| p.monthly_plan_usd * (days as f64 / 30.0)).collect();
+    let alloc_win_sub_cents = allocate_exact_cents(&raw_win_subs, target_win_sub_cents);
+    for (p, &sub_c) in providers.iter_mut().zip(alloc_win_sub_cents.iter()) {
+        p.window_plan_usd = round2(sub_c as f64 / 100.0);
+    }
+
     if !daily.is_empty() {
         for p in providers.iter_mut() {
             let exact_cents = match p.provider.as_str() {
@@ -790,7 +798,6 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 p.cache_read_usd = round2(comp_cents[1] as f64 / 100.0);
                 p.output_usd = round2(comp_cents[2] as f64 / 100.0);
                 p.api_equivalent_usd = round2(c as f64 / 100.0);
-                p.projected_30d_api_usd = round2(p.api_equivalent_usd * (30.0 / days as f64));
                 p.roi_multiplier = if p.window_plan_usd > 0.01 {
                     round1(p.api_equivalent_usd / p.window_plan_usd)
                 } else {
@@ -803,20 +810,63 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         }
     }
 
+    // Reconcile 30d projections across provider cards so `sum(card.projected_30d_api_usd) == report.projected_30d_api_usd` to $0.00!
+    let reconciled_api_cents: i64 = providers
+        .iter()
+        .map(|p| (round2(p.api_equivalent_usd) * 100.0).round() as i64)
+        .sum();
+    let final_api_equivalent_usd = if !daily.is_empty() {
+        round2(reconciled_api_cents as f64 / 100.0)
+    } else {
+        round2(api_equivalent_usd)
+    };
+    let final_projected_30d_cents = (round2(final_api_equivalent_usd * scale_to_30d) * 100.0).round() as i64;
+    let raw_proj: Vec<f64> = providers.iter().map(|p| p.api_equivalent_usd * scale_to_30d).collect();
+    let alloc_proj_cents = allocate_exact_cents(&raw_proj, final_projected_30d_cents);
+    for (p, &proj_c) in providers.iter_mut().zip(alloc_proj_cents.iter()) {
+        p.projected_30d_api_usd = round2(proj_c as f64 / 100.0);
+    }
+    let final_projected_30d_usd = round2(final_projected_30d_cents as f64 / 100.0);
+    let final_window_subscriptions_usd = round2(target_win_sub_cents as f64 / 100.0);
+    let final_roi_multiplier = if final_window_subscriptions_usd > 0.01 {
+        round1(final_api_equivalent_usd / final_window_subscriptions_usd)
+    } else {
+        0.0
+    };
+    let final_net_value_usd = round2(final_api_equivalent_usd - final_window_subscriptions_usd);
+
+    // Derive consolidated `cost_mix` strictly from reconciled provider component cents ($0.00 diff across all windows!)
+    let mix_in_cents: i64 = providers.iter().map(|p| (round2(p.input_usd) * 100.0).round() as i64).sum();
+    let mix_cr_cents: i64 = providers.iter().map(|p| (round2(p.cache_read_usd) * 100.0).round() as i64).sum();
+    let mix_out_cents: i64 = providers.iter().map(|p| (round2(p.output_usd) * 100.0).round() as i64).sum();
+    let mix_in_usd = round2(mix_in_cents as f64 / 100.0);
+    let mix_cr_usd = round2(mix_cr_cents as f64 / 100.0);
+    let mix_out_usd = round2(mix_out_cents as f64 / 100.0);
+    let mix_safe_total = final_api_equivalent_usd.max(0.0001);
+    let reconciled_cost_mix = CostMix {
+        input_usd: mix_in_usd,
+        cache_read_usd: mix_cr_usd,
+        output_usd: mix_out_usd,
+        input_pct: round1((mix_in_usd / mix_safe_total) * 100.0),
+        cache_read_pct: round1((mix_cr_usd / mix_safe_total) * 100.0),
+        output_pct: round1((mix_out_usd / mix_safe_total) * 100.0),
+    };
+    let _ = (projected_30d_api_usd, roi_multiplier, net_value_usd, cost_mix);
+
     EconomicsReport {
         window_days: days,
         updated_at: now.to_rfc3339(),
         currency: cfg.economics.currency.clone(),
         usd_to_brl: cfg.economics.usd_to_brl,
-        api_equivalent_usd: round2(api_equivalent_usd),
-        projected_30d_api_usd: round2(projected_30d_api_usd),
+        api_equivalent_usd: final_api_equivalent_usd,
+        projected_30d_api_usd: final_projected_30d_usd,
         monthly_subscriptions_usd: round2(monthly_subscriptions_usd),
-        window_subscriptions_usd: round2(window_subscriptions_usd),
-        roi_multiplier,
-        net_value_usd,
+        window_subscriptions_usd: final_window_subscriptions_usd,
+        roi_multiplier: final_roi_multiplier,
+        net_value_usd: final_net_value_usd,
         total_tasks,
         cost_per_task_usd: if total_tasks > 0 {
-            round2(api_equivalent_usd / total_tasks as f64)
+            round2(final_api_equivalent_usd / total_tasks as f64)
         } else {
             0.0
         },
@@ -829,7 +879,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             total_value_protected_usd: round2(direct_equinox_saved_usd + total_cache_savings_usd),
         },
         potential_monthly_savings_usd,
-        cost_mix,
+        cost_mix: reconciled_cost_mix,
         providers,
         projects,
         models,

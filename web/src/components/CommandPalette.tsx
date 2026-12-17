@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   Brain,
@@ -15,7 +15,7 @@ import {
   Terminal,
   Workflow,
 } from 'lucide-react';
-import { useFocusTrap } from '../hooks/useFocusTrap';
+import { Overlay } from './Overlay';
 import { useLocale } from '../i18n';
 import { useTheme } from '../theme';
 import { HealthDrawer } from '../views/HealthView';
@@ -28,6 +28,7 @@ interface Props {
   onOpenHealthDrawer: (d: Exclude<HealthDrawer, null>) => void;
   onOpenSettings: (s: SettingsTab) => void;
   onOpenShortcuts?: () => void;
+  onRefreshBriefing?: () => void;
 }
 
 export function CommandPalette({
@@ -37,14 +38,12 @@ export function CommandPalette({
   onOpenHealthDrawer,
   onOpenSettings,
   onOpenShortcuts,
+  onRefreshBriefing,
 }: Props) {
   const { t } = useLocale();
   const { isDark, toggle: toggleTheme } = useTheme();
-  const modalRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
-
-  useFocusTrap(modalRef, open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -158,6 +157,17 @@ export function CommandPalette({
       icon: Settings,
       run: () => onOpenSettings('connections'),
     },
+    ...(onRefreshBriefing
+      ? [
+          {
+            id: 'refresh-briefing',
+            label: t('Atualizar resumos na GPU local', 'Refresh summaries on local GPU'),
+            hint: t('Resumo', 'Briefing'),
+            icon: Sparkles,
+            run: () => onRefreshBriefing(),
+          },
+        ]
+      : []),
     ...(onOpenShortcuts
       ? [
           {
@@ -181,15 +191,12 @@ export function CommandPalette({
   const activeOptionId = filtered[clampedIdx] ? `eq-cmd-opt-${filtered[clampedIdx].id}` : undefined;
 
   return (
-    <div className="st-backdrop center" onClick={onClose}>
-      <div
-        ref={modalRef}
-        className="st-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('Paleta de comandos', 'Command palette')}
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Overlay
+      open={open}
+      onClose={onClose}
+      variant="modal"
+      ariaLabel={t('Paleta de comandos', 'Command palette')}
+    >
         <div
           style={{
             display: 'flex',
@@ -280,7 +287,6 @@ export function CommandPalette({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </Overlay>
   );
 }

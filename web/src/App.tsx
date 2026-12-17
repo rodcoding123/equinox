@@ -1,8 +1,22 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Command, Copy, Globe, Keyboard, Moon, Settings, Smartphone, Sun, X } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
+  Globe,
+  Keyboard,
+  Moon,
+  MoreHorizontal,
+  Search,
+  Settings,
+  Smartphone,
+  Sun,
+  X,
+} from 'lucide-react';
+import {
+  AgoraSnapshot,
   api,
   getRemoteToken,
+  LiveTopologySnapshot,
   OverviewPayload,
   RemoteStatus,
   setRemoteToken,
@@ -10,17 +24,16 @@ import {
 } from './api';
 import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
 import { Overlay } from './components/Overlay';
-import { hasActiveFocusTrap } from './hooks/useFocusTrap';
+import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
+import { buildNeeds, nextAi, qrSvgToDataUri } from './selectors';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
 import type { HealthDrawer } from './views/HealthView';
 import type { SettingsTab } from './components/StudioSettingsModal';
 
-// Code-split secondary views & modals so initial Agora bundle stays lean (<200 KB raw, <65 KB gzipped!)
 const FlowView = lazy(() => import('./views/FlowView').then((m) => ({ default: m.FlowView })));
 const HealthView = lazy(() => import('./views/HealthView').then((m) => ({ default: m.HealthView })));
-const OmbroHud = lazy(() => import('./components/OmbroHud').then((m) => ({ default: m.OmbroHud })));
 const StudioSettingsModal = lazy(() =>
   import('./components/StudioSettingsModal').then((m) => ({ default: m.StudioSettingsModal }))
 );
@@ -30,27 +43,30 @@ const CommandPalette = lazy(() =>
 
 export type Tab = 'now' | 'flow' | 'health';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export type ShowToastFn = (msg: string, action?: ToastAction) => void;
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
 export default function App() {
-  const { locale, toggle: toggleLocale, t } = useLocale();
+  const { locale, toggle: toggleLocale, t, tn } = useLocale();
   const { isDark, toggle: toggleTheme } = useTheme();
   const [tab, setTab] = useState<Tab>('now');
   const [overview, setOverview] = useState<OverviewPayload | null>(() => getCached('overview'));
   const [setup, setSetup] = useState<SetupStatus | null>(() => getCached('setup:status'));
   const [refreshTick, setRefreshTick] = useState(0);
-  const [hudReady, setHudReady] = useState(false);
   const sseTimerRef = useRef<number | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [toast, setToast] = useState<{ msg: string; action?: ToastAction } | null>(null);
 
   // Sync browser tab title with active PT/EN locale
   useEffect(() => {
     document.title = locale === 'en' ? 'Equinox — Your AIs in sync' : 'Equinox — Suas IAs em sincronia';
   }, [locale]);
-
-  // Defer secondary Ombro HUD chunk until browser idle after initial paint
-  useEffect(() => {
-    const id = window.setTimeout(() => setHudReady(true), 1200);
-    return () => window.clearTimeout(id);
-  }, []);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -60,6 +76,90 @@ export default function App() {
   const [qrLoading, setQrLoading] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
+
+  // Non-modal topbar `[⋯]` menu (no inert lock; Escape/Tab/outside click close; Arrow keys rove)
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  // Urgent needs count synced with `buildNeeds()` so Now-tab amber dot matches Now hero
+  const [urgentNeedsCount, setUrgentNeedsCount] = useState<number>(() => {
+    const ag = getCached<AgoraSnapshot>('agora');
+    const tp = getCached<LiveTopologySnapshot>('topology');
+    const rec = nextAi(tp, getCached<SetupStatus>('setup:status'), ag);
+    return buildNeeds(ag, tp, rec, locale).urgentCount;
+  });
+
+  useEffect(() => {
+    const onNeeds = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ urgentCount?: number }>).detail;
+      if (typeof detail?.urgentCount === 'number') setUrgentNeedsCount(detail.urgentCount);
+    };
+    window.addEventListener('equinox:needs-count', onNeeds);
+    return () => window.removeEventListener('equinox:needs-count', onNeeds);
+  }, []);
+
+  // Recompute urgent needs count whenever cache refreshes
+  useEffect(() => {
+    const ag = getCached<AgoraSnapshot>('agora');
+    const tp = getCached<LiveTopologySnapshot>('topology');
+    if (ag) {
+      const rec = nextAi(tp, setup, ag);
+      setUrgentNeedsCount(buildNeeds(ag, tp, rec, locale).urgentCount);
+    }
+  }, [refreshTick, setup, locale, tab]);
+
+  // Non-modal menu keyboard, outside-click, and focus-trap registration
+  useEffect(() => {
+    if (!menuOpen) return;
+    const unregister = registerNonModalOverlay();
+    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    firstItem?.focus();
+
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (menuRef.current?.contains(target) || menuTriggerRef.current?.contains(target)) return;
+      setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const items = Array.from(
+        menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
+      ).filter((el) => el.offsetParent !== null);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+        menuTriggerRef.current?.focus();
+        return;
+      }
+      if (e.key === 'Tab') {
+        setMenuOpen(false);
+        return;
+      }
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      unregister();
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [menuOpen]);
 
   const openQrPopover = useCallback(async () => {
     setQrOpen(true);
@@ -79,11 +179,12 @@ export default function App() {
   const [pairPin, setPairPin] = useState('');
   const [pairErr, setPairErr] = useState<string | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 3800);
+  const showToast: ShowToastFn = useCallback((msg, action) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ msg, action });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((curr) => (curr?.msg === msg ? null : curr));
+    }, action ? 6500 : 3800);
   }, []);
 
   const loadCore = useCallback(async (force = false) => {
@@ -130,17 +231,13 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setMenuOpen(false);
         setCmdOpen((v) => !v);
         return;
       }
-      if (e.key === 'Escape') {
-        if (cmdOpen) setCmdOpen(false);
-        else if (settingsTab) setSettingsTab(null);
-        return;
-      }
-      // M10-05: Suspend global single-key navigation (`1`/`2`/`3`/`?`) whenever ANY modal/drawer/palette holds focus!
+      // Suspend global single-key navigation (`1`/`2`/`3`/`?`) whenever ANY modal, drawer, palette, or menu holds focus!
       const tag = (e.target as HTMLElement | null)?.tagName;
-      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || hasActiveFocusTrap();
+      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || menuOpen || hasActiveFocusTrap();
       if (
         e.metaKey ||
         e.ctrlKey ||
@@ -157,9 +254,7 @@ export default function App() {
         setShortcutsOpen(false);
         return;
       }
-      if (modalActive) {
-        return;
-      }
+      if (modalActive) return;
       if (e.key === '1') setTab('now');
       else if (e.key === '2') setTab('flow');
       else if (e.key === '3') setTab('health');
@@ -170,7 +265,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cmdOpen, settingsTab, qrOpen, shortcutsOpen]);
+  }, [cmdOpen, settingsTab, qrOpen, menuOpen, shortcutsOpen]);
 
   useEffect(() => {
     loadCore(refreshTick > 0);
@@ -190,11 +285,7 @@ export default function App() {
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data) as { type?: string; data?: unknown };
-        if (
-          msg.type === 'arena_progress' ||
-          msg.type === 'arena_finished' ||
-          msg.type === 'arena_updated'
-        ) {
+        if (msg.type === 'arena_progress' || msg.type === 'arena_finished' || msg.type === 'arena_updated') {
           window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
           window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
           if (msg.type === 'arena_finished' || msg.type === 'arena_updated') {
@@ -217,10 +308,7 @@ export default function App() {
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
             setSetup((prev) => (prev ? { ...prev, install_job: job } : prev));
-            if (job.state === 'running') {
-              // Apply streaming download progress in 0ms directly from SSE (never starve behind 1100ms debounce!)
-              return;
-            }
+            if (job.state === 'running') return;
             if (job.state === 'done' || job.state === 'error') {
               invalidateCachedPrefix('setup:');
               invalidateCachedPrefix('models:');
@@ -252,10 +340,7 @@ export default function App() {
         ) {
           invalidateCachedPrefix('topology');
           window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
-          if (msg.type === 'work_order_step') {
-            // High-frequency step ticks refresh the live Flow topology without reloading heavy analytics pages
-            return;
-          }
+          if (msg.type === 'work_order_step') return;
         }
       } catch {
         // non-JSON heartbeat
@@ -269,7 +354,19 @@ export default function App() {
       if (sseTimerRef.current) window.clearTimeout(sseTimerRef.current);
       es.close();
     };
-  }, [needsPairing]);
+  }, [needsPairing, showToast]);
+
+  const handleRefreshGpuBriefing = useCallback(async () => {
+    showToast(t('Atualizando resumo na GPU local…', 'Refreshing local GPU briefing…'));
+    try {
+      await api.ombroRefreshGpu();
+      invalidateCachedPrefix('agora');
+      setRefreshTick((n) => n + 1);
+      showToast(t('Resumo atualizado.', 'Briefing updated.'));
+    } catch {
+      showToast(t('Não foi possível atualizar agora.', 'Could not refresh right now.'));
+    }
+  }, [showToast, t]);
 
   async function handlePairSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -279,11 +376,13 @@ export default function App() {
       setRemoteToken(res.token);
       setNeedsPairing(false);
       setRefreshTick((n) => n + 1);
-      showToast('Celular pareado com o Equinox.');
+      showToast(t('Celular pareado com o Equinox.', 'Phone paired with Equinox.'));
     } catch (err) {
-      setPairErr(err instanceof Error ? err.message : 'PIN inválido.');
+      setPairErr(err instanceof Error ? err.message : t('PIN inválido.', 'Invalid PIN.'));
     }
   }
+
+  const qrImgSrc = useMemo(() => qrSvgToDataUri(qrStatus?.qr_svg), [qrStatus?.qr_svg]);
 
   if (needsPairing) {
     return (
@@ -304,7 +403,7 @@ export default function App() {
           <form onSubmit={handlePairSubmit} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ fontSize: 13.5, color: 'var(--eq-ink-2)' }}>
               {t('Digite o PIN de 6 dígitos exibido em ', 'Enter the 6-digit PIN shown in ')}
-              <strong>{t('Ajustes → Celular (QR)', 'Settings → Mobile (QR)')}</strong>
+              <strong>{t('Mais opções → Usar no celular', 'More options → Use on your phone')}</strong>
               {t(' no seu computador.', ' on your computer.')}
             </div>
             <input
@@ -318,7 +417,7 @@ export default function App() {
               autoFocus
             />
             {pairErr && <div style={{ fontSize: 12.5, color: 'var(--eq-red)' }}>{pairErr}</div>}
-            <button className="eq-btn primary" type="submit">{t('Conectar celular', 'Connect mobile')}</button>
+            <button className="eq-btn primary" type="submit">{t('Conectar celular', 'Connect phone')}</button>
           </form>
         </div>
       </div>
@@ -328,10 +427,13 @@ export default function App() {
   const localReady = setup?.local_ready ?? overview?.engine.status === 'ready';
   const localStandby = !localReady && overview?.engine.status === 'idle_unloaded';
   const installing = setup?.install_job.state === 'running';
+  const gpuHasNews = installing || (!localReady && !localStandby);
+  const kbdShortcut = IS_MAC ? '⌘K' : 'Ctrl K';
+  const nowHasNews = urgentNeedsCount > 0 && tab !== 'now';
 
   return (
     <div>
-      {/* Floating Maestri-Inspired Frosted Pill Topbar */}
+      {/* Calm Grid-Centered Topbar: Brand · 3 Centered Tabs · Search Pill + [⋯] Menu */}
       <div className="st-top-wrap">
         <header className="st-float-bar">
           <button
@@ -347,7 +449,15 @@ export default function App() {
 
           <nav className="st-nav" aria-label={t('Navegação principal', 'Primary navigation')}>
             <button
-              className={`st-nav-btn ${tab === 'now' ? 'active' : ''}`}
+              className={`st-nav-btn ${tab === 'now' ? 'active' : ''} ${nowHasNews ? 'has-news' : ''}`}
+              aria-label={
+                nowHasNews
+                  ? t(
+                      `Agora — ${tn(urgentNeedsCount, ['coisa precisa', 'coisas precisam'], ['thing needs', 'things need'])} de você`,
+                      `Now — ${tn(urgentNeedsCount, ['coisa precisa', 'coisas precisam'], ['thing needs', 'things need'])} you`
+                    )
+                  : undefined
+              }
               onMouseEnter={() => prefetchTab('now')}
               onClick={() => setTab('now')}
             >
@@ -370,56 +480,141 @@ export default function App() {
           </nav>
 
           <div className="st-actions">
+            {gpuHasNews && (
+              <button
+                className="st-pill-btn"
+                onClick={() => setSettingsTab('local')}
+                title={t('Configurar GPU local', 'Set up local GPU')}
+              >
+                <span className={`eq-dot ${installing ? 'amber' : 'gray'}`} />
+                {installing ? t('Baixando…', 'Downloading…') : t('Configurar GPU', 'Set up GPU')}
+              </button>
+            )}
+
             <button
+              type="button"
+              className="st-search-pill"
+              onClick={() => setCmdOpen(true)}
+              aria-label={t('Buscar ou ir para…', 'Search or jump to…')}
+            >
+              <Search size={13} aria-hidden="true" />
+              <span>{t('Buscar ou ir para…', 'Search or jump to…')}</span>
+              <kbd>{kbdShortcut}</kbd>
+            </button>
+
+            <button
+              ref={menuTriggerRef}
+              type="button"
               className="st-icon-btn"
-              onClick={toggleTheme}
-              title={isDark ? t('Mudar para modo Claro (Equinox Day)', 'Switch to Light mode (Equinox Day)') : t('Mudar para modo Escuro (Equinox Night)', 'Switch to Dark mode (Equinox Night)')}
-              aria-label={isDark ? t('Ativar modo claro', 'Switch to light mode') : t('Ativar modo escuro', 'Switch to dark mode')}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={t('Mais opções', 'More options')}
+              onClick={() => setMenuOpen((v) => !v)}
             >
-              {isDark ? <Sun size={14} /> : <Moon size={14} />}
+              <MoreHorizontal size={15} aria-hidden="true" />
             </button>
 
-            <button
-              className="st-kbd-btn"
-              onClick={toggleLocale}
-              title={t('Switch interface to English', 'Mudar interface para Português')}
-              aria-label="Toggle language"
-            >
-              <Globe size={12} /> {locale.toUpperCase()}
-            </button>
-
-            <button className="st-kbd-btn" onClick={() => setCmdOpen(true)} title={t('Atalhos rápidos (Ctrl+K)', 'Quick shortcuts (Ctrl+K)')}>
-              <Command size={12} /> K
-            </button>
-
-            <button
-              className="st-pill-btn"
-              onClick={() => setSettingsTab('local')}
-              title={t('Gerenciar GPU local e modelos', 'Manage local GPU & models')}
-            >
-              <span
-                className={`eq-dot ${localReady || localStandby ? 'green' : installing ? 'amber' : 'gray'}`}
-              />
-              {localReady ? t('GPU ativa', 'GPU ready') : installing ? t('Baixando…', 'Downloading…') : t('GPU local', 'Local GPU')}
-            </button>
-
-            <button
-              className="st-icon-btn st-qr-btn"
-              onClick={openQrPopover}
-              title={t('Parear celular via QR Code (Equinox Remote)', 'Pair mobile via QR Code (Equinox Remote)')}
-              aria-label={t('Parear celular via QR Code', 'Pair mobile via QR Code')}
-            >
-              <Smartphone size={14} />
-            </button>
-
-            <button
-              className="st-icon-btn"
-              onClick={() => setSettingsTab('connections')}
-              title={t('Ajustes (Conexões, Celular QR, Memória, Regras)', 'Settings (Connections, Mobile QR, Memory, Rules)')}
-              aria-label={t('Ajustes', 'Settings')}
-            >
-              <Settings size={14} />
-            </button>
+            {menuOpen && (
+              <div
+                ref={menuRef}
+                className="st-menu"
+                role="menu"
+                aria-label={t('Mais opções', 'More options')}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item st-menu-mobile-only"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setCmdOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <Search size={14} aria-hidden="true" /> {t('Buscar', 'Search')}
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{kbdShortcut}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item"
+                  onClick={() => {
+                    toggleTheme();
+                    setMenuOpen(false);
+                    menuTriggerRef.current?.focus();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    {isDark ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
+                    {t('Aparência', 'Appearance')}
+                  </span>
+                  <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                    {isDark ? t('Noite', 'Night') : t('Dia', 'Day')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item"
+                  onClick={() => {
+                    toggleLocale();
+                    setMenuOpen(false);
+                    menuTriggerRef.current?.focus();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <Globe size={14} aria-hidden="true" />
+                    {t('Idioma', 'Language')}
+                  </span>
+                  <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>{locale.toUpperCase()}</span>
+                </button>
+                <div className="st-menu-sep" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openQrPopover();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <Smartphone size={14} aria-hidden="true" />
+                    {t('Usar no celular', 'Use on your phone')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setSettingsTab('connections');
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <Settings size={14} aria-hidden="true" />
+                    {t('Ajustes', 'Settings')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="st-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setShortcutsOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <Keyboard size={14} aria-hidden="true" />
+                    {t('Atalhos de teclado', 'Keyboard shortcuts')}
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>?</span>
+                </button>
+              </div>
+            )}
           </div>
         </header>
       </div>
@@ -447,7 +642,14 @@ export default function App() {
           ))}
 
         {tab === 'flow' && (
-          <Suspense fallback={<div className="eq-skeleton-stack"><div className="eq-skeleton" style={{ height: 40, width: '36%' }} /><div className="eq-skeleton" style={{ height: 360, width: '100%' }} /></div>}>
+          <Suspense
+            fallback={
+              <div className="eq-skeleton-stack">
+                <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
+                <div className="eq-skeleton" style={{ height: 360, width: '100%' }} />
+              </div>
+            }
+          >
             <FlowView
               refreshTick={refreshTick}
               onRefresh={() => setRefreshTick((n) => n + 1)}
@@ -457,7 +659,15 @@ export default function App() {
         )}
 
         {tab === 'health' && (
-          <Suspense fallback={<div className="eq-skeleton-stack"><div className="eq-skeleton" style={{ height: 40, width: '36%' }} /><div className="eq-skeleton" style={{ height: 110, width: '100%' }} /><div className="eq-skeleton" style={{ height: 260, width: '100%' }} /></div>}>
+          <Suspense
+            fallback={
+              <div className="eq-skeleton-stack">
+                <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
+                <div className="eq-skeleton" style={{ height: 110, width: '100%' }} />
+                <div className="eq-skeleton" style={{ height: 260, width: '100%' }} />
+              </div>
+            }
+          >
             <HealthView
               refreshTick={refreshTick}
               requestedDrawer={requestedHealthDrawer}
@@ -468,18 +678,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Bottom-Left Floating Ombro Companion (deferred past initial paint, never overlaps right column!) */}
-      {hudReady && (
-        <Suspense fallback={null}>
-          <OmbroHud
-            refreshTick={refreshTick}
-            onNavigateFlow={() => setTab('flow')}
-            onToast={showToast}
-          />
-        </Suspense>
-      )}
-
-      {/* macOS-Style Preferences Modal Sheet */}
+      {/* Settings Modal Sheet (rendered inside <Overlay> portal) */}
       {settingsTab && (
         <Suspense fallback={null}>
           <StudioSettingsModal
@@ -492,7 +691,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Spotlight Ctrl+K Command Palette */}
+      {/* Command Palette (rendered inside <Overlay> portal — works nested over any drawer!) */}
       {cmdOpen && (
         <Suspense fallback={null}>
           <CommandPalette
@@ -502,22 +701,23 @@ export default function App() {
             onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
             onOpenSettings={(s) => setSettingsTab(s)}
             onOpenShortcuts={() => setShortcutsOpen(true)}
+            onRefreshBriefing={handleRefreshGpuBriefing}
           />
         </Suspense>
       )}
 
-      {/* 1-Click Topbar Mobile QR Pairing Popover */}
+      {/* Phone Pairing Modal (<Overlay> portal, safe <img> QR, paused state hides QR & PIN!) */}
       <Overlay
         open={qrOpen}
         onClose={() => setQrOpen(false)}
         variant="modal"
-        ariaLabel={t('Parear celular via QR Code', 'Pair mobile via QR Code')}
+        ariaLabel={t('Usar no celular', 'Use on your phone')}
         style={{ maxWidth: 420 }}
       >
         <div className="st-drawer-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Smartphone size={15} />
-            <h3 className="st-drawer-title">{t('Equinox no celular', 'Equinox on mobile')}</h3>
+            <h3 className="st-drawer-title">{t('Usar no celular', 'Use on your phone')}</h3>
           </div>
           <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setQrOpen(false)}>
             <X size={14} />
@@ -525,74 +725,87 @@ export default function App() {
         </div>
         <div style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           {qrLoading && !qrStatus ? (
-            <div className="eq-skeleton" style={{ height: 180, width: '100%' }} />
+            <div className="eq-skeleton" style={{ height: 152, width: '100%' }} />
           ) : qrStatus ? (
-            <>
-              <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
-                <div
-                  style={{
-                    width: 152,
-                    height: 152,
-                    background: '#ffffff',
-                    borderRadius: 12,
-                    padding: 8,
-                    border: '1px solid var(--eq-line-strong)',
-                    display: 'grid',
-                    placeItems: 'center',
-                    flexShrink: 0,
-                  }}
-                  dangerouslySetInnerHTML={{ __html: qrStatus.qr_svg }}
-                />
-                <div style={{ flex: 1, minWidth: 160, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div>
-                    <div className="st-section-label">{t('PIN de pareamento', 'Pairing PIN')}</div>
-                    <div className="mono" style={{ fontSize: 24, fontWeight: 700, letterSpacing: '0.14em', marginTop: 2 }}>
-                      {qrStatus.pin}
+            qrStatus.enabled ? (
+              <>
+                <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div className="st-qr-box">
+                    {qrImgSrc ? (
+                      <img src={qrImgSrc} alt={t('QR Code de pareamento', 'Pairing QR code')} />
+                    ) : (
+                      <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>QR</span>
+                    )}
+                  </div>
+                  <div style={{ flex: 1, minWidth: 160, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div>
+                      <div className="st-section-label">{t('PIN de pareamento', 'Pairing PIN')}</div>
+                      <div className="mono" style={{ fontSize: 24, fontWeight: 700, letterSpacing: '0.14em', marginTop: 2 }}>
+                        {qrStatus.pin}
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--eq-ink-2)', wordBreak: 'break-all' }}>
+                      <span className="mono">{qrStatus.preferred_url}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        className="eq-btn soft sm"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(qrStatus.pair_url || qrStatus.preferred_url);
+                          setQrCopied(true);
+                          showToast(t('Link de pareamento copiado.', 'Pairing link copied.'));
+                          setTimeout(() => setQrCopied(false), 2000);
+                        }}
+                      >
+                        {qrCopied ? <Check size={12} /> : <Copy size={12} />}
+                        {qrCopied ? t('Copiado', 'Copied') : t('Copiar link', 'Copy link')}
+                      </button>
+                      <button
+                        className="eq-btn ghost sm"
+                        onClick={() => {
+                          setQrOpen(false);
+                          setSettingsTab('remote');
+                        }}
+                      >
+                        {t('Ajustes', 'Settings')}
+                      </button>
                     </div>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--eq-ink-2)', wordBreak: 'break-all' }}>
-                    <span className="mono">{qrStatus.preferred_url}</span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <button
-                      className="st-btn sm"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(qrStatus.pair_url || qrStatus.preferred_url);
-                        setQrCopied(true);
-                        showToast(t('Link de pareamento copiado!', 'Pairing link copied!'));
-                        setTimeout(() => setQrCopied(false), 2000);
-                      }}
-                    >
-                      {qrCopied ? <Check size={12} /> : <Copy size={12} />}
-                      {qrCopied ? t('Copiado', 'Copied') : t('Copiar link', 'Copy link')}
-                    </button>
-                    <button
-                      className="st-btn sm ghost"
-                      onClick={() => {
-                        setQrOpen(false);
-                        setSettingsTab('remote');
-                      }}
-                    >
-                      {t('Ajustes →', 'Settings →')}
-                    </button>
-                  </div>
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: 'var(--eq-ink-3)', lineHeight: 1.5 }}>
+                  {t(
+                    'Escaneie com a câmera do celular na mesma rede Wi-Fi ou Tailscale para acompanhar seus projetos e aprovar mudanças.',
+                    'Scan with your phone camera on the same Wi-Fi or Tailscale network to check projects and approve changes.'
+                  )}
+                </p>
+              </>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ fontSize: 15, fontWeight: 600 }}>
+                  {t('Acesso pelo celular desligado', 'Phone access is off')}
+                </div>
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--eq-ink-2)', lineHeight: 1.5 }}>
+                  {t(
+                    'O Equinox só aceita conexões deste computador até você ativar o acesso na rede local ou Tailscale.',
+                    'Equinox only accepts connections from this computer until you enable local network or Tailscale access.'
+                  )}
+                </p>
+                <div>
+                  <button
+                    className="eq-btn primary sm"
+                    onClick={() => {
+                      setQrOpen(false);
+                      setSettingsTab('remote');
+                    }}
+                  >
+                    {t('Abrir ajustes do celular', 'Open phone settings')}
+                  </button>
                 </div>
               </div>
-              <p style={{ margin: 0, fontSize: 12, color: 'var(--eq-ink-3)', lineHeight: 1.5 }}>
-                {qrStatus.enabled
-                  ? t(
-                      'Escaneie com a câmera do celular na mesma rede Wi-Fi ou Tailscale para acompanhar o Radar e aprovar entregas.',
-                      'Scan with your phone camera on the same Wi-Fi or Tailscale network to monitor Attention items and approve runs.'
-                    )
-                  : t(
-                      'Acesso remoto está pausado. Clique em Ajustes → para ativar o pareamento na rede local.',
-                      'Remote access is paused. Click Settings → to enable LAN / Tailscale pairing.'
-                    )}
-              </p>
-            </>
+            )
           ) : (
             <p style={{ margin: 0, fontSize: 13, color: 'var(--eq-ink-3)' }}>
-              {t('Não foi possível ler o QR remoto agora.', 'Could not load remote QR status right now.')}
+              {t('Não foi possível ler o status do celular agora.', 'Could not load phone pairing status right now.')}
             </p>
           )}
         </div>
@@ -617,11 +830,11 @@ export default function App() {
         </div>
         <div style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {[
-            ['⌘K / Ctrl+K', t('Abrir paleta de comandos', 'Open command palette')],
+            [kbdShortcut, t('Buscar ou ir para qualquer tela', 'Search or jump to any screen')],
             ['1 · 2 · 3', t('Alternar Agora · Fluxo · Saúde', 'Switch Now · Flow · Health')],
-            ['⌘↵ / Ctrl+↵', t('Enviar formulário (Perguntar, Bastão, Missão)', 'Submit form (Ask, Handoff, Dispatch)')],
-            ['Esc', t('Fechar modal ou gaveta ativa', 'Close topmost modal or drawer')],
-            ['?', t('Mostrar / ocultar estes atalhos', 'Toggle this cheat sheet')],
+            [IS_MAC ? '⌘↵' : 'Ctrl ↵', t('Enviar formulário ou aplicar mudança', 'Submit form or apply change')],
+            ['Esc', t('Fechar janela ou menu aberto', 'Close open dialog or menu')],
+            ['?', t('Mostrar ou ocultar estes atalhos', 'Toggle this cheat sheet')],
           ].map(([k, desc]) => (
             <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '6px 0', borderBottom: '1px solid var(--eq-line)' }}>
               <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>{desc}</span>
@@ -633,7 +846,24 @@ export default function App() {
         </div>
       </Overlay>
 
-      {toast && <div className="st-toast">{toast}</div>}
+      {toast && (
+        <div className="st-toast" role="status" aria-live="polite">
+          <span>{toast.msg}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="st-toast-btn"
+              onClick={() => {
+                const act = toast.action;
+                setToast(null);
+                act?.onClick();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

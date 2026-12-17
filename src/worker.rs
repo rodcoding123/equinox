@@ -1997,6 +1997,42 @@ async fn execute_peer_work_order(
     Ok(wo)
 }
 
+fn work_order_inflight_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// H11-04: Atomic per-work-order mutation guard serializing `apply_worktree_to_repo` and `escalate_work_order`.
+struct WorkOrderMutationGuard {
+    wo_id: String,
+}
+
+impl WorkOrderMutationGuard {
+    fn acquire(wo_id: &str) -> Result<Self> {
+        let mut guard = work_order_inflight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(wo_id.to_string()) {
+            return Err(anyhow!(
+                "Work Order `{wo_id}` já possui uma operação em andamento (aplicação ou escalonamento). Aguarde concluir."
+            ));
+        }
+        Ok(Self {
+            wo_id: wo_id.to_string(),
+        })
+    }
+}
+
+impl Drop for WorkOrderMutationGuard {
+    fn drop(&mut self) {
+        let mut guard = work_order_inflight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.wo_id);
+    }
+}
+
 fn validate_isolated_workspace(wt_root: &Path, candidate: &Path) -> Result<PathBuf> {
     let canon_root = std::fs::canonicalize(wt_root)
         .map_err(|e| anyhow!("worktree raiz inválida `{}`: {e}", wt_root.display()))?;
@@ -2019,6 +2055,78 @@ fn validate_isolated_workspace(wt_root: &Path, candidate: &Path) -> Result<PathB
     Ok(canon_ws)
 }
 
+/// H11-01: Independently validates against `git worktree list --porcelain` that `wt_path` is a real
+/// registered isolated Git worktree belonging to `repo_path` (NOT the main repository itself!) and
+/// currently checked out on `expected_branch` when specified.
+fn validate_registered_git_worktree(
+    repo_path: &Path,
+    wt_path: &Path,
+    expected_branch: Option<&str>,
+) -> Result<PathBuf> {
+    let canon_wt = validate_isolated_workspace(wt_path, wt_path)?;
+    let repo_root = git_toplevel(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
+    let canon_repo = std::fs::canonicalize(&repo_root)
+        .map_err(|e| anyhow!("repositório principal inválido `{}`: {e}", repo_root.display()))?;
+    if canon_wt == canon_repo {
+        return Err(anyhow!(
+            "Worktree isolada aponta para o repositório principal `{}` — bloqueado.",
+            canon_repo.display()
+        ));
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&canon_repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .context("Falha ao consultar `git worktree list --porcelain`")?;
+    if !out.status.success() {
+        return Err(anyhow!("`git worktree list` falhou ao validar worktree isolada."));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    let mut matched = false;
+    let check_entry = |p: &Option<PathBuf>, b: &Option<String>, matched: &mut bool| {
+        if let Some(wp) = p {
+            if let Ok(cwp) = std::fs::canonicalize(wp) {
+                if cwp == canon_wt {
+                    let branch_ok = match expected_branch.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(exp) => b
+                            .as_deref()
+                            .map(|actual| actual == exp || actual.strip_prefix("refs/heads/") == Some(exp))
+                            .unwrap_or(false),
+                        None => true,
+                    };
+                    if branch_ok {
+                        *matched = true;
+                    }
+                }
+            }
+        }
+    };
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            check_entry(&cur_path, &cur_branch, &mut matched);
+            cur_path = None;
+            cur_branch = None;
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(p.trim()));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = Some(b.trim().to_string());
+        }
+    }
+    check_entry(&cur_path, &cur_branch, &mut matched);
+    if !matched {
+        return Err(anyhow!(
+            "Worktree `{}` não está registrada em `{}` na branch esperada ({:?}) — escalonamento/aplicação bloqueado.",
+            canon_wt.display(),
+            canon_repo.display(),
+            expected_branch
+        ));
+    }
+    Ok(canon_wt)
+}
+
 pub async fn escalate_work_order(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -2026,16 +2134,21 @@ pub async fn escalate_work_order(
     wo_id: &str,
     target_provider: &str,
 ) -> Result<WorkOrder> {
+    let _mutation_guard = WorkOrderMutationGuard::acquire(wo_id)?;
     let mut wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
 
-    // H10-02: Never fall back to the main repo on escalation when isolated worktree was requested!
+    // H11-01: Independently verify Git worktree registration, repo identity & branch on escalation!
     let target_dir = if wo.use_worktree {
         let wt = wo.worktree_path.as_deref().ok_or_else(|| {
             anyhow!("Escalonamento bloqueado: Work Order `{wo_id}` exigiu worktree isolada, mas nenhuma worktree está ativa.")
         })?;
-        let canon = validate_isolated_workspace(Path::new(wt), Path::new(wt))?;
+        let canon = validate_registered_git_worktree(
+            Path::new(&wo.repo_path),
+            Path::new(wt),
+            wo.branch_name.as_deref(),
+        )?;
         canon.to_string_lossy().to_string()
     } else {
         let p = Path::new(&wo.repo_path);
@@ -2047,6 +2160,13 @@ pub async fn escalate_work_order(
             .to_string_lossy()
             .to_string()
     };
+
+    // H11-04: Immediately invalidate any prior verification certificate BEFORE mutating files!
+    wo.verified_patch_sha256 = None;
+    wo.verify_passed = None;
+    wo.status = "running".to_string();
+    db.update_work_order(&wo)?;
+    emit(tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
     let prompt = format!(
         "An Equinox local worker attempted this Work Order and needs frontier escalation.\n\n\
@@ -2106,6 +2226,7 @@ pub async fn escalate_work_order(
 }
 
 pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
+    let _mutation_guard = WorkOrderMutationGuard::acquire(wo_id)?;
     let mut wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
@@ -2124,6 +2245,7 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
     let repo_raw = Path::new(&wo.repo_path);
     let repo_root = git_toplevel(repo_raw).unwrap_or_else(|| repo_raw.to_path_buf());
     let repo = repo_root.as_path();
+    validate_registered_git_worktree(repo, wt, wo.branch_name.as_deref())?;
 
     // Capture exact untruncated raw bytes against HEAD (includes staged + unstaged + intent-to-add, checks git exit status!)
     // and verify SHA-256 matches the exact verified snapshot (zero TOCTOU, zero lossy UTF-8!).
@@ -2408,10 +2530,21 @@ pub async fn audit_work_order_diff(
         .filter(|d| !d.trim().is_empty())
         .ok_or_else(|| anyhow!("Este Work Order não tem diff para auditar."))?;
 
-    let reviewer_clean = match reviewer.trim().to_ascii_lowercase().as_str() {
+    let mut reviewer_clean = match reviewer.trim().to_ascii_lowercase().as_str() {
         "claude" | "codex" | "gemini" => reviewer.trim().to_ascii_lowercase(),
         _ => "local".to_string(),
     };
+
+    // C11-02: Route work-order diff audit through the EXACT SAME shared outbound redaction &
+    // unresolved-secret gate as review.rs — redact ALL prompt fields BEFORE clipping and force
+    // loopback-only local execution whenever sensitive material or unverified context is present!
+    let (redacted_diff, redacted_extras, must_stay_local) =
+        crate::review::prepare_outbound_review_text(&wo.repo_path, diff, &[&wo.title, &wo.spec]);
+    let safe_title = redacted_extras.first().map(String::as_str).unwrap_or(&wo.title);
+    let safe_spec = redacted_extras.get(1).map(String::as_str).unwrap_or(&wo.spec);
+    if must_stay_local {
+        reviewer_clean = "local".to_string();
+    }
 
     let prompt = format!(
         r#"You are a strict, pragmatic senior engineer performing a ONE-ROUND code diff audit.
@@ -2428,10 +2561,10 @@ Unified Diff:
 ```diff
 {}
 ```"#,
-        wo.title,
-        truncate(&wo.spec, 1200),
+        safe_title,
+        truncate(safe_spec, 1200),
         wo.verify_passed,
-        truncate(diff, 7500)
+        truncate(&redacted_diff, 7500)
     );
 
     let t0 = Instant::now();
@@ -2440,7 +2573,11 @@ Unified Diff:
             json!({"role": "system", "content": "Responda estritamente em JSON válido, sem markdown fora do JSON."}),
             json!({"role": "user", "content": prompt}),
         ];
-        let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1400).await?;
+        let resp = if must_stay_local {
+            engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400).await?
+        } else {
+            engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1400).await?
+        };
         resp.content
     } else {
         providers::run_subscription_cli(cfg, &reviewer_clean, &prompt, Some(&wo.repo_path)).await?
@@ -3080,12 +3217,33 @@ fn resolve_safe_path_with_repo(
         }
     }
     let joined = canon_root.join(rel_path);
-    if !allow_new && joined.exists() {
+    // H11-01: ALWAYS validate canonical containment even when `allow_new=true`!
+    // If `joined` already exists, canonicalize it; otherwise canonicalize its nearest existing ancestor
+    // so writing a new file through a symlink or dependency junction (e.g. `node_modules/...`) into
+    // the main repository is strictly blocked!
+    if joined.exists() {
         let canon = std::fs::canonicalize(&joined)?;
         if !canon.starts_with(&canon_root) {
             return Err(anyhow!("Resolved path escapes workspace sandbox"));
         }
         return Ok(canon);
+    }
+    let mut anc = joined.parent();
+    while let Some(dir) = anc {
+        if dir.exists() {
+            let canon_anc = std::fs::canonicalize(dir)?;
+            if !canon_anc.starts_with(&canon_root) {
+                return Err(anyhow!(
+                    "Target ancestor `{}` resolves outside isolated workspace sandbox (symlink/junction write blocked)",
+                    dir.display()
+                ));
+            }
+            break;
+        }
+        anc = dir.parent();
+    }
+    if !allow_new {
+        return Ok(joined);
     }
     Ok(joined)
 }

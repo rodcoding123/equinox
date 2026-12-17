@@ -104,7 +104,7 @@ function fmtCompact(n: number): string {
 }
 
 function AxisBar({ label, value }: { label: string; value: number }) {
-  const color = value >= 85 ? '#15803d' : value >= 70 ? '#0066ff' : '#71717a';
+  const color = value >= 85 ? 'var(--eq-green)' : value >= 70 ? '#0066ff' : '#71717a';
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 68 }}>
       <div
@@ -462,7 +462,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 230, flexWrap: 'wrap' }}>
-                  <UserCheck size={14} color="#15803d" />
+                  <UserCheck size={14} color="var(--eq-green)" />
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--eq-ink)' }}>
                     Perfil:
                   </span>
@@ -647,7 +647,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                     style={{
                       padding: '10px 12px',
                       borderRadius: 10,
-                      border: pick.active ? '1.5px solid #15803d' : '1px solid var(--eq-line)',
+                      border: pick.active ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
                       background: 'var(--eq-surface)',
                       display: 'flex',
                       flexDirection: 'column',
@@ -657,7 +657,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   >
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <span style={{ fontSize: 10.5, fontWeight: 600, color: i === 0 ? '#15803d' : '#0066ff', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                        <span style={{ fontSize: 10.5, fontWeight: 600, color: i === 0 ? 'var(--eq-green)' : '#0066ff', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                           {pick.role_label_pt}
                         </span>
                         <span className={`eq-pill ${matchTone(pick.profile_match)}`} style={{ fontSize: 10.5 }}>
@@ -960,7 +960,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                       width: `${Math.max(4, Math.min(100, b.score))}%`,
                                       height: '100%',
                                       borderRadius: 99,
-                                      background: b.score >= 75 ? '#15803d' : '#0066ff',
+                                      background: b.score >= 75 ? 'var(--eq-green)' : '#0066ff',
                                     }}
                                   />
                                 </div>
@@ -982,7 +982,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           >
                             <div>
                               {m.local_perf ? (
-                                <span style={{ color: '#15803d', fontWeight: 600 }}>
+                                <span style={{ color: 'var(--eq-green)', fontWeight: 600 }}>
                                   Telemetria real neste PC: {m.local_perf.tasks_run} tarefa(s) · nota {m.local_perf.avg_quality}/100 · {m.local_perf.success_rate_pct.toFixed(0)}% sucesso · {m.local_perf.avg_duration_secs.toFixed(0)}s médios
                                 </span>
                               ) : (

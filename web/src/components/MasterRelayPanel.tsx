@@ -199,7 +199,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
       <div className="st-row" style={{ flexWrap: 'wrap', gap: 10 }}>
         <div className="st-row-left" style={{ minWidth: 220, flex: 1 }}>
           <div className="st-row-icon">
-            <Radio size={14} color={benchmarkQuiet ? '#b45309' : status?.auto_wake_enabled ? '#15803d' : undefined} />
+            <Radio size={14} color={benchmarkQuiet ? '#b45309' : status?.auto_wake_enabled ? 'var(--eq-green)' : undefined} />
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>

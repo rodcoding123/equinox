@@ -2920,7 +2920,7 @@ export function fmtCronHuman(cron: string, locale: 'pt' | 'en' = 'pt'): string {
 }
 
 export function fmtModelName(raw: string | null | undefined): string {
-  if (!raw) return 'Nenhum';
+  if (!raw) return getLocale() === 'en' ? 'None' : 'Nenhum';
   const base = raw.split(/[\\/]/).pop() ?? raw;
   const clean = base.replace(/\.gguf$/i, '');
   if (clean.toLowerCase().includes('fable-5')) {
@@ -2934,5 +2934,6 @@ export function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
-  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const loc = getLocale() === 'en' ? 'en-US' : 'pt-BR';
+  return d.toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit' });
 }

@@ -644,6 +644,11 @@ pub fn telemetry_history() -> Vec<ResourceTelemetrySample> {
         .unwrap_or_default()
 }
 
+#[inline]
+fn canonical_rework_tokens(lines: usize) -> f64 {
+    ((lines.max(20) as f64) * 24.0 + 1600.0).min(14_000.0)
+}
+
 /// Computes gross savings, spec+review overhead, rework penalty, energy cost, and honest Net ROI.
 pub fn compute_trajectory_economics(
     provider: &str,
@@ -673,7 +678,7 @@ pub fn compute_trajectory_economics(
         let redo_tokens = (spec_tokens * 1.4 + 2400.0).max(2800.0);
         (redo_tokens / 1_000_000.0) * pe.review_usd_per_1m
     } else if rework_detected {
-        let fix_tokens = ((rework_lines_est.max(20) as f64) * 24.0 + 1600.0).min(14_000.0);
+        let fix_tokens = canonical_rework_tokens(rework_lines_est);
         (fix_tokens / 1_000_000.0) * pe.review_usd_per_1m
     } else {
         0.0
@@ -909,16 +914,18 @@ pub fn record_possible_rework(
             continue;
         }
 
-        // Recompute honest economics with rework penalty!
+        // Recompute honest economics with the ONE canonical rework formula + integer u4 arithmetic!
         let pe = provider_economics(provider);
-        let fix_tokens = ((changed_lines.max(12) as f64) * 26.0 + 1600.0).min(14_000.0);
+        let fix_tokens = canonical_rework_tokens(changed_lines);
         let rework_cost = round4((fix_tokens / 1_000_000.0) * pe.review_usd_per_1m);
         trj.rework_detected = true;
         trj.first_pass_ok = false;
         trj.rework_cost_usd = rework_cost;
-        trj.net_roi_usd = round4(
-            trj.gross_saved_usd - trj.spec_review_cost_usd - trj.rework_cost_usd - trj.energy_cost_usd,
-        );
+        let g_u4 = to_u4(trj.gross_saved_usd);
+        let rev_u4 = to_u4(trj.spec_review_cost_usd);
+        let rew_u4 = to_u4(trj.rework_cost_usd);
+        let en_u4 = to_u4(trj.energy_cost_usd);
+        trj.net_roi_usd = from_u4(g_u4 - rev_u4 - rew_u4 - en_u4);
         trj.rework_reason = Some(format!(
             "{} reeditou o mesmo arquivo ({changed_lines} linhas) {}s após o worker local.",
             pe.label, age_secs
@@ -982,12 +989,15 @@ fn normalize_trajectory_rows(
     if rows.is_empty() {
         return;
     }
-    let wo_lookup: HashMap<String, WorkOrder> = db
-        .list_work_orders_since("1970-01-01T00:00:00Z", 50_000)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| (w.id.clone(), w))
-        .collect();
+    // M11-01: Zero arbitrary 50,000-row cap — fetch every referenced work order directly by ID (unlimited lifetime join!).
+    let mut wo_lookup: HashMap<String, WorkOrder> = HashMap::with_capacity(rows.len());
+    for t in rows.iter() {
+        if !wo_lookup.contains_key(&t.work_order_id) {
+            if let Ok(Some(wo)) = db.get_work_order(&t.work_order_id) {
+                wo_lookup.insert(wo.id.clone(), wo);
+            }
+        }
+    }
     for t in rows.iter_mut() {
         if let Some(wo) = wo_lookup.get(&t.work_order_id) {
             let realized_tok = crate::db::realized_work_order_tokens_saved(

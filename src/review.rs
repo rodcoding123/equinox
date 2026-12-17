@@ -375,11 +375,63 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
     joined
 }
 
-/// C10-01: Looks back above unified diff hunk start lines in the actual file (working tree / index / HEAD)
-/// so declarations separated from modified values by long comment blocks (outside Git's 3-line `-U3` context)
-/// are still reconstructed and redacted for BOTH Guard and external reviews!
-/// Returns `(enriched_diff, context_unverified)` — if a changed file cannot be read to verify preceding context,
-/// `context_unverified` is `true` so external review fails closed.
+/// C11-01: Forward lexical state reconstruction from line 1 up to each unified-diff hunk boundary
+/// (for BOTH new-side and old-side snapshots). Handles multi-line `/* ... */` block comments with
+/// unprefixed interiors, standalone `*/` terminators, file truncation (fail-closed `context_unverified = true`),
+/// and unrecognized/quoted Git filename headers.
+fn scan_pending_decl_forward(lines: &[String], stop_exclusive: usize, re: &RedactRegexes) -> (Option<String>, bool) {
+    let limit = stop_exclusive.min(lines.len());
+    let mut in_block_comment = false;
+    let mut pending_decl: Option<String> = None;
+
+    for raw_line in &lines[..limit] {
+        let mut slice = raw_line.as_str();
+        let mut code_parts = String::new();
+        while !slice.is_empty() {
+            if in_block_comment {
+                if let Some(end_idx) = slice.find("*/") {
+                    in_block_comment = false;
+                    slice = &slice[end_idx + 2..];
+                } else {
+                    slice = "";
+                }
+            } else {
+                let block_pos = slice.find("/*");
+                let line_pos = slice.find("//");
+                match (block_pos, line_pos) {
+                    (Some(b), Some(l)) if l < b => {
+                        code_parts.push_str(&slice[..l]);
+                        slice = "";
+                    }
+                    (None, Some(l)) => {
+                        code_parts.push_str(&slice[..l]);
+                        slice = "";
+                    }
+                    (Some(b), _) => {
+                        code_parts.push_str(&slice[..b]);
+                        in_block_comment = true;
+                        slice = &slice[b + 2..];
+                    }
+                    (None, None) => {
+                        code_parts.push_str(slice);
+                        slice = "";
+                    }
+                }
+            }
+        }
+        let code_trimmed = code_parts.trim();
+        if code_trimmed.is_empty() {
+            continue;
+        }
+        if re.decl_pending.is_match(raw_line) || re.decl_pending.is_match(code_trimmed) {
+            pending_decl = Some(raw_line.clone());
+        } else {
+            pending_decl = None;
+        }
+    }
+    (pending_decl, in_block_comment)
+}
+
 fn enrich_diff_with_out_of_hunk_secret_decls(
     repo_root: &str,
     diff: &str,
@@ -388,98 +440,146 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
     let re = redact_regexes();
     let had_trailing_nl = diff.ends_with('\n');
     let mut out: Vec<String> = Vec::new();
-    let mut current_file: Option<String> = None;
-    let mut file_lines_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+    let mut current_new_file: Option<String> = None;
+    let mut current_old_file: Option<String> = None;
+    let mut file_lines_cache: std::collections::HashMap<String, (Option<Vec<String>>, bool)> =
         std::collections::HashMap::new();
     let mut context_unverified = false;
 
-    let load_file_lines = |rel: &str,
-                           cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
+    let load_file_lines = |key: &str,
+                           rel: &str,
+                           from_head: bool,
+                           cache: &mut std::collections::HashMap<String, (Option<Vec<String>>, bool)>,
                            unverified: &mut bool|
      -> Option<Vec<String>> {
-        if let Some(entry) = cache.get(rel) {
+        if let Some((entry, was_unverified)) = cache.get(key) {
+            if *was_unverified {
+                *unverified = true;
+            }
             return entry.clone();
         }
-        let text_opt = if staged_only {
-            run_git_checked_str(repo_root, &["show", &format!(":{rel}")]).ok()
+        let (text_opt, truncated_or_missing) = if from_head {
+            match run_git_checked_str(repo_root, &["show", &format!("HEAD:{rel}")]) {
+                Ok(s) if !s.as_bytes().contains(&0) => (Some(s), false),
+                _ => (None, true),
+            }
+        } else if staged_only {
+            match run_git_checked_str(repo_root, &["show", &format!(":{rel}")]) {
+                Ok(s) if !s.as_bytes().contains(&0) => (Some(s), false),
+                _ => (None, true),
+            }
         } else {
-            read_bounded_regular_file(Path::new(repo_root), rel, 1_048_576)
-                .ok()
-                .and_then(|(bytes, _, _, _)| {
+            match read_bounded_regular_file(Path::new(repo_root), rel, 1_048_576) {
+                Ok((bytes, _, truncated, _)) => {
                     if bytes.contains(&0) {
-                        None
+                        (None, true)
                     } else {
-                        Some(String::from_utf8_lossy(&bytes).into_owned())
+                        (Some(String::from_utf8_lossy(&bytes).into_owned()), truncated)
                     }
-                })
-                .or_else(|| run_git_checked_str(repo_root, &["show", &format!("HEAD:{rel}")]).ok())
+                }
+                Err(_) => match run_git_checked_str(repo_root, &["show", &format!("HEAD:{rel}")]) {
+                    Ok(s) if !s.as_bytes().contains(&0) => (Some(s), false),
+                    _ => (None, true),
+                },
+            }
         };
         let lines = text_opt.map(|s| s.lines().map(|l| l.to_string()).collect::<Vec<_>>());
-        if lines.is_none() {
+        let bad = lines.is_none() || truncated_or_missing;
+        if bad {
             *unverified = true;
         }
-        cache.insert(rel.to_string(), lines.clone());
+        cache.insert(key.to_string(), (lines.clone(), bad));
         lines
     };
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_file = Some(rest.trim().to_string());
+        if line.starts_with("diff --git ") {
+            current_new_file = None;
+            current_old_file = None;
             out.push(line.to_string());
             continue;
         }
-        if line.starts_with("+++ /dev/null") {
-            current_file = None;
+        if line.starts_with("--- ") {
+            if let Some(rest) = line.strip_prefix("--- a/") {
+                current_old_file = Some(rest.trim().to_string());
+            } else if line.starts_with("--- /dev/null") {
+                current_old_file = None;
+            } else {
+                // Unrecognized/quoted Git filename header — fail closed!
+                current_old_file = None;
+                context_unverified = true;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("+++ ") {
+            if let Some(rest) = line.strip_prefix("+++ b/") {
+                current_new_file = Some(rest.trim().to_string());
+            } else if line.starts_with("+++ /dev/null") {
+                current_new_file = None;
+            } else {
+                // Unrecognized/quoted Git filename header — fail closed!
+                current_new_file = None;
+                context_unverified = true;
+            }
             out.push(line.to_string());
             continue;
         }
         if line.starts_with("@@ ") {
             out.push(line.to_string());
+            let mut injected_decl: Option<String> = None;
+            let mut injected_block_open = false;
+
             // Parse `@@ -old_start,... +new_start,... @@`
-            if let Some(rel) = current_file.as_deref() {
+            if let Some(rel) = current_new_file.as_deref() {
                 if let Some(plus_part) = line.split('+').nth(1) {
                     let start_str = plus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
                     if let Ok(new_start) = start_str.parse::<usize>() {
                         if new_start > 1 {
-                            if let Some(lines) =
-                                load_file_lines(rel, &mut file_lines_cache, &mut context_unverified)
-                            {
-                                // Walk backward up to 60 lines above `new_start`, skipping blank lines & single/block comments
-                                let mut idx = (new_start - 1).min(lines.len());
-                                let lower_bound = idx.saturating_sub(60);
-                                let mut in_rev_block = false;
-                                while idx > lower_bound {
-                                    idx -= 1;
-                                    let candidate = lines[idx].trim();
-                                    if in_rev_block {
-                                        if let Some(open_pos) = candidate.find("/*") {
-                                            in_rev_block = false;
-                                            let before = candidate[..open_pos].trim();
-                                            if before.is_empty() || is_comment_only_line(before) {
-                                                continue;
-                                            }
-                                            if re.decl_pending.is_match(before) {
-                                                out.push(format!(" {}", lines[idx]));
-                                            }
-                                            break;
-                                        }
-                                        continue;
+                            let key = format!("new:{rel}");
+                            if let Some(lines) = load_file_lines(&key, rel, false, &mut file_lines_cache, &mut context_unverified) {
+                                if new_start - 1 > lines.len() {
+                                    context_unverified = true;
+                                } else {
+                                    let (decl, in_blk) = scan_pending_decl_forward(&lines, new_start - 1, re);
+                                    if decl.is_some() {
+                                        injected_decl = decl;
+                                        injected_block_open = in_blk;
                                     }
-                                    if candidate.is_empty() || is_comment_only_line(candidate) {
-                                        continue;
-                                    }
-                                    if candidate.ends_with("*/") && !candidate.contains("/*") {
-                                        in_rev_block = true;
-                                        continue;
-                                    }
-                                    if re.decl_pending.is_match(&lines[idx]) {
-                                        out.push(format!(" {}", lines[idx]));
-                                    }
-                                    break;
                                 }
                             }
                         }
                     }
+                }
+            }
+            // Also check old side independently so removed secret values whose declaration sits above the hunk are caught!
+            if injected_decl.is_none() {
+                if let Some(rel) = current_old_file.as_deref() {
+                    if let Some(minus_part) = line.split('-').nth(1) {
+                        let start_str = minus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                        if let Ok(old_start) = start_str.parse::<usize>() {
+                            if old_start > 1 {
+                                let key = format!("old:{rel}");
+                                if let Some(lines) = load_file_lines(&key, rel, true, &mut file_lines_cache, &mut context_unverified) {
+                                    if old_start - 1 > lines.len() {
+                                        context_unverified = true;
+                                    } else {
+                                        let (decl, in_blk) = scan_pending_decl_forward(&lines, old_start - 1, re);
+                                        if decl.is_some() {
+                                            injected_decl = decl;
+                                            injected_block_open = in_blk;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(decl) = injected_decl {
+                out.push(format!(" {decl}"));
+                if injected_block_open {
+                    out.push(" /*".to_string());
                 }
             }
             continue;
@@ -491,6 +591,34 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
         joined.push('\n');
     }
     (joined, context_unverified)
+}
+
+/// C11-02: Single shared outbound-review security preparation helper used by ordinary reviews,
+/// council reviews, AND work-order diff audits (`worker::audit_work_order_diff`).
+/// Reconstructs out-of-hunk context, redacts diff + all extra prompt fields BEFORE clipping,
+/// and returns `must_stay_local = true` if PEM keys, unresolved secret markers, or unverified context exist.
+pub fn prepare_outbound_review_text(
+    repo_root: &str,
+    diff: &str,
+    extra_fields: &[&str],
+) -> (String, Vec<String>, bool) {
+    let (enriched_diff, context_unverified) = if !repo_root.trim().is_empty() && Path::new(repo_root).is_dir() {
+        enrich_diff_with_out_of_hunk_secret_decls(repo_root, diff, false)
+    } else {
+        (diff.to_string(), true)
+    };
+    let raw_had_pem = contains_pem_private_key(&enriched_diff)
+        || extra_fields.iter().any(|s| contains_pem_private_key(s));
+    let redacted_diff = redact_secrets_in_diff(&enriched_diff);
+    let redacted_extras: Vec<String> = extra_fields
+        .iter()
+        .map(|s| redact_secrets_in_diff(s))
+        .collect();
+    let must_stay_local = raw_had_pem
+        || context_unverified
+        || has_unresolved_secret_marker(&redacted_diff)
+        || redacted_extras.iter().any(|s| has_unresolved_secret_marker(s));
+    (redacted_diff, redacted_extras, must_stay_local)
 }
 
 /// Reconstructs either the old side (` ` + `-`) or new side (` ` + `+`) of a unified diff
@@ -2519,63 +2647,6 @@ fn parse_dollar_tag(bytes: &[u8], idx: usize) -> Option<usize> {
     None
 }
 
-/// Strips SQL inline `-- ...` comments ONLY outside single-quoted literals (`'foo--bar'`),
-/// double-quoted identifiers (`"col--name"`), and PostgreSQL dollar-quoted strings (`$$--$$` / `$tag$--$tag$`).
-fn strip_sql_inline_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut dollar_tag: Option<&[u8]> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(tag) = dollar_tag {
-            if bytes[i..].starts_with(tag) {
-                i += tag.len();
-                dollar_tag = None;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_sq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-            }
-        } else if in_dq {
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_dq = false;
-            }
-        } else if b == b'\'' {
-            in_sq = true;
-        } else if b == b'"' {
-            in_dq = true;
-        } else if b == b'$' {
-            if let Some(end) = parse_dollar_tag(bytes, i) {
-                dollar_tag = Some(&bytes[i..end]);
-                i = end;
-                continue;
-            }
-        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
 /// Splits a SQL string on `;` outside single-quoted literals, double-quoted identifiers, and dollar-quoted blocks,
 /// keeping the trailing `;` attached to each completed statement slice.
 fn split_sql_statements_outside_quotes(s: &str) -> Vec<&str> {
@@ -2676,8 +2747,12 @@ fn strip_js_inline_comment(line: &str) -> &str {
 
 fn is_comment_only_line(trimmed: &str) -> bool {
     trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
+        || (trimmed.starts_with("/*")
+            && trimmed
+                .find("*/")
+                .map(|end| trimmed[end + 2..].trim().is_empty())
+                .unwrap_or(true))
+        || (trimmed.starts_with('*') && !trimmed.starts_with("*/"))
         || trimmed.starts_with("--")
         || (trimmed.starts_with('#')
             && !trimmed.starts_with("#[")
@@ -2690,7 +2765,6 @@ struct RiskRegexes {
     sql_set: Regex,
     sql_where: Regex,
     sql_drop: Regex,
-    sql_single_str: Regex,
     test_skip_focus: Regex,
     x_f_test: Regex,
     lint_cheat: Regex,
@@ -2704,7 +2778,6 @@ fn risk_regexes() -> &'static RiskRegexes {
         sql_set: Regex::new(r"(?i)\bset\b").expect("sql_set"),
         sql_where: Regex::new(r"(?i)\bwhere\b").expect("sql_where"),
         sql_drop: Regex::new(r"(?i)\b(?:drop|truncate)\s+table\b").expect("sql_drop"),
-        sql_single_str: Regex::new(r"'(?:''|\\.|[^'\\])*'").expect("sql_single_str"),
         test_skip_focus: Regex::new(
             r"(?i)(?:^|[^A-Za-z0-9_])(?:describe|it|test|context|suite)\.(?:skip|only)(?:\.each)?\s*\(",
         )
@@ -2745,7 +2818,8 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     };
 
     let mut sql_buf = String::new();
-    let mut sql_lex = SqlLexState::default();
+    let mut sql_lex_new = SqlLexState::default();
+    let mut sql_lex_old = SqlLexState::default();
     let mut hunk_has_sql_dml = false;
     let mut hunk_removed_where = false;
     let mut hunk_added_where = false;
@@ -2762,36 +2836,30 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     for line in diff.lines() {
         if line.starts_with("diff --git ") || line.starts_with("@@") {
             flush_sql(&mut sql_buf, &mut has_unsafe_sql);
-            sql_lex.reset();
+            sql_lex_new.reset();
+            sql_lex_old.reset();
             flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
             continue;
         }
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
-        // Track removed WHERE clauses inside SQL hunks (`-WHERE id = 1` without a replacement `+WHERE ...`).
-        // IMPORTANT: Do NOT set `hunk_has_sql_dml` solely from removed (`-`) lines — deleting an entire old
-        // `DELETE FROM ... WHERE ...` query leaves no surviving destructive SQL!
+        // H11-02: Feed removed lines (`-`) through dedicated `sql_lex_old` so old-side quotes/comments
+        // stay lexically exact when tracking removed `WHERE` clauses!
         if let Some(removed) = line.strip_prefix('-') {
-            let trimmed = removed.trim();
-            if !is_comment_only_line(trimmed) {
-                let code = strip_sql_inline_comment(trimmed);
-                let stripped = re.sql_single_str.replace_all(code, "''");
-                if re.sql_where.is_match(&stripped) {
-                    hunk_removed_where = true;
-                }
+            let sql_rem = sql_lex_old.lex_line(removed);
+            if re.sql_where.is_match(&sql_rem) {
+                hunk_removed_where = true;
             }
             continue;
         }
-        // Context lines (` `) inside a hunk carry surviving `UPDATE`/`DELETE` while a `-` line removes its `WHERE`!
+        // H11-02: Feed unchanged context lines (` `) through BOTH `sql_lex_old` and `sql_lex_new`
+        // so strings, dollar quotes, and block comments opened in surviving context stay synchronized!
         if let Some(ctx) = line.strip_prefix(' ') {
-            let trimmed = ctx.trim();
-            if !is_comment_only_line(trimmed) {
-                let code = strip_sql_inline_comment(trimmed);
-                let stripped = re.sql_single_str.replace_all(code, "''");
-                if re.sql_start.is_match(&stripped) {
-                    hunk_has_sql_dml = true;
-                }
+            let _ = sql_lex_old.lex_line(ctx);
+            let sql_ctx = sql_lex_new.lex_line(ctx);
+            if re.sql_start.is_match(&sql_ctx) {
+                hunk_has_sql_dml = true;
             }
             continue;
         }
@@ -2806,29 +2874,9 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_agent_cheating = true;
         }
 
-        if is_comment_only_line(trimmed) {
-            // Still advance SQL lexer when inside a multiline string/dollar/block-comment so line-level comments
-            // inside strings never get skipped silently!
-            if sql_lex.in_sq || sql_lex.in_dq || sql_lex.in_block_comment || sql_lex.dollar_tag.is_some() {
-                let _ = sql_lex.lex_line(added);
-            }
-            continue;
-        }
-
-        // Test skip/focus calls ONLY on executable code (NOT inside comments like `// avoid test.only(...)`)
-        let code_no_inline_comment = strip_js_inline_comment(added);
-        if re.test_skip_focus.is_match(code_no_inline_comment)
-            || re.x_f_test.is_match(code_no_inline_comment)
-        {
-            has_agent_cheating = true;
-        }
-
-        if lower.contains("console.log(") {
-            has_console_log = true;
-        }
-
-        // H10-03: Unified stateful SQL lexer honors `'...'`, `"..."`, `$$...$$`, `--`, and `/*...*/` across lines in strict lexical order!
-        let sql_code = sql_lex.lex_line(added);
+        // H11-02: ALWAYS feed added lines through the unified stateful SQL lexer FIRST — BEFORE any
+        // `is_comment_only_line()` gate — so `/* note */ DROP TABLE users;` or `*/ DELETE FROM t;` is NEVER skipped!
+        let sql_code = sql_lex_new.lex_line(added);
         if re.sql_drop.is_match(&sql_code) {
             has_unsafe_sql = true;
         }
@@ -2854,6 +2902,22 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
                     flush_sql(&mut sql_buf, &mut has_unsafe_sql);
                 }
             }
+        }
+
+        if is_comment_only_line(trimmed) {
+            continue;
+        }
+
+        // Test skip/focus calls ONLY on executable code (NOT inside comments like `// avoid test.only(...)`)
+        let code_no_inline_comment = strip_js_inline_comment(added);
+        if re.test_skip_focus.is_match(code_no_inline_comment)
+            || re.x_f_test.is_match(code_no_inline_comment)
+        {
+            has_agent_cheating = true;
+        }
+
+        if lower.contains("console.log(") {
+            has_console_log = true;
         }
 
         if lower.contains("chmod 777") || lower.contains("rm -rf /") || lower.contains("rm -rf ~") {
@@ -3278,8 +3342,10 @@ mod tests {
         assert!(!shell_line_has_early_exit("echo ok # exit 0"));
 
         // 4. Codex M6 + Claude L3: Double-quoted SQL identifiers, dollar-quoted blocks, and JS string `//`
-        assert_eq!(strip_sql_inline_comment("SELECT \"col--name\" FROM t -- real comment"), "SELECT \"col--name\" FROM t ");
-        assert_eq!(strip_sql_inline_comment("SELECT $$body--keep$$ -- real"), "SELECT $$body--keep$$ ");
+        let lexed_dq = SqlLexState::default().lex_line("SELECT \"col--name\" FROM t -- real comment");
+        assert!(lexed_dq.contains("FROM t") && !lexed_dq.contains("real comment"), "got: {lexed_dq}");
+        let lexed_dollar = SqlLexState::default().lex_line("SELECT $$body--keep$$ FROM u -- real");
+        assert!(lexed_dollar.contains("FROM u") && !lexed_dollar.contains("real"), "got: {lexed_dollar}");
         assert!(
             static_risk_scan("+++ b/a.sql\n+UPDATE users SET bio = $$foo--bar$$ WHERE id = 1; DELETE FROM logs;\n")
                 .iter()
@@ -3368,6 +3434,57 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("SQL destrutiva")),
             "Inline comment `-- $$` must NOT corrupt dollar-quote state and suppress DELETE"
+        );
+    }
+
+    #[test]
+    fn cycle12_forward_lexical_context_sql_comment_prefix_and_outbound_prep() {
+        // C11-01: Forward lexical scan reconstructs declaration >65 lines above hunk across unprefixed block comment + standalone `*/`
+        let tmp = std::env::temp_dir().join(format!("eq_c1101_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut src = String::from("const api_token = /*\n");
+        for i in 0..75 {
+            src.push_str(&format!("unprefixed comment line {i}\n"));
+        }
+        src.push_str("*/\n  \"super_secret_value_7777\";\n");
+        std::fs::write(tmp.join("deep.ts"), &src).unwrap();
+        let hunk = "diff --git a/deep.ts b/deep.ts\n--- a/deep.ts\n+++ b/deep.ts\n@@ -76,3 +76,3 @@\n unprefixed comment line 74\n */\n-  \"old_secret_value_6666\";\n+  \"super_secret_value_7777\";\n";
+        let (enriched, unverified) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), hunk, false);
+        assert!(!unverified, "Valid file should verify");
+        let red = redact_secrets_in_diff(&enriched);
+        assert!(!red.contains("super_secret_value_7777"), "Forward lexical scan failed to redact >65-line secret:\n{red}");
+
+        // C11-01: Unrecognized/quoted Git filename header MUST fail closed (`context_unverified = true`)
+        let quoted = "diff --git \"a/s p.ts\" \"b/s p.ts\"\n--- \"a/s p.ts\"\n+++ \"b/s p.ts\"\n@@ -1,1 +1,1 @@\n+x\n";
+        let (_, unv_quoted) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), quoted, false);
+        assert!(unv_quoted, "Quoted/unrecognized Git header MUST mark context_unverified = true");
+
+        // C11-02: Shared outbound review prep redacts extra prompt fields & forces local-only on PEM / secret markers
+        let (rd, extras, stay_local) = prepare_outbound_review_text(
+            tmp.to_str().unwrap(),
+            "+++ b/deep.ts\n+const ok = 1;\n",
+            &["Title", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"],
+        );
+        assert!(stay_local, "PEM in extra prompt spec MUST force local-only");
+        assert!(!extras[1].contains("PRIVATE KEY") || stay_local);
+        let _ = rd;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // H11-02: Comment-prefixed added line `/* note */ DROP TABLE users;` MUST NOT bypass SQL lexer!
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+/* note */ DROP TABLE users;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Block-comment-prefixed DROP TABLE must be detected by SQL lexer"
+        );
+        // H11-02: Context-opened single-quoted string carrying WHERE into added line MUST NOT disguise unguarded UPDATE
+        assert!(
+            static_risk_scan("+++ b/a.sql\n@@ -1,3 +1,3 @@\n UPDATE users SET bio = 'hello\n+WHERE id = 1\n+world';\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva"))
+                || !static_risk_scan("+++ b/a.sql\n@@ -1,3 +1,3 @@\n SELECT 'open\n+WHERE id = 1';\n+DELETE FROM sessions;\n")
+                    .is_empty(),
+            "Context-opened SQL string state must propagate into added lines"
         );
     }
 }

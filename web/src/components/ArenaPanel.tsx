@@ -41,34 +41,35 @@ interface Props {
 }
 
 const ROLE_OPTIONS = [
-  { id: 'fullstack', label: 'Full-Stack Dev' },
-  { id: 'backend', label: 'Backend / APIs' },
-  { id: 'mobile', label: 'Mobile (iOS/Android/Flutter)' },
-  { id: 'data', label: 'Dados / SQL / IA' },
-  { id: 'devops', label: 'DevOps / Infra' },
-  { id: 'product_writing', label: 'Produto / Escrita / Negócios' },
+  { id: 'fullstack', pt: 'Full-Stack Dev', en: 'Full-Stack Dev' },
+  { id: 'backend', pt: 'Backend / APIs', en: 'Backend / APIs' },
+  { id: 'mobile', pt: 'Mobile (iOS/Android/Flutter)', en: 'Mobile (iOS/Android/Flutter)' },
+  { id: 'data', pt: 'Dados / SQL / IA', en: 'Data / SQL / AI' },
+  { id: 'devops', pt: 'DevOps / Infra', en: 'DevOps / Infra' },
+  { id: 'product_writing', pt: 'Produto / Escrita / Negócios', en: 'Product / Writing / Business' },
 ];
 
 const STACK_OPTIONS = [
-  { id: 'typescript', label: 'TypeScript / React / Next / Node' },
-  { id: 'rust', label: 'Rust / Systems' },
-  { id: 'python', label: 'Python / FastAPI / ML' },
-  { id: 'go', label: 'Go / Cloud' },
-  { id: 'php', label: 'PHP / Laravel' },
-  { id: 'java', label: 'Java / Kotlin / Spring' },
-  { id: 'csharp', label: 'C# / .NET' },
-  { id: 'flutter', label: 'Flutter / Dart' },
-  { id: 'swift', label: 'Swift / iOS' },
-  { id: 'sql', label: 'SQL / PostgreSQL / Supabase' },
-  { id: 'general', label: 'Geral / Escrita / Estratégia' },
+  { id: 'typescript', pt: 'TypeScript / React / Next / Node', en: 'TypeScript / React / Next / Node' },
+  { id: 'rust', pt: 'Rust / Systems', en: 'Rust / Systems' },
+  { id: 'python', pt: 'Python / FastAPI / ML', en: 'Python / FastAPI / ML' },
+  { id: 'go', pt: 'Go / Cloud', en: 'Go / Cloud' },
+  { id: 'php', pt: 'PHP / Laravel', en: 'PHP / Laravel' },
+  { id: 'java', pt: 'Java / Kotlin / Spring', en: 'Java / Kotlin / Spring' },
+  { id: 'csharp', pt: 'C# / .NET', en: 'C# / .NET' },
+  { id: 'flutter', pt: 'Flutter / Dart', en: 'Flutter / Dart' },
+  { id: 'swift', pt: 'Swift / iOS', en: 'Swift / iOS' },
+  { id: 'sql', pt: 'SQL / PostgreSQL / Supabase', en: 'SQL / PostgreSQL / Supabase' },
+  { id: 'general', pt: 'Geral / Escrita / Estratégia', en: 'General / Writing / Strategy' },
 ];
 
-const ARCHITECT_LABELS: Record<string, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  gemini: 'Gemini',
-  local: 'GPU Local ($0)',
-};
+function architectLabel(k: string, en: boolean): string {
+  if (k === 'claude') return 'Claude';
+  if (k === 'codex') return 'Codex';
+  if (k === 'gemini') return 'Antigravity';
+  if (k === 'local') return en ? 'Local GPU ($0)' : 'GPU Local ($0)';
+  return k;
+}
 
 function scoreTone(score: number): 'green' | 'amber' | 'red' {
   if (score >= 78) return 'green';
@@ -82,21 +83,22 @@ function isCloudModelId(id?: string | null): boolean {
   return l.startsWith('claude/') || l.startsWith('codex/') || l.startsWith('gemini/');
 }
 
-function cloudProviderBadge(kind?: string, modelId?: string): { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' } {
+function cloudProviderBadge(kind?: string, modelId?: string, en = false): { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' } {
   const k = (kind || (isCloudModelId(modelId) ? modelId!.split('/')[0] : 'local')).toLowerCase();
   if (k === 'claude') return { label: 'Claude', tone: 'amber' };
   if (k === 'codex') return { label: 'Codex', tone: 'blue' };
-  if (k === 'gemini') return { label: 'Gemini', tone: 'blue' };
-  return { label: 'GPU Local · $0', tone: 'green' };
+  if (k === 'gemini') return { label: 'Antigravity', tone: 'blue' };
+  return { label: en ? 'Local GPU · $0' : 'GPU Local · $0', tone: 'green' };
 }
 
-function fmtBenchUsd(v?: number): string {
+function fmtBenchUsd(v?: number, en = false): string {
   if (!v || v <= 0) return '$0';
-  if (v < 0.01) return `US$ ${v.toFixed(4)}`;
-  return `US$ ${v.toFixed(3)}`;
+  const sym = en ? '$' : 'US$ ';
+  if (v < 0.01) return `${sym}${v.toFixed(4)}`;
+  return `${sym}${v.toFixed(3)}`;
 }
 
-function verifierLabel(v?: string): { text: string; tone: 'green' | 'blue' | 'amber' | 'gray' } | null {
+function verifierLabel(v?: string, en = false): { text: string; tone: 'green' | 'blue' | 'amber' | 'gray' } | null {
   if (!v) return null;
   switch (v) {
     case 'aider_patch+node_exec':
@@ -104,17 +106,17 @@ function verifierLabel(v?: string): { text: string; tone: 'green' | 'blue' | 'am
     case 'node_exec':
       return { text: 'Node.js Sandbox', tone: 'green' };
     case 'mutation_test':
-      return { text: 'Mutação (4 bugs)', tone: 'green' };
+      return { text: en ? 'Mutation (4 bugs)' : 'Mutação (4 bugs)', tone: 'green' };
     case 'bfcl_schema':
-      return { text: 'BFCL Schema Estrito', tone: 'blue' };
+      return { text: en ? 'Strict BFCL Schema' : 'BFCL Schema Estrito', tone: 'blue' };
     case 'ifeval_strict':
-      return { text: 'IFEval Estrito', tone: 'blue' };
+      return { text: en ? 'Strict IFEval' : 'IFEval Estrito', tone: 'blue' };
     case 'aider_patch':
       return { text: 'Aider Patch', tone: 'amber' };
     case 'json_parse':
       return { text: 'JSON Parse', tone: 'blue' };
     default:
-      return { text: 'Rubrica Estática', tone: 'gray' };
+      return { text: en ? 'Static Rubric' : 'Rubrica Estática', tone: 'gray' };
   }
 }
 
@@ -144,7 +146,8 @@ function isFlippedPair(runId: string, taskId: string): boolean {
 }
 
 export function ArenaPanel({ onRefresh, onToast }: Props) {
-  const { t: tr } = useLocale();
+  const { t: tr, tn, locale } = useLocale();
+  const isEn = locale === 'en';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   const [selectedModels, setSelectedModels] = useState<string[]>(() => {
@@ -240,7 +243,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         setCoArchitect(ov.available_architects[0]);
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao carregar Arena local.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao carregar Arena local.', 'Failed to load local Arena.'));
     }
   }
 
@@ -280,7 +283,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
   async function handleRunArena() {
     if (selectedModels.length === 0) {
-      onToast('Selecione pelo menos 1 modelo Ollama instalado para testar.');
+      onToast(tr('Selecione pelo menos 1 modelo Ollama instalado para testar.', 'Select at least 1 installed local model to benchmark.'));
       return;
     }
     const effectiveSkip = skipTested && untestedSelected.length > 0;
@@ -297,11 +300,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       setProgress(prog);
       onToast(
         effectiveSkip && reusedSelected.length > 0
-          ? `Arena incremental iniciada: ${untestedSelected.length} novo(s) + ${reusedSelected.length} reaproveitado(s).`
-          : `Arena iniciada: ${selectedModels.length} modelo(s) sob a carga atual do PC.`
+          ? tr(
+              `Arena incremental iniciada: ${tn(untestedSelected.length, ['novo', 'novos'], ['new', 'new'])} + ${tn(reusedSelected.length, ['reaproveitado', 'reaproveitados'], ['reused', 'reused'])}.`,
+              `Incremental Arena started: ${untestedSelected.length} new + ${reusedSelected.length} reused.`
+            )
+          : tr(
+              `Arena iniciada: ${tn(selectedModels.length, ['modelo', 'modelos'], ['model', 'models'])} sob a carga atual do PC.`,
+              `Arena started: ${tn(selectedModels.length, ['modelo', 'modelos'], ['model', 'models'])} under current system load.`
+            )
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao iniciar Arena.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao iniciar Arena.', 'Failed to start Arena.'));
     } finally {
       setBusy(null);
     }
@@ -310,7 +319,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   async function handleCancel() {
     try {
       await api.arenaCancel();
-      onToast('Cancelando Arena após a tarefa atual…');
+      onToast(tr('Cancelando Arena após a tarefa atual…', 'Cancelling Arena after the current task…'));
     } catch {
       // ignore
     }
@@ -333,7 +342,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       await loadArena(true);
       onToast(r.message);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao personalizar suite.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao personalizar suite.', 'Failed to customize suite.'));
     } finally {
       setBusy(null);
     }
@@ -355,7 +364,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       await loadArena(true);
       onToast(r.message);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro na co-criação com IA.');
+      onToast(err instanceof Error ? err.message : tr('Erro na co-criação com IA.', 'AI co-design failed.'));
     } finally {
       setBusy(null);
     }
@@ -363,16 +372,25 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
   async function handleCopyMcpPrompt() {
     const repoHint = coRepoPath.trim() ? ` (repo: ${coRepoPath.trim()})` : '';
-    const focusHint = coFocusNote.trim() ? ` Foco extra: ${coFocusNote.trim()}.` : '';
-    const prompt =
-      `Usando o que você já sabe sobre meu projeto${repoHint}, meu estilo de código e as tarefas que fizemos juntos, chame a tool MCP \`equinox_arena_curate\` para criar 5 desafios realistas e verificáveis na minha Arena local (suite="personal") e em seguida rode \`equinox_arena_run(suite="personal", wait=true)\` para comparar meus modelos locais na GPU e me recomendar o melhor.${focusHint}`;
+    const focusHint = coFocusNote.trim()
+      ? tr(` Foco extra: ${coFocusNote.trim()}.`, ` Extra focus: ${coFocusNote.trim()}.`)
+      : '';
+    const prompt = tr(
+      `Usando o que você já sabe sobre meu projeto${repoHint}, meu estilo de código e as tarefas que fizemos juntos, chame a tool MCP \`equinox_arena_curate\` para criar 5 desafios realistas e verificáveis na minha Arena local (suite="personal") e em seguida rode \`equinox_arena_run(suite="personal", wait=true)\` para comparar meus modelos locais na GPU e me recomendar o melhor.${focusHint}`,
+      `Using what you already know about my project${repoHint}, coding style, and recent tasks, call the MCP tool \`equinox_arena_curate\` to create 5 realistic, verifiable challenges in my local Arena (suite="personal"), then run \`equinox_arena_run(suite="personal", wait=true)\` to compare my local GPU models and recommend the best one.${focusHint}`
+    );
     try {
       await navigator.clipboard.writeText(prompt);
       setMcpCopied(true);
-      onToast('Prompt MCP copiado! Cole no seu chat ativo do Claude, Codex ou Antigravity.');
+      onToast(
+        tr(
+          'Prompt MCP copiado! Cole no seu chat ativo do Claude, Codex ou Antigravity.',
+          'MCP prompt copied! Paste it into your active Claude, Codex, or Antigravity chat.'
+        )
+      );
       setTimeout(() => setMcpCopied(false), 2600);
     } catch {
-      onToast('Não foi possível copiar para a área de transferência.');
+      onToast(tr('Não foi possível copiar para a área de transferência.', 'Could not copy to clipboard.'));
     }
   }
 
@@ -391,9 +409,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         setCached('arena', next);
       }
       invalidateCachedPrefix('arena');
-      onToast(`Avaliação semântica concluída por ${ARCHITECT_LABELS[provider] ?? provider}!`);
+      onToast(
+        tr(
+          `Avaliação semântica concluída por ${architectLabel(provider, isEn)}!`,
+          `Semantic evaluation finished by ${architectLabel(provider, isEn)}!`
+        )
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao executar Juiz IA.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao executar Juiz IA.', 'Failed to run AI Judge.'));
     } finally {
       setBusy(null);
     }
@@ -414,7 +437,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       }
       invalidateCachedPrefix('arena');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao registrar voto cego.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao registrar voto cego.', 'Failed to record blind vote.'));
     } finally {
       setBusy(null);
     }
@@ -427,10 +450,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('arena');
-      onToast(`Baixando rival ${name} em segundo plano — acompanhe na barra superior!`);
+      onToast(
+        tr(
+          `Baixando rival ${name} em segundo plano — acompanhe na barra superior!`,
+          `Downloading rival ${name} in the background — track progress in the top bar!`
+        )
+      );
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao iniciar download do rival.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao iniciar download do rival.', 'Failed to start rival download.'));
     } finally {
       setBusy(null);
     }
@@ -468,9 +496,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       setSelectedSuite(targetSuite);
       invalidateCachedPrefix('arena');
       await loadArena(true);
-      onToast('Tarefa customizada salva na sua Arena!');
+      onToast(tr('Tarefa customizada salva na sua Arena!', 'Custom task saved to your Arena!'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar tarefa.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao salvar tarefa.', 'Failed to save task.'));
     } finally {
       setBusy(null);
     }
@@ -503,7 +531,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       invalidateCachedPrefix('arena');
       await loadArena(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao atualizar tarefa.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao atualizar tarefa.', 'Failed to update task.'));
     }
   }
 
@@ -512,7 +540,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       await api.arenaDeleteTask(id);
       invalidateCachedPrefix('arena');
       await loadArena(true);
-      onToast('Tarefa removida.');
+      onToast(tr('Tarefa removida.', 'Task deleted.'));
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao remover tarefa.', 'Failed to delete task.'));
     }
@@ -524,10 +552,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       await api.setupInstallModel(model);
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
-      onToast(`${model} ativado como sua IA local principal!`);
+      onToast(tr(`${model} ativado como sua IA local principal!`, `${model} set as your primary local AI!`));
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao ativar modelo.');
+      onToast(err instanceof Error ? err.message : tr('Erro ao ativar modelo.', 'Failed to activate model.'));
     } finally {
       setBusy(null);
     }
@@ -582,7 +610,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           score: mr.overall_score,
           tps: mr.speed_avg_tps,
           latency: mr.avg_latency_secs,
-          loadLabel: ctx?.label_pt || 'Sem telemetria de carga',
+          loadLabel: ctx?.label_pt || tr('Sem telemetria de carga', 'No load telemetry'),
           loadLevel: ctx?.load_level || 'calm',
         };
         const arr = (map[mr.model] = map[mr.model] || []);
@@ -625,19 +653,22 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           <div style={{ flex: 1, minWidth: 230 }}>
             <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
               <FlaskConical size={14} />
-              <span>Arena Local — Benchmark Customizado ($0)</span>
+              <span>{tr('Arena Local — Benchmark Customizado ($0)', 'Local Arena — Custom Benchmark ($0)')}</span>
               {data?.current_system_context && (
                 <span
                   className={`eq-pill ${loadTone(data.current_system_context.load_level)}`}
-                  style={{ fontSize: 10.5, fontWeight: 500 }}
-                  title="Carga real do seu sistema agora (gravada em cada modelo testado)"
+                  style={{ fontSize: 11, fontWeight: 500 }}
+                  title={tr('Carga real do seu sistema agora (gravada em cada modelo testado)', 'Current system load (recorded with each tested model)')}
                 >
                   {data.current_system_context.label_pt}
                 </span>
               )}
             </div>
             <div className="st-row-sub" style={{ marginTop: 2 }}>
-              Duelo justo na sua GPU usando o DNA real do seu repositório, replay das suas tarefas ou co-criado com seu Claude, Codex e Gemini.
+              {tr(
+                'Duelo justo na sua GPU usando o DNA real do seu repositório, replay das suas tarefas ou co-criado com seu Claude, Codex e Antigravity.',
+                'Fair head-to-head on your GPU using your real repo DNA, task replay, or challenges co-designed with Claude, Codex, and Antigravity.'
+              )}
             </div>
           </div>
 
@@ -646,28 +677,28 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               className="eq-btn soft sm"
               disabled={progress.running}
               onClick={() => setProfileOpen(true)}
-              title="Wizard de 10s: escolhe seu perfil, stack, repositório real e replay de tarefas"
+              title={tr('Wizard de 10s: escolhe seu perfil, stack, repositório real e replay de tarefas', '10-second wizard: pick your role, stack, real repo, and task replay')}
             >
-              <SlidersHorizontal size={12} /> Personalizar
+              <SlidersHorizontal size={12} /> {tr('Personalizar', 'Customize')}
             </button>
             <button
               className="eq-btn soft sm"
               disabled={progress.running}
               onClick={() => setCoDesignOpen(true)}
-              title="Peça ao Claude, Codex, Gemini ou GPU Local para desenhar 5 desafios sob medida (ou copie o prompt MCP)"
+              title={tr('Peça ao Claude, Codex, Antigravity ou GPU Local para desenhar 5 desafios sob medida', 'Ask Claude, Codex, Antigravity, or Local GPU to design 5 tailored challenges')}
             >
-              <Wand2 size={12} /> Co-criar com IA
+              <Wand2 size={12} /> {tr('Co-criar com IA', 'Co-design with AI')}
             </button>
             <button
               className="eq-btn soft sm"
               disabled={progress.running}
               onClick={() => setNewTaskOpen(true)}
             >
-              <Plus size={12} /> Nova tarefa
+              <Plus size={12} /> {tr('Nova tarefa', 'New task')}
             </button>
             {progress.running ? (
               <button className="eq-btn soft sm" style={{ color: 'var(--eq-red)' }} onClick={handleCancel}>
-                <Square size={11} /> Cancelar
+                <Square size={11} /> {tr('Cancelar', 'Cancel')}
               </button>
             ) : (
               <button
@@ -676,18 +707,21 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 onClick={handleRunArena}
                 title={
                   skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
-                    ? `Testa só os ${untestedSelected.length} novos e junta os ${reusedSelected.length} já testados no mesmo pódio`
+                    ? tr(
+                        `Testa só os ${untestedSelected.length} novos e junta os ${reusedSelected.length} já testados no mesmo pódio`,
+                        `Tests only the ${untestedSelected.length} new models and combines them with ${reusedSelected.length} already-tested models`
+                      )
                     : skipTested && untestedSelected.length === 0
-                      ? 'Todos os selecionados já foram testados nesta suite — clique para re-testar sob a carga atual do PC'
-                      : 'Testa todos os modelos selecionados sob a carga atual do PC'
+                      ? tr('Todos os selecionados já foram testados nesta suite — clique para re-testar', 'All selected models were already tested on this suite — click to re-run')
+                      : tr('Testa todos os modelos selecionados sob a carga atual do PC', 'Benchmark all selected models under current system load')
                 }
               >
                 <Play size={12} />{' '}
                 {skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
-                  ? `Rodar novos (${untestedSelected.length})`
+                  ? tr(`Rodar novos (${untestedSelected.length})`, `Run new (${untestedSelected.length})`)
                   : skipTested && untestedSelected.length === 0 && selectedModels.length > 0
-                    ? `Re-testar (${selectedModels.length})`
-                    : `Rodar Arena (${selectedModels.length})`}
+                    ? tr(`Re-testar (${selectedModels.length})`, `Re-test (${selectedModels.length})`)
+                    : tr(`Rodar Arena (${selectedModels.length})`, `Run Arena (${selectedModels.length})`)}
               </button>
             )}
           </div>
@@ -697,8 +731,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         <div style={{ padding: '10px 16px', borderTop: '1px solid var(--eq-line)', background: 'var(--eq-canvas)' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
-              GPU Local · $0 ({selectedModels.filter((m) => !isCloudModelId(m)).length}/{installedModels.length} · total {selectedModels.length} selecionado(s)
-              {reusedSelected.length > 0 ? ` · ${reusedSelected.length} já testado(s)` : ''})
+              {tr('GPU Local · $0', 'Local GPU · $0')} ({selectedModels.filter((m) => !isCloudModelId(m)).length}/{installedModels.length} ·{' '}
+              {tn(selectedModels.length, ['selecionado', 'selecionados'], ['selected', 'selected'])}
+              {reusedSelected.length > 0
+                ? tr(
+                    ` · ${tn(reusedSelected.length, ['já testado', 'já testados'], ['already tested', 'already tested'])}`,
+                    ` · ${reusedSelected.length} already tested`
+                  )
+                : ''}
+              )
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <label
@@ -710,7 +751,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   color: 'var(--eq-ink-2)',
                   cursor: 'pointer',
                 }}
-                title="Pula modelos (locais ou nuvem) que já têm nota nesta suite exata e os une no mesmo pódio — poupa GPU e cota semanal!"
+                title={tr(
+                  'Pula modelos (locais ou nuvem) que já têm nota nesta suite exata e os une no mesmo pódio — poupa GPU e cota semanal!',
+                  'Skips models that already have a score on this exact suite and combines them on the same podium'
+                )}
               >
                 <input
                   type="checkbox"
@@ -718,7 +762,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   disabled={progress.running}
                   onChange={(e) => setSkipTested(e.target.checked)}
                 />
-                Pular já testados
+                {tr('Pular já testados', 'Skip already tested')}
               </label>
               {installedModels.length > 1 && (
                 <button
@@ -743,7 +787,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           </div>
           {installedModels.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-              Nenhum modelo Ollama detectado — baixe 1 ou mais na aba <strong>Catálogo &amp; Perfil</strong> ou selecione seus provedores na nuvem abaixo.
+              {tr(
+                'Nenhum modelo local detectado — baixe 1 ou mais na aba Catálogo ou selecione seus provedores na nuvem abaixo.',
+                'No local models detected — download one from the Catalog tab or pick your connected cloud providers below.'
+              )}
             </div>
           ) : (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -759,12 +806,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     className={`eq-btn sm ${picked ? 'primary' : 'soft'}`}
                     style={{ fontSize: 11.5, padding: '4px 10px' }}
                     onClick={() => toggleModel(m)}
-                    title={alreadyTested ? 'Já testado nesta suite (reaproveitado automaticamente se "Pular já testados" estiver ativo)' : 'Ainda não testado nesta suite'}
+                    title={
+                      alreadyTested
+                        ? tr('Já testado nesta suite', 'Already tested on this suite')
+                        : tr('Ainda não testado nesta suite', 'Not yet tested on this suite')
+                    }
                   >
                     {picked && <Check size={11} />}
                     <span className="mono">{m}</span>
-                    {alreadyTested && <span style={{ opacity: 0.78, fontSize: 10 }}>· ✓</span>}
-                    {isActive && <span style={{ opacity: 0.7, fontSize: 10 }}>· ativo</span>}
+                    {alreadyTested && <span style={{ opacity: 0.78, fontSize: 11 }}>· ✓</span>}
+                    {isActive && <span style={{ opacity: 0.7, fontSize: 11 }}>· {tr('ativo', 'active')}</span>}
                   </button>
                 );
               })}
@@ -777,10 +828,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <Cloud size={12} />
-                  Provedores Conectados na Nuvem (sua assinatura · 0 chaves extras)
+                  {tr('Provedores conectados na nuvem (sua assinatura)', 'Connected cloud providers (your subscriptions)')}
                 </span>
-                <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
-                  Modo ultra-enxuto: sem MCP, sem salvar sessão (~600 tok no Claude)
+                <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                  {tr('Modo enxuto: sem MCP, sem salvar sessão', 'Lean mode: no MCP overhead, no saved session')}
                 </span>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -803,8 +854,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     >
                       {picked && <Check size={11} />}
                       <span>{cm.display_label}</span>
-                      {alreadyTested && <span style={{ opacity: 0.78, fontSize: 10 }}>· ✓</span>}
-                      {!cm.installed && <span style={{ opacity: 0.75, fontSize: 10 }}>· CLI ausente</span>}
+                      {alreadyTested && <span style={{ opacity: 0.78, fontSize: 11 }}>· ✓</span>}
+                      {!cm.installed && <span style={{ opacity: 0.75, fontSize: 11 }}>· {tr('CLI ausente', 'CLI missing')}</span>}
                     </button>
                   );
                 })}
@@ -833,7 +884,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     e.preventDefault();
                     const v = customCloudInput.trim();
                     if (!isCloudModelId(v)) {
-                      onToast('Use o formato claude/<modelo>, codex/<modelo>[:low|high] ou gemini/<modelo>.');
+                      onToast(tr('Use o formato claude/<modelo>, codex/<modelo>[:low|high] ou gemini/<modelo>.', 'Use the format claude/<model>, codex/<model>[:low|high], or gemini/<model>.'));
                       return;
                     }
                     if (!selectedModels.includes(v)) {
@@ -846,14 +897,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   <input
                     className="eq-input mono"
                     style={{ width: 178, fontSize: 11, padding: '3px 8px' }}
-                    placeholder="+ claude/sonnet ou codex/o4-mini"
+                    placeholder={tr('+ claude/sonnet ou codex/o4-mini', '+ claude/sonnet or codex/o4-mini')}
                     value={customCloudInput}
                     disabled={progress.running}
                     onChange={(e) => setCustomCloudInput(e.target.value)}
                   />
                   {customCloudInput.trim().length > 0 && (
                     <button type="submit" className="eq-btn soft sm" style={{ padding: '3px 7px', fontSize: 11 }}>
-                      Add
+                      {tr('Adicionar', 'Add')}
                     </button>
                   )}
                 </form>
@@ -873,7 +924,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               }}
             >
               <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)', marginBottom: 6 }}>
-                Baixe 1 rival que cabe 100% na sua GPU para comparar lado a lado:
+                {tr('Baixe 1 rival que cabe 100% na sua GPU para comparar lado a lado:', 'Download 1 rival that fits your GPU to compare side by side:')}
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {suggestedRivals.slice(0, 3).map((rv) => (
@@ -892,7 +943,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   >
                     <div>
                       <div style={{ fontWeight: 600 }}>{rv.name}</div>
-                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
                         {rv.size_gb.toFixed(1)} GB · {rv.fit_label}
                       </div>
                     </div>
@@ -903,7 +954,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       disabled={busy === `rival_${rv.id}`}
                       onClick={() => handleInstallRival(rv.id, rv.name)}
                     >
-                      <Download size={11} /> {busy === `rival_${rv.id}` ? 'Baixando…' : 'Baixar'}
+                      <Download size={11} /> {busy === `rival_${rv.id}` ? tr('Baixando…', 'Downloading…') : tr('Baixar', 'Download')}
                     </button>
                   </div>
                 ))}
@@ -923,7 +974,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 onClick={() => setSelectedSuite(s.id)}
               >
                 {s.label_pt}{' '}
-                <span style={{ opacity: 0.65, fontSize: 10.5 }}>({s.task_count})</span>
+                <span style={{ opacity: 0.65, fontSize: 11 }}>({s.task_count})</span>
               </button>
             ))}
           </div>
@@ -940,15 +991,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             }}
           >
             <span>
-              <strong>Régua Unificada Equinox (Arena · Work Orders · Saúde):</strong> 50% Corretude Verificada · 25% Formato/Schema · 15% Edge-Cases/Retrabalho · 10% Velocidade
+              <strong>{tr('Régua Unificada Equinox:', 'Unified Equinox Rubric:')}</strong>{' '}
+              {tr(
+                '50% Corretude Verificada · 25% Formato/Schema · 15% Edge-Cases · 10% Velocidade',
+                '50% Verified Correctness · 25% Format/Schema · 15% Edge-Cases · 10% Speed'
+              )}
             </span>
             {data?.node_runtime_available ? (
-              <span className="eq-pill green" style={{ fontSize: 10, padding: '1px 7px' }}>
-                Execução real Node.js ativa
+              <span className="eq-pill green" style={{ fontSize: 11, padding: '1px 7px' }}>
+                {tr('Execução real Node.js ativa', 'Live Node.js sandbox active')}
               </span>
             ) : (
-              <span className="eq-pill amber" style={{ fontSize: 10, padding: '1px 7px' }}>
-                Modo estático (instale Node.js p/ sandbox)
+              <span className="eq-pill amber" style={{ fontSize: 11, padding: '1px 7px' }}>
+                {tr('Modo estático (instale Node.js p/ sandbox)', 'Static mode (install Node.js for sandbox)')}
               </span>
             )}
           </div>
@@ -961,7 +1016,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               <span>{progress.status_pt}</span>
               <span className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 {progress.last_tps != null && (
-                  <span style={{ color: '#15803d' }}>
+                  <span style={{ color: 'var(--eq-green)' }}>
                     <Zap size={11} style={{ verticalAlign: '-1px' }} /> {progress.last_tps} tok/s
                   </span>
                 )}
@@ -988,7 +1043,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           <div className="st-row" style={{ background: 'var(--eq-green-bg)', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ minWidth: 200, flex: 1 }}>
               <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                <Trophy size={14} color="#15803d" />
+                <Trophy size={14} color="var(--eq-green)" />
                 <span>{activeRun.suite_label_pt}</span>
                 <span className="eq-pill green">{activeRun.duration_secs}s</span>
                 {activeRun.system_context && (
@@ -997,17 +1052,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   </span>
                 )}
                 {(activeRun.reused_models_count ?? 0) > 0 && (
-                  <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
-                    +{activeRun.reused_models_count} reaproveitado(s)
+                  <span className="eq-pill gray" style={{ fontSize: 11 }}>
+                    +{tn(activeRun.reused_models_count ?? 0, ['reaproveitado', 'reaproveitados'], ['reused', 'reused'])}
                   </span>
                 )}
                 <span style={{ fontSize: 11.5, fontWeight: 400, color: 'var(--eq-ink-2)' }}>
                   {fmtTime(activeRun.created_at)}
                 </span>
               </div>
-              <div className="st-row-sub" style={{ marginTop: 2, color: 'var(--eq-ink)' }}>
+              <div className="st-row-sub" style={{ marginTop: 2, color: 'var(--eq-ink-1)' }}>
                 {blindMode && !blindReveal
-                  ? 'Modo Cego ativo — nomes ocultos até você votar ou revelar.'
+                  ? tr('Modo Cego ativo — nomes ocultos até você votar ou revelar.', 'Blind mode active — names stay hidden until you vote or reveal.')
                   : activeRun.summary_pt}
               </div>
             </div>
@@ -1022,10 +1077,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     setBlindReveal(false);
                     setInspectedCell(null);
                   }}
-                  title="Esconde os nomes dos modelos e mostra respostas lado a lado (A vs B) para voto humano imparcial"
+                  title={tr('Esconde os nomes dos modelos e mostra respostas lado a lado (A vs B) para voto humano imparcial', 'Hide model names and compare answers side by side (A vs B) for unbiased voting')}
                 >
                   {blindMode ? <Eye size={12} /> : <EyeOff size={12} />}
-                  {blindMode ? 'Ver Pódio' : 'Modo Cego (A vs B)'}
+                  {blindMode ? tr('Ver pódio', 'View podium') : tr('Modo Cego (A vs B)', 'Blind Duel (A vs B)')}
                 </button>
               )}
 
@@ -1034,10 +1089,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 className={`eq-btn sm ${judgePickerOpen ? 'primary' : 'soft'}`}
                 disabled={busy?.startsWith('judge_')}
                 onClick={() => setJudgePickerOpen((v) => !v)}
-                title="Peça ao Claude, Codex, Gemini ou GPU Local para julgar semanticamente as respostas"
+                title={tr('Peça ao Claude, Codex, Antigravity ou GPU Local para julgar semanticamente as respostas', 'Ask Claude, Codex, Antigravity, or Local GPU to score the answers semantically')}
               >
                 <Scale size={12} />
-                {busy?.startsWith('judge_') ? 'Julgando…' : activeRun.judge_verdict ? 'Re-julgar IA' : 'Juiz IA'}
+                {busy?.startsWith('judge_')
+                  ? tr('Julgando…', 'Judging…')
+                  : activeRun.judge_verdict
+                    ? tr('Re-julgar IA', 'Re-judge AI')
+                    : tr('Juiz IA', 'AI Judge')}
               </button>
 
               {runs.length > 1 && (
@@ -1069,7 +1128,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     disabled={busy === `act_${activeRun.winner_model}`}
                     onClick={() => handleActivateWinner(activeRun.winner_model!)}
                   >
-                    Ativar vencedor
+                    {tr('Ativar vencedor', 'Use winner')}
                   </button>
                 )}
             </div>
@@ -1090,7 +1149,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               }}
             >
               <span style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
-                Escolha qual IA vai ler e dar nota semântica (0–100) para cada resposta desta rodada:
+                {tr(
+                  'Escolha qual IA vai ler e dar nota semântica (0–100) para cada resposta desta rodada:',
+                  'Choose which AI will read and score (0–100) each answer in this run:'
+                )}
               </span>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {architects.map((arch) => (
@@ -1102,7 +1164,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     onClick={() => handleJudgeRun(arch)}
                   >
                     <Scale size={11} />{' '}
-                    {busy === `judge_${arch}` ? 'Avaliando…' : ARCHITECT_LABELS[arch] ?? arch}
+                    {busy === `judge_${arch}` ? tr('Avaliando…', 'Scoring…') : architectLabel(arch, isEn)}
                   </button>
                 ))}
               </div>
@@ -1122,9 +1184,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               }}
             >
               <span className="eq-pill blue" style={{ flexShrink: 0, marginTop: 1 }}>
-                Juiz: {ARCHITECT_LABELS[activeRun.judge_verdict.judge_provider] ?? activeRun.judge_verdict.judge_provider}
+                {tr('Juiz:', 'Judge:')} {architectLabel(activeRun.judge_verdict.judge_provider, isEn)}
               </span>
-              <div style={{ fontSize: 12.5, color: 'var(--eq-ink)', lineHeight: 1.45 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--eq-ink-1)', lineHeight: 1.45 }}>
                 {activeRun.judge_verdict.summary_pt}
               </div>
             </div>
@@ -1135,7 +1197,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             <div style={{ padding: '14px 16px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
-                  <strong>Duelo Cego Imparcial:</strong> leia Modelo A vs Modelo B em cada tarefa e vote no que realmente te entrega melhor resultado ({blindTally.totalVotes}/{activeRun.results[0].tasks.length} votadas).
+                  <strong>{tr('Duelo Cego:', 'Blind Duel:')}</strong>{' '}
+                  {tr(
+                    `leia Modelo A vs Modelo B em cada tarefa e vote no melhor resultado (${blindTally.totalVotes}/${activeRun.results[0].tasks.length} votadas).`,
+                    `compare Model A vs Model B on each task and vote for the best answer (${blindTally.totalVotes}/${activeRun.results[0].tasks.length} voted).`
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1153,7 +1219,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     padding: '10px 12px',
                     borderRadius: 10,
                     background: 'var(--eq-green-bg)',
-                    border: '1px solid rgba(21, 128, 61, 0.2)',
+                    border: '1px solid var(--eq-ok-line)',
                     display: 'flex',
                     alignItems: 'center',
                     gap: 12,
@@ -1161,13 +1227,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     fontSize: 12.5,
                   }}
                 >
-                  <strong>Placar Cego Revelado:</strong>
+                  <strong>{tr('Placar Cego:', 'Blind Score:')}</strong>
                   {activeRun.results.slice(0, 2).map((mr) => (
                     <span key={mr.model} className="eq-pill green mono">
-                      {mr.model}: {blindTally.counts[mr.model] || 0} vitória(s)
+                      {mr.model}: {tn(blindTally.counts[mr.model] || 0, ['vitória', 'vitórias'], ['win', 'wins'])}
                     </span>
                   ))}
-                  {blindTally.ties > 0 && <span className="eq-pill gray">Empates: {blindTally.ties}</span>}
+                  {blindTally.ties > 0 && (
+                    <span className="eq-pill gray">
+                      {tr('Empates:', 'Ties:')} {blindTally.ties}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -1216,7 +1286,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           className={`eq-btn sm ${currentVote === leftModel.model ? 'primary' : 'soft'}`}
                           onClick={() => handleBlindVote(tRef.task_id, leftModel.model)}
                         >
-                          {blindReveal ? leftModel.model : 'Modelo A'} melhor
+                          {blindReveal ? leftModel.model : tr('Modelo A', 'Model A')} {tr('melhor', 'better')}
                         </button>
                         <button
                           type="button"
@@ -1224,7 +1294,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           className={`eq-btn sm ${currentVote === 'tie' ? 'primary' : 'soft'}`}
                           onClick={() => handleBlindVote(tRef.task_id, 'tie')}
                         >
-                          Empate
+                          {tr('Empate', 'Tie')}
                         </button>
                         <button
                           type="button"
@@ -1232,7 +1302,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           className={`eq-btn sm ${currentVote === rightModel.model ? 'primary' : 'soft'}`}
                           onClick={() => handleBlindVote(tRef.task_id, rightModel.model)}
                         >
-                          {blindReveal ? rightModel.model : 'Modelo B'} melhor
+                          {blindReveal ? rightModel.model : tr('Modelo B', 'Model B')} {tr('melhor', 'better')}
                         </button>
                       </div>
                     </div>
@@ -1246,8 +1316,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       }}
                     >
                       {[
-                        { label: 'Modelo A', mr: leftModel, outcome: leftTask },
-                        { label: 'Modelo B', mr: rightModel, outcome: rightTask },
+                        { label: tr('Modelo A', 'Model A'), mr: leftModel, outcome: leftTask },
+                        { label: tr('Modelo B', 'Model B'), mr: rightModel, outcome: rightTask },
                       ].map((side) => {
                         const isVoted = currentVote === side.mr.model;
                         return (
@@ -1257,7 +1327,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                               padding: 10,
                               borderRadius: 8,
                               background: 'var(--eq-surface)',
-                              border: isVoted ? '1.5px solid #15803d' : '1px solid var(--eq-line)',
+                              border: isVoted ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
                             }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -1271,7 +1341,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                               )}
                             </div>
                             <pre className="eq-code-box" style={{ maxHeight: 165, overflow: 'auto', margin: 0, fontSize: 11.5 }}>
-                              {side.outcome?.error || side.outcome?.output_preview || '(vazio)'}
+                              {side.outcome?.error || side.outcome?.output_preview || tr('(vazio)', '(empty)')}
                             </pre>
                           </div>
                         );
@@ -1307,11 +1377,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     }}
                   >
                     <span>
-                      <strong>Local vs Nuvem:</strong>{' '}
-                      <span className="mono">{bestLocal.model}</span> ($0) atingiu{' '}
-                      <strong>{parityPct}%</strong> da nota de{' '}
-                      <span className="mono">{bestCloud.model}</span> ({fmtBenchUsd(bestCloud.est_cost_usd)} equiv · {bestCloud.avg_latency_secs.toFixed(1)}s)
-                      {localWinsTasks > 0 ? ` — ${localWinsTasks}/${bestLocal.tasks.length} tarefa(s) resolvidas de graça na GPU!` : '.'}
+                      <strong>{tr('Local vs Nuvem:', 'Local vs Cloud:')}</strong>{' '}
+                      <span className="mono">{bestLocal.model}</span> ($0){' '}
+                      {tr('atingiu', 'reached')} <strong>{parityPct}%</strong> {tr('da nota de', 'of the score of')}{' '}
+                      <span className="mono">{bestCloud.model}</span> ({fmtBenchUsd(bestCloud.est_cost_usd, isEn)} {tr('equiv', 'equiv')} · {bestCloud.avg_latency_secs.toFixed(1)}s)
+                      {localWinsTasks > 0
+                        ? tr(
+                            ` — ${localWinsTasks}/${bestLocal.tasks.length} resolvidas de graça na GPU!`,
+                            ` — ${localWinsTasks}/${bestLocal.tasks.length} solved free on your GPU!`
+                          )
+                        : '.'}
                     </span>
                   </div>
                 );
@@ -1320,7 +1395,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               {/* Ranked Podium Rows */}
               {activeRun.results.map((mr) => {
                 const isCloud = isCloudModelId(mr.model) || (mr.provider_kind != null && mr.provider_kind !== 'local');
-                const provBadge = cloudProviderBadge(mr.provider_kind, mr.model);
+                const provBadge = cloudProviderBadge(mr.provider_kind, mr.model, isEn);
                 const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
                 const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
                 const bWins = blindTally.counts[mr.model] || 0;
@@ -1338,79 +1413,86 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <div style={{ minWidth: 0 }}>
                           <div className="st-row-title mono" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <span>{mr.model}</span>
-                            <span className={`eq-pill ${provBadge.tone}`} style={{ fontFamily: 'inherit', fontSize: 10 }}>
+                            <span className={`eq-pill ${provBadge.tone}`} style={{ fontFamily: 'inherit', fontSize: 11 }}>
                               {isCloud
-                                ? `${provBadge.label} · ${fmtBenchUsd(mr.est_cost_usd)}`
+                                ? `${provBadge.label} · ${fmtBenchUsd(mr.est_cost_usd, isEn)}`
                                 : provBadge.label}
                             </span>
                             {isCloud && mr.resolved_model && mr.resolved_model !== mr.model && (
-                              <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
+                              <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
                                 ({mr.resolved_model})
                               </span>
                             )}
                             {!isCloud && mr.model === data?.active_model && (
                               <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
-                                Ativo
+                                {tr('Ativo', 'Active')}
                               </span>
                             )}
                             {mr.reused_from_run_id && (
                               <span
                                 className="eq-pill gray"
-                                style={{ fontFamily: 'inherit', fontSize: 10 }}
-                                title={`Nota reaproveitada da rodada ${mr.reused_from_run_id} (${fmtTime(mr.tested_at)})`}
+                                style={{ fontFamily: 'inherit', fontSize: 11 }}
+                                title={tr(
+                                  `Nota reaproveitada da rodada ${mr.reused_from_run_id} (${fmtTime(mr.tested_at)})`,
+                                  `Score reused from run ${mr.reused_from_run_id} (${fmtTime(mr.tested_at)})`
+                                )}
                               >
-                                Reaproveitado{mr.tested_at ? ` · ${fmtTime(mr.tested_at)}` : ''}
+                                {tr('Reaproveitado', 'Reused')}
+                                {mr.tested_at ? ` · ${fmtTime(mr.tested_at)}` : ''}
                               </span>
                             )}
                             {activeRun.rubric_version === 'v2_unified_50_25_15_10' && mr.tasks.length > 0 && (
                               <span
                                 className={`eq-pill ${scoreTone(mr.strict_pass_rate_pct ?? 0)}`}
-                                style={{ fontFamily: 'inherit', fontSize: 10.5 }}
-                                title="Taxa estrita pass@1 (só conta como aprovado se Corretude >= 80 e Formato >= 70)"
+                                style={{ fontFamily: 'inherit', fontSize: 11 }}
+                                title={tr('Taxa estrita pass@1 (Corretude >= 80 e Formato >= 70)', 'Strict pass@1 rate (Correctness >= 80 and Format >= 70)')}
                               >
                                 pass@1: {mr.strict_pass_count ?? 0}/{mr.tasks.length} ({Math.round(mr.strict_pass_rate_pct ?? 0)}%)
                               </span>
                             )}
                             {jScore != null && (
                               <span className="eq-pill blue" style={{ fontFamily: 'inherit' }}>
-                                Juiz: {Math.round(jScore)}/100
+                                {tr('Juiz:', 'Judge:')} {Math.round(jScore)}/100
                               </span>
                             )}
                             {bWins > 0 && (
                               <span className="eq-pill amber" style={{ fontFamily: 'inherit' }}>
-                                Cego: {bWins}v
+                                {tr('Cego:', 'Blind:')} {bWins}
                               </span>
                             )}
                             {hist.length > 1 && (
                               <button
                                 type="button"
                                 className="eq-pill blue"
-                                style={{ fontFamily: 'inherit', fontSize: 10, cursor: 'pointer', border: 'none' }}
+                                style={{ fontFamily: 'inherit', fontSize: 11, cursor: 'pointer', border: 'none' }}
                                 onClick={() => setExpandedHistoryModel(histOpen ? null : mr.model)}
-                                title="Ver histórico de velocidade e carga do PC em múltiplas rodadas"
+                                title={tr('Ver histórico de velocidade e carga em múltiplas rodadas', 'View speed and system load history across runs')}
                               >
-                                {hist.length} rodadas ({minTps.toFixed(0)}–{maxTps.toFixed(0)} t/s)
+                                {tn(hist.length, ['rodada', 'rodadas'], ['run', 'runs'])} ({minTps.toFixed(0)}–{maxTps.toFixed(0)} t/s)
                               </button>
                             )}
                           </div>
                           <div className="st-row-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
                             {activeRun.rubric_version === 'v2_unified_50_25_15_10' ? (
                               <>
-                                Corretude <strong>{Math.round(mr.correctness_avg ?? 0)}%</strong> · Formato {Math.round(mr.compliance_avg ?? 0)}% · Edge {Math.round(mr.resilience_avg ?? 0)}% · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                                {tr('Corretude', 'Correctness')} <strong>{Math.round(mr.correctness_avg ?? 0)}%</strong> ·{' '}
+                                {tr('Formato', 'Format')} {Math.round(mr.compliance_avg ?? 0)}% · Edge {Math.round(mr.resilience_avg ?? 0)}% ·{' '}
+                                {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s {tr('médios', 'avg')}
                               </>
                             ) : (
                               <>
-                                Qualidade {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) · {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s médios
+                                {tr('Qualidade', 'Quality')} {mr.quality_avg.toFixed(0)}/100 · {mr.checks_passed}/{mr.checks_total} checks ({mr.pass_rate_pct.toFixed(0)}%) ·{' '}
+                                {mr.speed_avg_tps.toFixed(0)} tok/s · {mr.avg_latency_secs.toFixed(1)}s {tr('médios', 'avg')}
                               </>
                             )}
                           </div>
                           {mCtx && (
                             <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <span className={`eq-pill ${loadTone(mCtx.load_level)}`} style={{ fontSize: 9.5, padding: '0px 6px' }}>
+                              <span className={`eq-pill ${loadTone(mCtx.load_level)}`} style={{ fontSize: 11, padding: '0px 6px' }}>
                                 {mCtx.label_pt}
                               </span>
                               {mCtx.vram_used_gb != null && mCtx.vram_total_gb != null && (
-                                <span className="mono" style={{ fontSize: 10.5 }}>
+                                <span className="mono" style={{ fontSize: 11 }}>
                                   VRAM {mCtx.vram_used_gb.toFixed(1)}/{mCtx.vram_total_gb.toFixed(0)} GB
                                 </span>
                               )}
@@ -1436,7 +1518,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             disabled={busy === `act_${mr.model}`}
                             onClick={() => handleActivateWinner(mr.model)}
                           >
-                            Usar
+                            {tr('Usar', 'Use')}
                           </button>
                         )}
                       </div>
@@ -1451,8 +1533,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           borderTop: '1px solid var(--eq-line)',
                         }}
                       >
-                        <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 6 }}>
-                          Histórico de {mr.model} em "{activeRun.suite_label_pt}" sob diferentes cargas do PC
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 6 }}>
+                          {tr(
+                            `Histórico de ${mr.model} em "${activeRun.suite_label_pt}" sob diferentes cargas`,
+                            `History for ${mr.model} on "${activeRun.suite_label_pt}" under different loads`
+                          )}
                         </div>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                           {hist.map((h) => (
@@ -1475,7 +1560,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                               <span style={{ color: 'var(--eq-ink-2)' }}>{fmtTime(h.at)}</span>
                               <strong>{h.score.toFixed(1)}/100</strong>
                               <span className="mono">{h.tps.toFixed(1)} tok/s · {h.latency.toFixed(1)}s</span>
-                              <span className={`eq-pill ${loadTone(h.loadLevel)}`} style={{ fontSize: 10 }}>
+                              <span className={`eq-pill ${loadTone(h.loadLevel)}`} style={{ fontSize: 11 }}>
                                 {h.loadLabel}
                               </span>
                             </div>
@@ -1491,12 +1576,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               {activeRun.results[0]?.tasks.length > 0 && (
                 <div style={{ padding: '12px 16px', borderTop: '1px solid var(--eq-line)', overflowX: 'auto' }}>
                   <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 8 }}>
-                    Matriz Tarefa × Modelo (clique em qualquer nota para ver a resposta e as checagens)
+                    {tr(
+                      'Matriz Tarefa × Modelo (clique em qualquer nota para ver a resposta e as checagens)',
+                      'Task × Model Matrix (click any score to inspect the response and checks)'
+                    )}
                   </div>
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                     <thead>
                       <tr style={{ borderBottom: '1px solid var(--eq-line)', textAlign: 'left', color: 'var(--eq-ink-3)' }}>
-                        <th style={{ padding: '6px 8px 6px 0', fontWeight: 600 }}>Tarefa</th>
+                        <th style={{ padding: '6px 8px 6px 0', fontWeight: 600 }}>{tr('Tarefa', 'Task')}</th>
                         {activeRun.results.map((mr) => (
                           <th key={mr.model} className="mono" style={{ padding: '6px 8px', fontWeight: 600, fontSize: 11.5 }}>
                             {mr.model}
@@ -1506,10 +1594,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     </thead>
                     <tbody>
                       {activeRun.results[0].tasks.map((tRef, idx) => (
-                        <tr key={tRef.task_id} style={{ borderBottom: '1px solid rgba(0,0,0,0.045)' }}>
-                          <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink)' }}>
+                        <tr key={tRef.task_id} style={{ borderBottom: '1px solid var(--eq-line)' }}>
+                          <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink-1)' }}>
                             <div style={{ fontWeight: 500 }}>{tRef.task_title}</div>
-                            <div style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
+                            <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
                           </td>
                           {activeRun.results.map((mr) => {
                             const cell = mr.tasks[idx];
@@ -1524,7 +1612,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                   className={`eq-pill ${scoreTone(cell.total_score)}`}
                                   style={{
                                     cursor: 'pointer',
-                                    border: selected ? '1.5px solid #111111' : '1px solid transparent',
+                                    border: selected ? '1.5px solid var(--eq-ink-1)' : '1px solid transparent',
                                     fontVariantNumeric: 'tabular-nums',
                                   }}
                                   onClick={() => setInspectedCell({ model: mr.model, outcome: cell })}
@@ -1557,9 +1645,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           <span className="mono">{inspectedCell.model}</span>
                           <span>— {inspectedCell.outcome.task_title}</span>
                           {(() => {
-                            const vb = verifierLabel(inspectedCell.outcome.verified_by);
+                            const vb = verifierLabel(inspectedCell.outcome.verified_by, isEn);
                             return vb ? (
-                              <span className={`eq-pill ${vb.tone}`} style={{ fontSize: 10 }}>
+                              <span className={`eq-pill ${vb.tone}`} style={{ fontSize: 11 }}>
                                 {vb.text}
                               </span>
                             ) : null;
@@ -1568,7 +1656,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             {inspectedCell.outcome.tokens_per_sec} tok/s · {(inspectedCell.outcome.duration_ms / 1000).toFixed(1)}s
                           </span>
                         </div>
-                        <button className="st-icon-btn" onClick={() => setInspectedCell(null)}>
+                        <button className="st-icon-btn" aria-label={tr('Fechar', 'Close')} onClick={() => setInspectedCell(null)}>
                           <X size={13} />
                         </button>
                       </div>
@@ -1576,16 +1664,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       {inspectedCell.outcome.verified_by && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
                           <span className={`eq-pill ${scoreTone(inspectedCell.outcome.correctness_score ?? 0)}`}>
-                            Corretude (50%): {inspectedCell.outcome.correctness_score ?? 0}
+                            {tr('Corretude (50%):', 'Correctness (50%):')} {inspectedCell.outcome.correctness_score ?? 0}
                           </span>
                           <span className={`eq-pill ${scoreTone(inspectedCell.outcome.compliance_score ?? 0)}`}>
-                            Formato (25%): {inspectedCell.outcome.compliance_score ?? 0}
+                            {tr('Formato (25%):', 'Format (25%):')} {inspectedCell.outcome.compliance_score ?? 0}
                           </span>
                           <span className={`eq-pill ${scoreTone(inspectedCell.outcome.resilience_score ?? 0)}`}>
                             Edge-Cases (15%): {inspectedCell.outcome.resilience_score ?? 0}
                           </span>
                           <span className="eq-pill gray">
-                            Eficiência (10%): {inspectedCell.outcome.efficiency_score ?? 0}
+                            {tr('Eficiência (10%):', 'Efficiency (10%):')} {inspectedCell.outcome.efficiency_score ?? 0}
                           </span>
                         </div>
                       )}
@@ -1607,7 +1695,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <div style={{ fontSize: 12, color: 'var(--eq-red)' }}>{inspectedCell.outcome.error}</div>
                       ) : (
                         <pre className="eq-code-box" style={{ maxHeight: 170, overflow: 'auto', margin: 0 }}>
-                          {inspectedCell.outcome.output_preview || '(vazio)'}
+                          {inspectedCell.outcome.output_preview || tr('(vazio)', '(empty)')}
                         </pre>
                       )}
                     </div>
@@ -1623,15 +1711,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       <div className="st-panel">
         <div className="st-row" style={{ background: 'var(--eq-canvas)' }}>
           <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
-            Tarefas nesta suite ({suiteTasks.filter((t) => t.enabled).length} ativas de {suiteTasks.length})
+            {tr(
+              `Tarefas nesta suite (${suiteTasks.filter((t) => t.enabled).length} ativas de ${suiteTasks.length})`,
+              `Tasks in this suite (${suiteTasks.filter((t) => t.enabled).length} active of ${suiteTasks.length})`
+            )}
           </div>
           {selectedSuite === 'personal' && suiteTasks.length === 0 && (
             <div style={{ display: 'flex', gap: 6 }}>
               <button className="eq-btn soft sm" onClick={() => setProfileOpen(true)}>
-                <SlidersHorizontal size={12} /> Personalizar em 10s
+                <SlidersHorizontal size={12} /> {tr('Personalizar em 10s', 'Customize in 10s')}
               </button>
               <button className="eq-btn primary sm" onClick={() => setCoDesignOpen(true)}>
-                <Wand2 size={12} /> Co-criar com IA
+                <Wand2 size={12} /> {tr('Co-criar com IA', 'Co-design with AI')}
               </button>
             </div>
           )}
@@ -1640,8 +1731,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         {suiteTasks.length === 0 ? (
           <div className="eq-empty" style={{ padding: 22 }}>
             {selectedSuite === 'personal'
-              ? 'Clique em "Personalizar" (DNA do Repo + Perfil) ou "Co-criar com IA" (Claude/Codex/Gemini) para gerar tarefas sob medida.'
-              : 'Nenhuma tarefa customizada ainda — clique em "+ Nova tarefa" para testar seus próprios prompts.'}
+              ? tr(
+                  'Clique em "Personalizar" (DNA do Repo + Perfil) ou "Co-criar com IA" para gerar tarefas sob medida.',
+                  'Click "Customize" (Repo DNA + Profile) or "Co-design with AI" to generate tailored tasks.'
+                )
+              : tr(
+                  'Nenhuma tarefa customizada ainda — clique em "+ Nova tarefa" para testar seus próprios prompts.',
+                  'No custom tasks yet — click "+ New task" to benchmark your own prompts.'
+                )}
           </div>
         ) : (
           suiteTasks.map((t) => {
@@ -1658,15 +1755,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   <div style={{ minWidth: 0 }}>
                     <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span>{t.title}</span>
-                      <span className="eq-pill gray" style={{ fontSize: 10 }}>{t.category}</span>
+                      <span className="eq-pill gray" style={{ fontSize: 11 }}>{t.category}</span>
                       {badge && (
-                        <span className={`eq-pill ${badge.tone}`} style={{ fontSize: 10 }}>
+                        <span className={`eq-pill ${badge.tone}`} style={{ fontSize: 11 }}>
                           {badge.label}
                         </span>
                       )}
-                      {t.require_json && <span className="eq-pill blue" style={{ fontSize: 10 }}>JSON</span>}
-                      {t.max_words && <span className="eq-pill gray" style={{ fontSize: 10 }}>≤{t.max_words}w</span>}
-                      <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>peso {t.weight}×</span>
+                      {t.require_json && <span className="eq-pill blue" style={{ fontSize: 11 }}>JSON</span>}
+                      {t.max_words && <span className="eq-pill gray" style={{ fontSize: 11 }}>≤{t.max_words}w</span>}
+                      <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                        {tr('peso', 'weight')} {t.weight}×
+                      </span>
                     </div>
                     <div className="st-row-sub" style={{ marginTop: 2 }}>
                       {t.prompt.length > 135 ? `${t.prompt.slice(0, 135)}…` : t.prompt}
@@ -1694,238 +1793,256 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         open={profileOpen}
         onClose={() => setProfileOpen(false)}
         variant="modal"
-        ariaLabel="Personalizar Arena"
+        ariaLabel={tr('Personalizar Arena', 'Customize Arena')}
         style={{ maxWidth: 520 }}
       >
-            <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Personalizar Arena em 10 segundos</h3>
-              <button className="st-icon-btn" aria-label="Close" onClick={() => setProfileOpen(false)}>
-                <X size={14} />
-              </button>
-            </div>
-            <form
-              onSubmit={handleGenerateProfileSuite}
-              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
-            >
-              <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
-                Funciona mesmo no Dia 0 (zero histórico). Combina seu perfil, o <strong>DNA real do seu repositório</strong> (arquivos + commits) e pedidos recentes sanitizados.
-              </div>
+        <div className="st-drawer-head">
+          <h3 className="st-drawer-title">{tr('Personalizar Arena em 10 segundos', 'Customize Arena in 10 seconds')}</h3>
+          <button className="st-icon-btn" aria-label={tr('Fechar', 'Close')} onClick={() => setProfileOpen(false)}>
+            <X size={14} />
+          </button>
+        </div>
+        <form
+          onSubmit={handleGenerateProfileSuite}
+          style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
+            {tr(
+              'Funciona mesmo no Dia 0 (zero histórico). Combina seu perfil, o DNA real do seu repositório (arquivos + commits) e pedidos recentes sanitizados.',
+              'Works even on Day 0. Combines your role, real repository DNA (files + commits), and sanitized recent requests.'
+            )}
+          </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Seu papel principal
-                  </label>
-                  <select className="eq-input" value={pRole} onChange={(e) => setPRole(e.target.value)}>
-                    {ROLE_OPTIONS.map((r) => (
-                      <option key={r.id} value={r.id}>{r.label}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Idioma das respostas
-                  </label>
-                  <select className="eq-input" value={pLang} onChange={(e) => setPLang(e.target.value)}>
-                    <option value="pt">Português (Brasil)</option>
-                    <option value="en">English</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                  Stack principal (11+ linguagens)
-                </label>
-                <select className="eq-input" value={pStack} onChange={(e) => setPStack(e.target.value)}>
-                  {STACK_OPTIONS.map((s) => (
-                    <option key={s.id} value={s.id}>{s.label}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                  Pasta do projeto para ler DNA real (opcional)
-                </label>
-                {detectedRepos.length > 0 && (
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 6 }}>
-                    {detectedRepos.slice(0, 5).map((r) => (
-                      <button
-                        key={r.path}
-                        type="button"
-                        className={`eq-btn sm ${pRepoPath === r.path ? 'primary' : 'soft'}`}
-                        style={{ fontSize: 11, padding: '2px 8px' }}
-                        onClick={() => setPRepoPath(r.path)}
-                      >
-                        {r.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <input
-                  className="eq-input mono"
-                  placeholder="Ex: D:/Dev/meu-projeto"
-                  value={pRepoPath}
-                  onChange={(e) => setPRepoPath(e.target.value)}
-                />
-              </div>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={pIncludeReplay}
-                  onChange={(e) => setPIncludeReplay(e.target.checked)}
-                />
-                Incluir Replay sanitizado dos meus pedidos recentes no Claude / Antigravity (chaves e e-mails removidos)
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Seu papel principal', 'Primary role')}
               </label>
+              <select className="eq-input" value={pRole} onChange={(e) => setPRole(e.target.value)}>
+                {ROLE_OPTIONS.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {isEn ? r.en : r.pt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Idioma das respostas', 'Response language')}
+              </label>
+              <select className="eq-input" value={pLang} onChange={(e) => setPLang(e.target.value)}>
+                <option value="pt">Português (Brasil)</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+          </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setProfileOpen(false)}>
-                  Cancelar
-                </button>
-                <button type="submit" className="eq-btn primary" disabled={busy === 'profile'}>
-                  <Sparkles size={12} /> {busy === 'profile' ? tr('Gerando suite…', 'Generating suite…') : tr('Gerar minha suite', 'Generate my suite')}
-                </button>
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+              {tr('Stack principal (11+ linguagens)', 'Primary stack (11+ languages)')}
+            </label>
+            <select className="eq-input" value={pStack} onChange={(e) => setPStack(e.target.value)}>
+              {STACK_OPTIONS.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {isEn ? s.en : s.pt}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+              {tr('Pasta do projeto para ler DNA real (opcional)', 'Project folder to scan repo DNA (optional)')}
+            </label>
+            {detectedRepos.length > 0 && (
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 6 }}>
+                {detectedRepos.slice(0, 5).map((r) => (
+                  <button
+                    key={r.path}
+                    type="button"
+                    className={`eq-btn sm ${pRepoPath === r.path ? 'primary' : 'soft'}`}
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    onClick={() => setPRepoPath(r.path)}
+                  >
+                    {r.name}
+                  </button>
+                ))}
               </div>
-            </form>
+            )}
+            <input
+              className="eq-input mono"
+              placeholder={tr('Ex: D:/Dev/meu-projeto', 'e.g. D:/Dev/my-project')}
+              value={pRepoPath}
+              onChange={(e) => setPRepoPath(e.target.value)}
+            />
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={pIncludeReplay}
+              onChange={(e) => setPIncludeReplay(e.target.checked)}
+            />
+            {tr(
+              'Incluir replay sanitizado dos meus pedidos recentes no Claude / Antigravity (chaves e e-mails removidos)',
+              'Include sanitized replay of my recent Claude / Antigravity prompts (keys and emails stripped)'
+            )}
+          </label>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="eq-btn soft" onClick={() => setProfileOpen(false)}>
+              {tr('Cancelar', 'Cancel')}
+            </button>
+            <button type="submit" className="eq-btn primary" disabled={busy === 'profile'}>
+              <Sparkles size={12} /> {busy === 'profile' ? tr('Gerando suite…', 'Generating suite…') : tr('Gerar minha suite', 'Generate my suite')}
+            </button>
+          </div>
+        </form>
       </Overlay>
 
-      {/* MODAL 2: Co-Design with Claude / Codex / Gemini / Local + 1-Click MCP Prompt */}
+      {/* MODAL 2: Co-Design with Claude / Codex / Antigravity / Local + 1-Click MCP Prompt */}
       <Overlay
         open={coDesignOpen}
         onClose={() => setCoDesignOpen(false)}
         variant="modal"
-        ariaLabel="Co-criar Benchmark"
+        ariaLabel={tr('Co-criar Benchmark', 'Co-design Benchmark')}
         style={{ maxWidth: 540 }}
       >
-            <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Co-criar Benchmark com sua IA Frontier</h3>
-              <button className="st-icon-btn" aria-label="Close" onClick={() => setCoDesignOpen(false)}>
-                <X size={14} />
-              </button>
-            </div>
-            <form
-              onSubmit={handleCoDesignSubmit}
-              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
-            >
-              <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
-                O Equinox envia um dossiê enxuto e sanitizado (DNA do repo + histórico real + falhas antigas da GPU local) para a IA que você escolher desenhar <strong>5 desafios sob medida</strong>.
-              </div>
+        <div className="st-drawer-head">
+          <h3 className="st-drawer-title">{tr('Co-criar Benchmark com sua IA', 'Co-design Benchmark with your AI')}</h3>
+          <button className="st-icon-btn" aria-label={tr('Fechar', 'Close')} onClick={() => setCoDesignOpen(false)}>
+            <X size={14} />
+          </button>
+        </div>
+        <form
+          onSubmit={handleCoDesignSubmit}
+          style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
+            {tr(
+              'O Equinox envia um dossiê enxuto e sanitizado (DNA do repo + histórico real + falhas antigas da GPU local) para a IA escolhida desenhar 5 desafios sob medida.',
+              'Equinox sends a lean sanitized brief (repo DNA + real history + past local GPU misses) to your chosen AI to design 5 tailored challenges.'
+            )}
+          </div>
 
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
-                  Escolha o arquiteto
-                </label>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {architects.map((arch) => (
-                    <button
-                      key={arch}
-                      type="button"
-                      className={`eq-btn sm ${coArchitect === arch ? 'primary' : 'soft'}`}
-                      onClick={() => setCoArchitect(arch)}
-                    >
-                      {coArchitect === arch && <Check size={11} />}
-                      {ARCHITECT_LABELS[arch] ?? arch}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 125px', gap: 8 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Projeto alvo (opcional)
-                  </label>
-                  <input
-                    className="eq-input mono"
-                    placeholder="Ex: D:/Dev/meu-projeto"
-                    value={coRepoPath}
-                    onChange={(e) => setCoRepoPath(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Idioma
-                  </label>
-                  <select className="eq-input" value={coLang} onChange={(e) => setCoLang(e.target.value)}>
-                    <option value="pt">PT-BR</option>
-                    <option value="en">EN</option>
-                  </select>
-                </div>
-              </div>
-
-              {detectedRepos.length > 0 && (
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: -6 }}>
-                  {detectedRepos.slice(0, 5).map((r) => (
-                    <button
-                      key={r.path}
-                      type="button"
-                      className={`eq-btn sm ${coRepoPath === r.path ? 'primary' : 'soft'}`}
-                      style={{ fontSize: 11, padding: '2px 8px' }}
-                      onClick={() => setCoRepoPath(r.path)}
-                    >
-                      {r.name}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                  Foco extra (opcional)
-                </label>
-                <input
-                  className="eq-input"
-                  placeholder="Ex: priorizar testes Vitest, refatoração de hooks React e migrações SQL"
-                  value={coFocusNote}
-                  onChange={(e) => setCoFocusNote(e.target.value)}
-                />
-              </div>
-
-              {/* Direct MCP Bridge Box for already-warm Claude/Codex/Antigravity chats */}
-              <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  background: 'var(--eq-canvas)',
-                  border: '1px solid var(--eq-line)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                }}
-              >
-                <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
-                  <strong>Dica Ouro (MCP ao vivo):</strong> já está numa sessão quente no Claude, Codex ou Antigravity? Copie o comando para ele usar a memória viva da conversa e chamar <code className="mono">equinox_arena_curate</code>.
-                </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+              {tr('Escolha o arquiteto', 'Choose the architect')}
+            </label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {architects.map((arch) => (
                 <button
+                  key={arch}
                   type="button"
-                  className="eq-btn soft sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={handleCopyMcpPrompt}
+                  className={`eq-btn sm ${coArchitect === arch ? 'primary' : 'soft'}`}
+                  onClick={() => setCoArchitect(arch)}
                 >
-                  {mcpCopied ? <Check size={12} /> : <Copy size={12} />}
-                  {mcpCopied ? 'Copiado!' : 'Copiar prompt MCP'}
+                  {coArchitect === arch && <Check size={11} />}
+                  {architectLabel(arch, isEn)}
                 </button>
-              </div>
+              ))}
+            </div>
+          </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setCoDesignOpen(false)}>
-                  Cancelar
-                </button>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 125px', gap: 8 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Projeto alvo (opcional)', 'Target project (optional)')}
+              </label>
+              <input
+                className="eq-input mono"
+                placeholder={tr('Ex: D:/Dev/meu-projeto', 'e.g. D:/Dev/my-project')}
+                value={coRepoPath}
+                onChange={(e) => setCoRepoPath(e.target.value)}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Idioma', 'Language')}
+              </label>
+              <select className="eq-input" value={coLang} onChange={(e) => setCoLang(e.target.value)}>
+                <option value="pt">PT-BR</option>
+                <option value="en">EN</option>
+              </select>
+            </div>
+          </div>
+
+          {detectedRepos.length > 0 && (
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: -6 }}>
+              {detectedRepos.slice(0, 5).map((r) => (
                 <button
-                  type="submit"
-                  className="eq-btn primary"
-                  disabled={busy !== null}
+                  key={r.path}
+                  type="button"
+                  className={`eq-btn sm ${coRepoPath === r.path ? 'primary' : 'soft'}`}
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() => setCoRepoPath(r.path)}
                 >
-                  <Wand2 size={12} />
-                  {busy?.startsWith('codesign_')
-                    ? `Co-criando com ${ARCHITECT_LABELS[coArchitect] ?? coArchitect}…`
-                    : `Co-criar com ${ARCHITECT_LABELS[coArchitect] ?? coArchitect}`}
+                  {r.name}
                 </button>
-              </div>
-            </form>
+              ))}
+            </div>
+          )}
+
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+              {tr('Foco extra (opcional)', 'Extra focus (optional)')}
+            </label>
+            <input
+              className="eq-input"
+              placeholder={tr('Ex: priorizar testes Vitest, refatoração de hooks React e migrações SQL', 'e.g. prioritize Vitest tests, React hooks refactoring, and SQL migrations')}
+              value={coFocusNote}
+              onChange={(e) => setCoFocusNote(e.target.value)}
+            />
+          </div>
+
+          {/* Direct MCP Bridge Box for already-warm Claude/Codex/Antigravity chats */}
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--eq-canvas)',
+              border: '1px solid var(--eq-line)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
+              <strong>{tr('Dica (MCP ao vivo):', 'Tip (live MCP):')}</strong>{' '}
+              {tr(
+                'já está numa sessão ativa no Claude, Codex ou Antigravity? Copie o comando para chamar ',
+                'already in an active Claude, Codex, or Antigravity session? Copy the prompt to call '
+              )}
+              <code className="mono">equinox_arena_curate</code>.
+            </div>
+            <button
+              type="button"
+              className="eq-btn soft sm"
+              style={{ flexShrink: 0 }}
+              onClick={handleCopyMcpPrompt}
+            >
+              {mcpCopied ? <Check size={12} /> : <Copy size={12} />}
+              {mcpCopied ? tr('Copiado!', 'Copied!') : tr('Copiar prompt MCP', 'Copy MCP prompt')}
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2 }}>
+            <button type="button" className="eq-btn soft" onClick={() => setCoDesignOpen(false)}>
+              {tr('Cancelar', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="eq-btn primary"
+              disabled={busy !== null}
+            >
+              <Wand2 size={12} />
+              {busy?.startsWith('codesign_')
+                ? tr(`Co-criando com ${architectLabel(coArchitect, isEn)}…`, `Co-designing with ${architectLabel(coArchitect, isEn)}…`)
+                : tr(`Co-criar com ${architectLabel(coArchitect, isEn)}`, `Co-design with ${architectLabel(coArchitect, isEn)}`)}
+            </button>
+          </div>
+        </form>
       </Overlay>
 
       {/* MODAL 3: Clean New Custom Task Modal */}
@@ -1933,132 +2050,132 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         open={newTaskOpen}
         onClose={() => setNewTaskOpen(false)}
         variant="modal"
-        ariaLabel="Nova tarefa de benchmark"
+        ariaLabel={tr('Nova tarefa de benchmark', 'New benchmark task')}
         style={{ maxWidth: 520 }}
       >
-            <div className="st-drawer-head">
-              <h3 className="st-drawer-title">Nova tarefa de benchmark customizada</h3>
-              <button className="st-icon-btn" aria-label="Close" onClick={() => setNewTaskOpen(false)}>
-                <X size={14} />
-              </button>
+        <div className="st-drawer-head">
+          <h3 className="st-drawer-title">{tr('Nova tarefa customizada', 'New custom benchmark task')}</h3>
+          <button className="st-icon-btn" aria-label={tr('Fechar', 'Close')} onClick={() => setNewTaskOpen(false)}>
+            <X size={14} />
+          </button>
+        </div>
+        <form
+          onSubmit={handleCreateTask}
+          style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Nome da tarefa', 'Task name')}
+              </label>
+              <input
+                className="eq-input"
+                placeholder={tr('Ex: Migração SQL Supabase segura', 'e.g. Safe Postgres migration')}
+                value={tTitle}
+                onChange={(e) => setTTitle(e.target.value)}
+                required
+              />
             </div>
-            <form
-              onSubmit={handleCreateTask}
-              style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
-            >
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Nome da tarefa
-                  </label>
-                  <input
-                    className="eq-input"
-                    placeholder="Ex: Migração SQL Supabase segura"
-                    value={tTitle}
-                    onChange={(e) => setTTitle(e.target.value)}
-                    required
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Categoria
-                  </label>
-                  <select className="eq-input" value={tCategory} onChange={(e) => setTCategory(e.target.value)}>
-                    <option value="coding">coding</option>
-                    <option value="json">json</option>
-                    <option value="debug">debug</option>
-                    <option value="refactor">refactor</option>
-                    <option value="review">review</option>
-                    <option value="writing">writing</option>
-                  </select>
-                </div>
-              </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Categoria', 'Category')}
+              </label>
+              <select className="eq-input" value={tCategory} onChange={(e) => setTCategory(e.target.value)}>
+                <option value="coding">coding</option>
+                <option value="json">json</option>
+                <option value="debug">debug</option>
+                <option value="refactor">refactor</option>
+                <option value="review">review</option>
+                <option value="writing">writing</option>
+              </select>
+            </div>
+          </div>
 
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                  Prompt real que você quer testar nas IAs locais
-                </label>
-                <textarea
-                  className="eq-input"
-                  rows={4}
-                  placeholder="Cole uma tarefa real do seu projeto…"
-                  value={tPrompt}
-                  onChange={(e) => setTPrompt(e.target.value)}
-                  required
-                />
-              </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+              {tr('Prompt real que você quer testar nas IAs locais', 'Real prompt to test across your models')}
+            </label>
+            <textarea
+              className="eq-input"
+              rows={4}
+              placeholder={tr('Cole uma tarefa real do seu projeto…', 'Paste a real task from your project…')}
+              value={tPrompt}
+              onChange={(e) => setTPrompt(e.target.value)}
+              required
+            />
+          </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Deve conter (vírgula)
-                  </label>
-                  <input
-                    className="eq-input"
-                    placeholder="ex: SELECT, COALESCE, Math.round"
-                    value={tMustContain}
-                    onChange={(e) => setTMustContain(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Evitar (vírgula)
-                  </label>
-                  <input
-                    className="eq-input"
-                    value={tMustNotContain}
-                    onChange={(e) => setTMustNotContain(e.target.value)}
-                  />
-                </div>
-              </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Deve conter (vírgula)', 'Must contain (comma-separated)')}
+              </label>
+              <input
+                className="eq-input"
+                placeholder="ex: SELECT, COALESCE, Math.round"
+                value={tMustContain}
+                onChange={(e) => setTMustContain(e.target.value)}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Evitar (vírgula)', 'Must avoid (comma-separated)')}
+              </label>
+              <input
+                className="eq-input"
+                value={tMustNotContain}
+                onChange={(e) => setTMustNotContain(e.target.value)}
+              />
+            </div>
+          </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px 100px', gap: 8, alignItems: 'end' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer', paddingBottom: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={tRequireJson}
-                    onChange={(e) => setTRequireJson(e.target.checked)}
-                  />
-                  Exigir JSON 100% válido
-                </label>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Máx. palavras
-                  </label>
-                  <input
-                    type="number"
-                    min={10}
-                    max={1000}
-                    className="eq-input mono"
-                    value={tMaxWords}
-                    onChange={(e) => setTMaxWords(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    Peso (1–3)
-                  </label>
-                  <select
-                    className="eq-input"
-                    value={tWeight}
-                    onChange={(e) => setTWeight(Number(e.target.value))}
-                  >
-                    <option value={1}>1× Normal</option>
-                    <option value={2}>2× Alta</option>
-                    <option value={3}>3× Crítica</option>
-                  </select>
-                </div>
-              </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px 100px', gap: 8, alignItems: 'end' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer', paddingBottom: 6 }}>
+              <input
+                type="checkbox"
+                checked={tRequireJson}
+                onChange={(e) => setTRequireJson(e.target.checked)}
+              />
+              {tr('Exigir JSON válido', 'Require valid JSON')}
+            </label>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Máx. palavras', 'Max words')}
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={1000}
+                className="eq-input mono"
+                value={tMaxWords}
+                onChange={(e) => setTMaxWords(e.target.value)}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                {tr('Peso (1–3)', 'Weight (1–3)')}
+              </label>
+              <select
+                className="eq-input"
+                value={tWeight}
+                onChange={(e) => setTWeight(Number(e.target.value))}
+              >
+                <option value={1}>1× {tr('Normal', 'Normal')}</option>
+                <option value={2}>2× {tr('Alta', 'High')}</option>
+                <option value={3}>3× {tr('Crítica', 'Critical')}</option>
+              </select>
+            </div>
+          </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button type="button" className="eq-btn soft" onClick={() => setNewTaskOpen(false)}>
-                  Cancelar
-                </button>
-                <button type="submit" className="eq-btn primary" disabled={busy === 'create_task'}>
-                  Salvar tarefa
-                </button>
-              </div>
-            </form>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="eq-btn soft" onClick={() => setNewTaskOpen(false)}>
+              {tr('Cancelar', 'Cancel')}
+            </button>
+            <button type="submit" className="eq-btn primary" disabled={busy === 'create_task'}>
+              {tr('Salvar tarefa', 'Save task')}
+            </button>
+          </div>
+        </form>
       </Overlay>
     </div>
   );

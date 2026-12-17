@@ -324,7 +324,7 @@ export function EconomicsPanel({
                   <b style={{ color: '#0066ff' }}>●</b> {t('Entrada', 'Input')} {report.cost_mix.input_pct.toFixed(0)}% ({money(report.cost_mix.input_usd)})
                 </span>
                 <span>
-                  <b style={{ color: '#15803d' }}>●</b> Cache {report.cost_mix.cache_read_pct.toFixed(0)}% ({money(report.cost_mix.cache_read_usd)})
+                  <b style={{ color: 'var(--eq-green)' }}>●</b> Cache {report.cost_mix.cache_read_pct.toFixed(0)}% ({money(report.cost_mix.cache_read_usd)})
                 </span>
                 <span>
                   <b style={{ color: 'var(--eq-ink-1)' }}>●</b> {t('Saída', 'Output')} {report.cost_mix.output_pct.toFixed(0)}% ({money(report.cost_mix.output_usd)})
@@ -345,7 +345,7 @@ export function EconomicsPanel({
                 <div style={{ width: `${report.cost_mix.input_pct}%`, background: '#0066ff' }} />
               )}
               {report.cost_mix.cache_read_pct > 0 && (
-                <div style={{ width: `${report.cost_mix.cache_read_pct}%`, background: '#15803d' }} />
+                <div style={{ width: `${report.cost_mix.cache_read_pct}%`, background: 'var(--eq-green)' }} />
               )}
               {report.cost_mix.output_pct > 0 && (
                 <div style={{ width: `${report.cost_mix.output_pct}%`, background: 'var(--eq-ink-1)' }} />
