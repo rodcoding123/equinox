@@ -157,6 +157,12 @@ export function openSiteDb(dbPath) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS revocations (
+      ref_key TEXT PRIMARY KEY,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_licenses_pi ON licenses(payment_intent_id);
   `);
 
@@ -275,6 +281,10 @@ export function insertBenchmark(db, row) {
 }
 
 export function saveCheckoutOrder(db, order) {
+  // Prune abandoned checkout orders older than 7 days to keep SQLite bounded on shared disk
+  const cutoff = new Date(Date.now() - 7 * 86_400 * 1000).toISOString();
+  db.prepare('DELETE FROM checkout_orders WHERE created_at < ?').run(cutoff);
+
   db.prepare(`
     INSERT OR REPLACE INTO checkout_orders (
       stripe_session_id, tier, seats, expected_amount_cents, currency, mode, redeem_token_hash, created_at
@@ -329,16 +339,34 @@ export function saveLicenseIdempotent(db, rec) {
 }
 
 export function revokeLicenseByPaymentIntentOrSession(db, { paymentIntentId, stripeSessionId, reason }) {
+  const now = new Date().toISOString();
+  const upsertRev = db.prepare(
+    'INSERT OR REPLACE INTO revocations (ref_key, reason, created_at) VALUES (?, ?, ?)'
+  );
   if (stripeSessionId) {
+    upsertRev.run(`cs:${stripeSessionId}`, reason, now);
     db.prepare("UPDATE licenses SET status = 'revoked', revoked_reason = ? WHERE stripe_session_id = ?").run(
       reason,
       stripeSessionId
     );
   }
   if (paymentIntentId) {
+    upsertRev.run(`pi:${paymentIntentId}`, reason, now);
     db.prepare("UPDATE licenses SET status = 'revoked', revoked_reason = ? WHERE payment_intent_id = ?").run(
       reason,
       paymentIntentId
     );
   }
+}
+
+export function findRevocation(db, { paymentIntentId, stripeSessionId }) {
+  if (stripeSessionId) {
+    const r = db.prepare('SELECT reason FROM revocations WHERE ref_key = ?').get(`cs:${stripeSessionId}`);
+    if (r) return r.reason;
+  }
+  if (paymentIntentId) {
+    const r = db.prepare('SELECT reason FROM revocations WHERE ref_key = ?').get(`pi:${paymentIntentId}`);
+    if (r) return r.reason;
+  }
+  return null;
 }

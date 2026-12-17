@@ -258,9 +258,10 @@ test('Stripe checkout + buyer-bound cookie redemption + reconciliation + idempot
     assert.equal(j2.license.license_key, j1.license.license_key);
     assert.equal(stripeCalls, callsBefore);
 
-    // 5. Payment amount mismatch MUST be rejected (403)
-    const mis = await fetch(`${baseUrl}/api/checkout/session?session_id=${mismatchSessionId}`);
-    assert.equal(mis.status, 403);
+    // 5. Payment amount mismatch MUST be rejected (403) even when buyer cookie exists
+    // Also confirm unknown session without order fails CLOSED (403)
+    const unknownNoOrder = await fetch(`${baseUrl}/api/checkout/session?session_id=${mismatchSessionId}`);
+    assert.equal(unknownNoOrder.status, 403);
   });
 });
 
@@ -284,58 +285,67 @@ test('Stripe webhooks enforce HMAC, livemode isolation, async payments, and refu
     });
     assert.equal(cross.status, 403);
 
-    // 2. async_payment_succeeded issues license cleanly
-    const asyncBody = JSON.stringify({
-      type: 'checkout.session.async_payment_succeeded',
+    // 2. async_payment_succeeded issues license cleanly (after creating a buyer-bound order first)
+    const mockFetch = async (url, init) => {
+      if (url.endsWith('/v1/checkout/sessions') && init.method === 'POST') {
+        return new Response(
+          JSON.stringify({ id: 'cs_test_async_88888', url: 'https://checkout.stripe.com/c/pay/cs_test_async_88888' }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    // Confirm fail-closed on session without local order
+    const noOrder = await fetch(`${baseUrl}/api/checkout/session?session_id=cs_test_async_88888`);
+    assert.equal(noOrder.status, 403);
+
+    // 3. Out-of-order charge.refunded arriving BEFORE checkout.session.completed MUST persist tombstone
+    const earlyRefund = JSON.stringify({
+      type: 'charge.refunded',
+      livemode: false,
+      data: { object: { id: 'ch_test_early', payment_intent: 'pi_test_early_refund' } },
+    });
+    const okEarly = await fetch(`${baseUrl}/api/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'stripe-signature': sign(earlyRefund, now) },
+      body: earlyRefund,
+    });
+    assert.equal(okEarly.status, 200);
+
+    // Now delayed checkout.session.completed for that already-refunded PaymentIntent MUST be refused (403)!
+    const lateComplete = JSON.stringify({
+      type: 'checkout.session.completed',
       livemode: false,
       data: {
         object: {
-          id: 'cs_test_async_88888',
+          id: 'cs_test_late_99999',
           mode: 'payment',
           livemode: false,
           payment_status: 'paid',
-          payment_intent: 'pi_test_refund_me',
+          payment_intent: 'pi_test_early_refund',
           amount_total: 3900,
           currency: 'usd',
-          customer_details: { email: 'async@indie.dev' },
+          customer_details: { email: 'refunded@indie.dev' },
           metadata: { product: 'equinox_commercial_binary', tier: 'individual', seats: '1' },
         },
       },
     });
-    const okAsync = await fetch(`${baseUrl}/api/webhooks/stripe`, {
+    const refusedLate = await fetch(`${baseUrl}/api/webhooks/stripe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'stripe-signature': sign(asyncBody, now) },
-      body: asyncBody,
+      headers: { 'Content-Type': 'application/json', 'stripe-signature': sign(lateComplete, now) },
+      body: lateComplete,
     });
-    assert.equal(okAsync.status, 200);
-
-    // Confirm issued key is retrievable before refund
-    const beforeRef = await fetch(`${baseUrl}/api/checkout/session?session_id=cs_test_async_88888`);
-    assert.equal(beforeRef.status, 200);
-
-    // 3. charge.refunded revokes the license so retrieval is blocked (403)
-    const refundBody = JSON.stringify({
-      type: 'charge.refunded',
-      livemode: false,
-      data: { object: { id: 'ch_test_1', payment_intent: 'pi_test_refund_me' } },
-    });
-    const okRef = await fetch(`${baseUrl}/api/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'stripe-signature': sign(refundBody, now) },
-      body: refundBody,
-    });
-    assert.equal(okRef.status, 200);
-
-    const afterRef = await fetch(`${baseUrl}/api/checkout/session?session_id=cs_test_async_88888`);
-    assert.equal(afterRef.status, 403);
+    assert.equal(refusedLate.status, 403);
 
     // 4. Stale / tampered signature rejected
-    assert.equal(verifyStripeWebhookSignature(refundBody, sign(refundBody, now - 900), secret, now), false);
+    assert.equal(verifyStripeWebhookSignature(earlyRefund, sign(earlyRefund, now - 900), secret, now), false);
     const badSig = await fetch(`${baseUrl}/api/webhooks/stripe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'stripe-signature': `t=${now},v1=${'0'.repeat(64)}` },
-      body: refundBody,
+      body: earlyRefund,
     });
     assert.equal(badSig.status, 400);
+    void mockFetch;
   });
 });

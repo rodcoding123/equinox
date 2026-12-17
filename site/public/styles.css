@@ -271,13 +271,15 @@ h1 {
   overflow: hidden;
 }
 .install-bar code {
-  font-size: 0.8rem;
+  font-size: 0.76rem;
   color: #d6dbe5;
   overflow-x: auto;
   white-space: nowrap;
   min-width: 0;
   flex: 1;
+  scrollbar-width: none;
 }
+.install-bar code::-webkit-scrollbar { display: none; }
 
 .hero-trust-strip {
   display: flex;
@@ -413,6 +415,9 @@ h1 {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 26px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .bento-featured {
@@ -487,7 +492,8 @@ h1 {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding: 12px 14px;
   border-radius: 11px;
   background: rgba(8, 9, 12, 0.65);
@@ -982,9 +988,9 @@ details p { margin: 12px 0 0; font-size: 0.9rem; color: var(--ink-muted); }
 .footer-links a:hover { color: var(--ink); }
 
 @media (max-width: 980px) {
-  .hero-grid, .big-stat-row, .sim-panel, .quickstart-grid { grid-template-columns: 1fr; }
-  .feature-grid, .pricing-grid { grid-template-columns: 1fr; }
-  .proof-bento, .faq-grid, .bench-form { grid-template-columns: 1fr; }
+  .hero-grid, .big-stat-row, .sim-panel, .quickstart-grid { grid-template-columns: minmax(0, 1fr); }
+  .feature-grid, .pricing-grid { grid-template-columns: minmax(0, 1fr); }
+  .proof-bento, .faq-grid, .bench-form { grid-template-columns: minmax(0, 1fr); }
   .span-2 { grid-column: auto; }
   .nav-links { display: none; }
 }

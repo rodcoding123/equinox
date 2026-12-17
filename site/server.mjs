@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  findRevocation,
   getCheckoutOrder,
   getLicenseByStripeSession,
   insertBenchmark,
@@ -242,7 +243,7 @@ function setSecurityHeaders(res, { isHtml = false, noReferrer = false } = {}) {
   if (isHtml) {
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://checkout.stripe.com;"
+      "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://checkout.stripe.com;"
     );
   }
 }
@@ -356,6 +357,19 @@ export function createApp(options = {}) {
       throw err;
     }
 
+    const paymentIntentId =
+      typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id || null;
+
+    // Enforce persistent revocations even if refund/dispute webhook arrived BEFORE session completion!
+    const priorRev = findRevocation(db, { stripeSessionId: session.id, paymentIntentId });
+    if (priorRev) {
+      const err = new Error(`Payment has been revoked (${priorRev})`);
+      err.statusCode = 403;
+      throw err;
+    }
+
     const existing = getLicenseByStripeSession(db, session.id);
     if (existing) {
       if (existing.mode !== sessionMode) {
@@ -439,11 +453,6 @@ export function createApp(options = {}) {
       signingKeys.privateKey
     );
 
-    const paymentIntentId =
-      typeof session.payment_intent === 'string'
-        ? session.payment_intent
-        : session.payment_intent?.id || null;
-
     return saveLicenseIdempotent(db, {
       id: payload.id,
       stripe_session_id: session.id,
@@ -462,8 +471,9 @@ export function createApp(options = {}) {
   }
 
   function verifyRedeemAuthorization(req, sessionId) {
+    // Strictly FAIL CLOSED: every browser redemption MUST present a matching buyer-bound HttpOnly cookie!
     const order = getCheckoutOrder(db, sessionId);
-    if (!order) return true; // Session originated outside local order table (e.g. direct Stripe test CLI)
+    if (!order) return false;
     const cookies = parseCookies(req.headers.cookie);
     const provided = cookies[REDEEM_COOKIE_NAME] || '';
     if (!provided) return false;
@@ -746,11 +756,22 @@ export function createApp(options = {}) {
           });
         }
 
+        const preRev = findRevocation(db, { stripeSessionId: sessionId });
+        if (preRev) {
+          return sendJson(res, 403, {
+            error: `This license has been revoked (${preRev}).`,
+          });
+        }
+
         const cached = getLicenseByStripeSession(db, sessionId);
         if (cached) {
-          if (cached.status === 'revoked') {
+          const cachedRev =
+            cached.status === 'revoked'
+              ? cached.revoked_reason || 'refund/dispute'
+              : findRevocation(db, { stripeSessionId: sessionId, paymentIntentId: cached.payment_intent_id });
+          if (cachedRev) {
             return sendJson(res, 403, {
-              error: `This license has been revoked (${cached.revoked_reason || 'refund/dispute'}).`,
+              error: `This license has been revoked (${cachedRev}).`,
             });
           }
           return sendJson(res, 200, {
