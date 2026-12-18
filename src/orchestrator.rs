@@ -247,10 +247,11 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
 
-/// M20-04: Literal-aware lease overlap matcher. Two literal filenames match ONLY on exact
-/// normalized identity (never expanding `*` or `?`!), while a glob pattern matches literal
-/// filenames one-way and matches another glob symmetrically.
-fn leases_overlap(a_pat: &str, a_literal: bool, b_pat: &str, b_literal: bool) -> bool {
+/// M20-04 + M21-04: Authoritative literal-aware lease overlap matcher shared by lease acquisition
+/// AND parallel collision detection. Two literal filenames match ONLY on exact normalized identity
+/// (never expanding `*` or `?`!), while a glob pattern matches literal filenames one-way and
+/// matches another glob symmetrically.
+pub(crate) fn leases_overlap(a_pat: &str, a_literal: bool, b_pat: &str, b_literal: bool) -> bool {
     let ka = normalize_path_key(a_pat);
     let kb = normalize_path_key(b_pat);
     if ka.is_empty() || kb.is_empty() {

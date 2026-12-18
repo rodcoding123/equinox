@@ -90,7 +90,9 @@ fn build_subscription_cli_args(
                 "workspace-write".into(),
                 "--skip-git-repo-check".into(),
             ];
-            if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+            // H21-01: Preserve canonical directory paths verbatim (NEVER trim leading/trailing
+            // whitespace!) so provider execution always targets the exact preflight-validated dir.
+            if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
                 if !std::path::Path::new(dir).is_dir() {
                     return Err(anyhow!("Diretório de trabalho isolado não existe para Codex: `{dir}`"));
                 }
@@ -148,7 +150,9 @@ pub async fn run_subscription_cli(
     let args_owned = build_subscription_cli_args(provider, is_agy, cwd)?;
     let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
     let mut cmd = build_os_command(&bin_path, &arg_refs);
-    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+    // H21-01: Preserve verbatim `cwd` without trimming whitespace so a validated checkout
+    // whose name contains leading/trailing spaces can NEVER execute inside a sibling directory!
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         let p = std::path::Path::new(dir);
         if !p.is_dir() {
             return Err(anyhow!(
@@ -1157,5 +1161,29 @@ mod tests {
         // Gemini must FAIL CLOSED until verified tool-disabled + no-MCP isolation exists
         assert!(build_readonly_review_cli_args("gemini", false, "/tmp/sandbox", None).is_err());
         assert!(build_readonly_review_cli_args("gemini", true, "/tmp/sandbox", None).is_err());
+    }
+
+    #[test]
+    fn h21_01_subscription_cli_preserves_whitespace_cwd_verbatim() {
+        let base = std::env::temp_dir().join(format!("eqx_h21_cwd_{}", uuid::Uuid::new_v4().simple()));
+        let plain_dir = base.join("repo");
+        #[cfg(unix)]
+        let spaced_dir = base.join("repo ");
+        #[cfg(windows)]
+        let spaced_dir = base.join(" repo");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        let spaced_str = spaced_dir.to_string_lossy().to_string();
+        let args = build_subscription_cli_args("codex", false, Some(&spaced_str)).unwrap();
+        let c_idx = args.iter().position(|a| a == "-C").expect("codex -C arg");
+        assert_eq!(
+            args[c_idx + 1],
+            spaced_str,
+            "Provider CLI args MUST preserve whitespace-bearing directory verbatim!"
+        );
+        assert_ne!(args[c_idx + 1], plain_dir.to_string_lossy().to_string());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

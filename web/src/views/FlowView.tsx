@@ -552,14 +552,15 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
   async function handleAcquireLease(e: React.FormEvent) {
     e.preventDefault();
-    // M17-04 + M19-04: Send structured preview selections verbatim via `literal_files` (never
-    // trimmed or split!) and manual textarea lines/globs via `files` (one per line).
+    // M17-04 + M19-04 + M21-05: Deduplicate structured literal selections (`literal_files`) and
+    // manual glob patterns (`files`) INDEPENDENTLY so identical text (e.g. literal `*.ts` + glob `*.ts`)
+    // preserves both semantic channels without silently discarding the requested glob!
     const manualLines = lFiles
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
     const literalFiles = Array.from(new Set(lSelectedFiles));
-    const files = Array.from(new Set(manualLines.filter((m) => !literalFiles.includes(m))));
+    const files = Array.from(new Set(manualLines));
     if (!lRepo.trim() || (literalFiles.length === 0 && files.length === 0)) return;
     setBusy('lease');
     try {

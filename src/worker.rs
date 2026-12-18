@@ -1404,7 +1404,7 @@ Rules:
             let tc = &resp.tool_calls[idx];
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
-            let (ok, output, official_verify_sha, verify_fail_cat) = if tc.name == "run_verify" {
+            let (ok, output, official_verify_sha, verify_fail_cat, verify_executed) = if tc.name == "run_verify" {
                 let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
                 let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await else {
                     let msg = "SLA local atingido aguardando fila de verificação.";
@@ -1420,7 +1420,9 @@ Rules:
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty());
-                // C2: NEVER allow a worker-supplied override command to substitute for `wo.verify_cmd` or self-certify!
+                // C2 + M21-01: NEVER allow a worker-supplied override command to substitute for `wo.verify_cmd`,
+                // AND mark `verify_executed = false` so rejected override diagnostics NEVER overwrite an
+                // outstanding authoritative official verification failure category (e.g. Infrastructure)!
                 let is_official = match (req_verify, requested_override) {
                     (Some(_), None) => true,
                     (Some(expected), Some(ov)) if ov == expected => true,
@@ -1434,7 +1436,8 @@ Rules:
                             req_verify.unwrap_or_default()
                         ),
                         None,
-                        Some(WorkOrderFailureCategory::ModelQuality),
+                        None,
+                        false,
                     )
                 } else {
                     let pre_sha = if is_official {
@@ -1516,7 +1519,7 @@ Rules:
                     } else {
                         Some(WorkOrderFailureCategory::ModelQuality)
                     };
-                    (v_ok, v_out, if is_official { certified_sha } else { None }, fail_cat)
+                    (v_ok, v_out, if is_official { certified_sha } else { None }, fail_cat, true)
                 }
             } else {
                 let (t_ok, t_out) = execute_worker_tool(
@@ -1526,7 +1529,7 @@ Rules:
                     &tc.arguments,
                     wo.verify_cmd.as_deref(),
                 );
-                (t_ok, t_out, None, None)
+                (t_ok, t_out, None, None, false)
             };
 
             if !ok && tc.name != "run_verify" {
@@ -1544,7 +1547,7 @@ Rules:
                     }
                 }
             }
-            if tc.name == "run_verify" {
+            if tc.name == "run_verify" && verify_executed {
                 let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
                 let requested_override = tc
                     .arguments
@@ -1586,11 +1589,14 @@ Rules:
                         }
                     }
                 } else {
-                    // M15-04 + M19-03: Track optional verification independently AND retain infra category!
+                    // M15-04 + M19-03 + M21-01: Track executed optional verification independently
+                    // WITHOUT overwriting an outstanding official verification failure category!
                     last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     if !ok {
-                        last_verify_failure_category = verify_fail_cat;
+                        if last_verify_passed.is_none() {
+                            last_verify_failure_category = verify_fail_cat;
+                        }
                         last_verified_patch_sha = None;
                         in_place_verify_digest = None;
                     } else if last_verify_passed.is_none() {
@@ -2075,10 +2081,24 @@ Rules:
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
 
     // Auto-escalate if configured and local execution failed
+    // M21-06: On escalation failure, reload the authoritative persisted WorkOrder from SQLite
+    // (which holds the updated escalation failure category, error, and timestamps) so callers,
+    // MCP `wait=true`, handoffs, events, and notifications NEVER return stale pre-escalation state!
     if wo.status == "failed" && cfg.routing.auto_escalate_on_fail {
         if let Some(target) = wo.escalate_to.clone() {
-            if let Ok(esc) = escalate_work_order(&db, &cfg, &tx, &wo.id, &target).await {
-                return Ok(esc);
+            match escalate_work_order(&db, &cfg, &tx, &wo.id, &target).await {
+                Ok(esc) => return Ok(esc),
+                Err(esc_err) => {
+                    if let Ok(Some(reloaded)) = db.get_work_order(&wo.id) {
+                        wo = reloaded;
+                    } else {
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Auto-escalation to {target} failed: {esc_err}"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2657,9 +2677,37 @@ fn validate_isolated_workspace(wt_root: &Path, candidate: &Path) -> Result<PathB
     Ok(canon_ws)
 }
 
-/// H11-01: Independently validates against `git worktree list --porcelain` that `wt_path` is a real
-/// registered isolated Git worktree belonging to `repo_path` (NOT the main repository itself!) and
-/// currently checked out on `expected_branch` when specified.
+fn git_common_dir_canonical(dir: &Path) -> Result<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .with_context(|| format!("Falha ao consultar `--git-common-dir` em `{}`", dir.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "`git rev-parse --git-common-dir` falhou em `{}`: {}",
+            dir.display(),
+            stderr.trim()
+        );
+    }
+    let raw = String::from_utf8(out.stdout)
+        .context("Caminho `--git-common-dir` não UTF-8")?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        anyhow::bail!("`git rev-parse --git-common-dir` retornou vazio");
+    }
+    let p = PathBuf::from(trimmed);
+    let abs = if p.is_absolute() { p } else { dir.join(p) };
+    std::fs::canonicalize(&abs)
+        .with_context(|| format!("Falha ao canonicalizar `--git-common-dir` `{}`", abs.display()))
+}
+
+/// H11-01 + H21-02: Independently validates that `wt_path` is a live, non-prunable registered
+/// Git worktree belonging to `repo_path` (verifying `git worktree list --porcelain` stanza without
+/// `prunable`, exact `detect_git_toplevel` root match, identical `--git-common-dir`, AND live
+/// checked-out branch match inside the worktree itself!).
 fn validate_registered_git_worktree(
     repo_path: &Path,
     wt_path: &Path,
@@ -2695,8 +2743,12 @@ fn validate_registered_git_worktree(
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut cur_path: Option<PathBuf> = None;
     let mut cur_branch: Option<String> = None;
+    let mut cur_prunable = false;
     let mut matched = false;
-    let check_entry = |p: &Option<PathBuf>, b: &Option<String>, matched: &mut bool| {
+    let check_entry = |p: &Option<PathBuf>, b: &Option<String>, prunable: bool, matched: &mut bool| {
+        if prunable {
+            return;
+        }
         if let Some(wp) = p {
             if let Ok(cwp) = std::fs::canonicalize(wp) {
                 if cwp == canon_wt {
@@ -2716,23 +2768,76 @@ fn validate_registered_git_worktree(
     };
     for line in stdout.lines() {
         if line.trim().is_empty() {
-            check_entry(&cur_path, &cur_branch, &mut matched);
+            check_entry(&cur_path, &cur_branch, cur_prunable, &mut matched);
             cur_path = None;
             cur_branch = None;
+            cur_prunable = false;
         } else if let Some(p) = line.strip_prefix("worktree ") {
-            cur_path = Some(PathBuf::from(p.trim()));
+            cur_path = Some(PathBuf::from(p));
         } else if let Some(b) = line.strip_prefix("branch ") {
             cur_branch = Some(b.trim().to_string());
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            cur_prunable = true;
         }
     }
-    check_entry(&cur_path, &cur_branch, &mut matched);
+    check_entry(&cur_path, &cur_branch, cur_prunable, &mut matched);
     if !matched {
         return Err(anyhow!(
-            "Worktree `{}` não está registrada em `{}` na branch esperada ({:?}) — escalonamento/aplicação bloqueado.",
+            "Worktree `{}` não está registrada (ou está prunable/stale) em `{}` na branch esperada ({:?}) — escalonamento/aplicação bloqueado.",
             canon_wt.display(),
             canon_repo.display(),
             expected_branch
         ));
+    }
+    // H21-02: Verify the worktree directory ITSELF resolves as a Git root matching `canon_wt`,
+    // shares the exact `--git-common-dir` of `canon_repo`, and is actually checked out on `expected_branch`!
+    let wt_top = match detect_git_toplevel(&canon_wt)? {
+        GitRepoState::GitRoot(r) => std::fs::canonicalize(&r)
+            .with_context(|| format!("Falha ao canonicalizar toplevel `{}` da worktree", r.display()))?,
+        GitRepoState::NotAGitRepo => {
+            return Err(anyhow!(
+                "Worktree `{}` não possui metadados `.git` válidos (NotAGitRepo) — bloqueado.",
+                canon_wt.display()
+            ));
+        }
+    };
+    if wt_top != canon_wt {
+        return Err(anyhow!(
+            "Worktree `{}` resolve para repositório divergente `{}` — bloqueado.",
+            canon_wt.display(),
+            wt_top.display()
+        ));
+    }
+    let repo_common = git_common_dir_canonical(&canon_repo)?;
+    let wt_common = git_common_dir_canonical(&canon_wt)?;
+    if wt_common != repo_common {
+        return Err(anyhow!(
+            "Worktree `{}` pertence a outro repositório Git (`{}` != `{}`) — bloqueado.",
+            canon_wt.display(),
+            wt_common.display(),
+            repo_common.display()
+        ));
+    }
+    if let Some(exp) = expected_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        let br_out = Command::new("git")
+            .arg("-C")
+            .arg(&canon_wt)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .with_context(|| format!("Falha ao verificar branch atual em `{}`", canon_wt.display()))?;
+        if !br_out.status.success() {
+            return Err(anyhow!(
+                "Falha ao ler branch ativa na worktree `{}`.",
+                canon_wt.display()
+            ));
+        }
+        let actual_br = String::from_utf8_lossy(&br_out.stdout).trim().to_string();
+        if actual_br != exp {
+            return Err(anyhow!(
+                "Worktree `{}` está na branch `{actual_br}` (esperada `{exp}`) — bloqueado.",
+                canon_wt.display()
+            ));
+        }
     }
     Ok(canon_wt)
 }
@@ -2847,17 +2952,21 @@ pub async fn escalate_work_order(
             wo.assigned_engine = target_provider.to_string();
             wo.summary = Some(truncate(&out, 4000));
             wo.error = None;
-            // H19-01 + M19-03 + M20-01: Execute post-escalation Git discovery and diff capture
-            // inside an explicit closure error boundary so EVERY `?` (including dirty-path discovery)
-            // routes into the terminal failure persistence handler instead of returning early!
+            // H19-01 + M19-03 + M20-01 + H21-02: Execute post-escalation worktree identity
+            // revalidation, Git discovery, and diff capture inside an explicit closure error
+            // boundary so EVERY `?` routes into terminal failure persistence!
             let target_p = Path::new(&target_dir);
-            let is_wt = wo.worktree_path.is_some();
-            let esc_diff_res: Result<Option<String>> = (|| match detect_git_toplevel(target_p)? {
-                GitRepoState::NotAGitRepo => Ok(None),
-                GitRepoState::GitRoot(root) => {
-                    if is_wt {
-                        capture_git_diff(target_p).map(Some)
-                    } else {
+            let is_wt = wo.use_worktree || wo.worktree_path.is_some();
+            let repo_p = Path::new(&wo.repo_path);
+            let exp_br = wo.branch_name.as_deref();
+            let esc_diff_res: Result<Option<String>> = (|| {
+                if is_wt {
+                    validate_registered_git_worktree(repo_p, target_p, exp_br)?;
+                    return capture_git_diff(target_p).map(Some);
+                }
+                match detect_git_toplevel(target_p)? {
+                    GitRepoState::NotAGitRepo => Ok(None),
+                    GitRepoState::GitRoot(root) => {
                         let dirty = crate::config::collect_git_dirty_paths_z(&root, 4096)?;
                         let scope: HashSet<String> = dirty.into_iter().collect();
                         capture_scoped_in_place_diff(&root, &scope).map(Some)
@@ -5401,6 +5510,36 @@ fn has_git_head(dir: &Path) -> Result<bool> {
     )
 }
 
+/// M21-03: Computes Git's canonical empty tree object ID for the repository's hash format
+/// (SHA-1 `4b825dc...` or SHA-256 `6ef19b4...`) without relying on `/dev/null` portability.
+fn git_empty_tree_oid(dir: &Path) -> Result<String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed spawning `git hash-object -t tree --stdin` in {}", dir.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&[]);
+    }
+    let out = child
+        .wait_with_output()
+        .context("Failed waiting for `git hash-object -t tree --stdin`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("`git hash-object -t tree --stdin` failed: {}", stderr.trim());
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() {
+        anyhow::bail!("`git hash-object -t tree --stdin` returned empty OID");
+    }
+    Ok(oid)
+}
+
 fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result<String> {
     if touched.is_empty() {
         return Ok(String::new());
@@ -5408,8 +5547,14 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
     let mut sorted: Vec<&String> = touched.iter().collect();
     sorted.sort();
     let has_head = has_git_head(dir)?;
-    // M19-01: Pass `--literal-pathspecs` BEFORE `-C` so filenames containing Git glob syntax
-    // (such as `src/[a]pi.rs`) are ALWAYS treated as literal filenames, never pathspec patterns!
+    // M19-01 + M21-03: Pass `--literal-pathspecs` BEFORE `-C` so filenames containing Git glob syntax
+    // (such as `src/[a]pi.rs`) are ALWAYS literal filenames; when HEAD is genuinely unborn, diff
+    // against Git's empty tree so staged-only AND staged+unstaged tracked additions are captured!
+    let base_tree = if has_head {
+        "HEAD".to_string()
+    } else {
+        git_empty_tree_oid(dir)?
+    };
     let mut cmd = Command::new("git");
     cmd.arg("--literal-pathspecs")
         .arg("-C")
@@ -5421,10 +5566,8 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-        ]);
-    if has_head {
-        cmd.arg("HEAD");
-    }
+        ])
+        .arg(&base_tree);
     cmd.arg("--");
     for p in &sorted {
         cmd.arg(p);
@@ -6210,15 +6353,72 @@ mod cycle7_verify_tests {
             preflight_escalation_target(&corrupt_wo).is_err(),
             "In-place escalation preflight MUST fail closed on corrupt `.git` before provider invocation!"
         );
-        // M20-03: Fallible `has_git_head` distinguishes genuinely unborn repo (Ok(false)) from corrupt `.git` (Err)
+        // M20-03 + M21-03: Unborn repo diff against empty tree captures BOTH staged-only AND staged+unstaged additions!
         let unborn_dir = std::env::temp_dir().join(format!(
-            "eqx_unborn_c21_{}",
+            "eqx_unborn_c22_{}",
             Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&unborn_dir).unwrap();
         assert!(Command::new("git").arg("-C").arg(&unborn_dir).args(["init", "-q"]).output().unwrap().status.success());
         assert_eq!(has_git_head(&unborn_dir).unwrap(), false, "Unborn git repo must return Ok(false)");
         assert!(has_git_head(&corrupt_git_dir).is_err(), "Corrupt `.git` must fail closed in has_git_head!");
+        std::fs::write(unborn_dir.join("staged_only.rs"), "pub fn staged_only() {}\n").unwrap();
+        std::fs::write(unborn_dir.join("staged_plus.rs"), "pub fn staged_v1() {}\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&unborn_dir).args(["add", "staged_only.rs", "staged_plus.rs"]).output().unwrap().status.success());
+        std::fs::write(unborn_dir.join("staged_plus.rs"), "pub fn staged_v1() {}\npub fn unstaged_v2() {}\n").unwrap();
+        let mut unborn_scope = HashSet::new();
+        unborn_scope.insert("staged_only.rs".to_string());
+        unborn_scope.insert("staged_plus.rs".to_string());
+        let unborn_diff = capture_scoped_in_place_diff(&unborn_dir, &unborn_scope).unwrap();
+        assert!(
+            unborn_diff.contains("+pub fn staged_only() {}"),
+            "Unborn repo MUST capture staged-only additions! got:\n{unborn_diff}"
+        );
+        assert!(
+            unborn_diff.contains("+pub fn unstaged_v2() {}"),
+            "Unborn repo MUST capture staged+unstaged additions! got:\n{unborn_diff}"
+        );
+
+        // H21-02: Deleting `.git` link inside a registered worktree makes it prunable/stale -> MUST fail closed!
+        let (wt_path, wt_branch) = create_git_worktree(&dir, "wo_c22_wt").unwrap();
+        assert!(
+            validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_ok(),
+            "Healthy registered worktree must pass identity validation"
+        );
+        std::fs::remove_file(wt_path.join(".git")).unwrap();
+        assert!(
+            validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_err(),
+            "Substituted/prunable worktree missing `.git` link MUST fail closed!"
+        );
+        let _ = std::fs::remove_dir_all(&wt_path);
+        let _ = Command::new("git").arg("-C").arg(&dir).args(["worktree", "prune"]).output();
+
+        // H20-01 end-to-end: Full `escalate_work_order` rejects corrupt `.git` BEFORE invoking provider,
+        // persists `status=failed` + `failure_category=Infrastructure` in SQLite, and emits SSE!
+        let esc_db = Db::open(&dir.join("c22_esc.db")).unwrap();
+        esc_db.insert_work_order(&corrupt_wo).unwrap();
+        let (esc_tx, mut esc_rx) = broadcast::channel(8);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let esc_res = rt.block_on(escalate_work_order(
+            &esc_db,
+            &EquinoxConfig::default(),
+            &esc_tx,
+            &corrupt_wo.id,
+            "sentinel_provider_must_never_run",
+        ));
+        assert!(esc_res.is_err(), "Corrupt `.git` escalation must fail closed end-to-end");
+        let err_s = format!("{:?}", esc_res.unwrap_err());
+        assert!(
+            !err_s.contains("Unsupported subscription CLI provider"),
+            "Preflight MUST reject BEFORE provider invocation! err={err_s}"
+        );
+        let persisted_esc = esc_db.get_work_order(&corrupt_wo.id).unwrap().unwrap();
+        assert_eq!(persisted_esc.status, "failed");
+        assert_eq!(persisted_esc.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+        let sse_ev = esc_rx.try_recv().expect("SSE failed update must be emitted");
+        assert!(sse_ev.contains("\"status\":\"failed\""));
+        drop(esc_db);
+
         let _ = std::fs::remove_dir_all(&unborn_dir);
         let _ = std::fs::remove_dir_all(&non_git_dir);
         let _ = std::fs::remove_dir_all(&corrupt_git_dir);

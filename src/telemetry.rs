@@ -1351,7 +1351,12 @@ pub fn capture_session_handoff(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             if let Some(ref g) = git {
-                if !g.dirty_files.is_empty() {
+                if let Some(ref gerr) = g.dirty_discovery_error {
+                    format!(
+                        "Estado Git indisponível ({}) — execute `git status` no repositório antes de continuar para confirmar alterações pendentes.",
+                        compact_snippet(gerr, 80)
+                    )
+                } else if !g.dirty_files.is_empty() {
                     format!(
                         "Revisar os {} arquivos modificados na árvore de trabalho, continuar o objetivo acima sem refazer trabalho já pronto e rodar os testes.",
                         g.dirty_files.len()
@@ -1384,7 +1389,14 @@ pub fn capture_session_handoff(
 
     // Build self-contained markdown resumption prompt (works with or without MCP!)
     let files_md = if touched_files.is_empty() {
-        "(nenhum arquivo sujo — trabalho limpo no HEAD)".to_string()
+        if let Some(gerr) = git.as_ref().and_then(|g| g.dirty_discovery_error.as_deref()) {
+            format!(
+                "(estado Git indisponível: {} — execute `git status` para verificar alterações locais)",
+                compact_snippet(gerr, 100)
+            )
+        } else {
+            "(nenhum arquivo sujo — trabalho limpo no HEAD)".to_string()
+        }
     } else {
         touched_files
             .iter()

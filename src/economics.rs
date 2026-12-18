@@ -1018,4 +1018,25 @@ mod tests {
         assert_eq!(cents.iter().sum::<i64>(), 7);
         assert!(cents.iter().all(|&c| c >= 0));
     }
+
+    #[test]
+    fn l21_01_terse_mode_epoch_invalidation_blocks_stale_economics_republication() {
+        let ep0 = EquinoxConfig::quota_cache_epoch();
+        let mut stale_cfg = EquinoxConfig::default();
+        stale_cfg.routing.terse_mode = "off".into();
+        let mut new_cfg = stale_cfg.clone();
+        new_cfg.routing.terse_mode = "ultra".into();
+        assert_ne!(EconomicsCacheSig::from_cfg(&stale_cfg), EconomicsCacheSig::from_cfg(&new_cfg));
+
+        // Simulate `set_terse_mode` advancing epoch atomically under lock
+        EquinoxConfig::invalidate_quota_caches();
+        let mut stale_published = false;
+        assert!(
+            !EquinoxConfig::publish_if_quota_epoch(ep0, || {
+                stale_published = true;
+            }),
+            "In-flight economics computation from pre-terse-mode epoch MUST NOT repopulate warm cache!"
+        );
+        assert!(!stale_published);
+    }
 }

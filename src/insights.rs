@@ -1912,27 +1912,6 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
 
     let norm_repo_key = crate::config::canonical_repo_key;
 
-    fn lease_pattern_covers_file(pattern: &str, file: &str) -> bool {
-        let p = pattern.trim().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
-        let f = file.trim().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
-        if p.is_empty() || f.is_empty() {
-            return false;
-        }
-        if p == "*" || p == "**" || p == "**/*" || p == "." || p == f {
-            return true;
-        }
-        if let Some(prefix) = p.strip_suffix("/**") {
-            return f == prefix || f.starts_with(&format!("{prefix}/"));
-        }
-        if let Some(prefix) = p.strip_suffix("/*") {
-            return f.starts_with(&format!("{prefix}/")) && !f[prefix.len() + 1..].contains('/');
-        }
-        if let Some(prefix) = p.strip_suffix('/') {
-            return f.starts_with(&format!("{prefix}/"));
-        }
-        false
-    }
-
     // M14-10: Restrict read-only heuristic to explicit read-only instructions AND exclude prompts
     // that also request edits/fixes/implementation!
     fn is_read_only_audit_session(s: &telemetry::LiveSession) -> bool {
@@ -1963,10 +1942,10 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         !write_markers.iter().any(|m| hay.contains(m))
     }
 
-    // H15-05: Track missions, active lease patterns, and canonical checkout coordination cleanly.
-    // A single unrelated lease by one provider MUST NOT suppress a genuine dirty-file collision!
+    // M21-04: Reuse the authoritative literal-aware `orchestrator::leases_overlap` matcher so
+    // literal filenames like `*` NEVER suppress genuine concurrent-editor collision warnings!
     let mut mission_coordinated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut lease_entries_by_repo: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut lease_entries_by_repo: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
     if let Ok(leases) = db.list_active_leases(None) {
         for l in leases {
             let k = norm_repo_key(&l.repo_path);
@@ -1974,7 +1953,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                 lease_entries_by_repo
                     .entry(k)
                     .or_default()
-                    .push((l.holder_provider.to_ascii_lowercase(), l.file_pattern));
+                    .push((l.holder_provider.to_ascii_lowercase(), l.file_pattern, l.is_literal));
             }
         }
     }
@@ -2129,27 +2108,29 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             provs.dedup();
             let first = group[0];
             let has_active_mission = mission_coordinated_keys.contains(&repo_key);
-            // H16-04: Require COMPLETE dirty-file coverage by active participant leases (using full
-            // `dirty_files_all`, not just the 8-item preview!). Two providers holding unrelated leases
-            // MUST NOT suppress a genuine dirty-file collision!
-            let leases_cover_collision = lease_entries_by_repo
-                .get(&repo_key)
-                .map(|entries| {
-                    let all_dirty = if !first.dirty_files_all.is_empty() {
-                        &first.dirty_files_all
-                    } else {
-                        &first.dirty_files_preview
-                    };
-                    !all_dirty.is_empty()
-                        && all_dirty.len() >= first.dirty_files_count
-                        && all_dirty.iter().all(|f| {
-                            entries.iter().any(|(h, pat)| {
-                                provs.iter().any(|p| p.eq_ignore_ascii_case(h))
-                                    && lease_pattern_covers_file(pat, f)
+            let has_unknown_git_state = group.iter().any(|s| s.git_discovery_error.is_some());
+            // H16-04 + M21-04 + L21-02: Require COMPLETE dirty-file coverage using the authoritative
+            // literal-aware matcher (`orchestrator::leases_overlap`), and NEVER claim complete lease
+            // coverage when Git dirty-file discovery failed!
+            let leases_cover_collision = !has_unknown_git_state
+                && lease_entries_by_repo
+                    .get(&repo_key)
+                    .map(|entries| {
+                        let all_dirty = if !first.dirty_files_all.is_empty() {
+                            &first.dirty_files_all
+                        } else {
+                            &first.dirty_files_preview
+                        };
+                        !all_dirty.is_empty()
+                            && all_dirty.len() >= first.dirty_files_count
+                            && all_dirty.iter().all(|f| {
+                                entries.iter().any(|(h, pat, is_lit)| {
+                                    provs.iter().any(|p| p.eq_ignore_ascii_case(h))
+                                        && crate::orchestrator::leases_overlap(pat, *is_lit, f, true)
+                                })
                             })
-                        })
-                })
-                .unwrap_or(false);
+                    })
+                    .unwrap_or(false);
             let msg_covers_participants = coordinated_msg_keys
                 .get(&repo_key)
                 .map(|parts| {
@@ -2170,14 +2151,23 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                     .map(|d| (now - d.with_timezone(&Utc)).num_seconds() <= 180)
                     .unwrap_or(false)
             }).count();
-            // Flag genuine uncoordinated concurrent editors (cross-provider OR same-provider on dirty checkout)
-            if first.dirty_files_count > 0 && (provs.len() >= 2 || very_recent_writers >= 2) {
+            // Flag genuine uncoordinated concurrent editors (dirty checkout OR indeterminate Git state!)
+            if (first.dirty_files_count > 0 || has_unknown_git_state)
+                && (provs.len() >= 2 || very_recent_writers >= 2)
+            {
+                let preview = if !first.dirty_files_preview.is_empty() {
+                    first.dirty_files_preview.clone()
+                } else if has_unknown_git_state {
+                    vec!["(git status indisponível — verifique alterações concorrentes)".to_string()]
+                } else {
+                    vec![]
+                };
                 collisions.push(RepoCollisionAlert {
                     project: first.project.clone(),
                     repo_path: first.repo_path.clone().unwrap_or_default(),
                     providers: provs,
                     session_count: group.len(),
-                    dirty_files_preview: first.dirty_files_preview.clone(),
+                    dirty_files_preview: preview,
                 });
             }
         }

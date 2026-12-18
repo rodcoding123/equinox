@@ -1318,6 +1318,7 @@ export interface LiveSession {
   git_head: string | null;
   dirty_files_count: number;
   dirty_files_preview: string[];
+  git_discovery_error?: string | null;
   title: string;
   recent_user_goal: string;
   last_summary: string;

@@ -1249,8 +1249,14 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
         }
         let x = entry[0];
         let y = entry[1];
-        // M20-03: Validate porcelain v1 status code combinations against the Git specification
-        // so impossible/corrupt status bytes like `ZZ` or `  ` fail closed instead of silently passing!
+        // M20-03 + M21-02: Validate porcelain v1 XY status combinations against the documented
+        // Git specification (`git-status(1)`):
+        // - `??` (untracked), `!!` (ignored)
+        // - Unmerged conflicts: `DD`, `AU`, `UD`, `UA`, `DU`, `AA`, `UU`
+        // - Normal entries:
+        //   - `x == ' '` -> `y` in {M, T, A, D, R, C} (includes intent-to-add ` A`, worktree ` R`/` C`)
+        //   - `x` in {M, T, A, R, C} -> `y` in {' ', M, T, D}
+        //   - `x == 'D'` -> `y == ' '` (rejects impossible `DM`/`DT`)
         let valid_status = matches!(
             (x, y),
             (b'?', b'?')
@@ -1262,9 +1268,10 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
                 | (b'D', b'U')
                 | (b'A', b'A')
                 | (b'U', b'U')
-        ) || (matches!(x, b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C')
-            && matches!(y, b' ' | b'M' | b'T' | b'D')
-            && !(x == b' ' && y == b' '));
+                | (b'D', b' ')
+        ) || (x == b' ' && matches!(y, b'M' | b'T' | b'A' | b'D' | b'R' | b'C'))
+            || (matches!(x, b'M' | b'T' | b'A' | b'R' | b'C')
+                && matches!(y, b' ' | b'M' | b'T' | b'D'));
         if !valid_status {
             anyhow::bail!(
                 "Invalid git status -z porcelain code ({:#04x}, {:#04x})",
@@ -1591,21 +1598,35 @@ mod tests {
             parse_git_porcelain_z(b"R  src/dst.rs\0\0").is_err(),
             "Rename with empty source path MUST fail closed!"
         );
-        // M20-03: Invalid porcelain status byte combinations MUST fail closed!
-        assert!(
-            parse_git_porcelain_z(b"ZZ file.rs\0").is_err(),
-            "Impossible status code `ZZ` MUST fail closed!"
-        );
-        assert!(
-            parse_git_porcelain_z(b"   file.rs\0").is_err(),
-            "Blank status code `  ` MUST fail closed!"
-        );
+        // M20-03 + M21-02: Exhaustive positive & negative porcelain v1 XY status validation!
+        for bad in [
+            b"ZZ file.rs\0".as_slice(),
+            b"   file.rs\0".as_slice(),
+            b"DM file.rs\0".as_slice(),
+            b"DT file.rs\0".as_slice(),
+            b"M? file.rs\0".as_slice(),
+            b"?! file.rs\0".as_slice(),
+        ] {
+            assert!(
+                parse_git_porcelain_z(bad).is_err(),
+                "Invalid porcelain record {:?} MUST fail closed!",
+                String::from_utf8_lossy(bad)
+            );
+        }
         assert_eq!(
-            parse_git_porcelain_z(b"UU conflict.rs\0AM added_mod.rs\0 M worktree.rs\0").unwrap(),
+            parse_git_porcelain_z(
+                b"UU conflict.rs\0AM added_mod.rs\0 M worktree.rs\0 A intent.rs\0 R dst_wt.rs\0src_wt.rs\0 C cp_wt.rs\0orig_wt.rs\0D  deleted.rs\0!! ignored.log\0"
+            )
+            .unwrap(),
             vec![
                 "conflict.rs".to_string(),
                 "added_mod.rs".to_string(),
                 "worktree.rs".to_string(),
+                "intent.rs".to_string(),
+                "dst_wt.rs".to_string(),
+                "cp_wt.rs".to_string(),
+                "deleted.rs".to_string(),
+                "ignored.log".to_string(),
             ]
         );
 
