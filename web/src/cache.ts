@@ -26,9 +26,28 @@ export function getCached<T>(key: string): T | null {
   return hit ? (hit.data as T) : null;
 }
 
+export function getCachedIfFresh<T>(key: string, maxAgeMs: number): T | null {
+  const hit = store.get(key);
+  if (!hit || Date.now() - hit.ts >= maxAgeMs) return null;
+  return hit.data as T;
+}
+
 export function setCached<T>(key: string, data: T): void {
   epochs.set(key, (epochs.get(key) ?? 0) + 1);
   store.set(key, { data, ts: Date.now() });
+}
+
+/**
+ * C14-M01 + C14-M02: Mutates/writes the cached entry WITHOUT advancing the request epoch,
+ * so accepted mutations (Arena vote/judge) and direct setup commits keep the shared cache fresh
+ * without killing unrelated in-flight fetches with `StaleRequestError`.
+ */
+export function patchCachedSilent<T>(key: string, updater: (prev: T | null) => T | null): void {
+  const hit = store.get(key);
+  const prev = hit ? (hit.data as T) : null;
+  const next = updater(prev);
+  if (next === null) return;
+  store.set(key, { data: next, ts: Date.now() });
 }
 
 export function invalidateCachedPrefix(prefix: string): void {
@@ -56,7 +75,7 @@ export function invalidateCachedPrefix(prefix: string): void {
 export async function fetchCached<T>(
   key: string,
   fetcher: () => Promise<T>,
-  opts?: { maxAgeMs?: number; force?: boolean }
+  opts?: { maxAgeMs?: number; force?: boolean; mergeIntoCache?: (incoming: T, existing: T | null) => T }
 ): Promise<T> {
   const maxAge = opts?.maxAgeMs ?? 25_000;
   if (!opts?.force) {
@@ -83,8 +102,10 @@ export async function fetchCached<T>(
   p = fetcher()
     .then((data) => {
       if ((epochs.get(key) ?? 0) === startEpoch) {
-        store.set(key, { data, ts: Date.now() });
-        return data;
+        const existing = store.get(key)?.data as T | undefined;
+        const merged = opts?.mergeIntoCache ? opts.mergeIntoCache(data, existing ?? null) : data;
+        store.set(key, { data: merged, ts: Date.now() });
+        return merged;
       }
       // Request was superseded or invalidated mid-flight: NEVER return stale/invalidated payload!
       const active = inflightForced.get(key) ?? inflight.get(key);

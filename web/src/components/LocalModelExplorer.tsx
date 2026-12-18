@@ -34,6 +34,7 @@ import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
   buildCatalogInstallOptions,
+  canUninstallCatalogModel,
   clearHfSearchState,
   createHfSearchState,
   createPendingUninstallConfirmation,
@@ -42,6 +43,7 @@ import {
   matchesPendingUninstallConfirmation,
   PendingUninstallConfirmation,
   reconcilePendingUninstallAfterCatalogRefresh,
+  resolveCatalogInstallTargetId,
   settleAutoHfRefresh,
   settleManualHfSearch,
   startAutoHfRefresh,
@@ -338,9 +340,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   async function handleInstall(
     id: string,
     displayName: string,
-    opts?: { backend?: string; endpoint?: string }
+    opts?: { backend?: string; endpoint?: string },
+    busyKey?: string
   ) {
-    setBusy(`inst_${id}`);
+    setBusy(`inst_${busyKey || id}`);
     try {
       const res = await api.setupInstallModel(id, opts);
       invalidateCachedPrefix('models:');
@@ -981,31 +984,50 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                         </span>
                         {pick.active ? (
                           <span className="eq-pill green">{t('Ativo agora', 'Active now')}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
-                            disabled={busy === `inst_${pick.id}` || job?.state === 'running'}
-                            onClick={() =>
-                              handleInstall(
-                                pick.id,
-                                pick.name,
-                                buildCatalogInstallOptions({
-                                  id: pick.id,
-                                  recommended_backend: pick.backend,
-                                  target_endpoint: pick.target_endpoint,
-                                })
-                              )
-                            }
-                          >
-                            <Download size={11} />{' '}
-                            {isMag
-                              ? t('Usar na Faixa Coder', 'Use in Coder Lane')
-                              : pick.already_installed
-                                ? t('Ativar', 'Activate')
-                                : t('Baixar', 'Download')}
-                          </button>
-                        )}
+                        ) : (() => {
+                          const pickModel = catalog?.models.find((cm) => cm.id === pick.id);
+                          const pickTarget = {
+                            id: pick.id,
+                            source_ref: pickModel?.source_ref,
+                            install_method: pickModel?.install_method,
+                            recommended_backend: pick.backend,
+                            target_endpoint: pick.target_endpoint,
+                            installed_tag: pickModel?.installed_tag,
+                            already_installed: pick.already_installed,
+                          };
+                          const pickInstallId = resolveCatalogInstallTargetId(pickTarget);
+                          return (
+                            <button
+                              type="button"
+                              className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
+                              disabled={busy === `inst_${pick.id}` || job?.state === 'running' || pickInstallId === null}
+                              title={
+                                pickInstallId === null
+                                  ? t(
+                                      'Múltiplas tags Ollama instaladas — escolha a tag exata antes de ativar.',
+                                      'Multiple Ollama tags installed — select the exact tag before activating.'
+                                    )
+                                  : undefined
+                              }
+                              onClick={() => {
+                                if (!pickInstallId) return;
+                                handleInstall(
+                                  pickInstallId,
+                                  pick.name,
+                                  buildCatalogInstallOptions(pickTarget),
+                                  pick.id
+                                );
+                              }}
+                            >
+                              <Download size={11} />{' '}
+                              {isMag
+                                ? t('Usar na Faixa Coder', 'Use in Coder Lane')
+                                : pick.already_installed
+                                  ? t('Ativar', 'Activate')
+                                  : t('Baixar', 'Download')}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
@@ -1195,22 +1217,32 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           {(() => {
                             const isMagRow =
                               m.install_method === 'magnitude' || m.recommended_backend === 'magnitude';
-                            const canDeleteDisk =
-                              m.already_installed && !isMagRow && (m.install_method === 'ollama' || m.install_method === 'llama_server_qwen4');
+                            const canDeleteDisk = canUninstallCatalogModel(m);
+                            const installTargetId = resolveCatalogInstallTargetId(m);
                             return (
                               <>
                                 {!m.active && (
                                   <button
                                     type="button"
                                     className={`eq-btn sm ${m.recommended ? 'primary' : 'soft'}`}
-                                    disabled={busy === `inst_${m.id}` || job?.state === 'running'}
-                                    onClick={() =>
-                                      handleInstall(
-                                        m.id,
-                                        m.name,
-                                        buildCatalogInstallOptions(m)
-                                      )
+                                    disabled={busy === `inst_${m.id}` || job?.state === 'running' || installTargetId === null}
+                                    title={
+                                      installTargetId === null
+                                        ? t(
+                                            'Múltiplas tags Ollama instaladas — escolha a tag exata antes de ativar.',
+                                            'Multiple Ollama tags installed — select the exact tag before activating.'
+                                          )
+                                        : undefined
                                     }
+                                    onClick={() => {
+                                      if (!installTargetId) return;
+                                      handleInstall(
+                                        installTargetId,
+                                        m.name,
+                                        buildCatalogInstallOptions(m),
+                                        m.id
+                                      );
+                                    }}
                                   >
                                     <Download size={12} />{' '}
                                     {isMagRow
@@ -1272,7 +1304,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                       title={t('Remover modelo do disco', 'Remove model from disk')}
                                       aria-label={t('Remover modelo do disco', 'Remove model from disk')}
                                       disabled={busy === `del_${m.id}`}
-                                      onClick={() => setConfirmDelete(createPendingUninstallConfirmation(m))}
+                                      onClick={() => {
+                                        const pending = createPendingUninstallConfirmation(m);
+                                        if (pending) setConfirmDelete(pending);
+                                      }}
                                     >
                                       <Trash2 size={13} />
                                     </button>

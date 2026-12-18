@@ -83,9 +83,14 @@ const {
   resolveArenaJudgeEntry,
   formatInstallJobFeedback,
   buildCatalogInstallOptions,
+  canUninstallCatalogModel,
+  resolveCatalogInstallTargetId,
   createPendingUninstallConfirmation,
   matchesPendingUninstallConfirmation,
   reconcilePendingUninstallAfterCatalogRefresh,
+  mergeArenaOverviewRuns,
+  reconcileSetupAndWatermark,
+  isArenaResultAllErrors,
   createHfSearchState,
   startManualHfSearch,
   startAutoHfRefresh,
@@ -93,6 +98,10 @@ const {
   settleAutoHfRefresh,
   clearHfSearchState,
 } = selectors;
+
+const cacheMod = loadTsModule('src/cache.ts', {
+  './api': { api: {} },
+});
 
 // 1. F-L03: Exact Rust-parity loopback & endpoint backend classification (including empty `?`/`#` & whitespace!)
 for (const [url, expected] of [
@@ -868,6 +877,7 @@ assert.equal(classifyEndpointToBackend('  http://127.0.0.1:11434/v1  '), 'ollama
     install_method: 'ollama',
     recommended_backend: 'ollama',
     target_endpoint: 'http://127.0.0.1:18080/Team/v1',
+    installed_tag: 'rnj-1:latest',
     already_installed: true,
   };
   const lowerTeamRow = {
@@ -1072,6 +1082,7 @@ assert.equal(classifyEndpointToBackend('  http://127.0.0.1:11434/v1  '), 'ollama
     install_method: 'ollama',
     recommended_backend: 'ollama',
     target_endpoint: 'http://127.0.0.1:18080/Team/v1',
+    installed_tag: 'rnj-1:latest',
     already_installed: true,
   };
   const recorded = [];
@@ -1369,6 +1380,7 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
     install_method: 'ollama',
     recommended_backend: 'ollama',
     target_endpoint: 'http://127.0.0.1:18080/Team/v1\t',
+    installed_tag: 'rnj-1:latest',
     already_installed: true,
   };
   const opts = buildCatalogInstallOptions(ctlRow);
@@ -1387,4 +1399,196 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(pickNextActive(null, [{ id: 'r_new' }]), 'r_new');
 }
 
-console.log('CYCLE14_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 14a. C14-H01: Ambiguous Ollama inventory (`installed_tag` absent) MUST disable uninstall & return null confirmation!
+{
+  const ambiguous = {
+    id: 'rnj-1',
+    source_ref: 'rnj-1',
+    install_method: 'ollama',
+    recommended_backend: 'ollama',
+    target_endpoint: 'http://127.0.0.1:11434/v1',
+    installed_tag: undefined,
+    already_installed: true,
+  };
+  assert.equal(canUninstallCatalogModel(ambiguous), false);
+  assert.equal(createPendingUninstallConfirmation(ambiguous), null);
+  const exact = { ...ambiguous, installed_tag: 'rnj-1:latest' };
+  assert.equal(canUninstallCatalogModel(exact), true);
+  const armed = createPendingUninstallConfirmation(exact);
+  assert.equal(armed.deleteTargetId, 'rnj-1:latest');
+  assert.equal(matchesPendingUninstallConfirmation(armed, ambiguous), false);
+  assert.equal(matchesPendingUninstallConfirmation(armed, { ...exact, installed_tag: 'rnj-1:custom' }), false);
+  assert.equal(matchesPendingUninstallConfirmation(armed, exact), true);
+}
+
+// 14b. C14-M06: Catalog Use submits exact `installed_tag` for installed Ollama & fails closed when ambiguous!
+{
+  const exact = {
+    id: 'rnj-1',
+    install_method: 'ollama',
+    recommended_backend: 'ollama',
+    installed_tag: 'rnj-1:latest',
+    already_installed: true,
+  };
+  const ambiguous = { ...exact, installed_tag: undefined };
+  const uninstalled = { ...exact, installed_tag: undefined, already_installed: false };
+  assert.equal(resolveCatalogInstallTargetId(exact), 'rnj-1:latest');
+  assert.equal(resolveCatalogInstallTargetId(ambiguous), null);
+  assert.equal(resolveCatalogInstallTargetId(uninstalled), 'rnj-1');
+}
+
+// 14c. C14-M01: Real `cache.ts` (`fetchCached` + `patchCachedSilent` + `mergeArenaOverviewRuns`)
+//      prevents delayed rev-0 overview from erasing accepted rev-1 vote and rev-2 judge verdict!
+{
+  cacheMod.invalidateCachedPrefix('arena');
+  const rev0 = { runs: [{ id: 'r1', mutation_revision: 0, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: {}, judge_verdict: null }] };
+  const rev1 = { id: 'r1', mutation_revision: 1, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: { t1: 'local:http://127.0.0.1:11434/v1:a' }, judge_verdict: null };
+  const rev2 = { id: 'r1', mutation_revision: 2, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: { t1: 'local:http://127.0.0.1:11434/v1:a' }, judge_verdict: { judge_provider: 'local', summary: 'ok', winner_model: 'a', model_scores: {} } };
+  cacheMod.setCached('arena', rev0);
+  let resolveOld;
+  const oldOvPromise = cacheMod.fetchCached(
+    'arena',
+    () => new Promise((res) => { resolveOld = res; }),
+    { maxAgeMs: 25_000, force: true, mergeIntoCache: mergeArenaOverviewRuns }
+  );
+  // Vote rev-1 and Judge rev-2 arrive while old overview is in flight (silent cache patch -> NO epoch bump!).
+  let visible = rev0;
+  visible = mergeArenaRunUpdate(visible, rev1);
+  cacheMod.patchCachedSilent('arena', (prev) => mergeArenaRunUpdate(prev, rev1));
+  visible = mergeArenaRunUpdate(visible, rev2);
+  cacheMod.patchCachedSilent('arena', (prev) => mergeArenaRunUpdate(prev, rev2));
+  // Delayed rev-0 overview resolves — MUST NOT downgrade visible OR cached snapshot!
+  resolveOld(rev0);
+  const resolved = await oldOvPromise;
+  visible = mergeArenaOverviewRuns(resolved, visible);
+  assert.equal(visible.runs[0].mutation_revision, 2);
+  assert.equal(Boolean(visible.runs[0].judge_verdict), true);
+  assert.equal(visible.runs[0].blind_votes.t1, 'local:http://127.0.0.1:11434/v1:a');
+  assert.equal(cacheMod.getCached('arena').runs[0].mutation_revision, 2);
+  assert.equal(Boolean(cacheMod.getCached('arena').runs[0].judge_verdict), true);
+}
+
+// 14d. C14-M02: Overlapping forced setup loads adopt daemon C rev 8 even when replacement fails (both orderings)!
+{
+  const runOverlap = async (failFirst) => {
+    let setupLoadSeq = 0;
+    let lastCommitted = 0;
+    let visible = { install_job: { instance_id: 'B', revision: 1, state: 'idle' } };
+    let setupSync = createSetupSyncState(visible);
+    let watermark = createDualLaneWatermark();
+    let d1, d2;
+    const req1 = (async () => {
+      const seq = ++setupLoadSeq;
+      try {
+        const st = await new Promise((res, rej) => { d1 = { res, rej }; });
+        if (seq <= lastCommitted) return;
+        const r = applySetupSnapshot(setupSync, st, false, watermark.retiredInstanceIds);
+        const s = reconcileSetupAndWatermark(r.nextState, watermark);
+        setupSync = s.setupSync;
+        watermark = s.watermark;
+        if (r.accepted) {
+          lastCommitted = seq;
+          visible = s.setupSync.setup;
+        }
+      } catch {}
+    })();
+    const req2 = (async () => {
+      const seq = ++setupLoadSeq;
+      try {
+        const st = await new Promise((res, rej) => { d2 = { res, rej }; });
+        if (seq <= lastCommitted) return;
+        const r = applySetupSnapshot(setupSync, st, false, watermark.retiredInstanceIds);
+        const s = reconcileSetupAndWatermark(r.nextState, watermark);
+        setupSync = s.setupSync;
+        watermark = s.watermark;
+        if (r.accepted) {
+          lastCommitted = seq;
+          visible = s.setupSync.setup;
+        }
+      } catch {}
+    })();
+    const cSnap = { install_job: { instance_id: 'C', revision: 8, state: 'done' } };
+    if (failFirst) {
+      d2.rej(new Error('network blip'));
+      await req2;
+      d1.res(cSnap);
+      await req1;
+    } else {
+      d1.res(cSnap);
+      await req1;
+      d2.rej(new Error('network blip'));
+      await req2;
+    }
+    return { inst: visible.install_job.instance_id, rev: visible.install_job.revision };
+  };
+  assert.deepEqual(await runOverlap(true), { inst: 'C', rev: 8 });
+  assert.deepEqual(await runOverlap(false), { inst: 'C', rev: 8 });
+}
+
+// 14e. C14-M03: Unified retirement history blocks delayed save-only daemon B SSE from poisoning C!
+{
+  const mkJob = (instance_id, revision, state = 'idle') => ({
+    instance_id,
+    revision,
+    state,
+    percent: state === 'done' ? 100 : 0,
+    step: state,
+    message: state,
+  });
+  let setupSync = createSetupSyncState({ install_job: mkJob('A', 1, 'idle') });
+  let watermark = createDualLaneWatermark();
+  // Setup A
+  let rA = applySetupSnapshot(setupSync, { install_job: mkJob('A', 1, 'idle') }, false, watermark.retiredInstanceIds);
+  ({ setupSync, watermark } = reconcileSetupAndWatermark(rA.nextState, watermark));
+  // Save-only B
+  const saveB = reconcileDualLaneResponse(watermark, 1, { instance_id: 'B', activation_generation: 1, mode: 'dual' }, 'magnitude');
+  watermark = saveB.next;
+  // Setup C (retires B across BOTH setupSync and watermark!)
+  let rC = applySetupSnapshot(setupSync, { install_job: mkJob('C', 2, 'idle') }, false, watermark.retiredInstanceIds);
+  ({ setupSync, watermark } = reconcileSetupAndWatermark(rC.nextState, watermark));
+  assert.equal(setupSync.retiredInstanceIds.has('B'), true, 'C14-M03: Setup MUST retire save-only daemon B!');
+  assert.equal(watermark.retiredInstanceIds.has('B'), true, 'C14-M03: Watermark MUST retire save-only daemon B!');
+  // Delayed terminal SSE from B MUST be rejected cleanly!
+  const sseB = applySetupSseEvent(setupSync, mkJob('B', 3, 'done'), watermark.retiredInstanceIds);
+  assert.equal(sseB.accepted, false, 'C14-M03: Delayed terminal SSE from B MUST be rejected!');
+  assert.equal(sseB.emitTerminalEffects, false);
+  // Three subsequent C snapshots MUST all be accepted!
+  for (const rev of [3, 4, 5]) {
+    const sn = applySetupSnapshot(setupSync, { install_job: mkJob('C', rev, 'idle') }, false, watermark.retiredInstanceIds);
+    assert.equal(sn.accepted, true);
+    assert.equal(sn.shouldRefetch, false);
+    ({ setupSync, watermark } = reconcileSetupAndWatermark(sn.nextState, watermark));
+  }
+  // Subsequent C save MUST NOT be superseded!
+  const saveC = reconcileDualLaneResponse(watermark, 2, { instance_id: 'C', activation_generation: 1, mode: 'dual' }, 'magnitude', {
+    retiredInstanceIds: setupSync.retiredInstanceIds,
+    activeInstanceId: 'C',
+  });
+  assert.notEqual(saveC.outcome, 'superseded', 'C14-M03: Legitimate C save MUST NOT be superseded!');
+}
+
+// 14f. C14-L01: Arena selection helpers preserve raw trailing control chars instead of trimming them!
+{
+  const badEp = 'http://127.0.0.1:18080/Team/v1\t';
+  const s0 = createArenaSelectionState({ installed_models: ['rnj-1:latest'], ollama_endpoint: badEp });
+  assert.equal(s0.boundOllamaEndpoint, badEp);
+  const s1 = reconcileArenaOverviewSelection(s0, { installed_models: ['rnj-1:latest'], ollama_endpoint: badEp });
+  assert.equal(s1.boundOllamaEndpoint, badEp);
+  const s2 = toggleArenaLocalSelection(s1, 'rnj-1:latest', badEp);
+  const s3 = toggleArenaLocalSelection(s2, 'rnj-1:latest', badEp);
+  assert.equal(s3.boundOllamaEndpoint, badEp);
+  const s4 = setArenaLocalSelection(s3, ['rnj-1:latest'], badEp);
+  const payload = buildArenaRunPayload(s4, 'codigo_tools', false);
+  assert.equal(hasEndpointControlChars(payload.ollama_endpoint), true);
+  assert.equal(hasEndpointControlChars(payload.targets[0].endpoint), true);
+}
+
+// 14g. C14-L02 + C14-M07: `isArenaResultAllErrors` matches Rust semantics (`"ERROR"` and `error: ""`)!
+{
+  assert.equal(isArenaResultAllErrors({ tasks: [{ verified_by: 'ERROR', error: null }] }), true);
+  assert.equal(isArenaResultAllErrors({ tasks: [{ verified_by: 'exact', error: '' }] }), true);
+  assert.equal(isArenaResultAllErrors({ tasks: [{ verified_by: 'exact', error: null }] }), false);
+  assert.equal(isArenaResultAllErrors({ tasks: [] }), false);
+}
+
+console.log('CYCLE15_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

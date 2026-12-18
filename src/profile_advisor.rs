@@ -262,25 +262,34 @@ pub fn collect_arena_evidence_for_origin(
         crate::config::LocalEngineConfig::canonicalize_native_ollama_base(target_ollama_base)
             .unwrap_or_else(|| target_ollama_base.trim().trim_end_matches('/').to_string());
     for payload in rows {
-        let Ok(run) = serde_json::from_str::<ArenaRunResult>(&payload) else {
+        let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&payload) else {
             continue;
         };
-        let run_has_tasks = run
-            .results
-            .iter()
-            .any(|r| r.tasks.iter().any(|t| !t.task_id.trim().is_empty()));
+        let Ok(run) = serde_json::from_value::<ArenaRunResult>(raw_val.clone()) else {
+            continue;
+        };
+        // C14-M07: Exclude cancelled partial runs from authoritative model recommendations!
+        if run.cancelled {
+            continue;
+        }
+        // C14-M04: Match TS `Array.isArray(r.tasks)` — distinguish absent legacy `tasks` from explicit `[]`!
+        let has_task_metadata = raw_val
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|r| r.get("tasks").and_then(|t| t.as_array()).is_some()))
+            .unwrap_or(false);
         let mut model_name_counts: HashMap<String, usize> = HashMap::new();
         for r in &run.results {
             *model_name_counts.entry(norm_key(&r.model)).or_insert(0) += 1;
         }
-        // C13-M07: Normalize & deduplicate historical blind votes by trimmed `task_id` (preferring
-        // exact trimmed key when both `"t"` and `" t "` exist) while preserving task-to-winner pairing!
-        let mut normalized_votes: HashMap<String, String> = HashMap::new();
+        // C13-M07 + C14-M04: Select the canonical entry per trimmed `task_id` FIRST (exact trimmed key
+        // strictly beats whitespace-padded alias) BEFORE checking `winner == "tie"` or dropping non-winners!
+        let mut canonical_votes: HashMap<String, String> = HashMap::new();
         let mut exact_task_keys: HashSet<String> = HashSet::new();
         for (raw_tid, raw_winner) in &run.blind_votes {
             let tid = raw_tid.trim();
             let winner = raw_winner.trim();
-            if tid.is_empty() || winner.is_empty() || winner.eq_ignore_ascii_case("tie") {
+            if tid.is_empty() || winner.is_empty() {
                 continue;
             }
             let is_exact = raw_tid == tid;
@@ -288,9 +297,16 @@ pub fn collect_arena_evidence_for_origin(
                 if is_exact {
                     exact_task_keys.insert(tid.to_string());
                 }
-                normalized_votes.insert(tid.to_string(), winner.to_string());
+                canonical_votes.insert(tid.to_string(), winner.to_string());
             }
         }
+        let normalized_votes: HashMap<String, String> = canonical_votes
+            .into_iter()
+            .filter(|(_, winner)| !winner.eq_ignore_ascii_case("tie"))
+            .collect();
+        // C14-M08: Deduplicate historical evidence per `(run, competitor)` and `(run, competitor, task_id)`!
+        let mut seen_run_competitors: HashSet<String> = HashSet::new();
+        let mut seen_run_competitor_tasks: HashSet<(String, String)> = HashSet::new();
         for mr in &run.results {
             // C13-M11: Exclude all-error / infrastructure-failed targets from recommendation evidence!
             if crate::arena::is_arena_result_all_errors(mr) {
@@ -364,24 +380,28 @@ pub fn collect_arena_evidence_for_origin(
                 .collect();
             let mut bwins = 0u32;
             for (tid, winner) in &normalized_votes {
-                // C13-M07: Each vote MUST belong to THIS competitor's actual task set!
-                if run_has_tasks && !mr_task_ids.contains(tid) {
+                // C13-M07 + C14-M04: Each vote MUST belong to THIS competitor's actual task set whenever `tasks` metadata exists!
+                if has_task_metadata && !mr_task_ids.contains(tid) {
                     continue;
                 }
+                // C14-M08: Never count the same `(run, competitor, task_id)` twice even if duplicate result rows exist —
+                // only claim the key when `winner` actually matches `mr` so a non-matching row can never swallow a win!
                 let wl = winner.to_ascii_lowercase();
-                if wl.starts_with("local:") || wl.starts_with("cloud:") {
-                    if crate::arena::arena_typed_key_matches_result(
+                let matches_mr = if wl.starts_with("local:") || wl.starts_with("cloud:") {
+                    crate::arena::arena_typed_key_matches_result(
                         winner,
                         mr,
                         run.ollama_base.as_deref(),
-                    ) {
-                        bwins += 1;
-                    }
-                } else if is_unambiguous_bare && norm_key(winner) == k {
+                    )
+                } else {
+                    is_unambiguous_bare && norm_key(winner) == k
+                };
+                if matches_mr && seen_run_competitor_tasks.insert((k.clone(), tid.clone())) {
                     bwins += 1;
                 }
             }
 
+            let is_dup_competitor_row = !seen_run_competitors.insert(k.clone());
             let entry = map.entry(k).or_insert_with(|| ArenaModelEvidence {
                 model: mr.model.clone(),
                 best_score: mr.overall_score,
@@ -394,19 +414,21 @@ pub fn collect_arena_evidence_for_origin(
             if mr.overall_score > entry.best_score {
                 entry.best_score = mr.overall_score;
             }
-            if entry.runs_count == 0 {
-                entry.avg_tps = mr.speed_avg_tps;
-                entry.latest_suite = run.suite_label_pt.clone();
-            } else {
-                entry.avg_tps =
-                    ((entry.avg_tps * entry.runs_count as f32) + mr.speed_avg_tps)
-                        / (entry.runs_count as f32 + 1.0);
+            if !is_dup_competitor_row {
+                if entry.runs_count == 0 {
+                    entry.avg_tps = mr.speed_avg_tps;
+                    entry.latest_suite = run.suite_label_pt.clone();
+                } else {
+                    entry.avg_tps =
+                        ((entry.avg_tps * entry.runs_count as f32) + mr.speed_avg_tps)
+                            / (entry.runs_count as f32 + 1.0);
+                }
+                entry.runs_count += 1;
             }
             entry.blind_wins += bwins;
             if entry.judge_score.is_none() && judge_sc.is_some() {
                 entry.judge_score = judge_sc;
             }
-            entry.runs_count += 1;
         }
     }
     for v in map.values_mut() {
@@ -1698,7 +1720,54 @@ mod tests {
                 checks_passed: 8,
                 checks_total: 8,
                 pass_rate_pct: 100.0,
-                tasks: vec![],
+                tasks: vec![
+                    crate::arena::ArenaTaskOutcome {
+                        task_id: "t1".into(),
+                        task_title: "T1".into(),
+                        category: "coding".into(),
+                        weight: 1,
+                        quality_score: 96,
+                        speed_score: 90,
+                        total_score: 96,
+                        passed_checks: 4,
+                        total_checks: 4,
+                        checks: vec![],
+                        duration_ms: 500,
+                        tokens_per_sec: 80.0,
+                        output_tokens: 40,
+                        output_preview: "ok".into(),
+                        error: None,
+                        correctness_score: 96,
+                        compliance_score: 95,
+                        resilience_score: 95,
+                        efficiency_score: 90,
+                        strict_passed: true,
+                        verified_by: "static_rubric".into(),
+                    },
+                    crate::arena::ArenaTaskOutcome {
+                        task_id: "t2".into(),
+                        task_title: "T2".into(),
+                        category: "coding".into(),
+                        weight: 1,
+                        quality_score: 95,
+                        speed_score: 90,
+                        total_score: 95,
+                        passed_checks: 4,
+                        total_checks: 4,
+                        checks: vec![],
+                        duration_ms: 500,
+                        tokens_per_sec: 80.0,
+                        output_tokens: 40,
+                        output_preview: "ok".into(),
+                        error: None,
+                        correctness_score: 96,
+                        compliance_score: 95,
+                        resilience_score: 95,
+                        efficiency_score: 90,
+                        strict_passed: true,
+                        verified_by: "static_rubric".into(),
+                    },
+                ],
                 system_context: None,
                 tested_at: None,
                 reused_from_run_id: None,
@@ -1796,6 +1865,29 @@ mod tests {
         j_scores.insert(local_key.into(), 82.0f32);
         j_scores.insert(cloud_key.into(), 99.0f32);
 
+        let mk_task = |tid: &str| crate::arena::ArenaTaskOutcome {
+            task_id: tid.into(),
+            task_title: tid.into(),
+            category: "coding".into(),
+            weight: 1,
+            quality_score: 80,
+            speed_score: 80,
+            total_score: 80,
+            passed_checks: 1,
+            total_checks: 1,
+            checks: vec![],
+            duration_ms: 500,
+            tokens_per_sec: 45.0,
+            output_tokens: 25,
+            output_preview: "ok".into(),
+            error: None,
+            correctness_score: 80,
+            compliance_score: 80,
+            resilience_score: 80,
+            efficiency_score: 80,
+            strict_passed: true,
+            verified_by: "static_rubric".into(),
+        };
         let mk = |pk: &str, score: f32, ep: Option<String>| ArenaModelResult {
             model: "codex/gpt-5:high".into(),
             rank: 1,
@@ -1806,7 +1898,7 @@ mod tests {
             checks_passed: 2,
             checks_total: 2,
             pass_rate_pct: 100.0,
-            tasks: vec![],
+            tasks: vec![mk_task("t1"), mk_task("t2")],
             system_context: None,
             tested_at: None,
             reused_from_run_id: None,
@@ -2025,6 +2117,163 @@ mod tests {
         assert_eq!(ev_iso.get(&norm_key("iso-a:7b")).unwrap().blind_wins, 1);
         assert_eq!(ev_iso.get(&norm_key("iso-b:7b")).unwrap().blind_wins, 0, "C13-M07: Competitor lacking task t_only_a MUST NOT receive credit!");
         assert!(ev_iso.get(&norm_key("iso-err:7b")).is_none(), "C13-M11: All-error target MUST be excluded from recommendation evidence!");
+
+        // C14-M04: Exact `"t"` = `"tie"` MUST beat whitespace alias `" t "` = `"tie-a:7b"`!
+        let mut mr_tie_a = mk("local", 80.0, Some("http://127.0.0.1:18080/Tie".into()));
+        mr_tie_a.model = "tie-a:7b".into();
+        let mut t_tie = real_task.clone();
+        t_tie.task_id = "t_only_a".into();
+        mr_tie_a.tasks = vec![t_tie.clone()];
+        let mut mr_tie_a_dup = mr_tie_a.clone();
+        mr_tie_a_dup.overall_score = 78.0;
+        let mut tie_votes_2 = HashMap::new();
+        tie_votes_2.insert(" t_only_a ".into(), "local:http://127.0.0.1:18080/Tie/v1:tie-a:7b".into());
+        tie_votes_2.insert("t_only_a".into(), "tie".into());
+        tie_votes_2.insert("t_win".into(), "local:http://127.0.0.1:18080/Tie/v1:tie-a:7b".into());
+        let mut t_win = real_task.clone();
+        t_win.task_id = "t_win".into();
+        mr_tie_a.tasks.push(t_win.clone());
+        mr_tie_a_dup.tasks.push(t_win);
+        let run_tie = ArenaRunResult {
+            id: "arn_c15_tie".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código".into(),
+            suite_label_en: "Code".into(),
+            models_tested: vec!["tie-a:7b".into()],
+            tasks_count: 2,
+            winner_model: Some("tie-a:7b".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 1.0,
+            cancelled: false,
+            results: vec![mr_tie_a, mr_tie_a_dup],
+            blind_votes: tie_votes_2,
+            judge_verdict: None,
+            tasks_fingerprint: "fp_tie".into(),
+            ollama_base: Some("http://127.0.0.1:18080/Tie".into()),
+            system_context: None,
+            fresh_models_count: 1,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            mutation_revision: 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run_tie.id,
+            &run_tie.suite,
+            run_tie.winner_model.as_deref(),
+            &run_tie.summary_pt,
+            &serde_json::to_string(&run_tie).unwrap(),
+            &run_tie.created_at,
+        )
+        .unwrap();
+        let ev_tie = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Tie");
+        let tie_entry = ev_tie.get(&norm_key("tie-a:7b")).unwrap();
+        assert_eq!(tie_entry.blind_wins, 1, "C14-M04 + C14-M08: Exact tie suppresses alias AND duplicate row MUST count t_win only ONCE!");
+        assert_eq!(tie_entry.runs_count, 1, "C14-M08: Duplicate competitor rows in same run MUST increment runs_count only ONCE!");
+
+        // C14-M07: Cancelled run MUST be excluded from recommendation evidence!
+        let mut run_cancel = run_tie.clone();
+        run_cancel.id = "arn_c15_cancel".into();
+        run_cancel.cancelled = true;
+        run_cancel.ollama_base = Some("http://127.0.0.1:18080/Cancel".into());
+        run_cancel.results.truncate(1);
+        run_cancel.results[0].endpoint_base = Some("http://127.0.0.1:18080/Cancel".into());
+        db.insert_arena_run(
+            &run_cancel.id,
+            &run_cancel.suite,
+            None,
+            "cancelled",
+            &serde_json::to_string(&run_cancel).unwrap(),
+            &run_cancel.created_at,
+        )
+        .unwrap();
+        assert!(collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Cancel").is_empty());
+
+        // C14-M04: Explicitly empty `"tasks": []` rejects blind votes (matching TS `Array.isArray(r.tasks)`),
+        // while legacy JSON omitting `"tasks"` entirely preserves legacy blind votes!
+        let empty_tasks_json = serde_json::json!({
+            "id": "arn_c15_empty_tasks",
+            "suite": "codigo_tools",
+            "suite_label_pt": "Código",
+            "suite_label_en": "Code",
+            "models_tested": ["empty-a:7b"],
+            "tasks_count": 1,
+            "winner_model": "empty-a:7b",
+            "summary_pt": "ok",
+            "summary_en": "ok",
+            "duration_secs": 1.0,
+            "cancelled": false,
+            "results": [{
+                "model": "empty-a:7b",
+                "rank": 1,
+                "overall_score": 80.0,
+                "quality_avg": 80.0,
+                "speed_avg_tps": 50.0,
+                "avg_latency_secs": 1.0,
+                "checks_passed": 1,
+                "checks_total": 1,
+                "pass_rate_pct": 100.0,
+                "tasks": [],
+                "provider_kind": "local",
+                "endpoint_base": "http://127.0.0.1:18080/EmptyTasks"
+            }],
+            "blind_votes": { "t1": "empty-a:7b" },
+            "ollama_base": "http://127.0.0.1:18080/EmptyTasks",
+            "created_at": chrono::Utc::now().to_rfc3339()
+        });
+        db.insert_arena_run(
+            "arn_c15_empty_tasks",
+            "codigo_tools",
+            Some("empty-a:7b"),
+            "ok",
+            &serde_json::to_string(&empty_tasks_json).unwrap(),
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let ev_empty = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/EmptyTasks");
+        assert_eq!(ev_empty.get(&norm_key("empty-a:7b")).unwrap().blind_wins, 0);
+
+        let absent_tasks_json = serde_json::json!({
+            "id": "arn_c15_absent_tasks",
+            "suite": "codigo_tools",
+            "suite_label_pt": "Código",
+            "suite_label_en": "Code",
+            "models_tested": ["legacy-a:7b"],
+            "tasks_count": 1,
+            "winner_model": "legacy-a:7b",
+            "summary_pt": "ok",
+            "summary_en": "ok",
+            "duration_secs": 1.0,
+            "cancelled": false,
+            "results": [{
+                "model": "legacy-a:7b",
+                "rank": 1,
+                "overall_score": 80.0,
+                "quality_avg": 80.0,
+                "speed_avg_tps": 50.0,
+                "avg_latency_secs": 1.0,
+                "checks_passed": 1,
+                "checks_total": 1,
+                "pass_rate_pct": 100.0,
+                "provider_kind": "local",
+                "endpoint_base": "http://127.0.0.1:18080/AbsentTasks"
+            }],
+            "blind_votes": { "t1": "legacy-a:7b" },
+            "ollama_base": "http://127.0.0.1:18080/AbsentTasks",
+            "created_at": chrono::Utc::now().to_rfc3339()
+        });
+        db.insert_arena_run(
+            "arn_c15_absent_tasks",
+            "codigo_tools",
+            Some("legacy-a:7b"),
+            "ok",
+            &serde_json::to_string(&absent_tasks_json).unwrap(),
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let ev_absent = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/AbsentTasks");
+        assert_eq!(ev_absent.get(&norm_key("legacy-a:7b")).unwrap().blind_wins, 1);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

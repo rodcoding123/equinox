@@ -1303,19 +1303,27 @@ function terminalSseKey(job: InstallJobState): string | null {
 export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
   state: SetupSyncState<T>,
   incoming: T,
-  staleSnapshot: boolean
+  staleSnapshot: boolean,
+  extraRetiredInstanceIds?: ReadonlySet<string>
 ): {
   nextState: SetupSyncState<T>;
   accepted: boolean;
   shouldRefetch: boolean;
 } {
+  const effectiveRetired = new Set(state.retiredInstanceIds);
+  if (extraRetiredInstanceIds) {
+    for (const id of extraRetiredInstanceIds) {
+      const t = id.trim();
+      if (t) effectiveRetired.add(t);
+    }
+  }
   // Always compare against buffered newer-daemon SSE job FIRST when present!
   const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
   const baseInst = (baselineJob?.instance_id || '').trim();
   const inInst = (incoming.install_job?.instance_id || '').trim();
   const mergedJob = mergeInstallJobState(baselineJob, incoming.install_job, {
     staleSnapshot,
-    retiredInstanceIds: state.retiredInstanceIds,
+    retiredInstanceIds: effectiveRetired,
   });
 
   if (baseInst && inInst && baseInst !== inInst) {
@@ -1325,20 +1333,20 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
       return {
         nextState: {
           ...state,
+          retiredInstanceIds: effectiveRetired,
           inFlightRefreshInstanceId: baseInst,
         },
         accepted: false,
         shouldRefetch: true,
       };
     }
-    const retired = new Set(state.retiredInstanceIds);
-    retired.add(baseInst);
+    effectiveRetired.add(baseInst);
     return {
       nextState: {
         setup: { ...incoming, install_job: mergedJob },
         pendingSseJob: null,
         inFlightRefreshInstanceId: null,
-        retiredInstanceIds: retired,
+        retiredInstanceIds: effectiveRetired,
         handledTerminalKeys: state.handledTerminalKeys,
       },
       accepted: true,
@@ -1351,7 +1359,7 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
       setup: { ...incoming, install_job: mergedJob },
       pendingSseJob: null,
       inFlightRefreshInstanceId: null,
-      retiredInstanceIds: state.retiredInstanceIds,
+      retiredInstanceIds: effectiveRetired,
       handledTerminalKeys: state.handledTerminalKeys,
     },
     accepted: true,
@@ -1361,18 +1369,29 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
 
 export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   state: SetupSyncState<T>,
-  incomingJob: InstallJobState
+  incomingJob: InstallJobState,
+  extraRetiredInstanceIds?: ReadonlySet<string>
 ): {
   nextState: SetupSyncState<T>;
   accepted: boolean;
   emitTerminalEffects: boolean;
   shouldRefetch: boolean;
 } {
+  const effectiveRetired = new Set(state.retiredInstanceIds);
+  if (extraRetiredInstanceIds) {
+    for (const id of extraRetiredInstanceIds) {
+      const t = id.trim();
+      if (t) effectiveRetired.add(t);
+    }
+  }
   const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
-  const rec = reconcileSseInstallJob(baselineJob, incomingJob, state.retiredInstanceIds);
+  const rec = reconcileSseInstallJob(baselineJob, incomingJob, effectiveRetired);
   if (!rec.accepted) {
     return {
-      nextState: state,
+      nextState:
+        effectiveRetired.size === state.retiredInstanceIds.size
+          ? state
+          : { ...state, retiredInstanceIds: effectiveRetired },
       accepted: false,
       emitTerminalEffects: false,
       shouldRefetch: false,
@@ -1383,14 +1402,17 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   if (tKey && state.handledTerminalKeys.has(tKey)) {
     // F-M02: Exact duplicate terminal SSE replay — drop without firing duplicate event or toast!
     return {
-      nextState: state,
+      nextState:
+        effectiveRetired.size === state.retiredInstanceIds.size
+          ? state
+          : { ...state, retiredInstanceIds: effectiveRetired },
       accepted: false,
       emitTerminalEffects: false,
       shouldRefetch: false,
     };
   }
 
-  const retired = new Set(state.retiredInstanceIds);
+  const retired = new Set(effectiveRetired);
   if (rec.retiredInstanceId) {
     retired.add(rec.retiredInstanceId);
   }
@@ -1575,6 +1597,32 @@ export function syncDualLaneWatermarkWithSetup<T extends { install_job: InstallJ
     retiredInstanceIds: mergedRetired,
     latestRequestSeq: watermark.latestRequestSeq,
   };
+}
+
+/**
+ * C14-M03: Single authoritative daemon retirement synchronizer across setup snapshots,
+ * SSE events, and save watermarks — so retiring save-only daemon B on setup transition A -> C
+ * immediately populates BOTH `setupSync.retiredInstanceIds` AND `watermark.retiredInstanceIds`,
+ * guaranteeing a delayed terminal SSE from B can NEVER poison C!
+ */
+export function reconcileSetupAndWatermark<T extends { install_job: InstallJobState }>(
+  setupSync: SetupSyncState<T>,
+  watermark: DualLaneWatermark
+): {
+  setupSync: SetupSyncState<T>;
+  watermark: DualLaneWatermark;
+} {
+  const nextWatermark = syncDualLaneWatermarkWithSetup(watermark, setupSync);
+  const needsSetupRetiredUpdate =
+    nextWatermark.retiredInstanceIds.size !== setupSync.retiredInstanceIds.size ||
+    Array.from(nextWatermark.retiredInstanceIds).some((id) => !setupSync.retiredInstanceIds.has(id));
+  const nextSetupSync = needsSetupRetiredUpdate
+    ? {
+        ...setupSync,
+        retiredInstanceIds: new Set(nextWatermark.retiredInstanceIds),
+      }
+    : setupSync;
+  return { setupSync: nextSetupSync, watermark: nextWatermark };
 }
 
 export function reconcileDualLaneResponse(
@@ -1766,13 +1814,20 @@ export interface ArenaSelectionState {
   endpointChangedNotice: boolean;
 }
 
+function arenaEndpointsMatch(a: string, b: string): boolean {
+  if (hasEndpointControlChars(a) || hasEndpointControlChars(b)) {
+    return a === b;
+  }
+  return endpointsEqualCaseSensitivePath(a, b);
+}
+
 export function createArenaSelectionState(
   cachedOverview?: { installed_models?: string[]; ollama_endpoint?: string | null } | null
 ): ArenaSelectionState {
   if (cachedOverview) {
     return {
       initialized: true,
-      boundOllamaEndpoint: cachedOverview.ollama_endpoint?.trim() || null,
+      boundOllamaEndpoint: preserveRawControlOrTrim(cachedOverview.ollama_endpoint) || null,
       localModels: [...(cachedOverview.installed_models ?? [])],
       cloudModels: [],
       endpointChangedNotice: false,
@@ -1791,7 +1846,7 @@ export function reconcileArenaOverviewSelection(
   state: ArenaSelectionState,
   overview: { installed_models: string[]; ollama_endpoint?: string | null }
 ): ArenaSelectionState {
-  const nextEp = overview.ollama_endpoint?.trim() || null;
+  const nextEp = preserveRawControlOrTrim(overview.ollama_endpoint) || null;
   if (!state.initialized) {
     return {
       initialized: true,
@@ -1803,7 +1858,7 @@ export function reconcileArenaOverviewSelection(
   }
   const endpointChanged =
     state.boundOllamaEndpoint !== null && nextEp !== null
-      ? !endpointsEqualCaseSensitivePath(state.boundOllamaEndpoint, nextEp)
+      ? !arenaEndpointsMatch(state.boundOllamaEndpoint, nextEp)
       : state.boundOllamaEndpoint !== nextEp && state.localModels.length > 0;
   if (endpointChanged) {
     return {
@@ -1830,12 +1885,12 @@ export function toggleArenaLocalSelection(
   model: string,
   currentOverviewEndpoint?: string | null
 ): ArenaSelectionState {
-  // C12-M07: NEVER carry existing local selections onto a different case-sensitive endpoint!
-  const nextEp = currentOverviewEndpoint?.trim() || null;
+  // C12-M07 + C14-L01: NEVER carry existing local selections onto a different endpoint or strip controls!
+  const nextEp = preserveRawControlOrTrim(currentOverviewEndpoint) || null;
   const epChanged =
     nextEp !== null &&
     state.boundOllamaEndpoint !== null &&
-    !endpointsEqualCaseSensitivePath(state.boundOllamaEndpoint, nextEp);
+    !arenaEndpointsMatch(state.boundOllamaEndpoint, nextEp);
   const baseLocal = epChanged ? [] : state.localModels;
   const nextLocal = baseLocal.includes(model)
     ? baseLocal.filter((m) => m !== model)
@@ -1854,7 +1909,7 @@ export function setArenaLocalSelection(
   models: string[],
   currentOverviewEndpoint?: string | null
 ): ArenaSelectionState {
-  const nextEp = currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint;
+  const nextEp = preserveRawControlOrTrim(currentOverviewEndpoint) || state.boundOllamaEndpoint;
   return {
     ...state,
     initialized: true,
@@ -1990,6 +2045,25 @@ export function arenaTypedKeyMatchesResult(
 }
 
 /**
+ * C14-L02: Mirrors Rust `is_arena_result_all_errors` (`src/arena.rs`) exactly — treats any
+ * non-nullish `error` (including empty string `""`) OR case-insensitive `verified_by === "error"`
+ * as an execution error!
+ */
+export function isArenaResultAllErrors(r: {
+  tasks?: Array<{ error?: string | null; verified_by?: string | null }>;
+}): boolean {
+  const tasks = r.tasks || [];
+  return (
+    tasks.length > 0 &&
+    tasks.every(
+      (t) =>
+        (t.error !== undefined && t.error !== null) ||
+        (t.verified_by ?? '').trim().toLowerCase() === 'error'
+    )
+  );
+}
+
+/**
  * C13-M03: Pure Arena run-update merger that rejects older `mutation_revision` responses and
  * preserves newer accepted blind votes & judge verdicts when revisions tie (legacy runs).
  */
@@ -2018,6 +2092,43 @@ export function mergeArenaRunUpdate<
   return {
     ...prev,
     runs: prev.runs.map((r) => (r.id === updated.id ? nextRun : r)),
+  };
+}
+
+/**
+ * C14-M01: Merges an incoming Arena overview snapshot with currently visible/cached runs so an
+ * older overview resolving AFTER accepted blind votes or AI Judge verdicts can NEVER downgrade
+ * any run's `mutation_revision` or erase newer votes/verdicts!
+ */
+export function mergeArenaOverviewRuns<
+  R extends ArenaRunLike & { id: string; mutation_revision?: number; judge_verdict?: unknown },
+  T extends { runs: R[] },
+>(incoming: T, current: T | null): T {
+  if (!current || !current.runs?.length) return incoming;
+  const curById = new Map<string, R>();
+  for (const r of current.runs) {
+    curById.set(r.id, r);
+  }
+  const mergedRuns = incoming.runs.map((inRun) => {
+    const ex = curById.get(inRun.id);
+    if (!ex) return inRun;
+    const exRev = ex.mutation_revision ?? 0;
+    const inRev = inRun.mutation_revision ?? 0;
+    if (inRev < exRev) return ex;
+    if (inRev > exRev) return inRun;
+    return {
+      ...ex,
+      ...inRun,
+      blind_votes: {
+        ...(ex.blind_votes || {}),
+        ...(inRun.blind_votes || {}),
+      },
+      judge_verdict: inRun.judge_verdict ?? ex.judge_verdict,
+    };
+  });
+  return {
+    ...incoming,
+    runs: mergedRuns,
   };
 }
 
@@ -2539,9 +2650,42 @@ export function buildCatalogInstallOptions(m: CatalogActionTargetLike): {
   return ep ? { backend, endpoint: ep } : { backend };
 }
 
+/**
+ * C14-H01: True ONLY when a catalog row has a safe, unambiguous destructive disk target.
+ * - Magnitude rows are never deleted via Studio disk uninstall.
+ * - Ollama rows MUST expose an exact resolved `installed_tag` (ambiguous multi-tag inventory fails closed!).
+ */
+export function canUninstallCatalogModel(m: CatalogActionTargetLike | null | undefined): boolean {
+  if (!m || !m.already_installed) return false;
+  if (isManagedQwen4Target(m)) return true;
+  const backend = normalizedCatalogBackend(m);
+  if (backend === 'magnitude') return false;
+  if (backend === 'ollama') {
+    return Boolean(m.installed_tag && m.installed_tag.trim().length > 0);
+  }
+  return false;
+}
+
+/**
+ * C14-M06: Resolves the exact target ID submitted by catalog Use / Download actions.
+ * For installed Ollama models, submits the exact resolved `installed_tag` (or `null` if ambiguous
+ * so activation cannot silently pick an inventory-order-dependent tag!).
+ */
+export function resolveCatalogInstallTargetId(m: CatalogActionTargetLike): string | null {
+  if (isManagedQwen4Target(m)) return m.id;
+  const backend = normalizedCatalogBackend(m);
+  if (backend === 'ollama' && m.already_installed) {
+    const exact = m.installed_tag?.trim();
+    return exact ? exact : null;
+  }
+  return m.id;
+}
+
 export function createPendingUninstallConfirmation(
   m: CatalogActionTargetLike
-): PendingUninstallConfirmation {
+): PendingUninstallConfirmation | null {
+  // C14-H01: Refuse to arm an unbound tagless confirmation for ambiguous Ollama inventory!
+  if (!canUninstallCatalogModel(m)) return null;
   const isManagedQwen4 = isManagedQwen4Target(m);
   const backend = normalizedCatalogBackend(m);
   const installedTag = m.installed_tag?.trim() || undefined;
@@ -2562,13 +2706,15 @@ export function matchesPendingUninstallConfirmation(
   pending: PendingUninstallConfirmation | null | undefined,
   m: CatalogActionTargetLike | null | undefined
 ): boolean {
-  if (!pending || !m) return false;
+  if (!pending || !m || !canUninstallCatalogModel(m)) return false;
   if (pending.modelId !== m.id) return false;
   if (pending.sourceRef !== (m.source_ref || m.id).trim()) return false;
-  if (pending.backend !== normalizedCatalogBackend(m)) return false;
-  // C13-H01: Require exact installed-tag equality so tag rotation clears confirmation!
+  const backend = normalizedCatalogBackend(m);
+  if (pending.backend !== backend) return false;
+  // C13-H01 + C14-H01: Require exact non-empty installed-tag equality for Ollama so rotation & ambiguity clear confirmation!
   const pendingTag = (pending.installedTag || '').trim().toLowerCase();
   const currentTag = (m.installed_tag || '').trim().toLowerCase();
+  if (backend === 'ollama' && (!pendingTag || !currentTag)) return false;
   if (pendingTag !== currentTag) return false;
   const targetEp = !isManagedQwen4Target(m) ? preserveRawControlOrTrim(m.target_endpoint) : '';
   const pendingEp = preserveRawControlOrTrim(pending.endpoint);

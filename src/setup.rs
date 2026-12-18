@@ -1629,15 +1629,40 @@ pub async fn install_or_activate_model_with_backend(
         }
     };
 
-    // Ollama model path (`M-06` + `M7`: authoritative live HTTP inventory at `target_ollama_origin`!)
+    // Ollama model path (`M-06` + `M7` + `C14-M06`: deterministic exact -> `:latest` -> sole prefix match;
+    // reject ambiguous multi-tag references instead of activating an inventory-order-dependent tag!)
     let existing = resolve_live_ollama_inventory(
         target_ollama_origin.clone(),
         is_default_ollama_origin,
     )
     .await?;
-    if let Some(matched) = existing.iter().find(|im| {
-        im.as_str() == spec.source_ref || im.starts_with(&format!("{}:", spec.source_ref))
-    }) {
+    let matched_opt = if spec.source_ref.contains(':') {
+        existing
+            .iter()
+            .find(|im| im.eq_ignore_ascii_case(&spec.source_ref))
+            .cloned()
+    } else {
+        match crate::catalog::resolve_catalog_installed_ollama_tag(&existing, &spec.source_ref) {
+            Some(exact) => Some(exact),
+            None => {
+                let pref = format!("{}:", spec.source_ref.to_ascii_lowercase());
+                let amb: Vec<&str> = existing
+                    .iter()
+                    .filter(|im| im.to_ascii_lowercase().starts_with(&pref))
+                    .map(String::as_str)
+                    .collect();
+                if amb.len() > 1 {
+                    return Err(anyhow!(
+                        "Referência ambígua `{}` corresponde a múltiplos modelos Ollama [{}]. Informe a tag exata para ativar.",
+                        spec.source_ref,
+                        amb.join(", ")
+                    ));
+                }
+                None
+            }
+        }
+    };
+    if let Some(matched) = matched_opt.as_ref() {
         let committed_gen = {
             let mut cfg = cfg_lock.write().await;
             commit_local_engine_mutation_if_unmodified(
@@ -2292,13 +2317,18 @@ fn resolve_exact_ollama_uninstall_tag(
             .filter(|im| im.to_ascii_lowercase().starts_with(&pref))
             .cloned()
             .collect();
-        if matches.len() == 1 {
-            return Ok(matches[0].clone());
-        }
         if matches.len() > 1 {
             return Err(anyhow!(
                 "Referência ambígua `{target_ref}` corresponde a múltiplos modelos Ollama [{}]. Informe a tag exata para remover.",
                 matches.join(", ")
+            ));
+        }
+        if matches.len() == 1 {
+            // C14-H01: Never silently redirect a bare ID to a non-`:latest` tag (`rnj-1` -> `rnj-1:custom`)!
+            return Err(anyhow!(
+                "Tag exata obrigatória para remover `{}` (encontrado `{}`; confirme a tag exata).",
+                target_ref,
+                matches[0]
             ));
         }
     }
@@ -7992,11 +8022,15 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&rev_dir);
             }
 
-            // 14) Cycle 14 C13-H01: Explicit `rnj-1:latest` uninstall MUST reject inventory that
-            //     rotated to `rnj-1:custom` instead of falling back to `target_ref` prefix matching!
+            // 14) Cycle 14 C13-H01 + Cycle 15 C14-H01: Explicit `rnj-1:latest` uninstall MUST reject inventory that
+            //     rotated to `rnj-1:custom`, AND bare `rnj-1` MUST also refuse deleting non-`:latest` `rnj-1:custom`!
             assert!(
                 resolve_exact_ollama_uninstall_tag(&["rnj-1:custom".into()], "rnj-1:latest", "rnj-1").is_err(),
                 "C13-H01: Explicit tag `rnj-1:latest` MUST NOT match rotated `rnj-1:custom`!"
+            );
+            assert!(
+                resolve_exact_ollama_uninstall_tag(&["rnj-1:custom".into()], "rnj-1", "rnj-1").is_err(),
+                "C14-H01: Bare ID `rnj-1` MUST NOT silently delete non-`:latest` `rnj-1:custom`!"
             );
             assert_eq!(
                 resolve_exact_ollama_uninstall_tag(&["rnj-1:latest".into()], "rnj-1:latest", "rnj-1").unwrap(),

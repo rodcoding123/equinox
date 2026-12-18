@@ -139,6 +139,7 @@ pub struct ArenaModelResult {
     pub checks_passed: usize,
     pub checks_total: usize,
     pub pass_rate_pct: f32,
+    #[serde(default)]
     pub tasks: Vec<ArenaTaskOutcome>,
     #[serde(default)]
     pub system_context: Option<ArenaSystemContext>,
@@ -281,10 +282,12 @@ pub fn arena_typed_key_matches_result(
     let Some(base) = resolved_base else {
         return trimmed.eq_ignore_ascii_case(&format!("local:legacy-unknown:{model}"));
     };
-    if trimmed.len() <= 6 || !trimmed[..6].eq_ignore_ascii_case("local:") {
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("local:")) {
         return false;
     }
-    let rest = &trimmed[6..];
+    let Some(rest) = trimmed.get(6..) else {
+        return false;
+    };
     let suffix_len = model.len() + 1;
     if rest.len() <= suffix_len {
         return false;
@@ -2256,7 +2259,11 @@ fn build_run_summary_en(
     results: &[ArenaModelResult],
     fresh_count: usize,
     reused_count: usize,
+    cancelled: bool,
 ) -> String {
+    if cancelled {
+        return "Run cancelled — partial results are kept for diagnostics only (no winner).".to_string();
+    }
     if let Some(top) = results.iter().find(|r| !is_arena_result_all_errors(r)) {
         let incr_suffix = if reused_count > 0 {
             format!(" ({fresh_count} new + {reused_count} reused)")
@@ -2673,7 +2680,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
             r.suite_label_en = suite_label_en(&r.suite).to_string();
         }
         if r.summary_en.is_empty() {
-            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count);
+            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, r.cancelled);
         }
         if let Some(ctx) = r.system_context.as_mut() {
             if ctx.label_en.is_empty() {
@@ -2827,6 +2834,7 @@ pub(crate) fn resolve_arena_targets(
 
     if !req.targets.is_empty() {
         let mut resolved = Vec::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
         let mut missing_local = Vec::new();
         for spec in &req.targets {
             let model = spec.model.trim();
@@ -2846,10 +2854,14 @@ pub(crate) fn resolve_arena_targets(
                         .iter()
                         .find(|im| crate::llm::ollama_model_matches(im, model))
                     {
-                        resolved.push(ArenaResolvedTarget::Local {
-                            model: found.clone(),
-                            ollama_base: canonical_active_base.clone(),
-                        });
+                        // C14-M08: Deduplicate canonical resolved local targets (`rnj-1` + `rnj-1:latest`)!
+                        let ck = format!("local:{canonical_active_base}:{}", found.to_ascii_lowercase());
+                        if seen_canonical.insert(ck) {
+                            resolved.push(ArenaResolvedTarget::Local {
+                                model: found.clone(),
+                                ollama_base: canonical_active_base.clone(),
+                            });
+                        }
                     } else {
                         missing_local.push(model.to_string());
                     }
@@ -2860,10 +2872,13 @@ pub(crate) fn resolve_arena_targets(
                             "Alvo cloud inválido na Arena: `{model}`. Use o formato `claude/...`, `codex/...` ou `gemini/...`."
                         )
                     })?;
-                    resolved.push(ArenaResolvedTarget::Cloud {
-                        model: model.to_string(),
-                        provider,
-                    });
+                    let ck = format!("cloud:{}:{}", provider.to_ascii_lowercase(), model.to_ascii_lowercase());
+                    if seen_canonical.insert(ck) {
+                        resolved.push(ArenaResolvedTarget::Cloud {
+                            model: model.to_string(),
+                            provider,
+                        });
+                    }
                 }
                 other => {
                     return Err(anyhow!(
@@ -2883,6 +2898,7 @@ pub(crate) fn resolve_arena_targets(
 
     if !req.models.is_empty() {
         let mut resolved = Vec::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
         let mut missing = Vec::new();
         for raw in &req.models {
             let m = raw.trim();
@@ -2900,16 +2916,22 @@ pub(crate) fn resolve_arena_targets(
                     ));
                 }
                 (Some(found), None) => {
-                    resolved.push(ArenaResolvedTarget::Local {
-                        model: found.clone(),
-                        ollama_base: canonical_active_base.clone(),
-                    });
+                    let ck = format!("local:{canonical_active_base}:{}", found.to_ascii_lowercase());
+                    if seen_canonical.insert(ck) {
+                        resolved.push(ArenaResolvedTarget::Local {
+                            model: found.clone(),
+                            ollama_base: canonical_active_base.clone(),
+                        });
+                    }
                 }
                 (None, Some((provider, _, _))) => {
-                    resolved.push(ArenaResolvedTarget::Cloud {
-                        model: m.to_string(),
-                        provider,
-                    });
+                    let ck = format!("cloud:{}:{}", provider.to_ascii_lowercase(), m.to_ascii_lowercase());
+                    if seen_canonical.insert(ck) {
+                        resolved.push(ArenaResolvedTarget::Cloud {
+                            model: m.to_string(),
+                            provider,
+                        });
+                    }
                 }
                 (None, None) => {
                     missing.push(m.to_string());
@@ -3628,12 +3650,19 @@ pub async fn start_arena_run_with_config(
             mr.rank = idx + 1;
         }
 
-        let eligible: Vec<&ArenaModelResult> = model_results
-            .iter()
-            .filter(|r| !is_arena_result_all_errors(r))
-            .collect();
+        // C14-M07: Cancelled partial runs NEVER elect a winner or enter authoritative recommendations!
+        let eligible: Vec<&ArenaModelResult> = if cancelled {
+            Vec::new()
+        } else {
+            model_results
+                .iter()
+                .filter(|r| !is_arena_result_all_errors(r))
+                .collect()
+        };
         let winner_model = eligible.first().map(|r| r.model.clone());
-        let summary_pt = if let Some(top) = eligible.first() {
+        let summary_pt = if cancelled {
+            "Execução cancelada — resultados parciais mantidos apenas para diagnóstico (sem vencedor).".to_string()
+        } else if let Some(top) = eligible.first() {
             let incr_suffix = if reused_count > 0 {
                 let novo_lbl = if fresh_count == 1 { "novo" } else { "novos" };
                 let reap_lbl = if reused_count == 1 {
@@ -3676,7 +3705,7 @@ pub async fn start_arena_run_with_config(
             "Execução cancelada antes de concluir o primeiro modelo.".to_string()
         };
 
-        let summary_en = build_run_summary_en(&model_results, fresh_count, reused_count);
+        let summary_en = build_run_summary_en(&model_results, fresh_count, reused_count, cancelled);
         let created_at = Utc::now().to_rfc3339();
         let final_run = ArenaRunResult {
             id: run_id.clone(),
@@ -5021,8 +5050,44 @@ mod tests {
                 emb_run.results[0].tasks[0].verified_by = "error".into();
                 assert!(is_arena_result_all_errors(&emb_run.results[0]));
                 assert!(!is_arena_result_all_errors(&emb_run.results[1]));
-                let summary_en_all_err = build_run_summary_en(&emb_run.results[..1], 1, 0);
+                let summary_en_all_err = build_run_summary_en(&emb_run.results[..1], 1, 0, false);
                 assert!(summary_en_all_err.contains("No winner"));
+
+                // C14-H02: Unicode key splitting byte boundary 6 MUST NOT panic or poison DB mutex!
+                assert!(
+                    !arena_typed_key_matches_result("abcdeé", &emb_run.results[0], None),
+                    "C14-H02: Non-ASCII UTF-8 string whose byte 6 splits a char MUST return false without panicking!"
+                );
+                assert!(
+                    record_blind_vote(&db, "arn_c14_emb", "t1", "abcdeé").is_err(),
+                    "C14-H02: Malformed Unicode vote MUST fail cleanly!"
+                );
+                // DB mutex MUST remain usable after malformed Unicode vote!
+                assert!(db.list_arena_runs(5).is_ok());
+
+                // C14-M07: Cancelled partial run produces cancelled summary (no winner)!
+                let summary_en_cancel = build_run_summary_en(&emb_run.results, 2, 0, true);
+                assert!(summary_en_cancel.contains("cancelled") && summary_en_cancel.contains("no winner"));
+
+                // C14-M08: Duplicate resolved targets (`rnj-1` and `rnj-1:latest`) deduplicate to one target!
+                let dedup_req = StartArenaRunReq {
+                    suite: None,
+                    models: vec![],
+                    targets: vec![
+                        ArenaTargetSpec { kind: "local".into(), model: "rnj-1".into(), endpoint: None },
+                        ArenaTargetSpec { kind: "local".into(), model: "rnj-1:latest".into(), endpoint: None },
+                    ],
+                    task_ids: vec![],
+                    skip_tested: false,
+                    ollama_endpoint: None,
+                };
+                let dedup_res = resolve_arena_targets(
+                    &dedup_req,
+                    &["rnj-1:latest".into()],
+                    "http://127.0.0.1:11434",
+                )
+                .unwrap();
+                assert_eq!(dedup_res.len(), 1, "C14-M08: Duplicate canonical targets MUST be deduplicated!");
             }
 
             drop(db);

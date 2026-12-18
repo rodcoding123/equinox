@@ -32,7 +32,14 @@ import {
   CatalogResponse,
   fmtTime,
 } from '../api';
-import { fetchCached, getCached, invalidateCachedPrefix, isStaleError, setCached } from '../cache';
+import {
+  fetchCached,
+  getCached,
+  invalidateCachedPrefix,
+  isStaleError,
+  patchCachedSilent,
+  setCached,
+} from '../cache';
 import {
   addArenaCloudSelection,
   arenaModelHistoryKey,
@@ -42,7 +49,9 @@ import {
   createArenaSelectionState,
   formatInstallJobFeedback,
   isArenaLocalModelActive,
+  isArenaResultAllErrors,
   isArenaResultCloud,
+  mergeArenaOverviewRuns,
   mergeArenaRunUpdate,
   reconcileArenaOverviewSelection,
   resolveArenaBlindVoteMatchesTarget,
@@ -232,12 +241,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     return l === 'en' ? 'en' : 'pt';
   });
   const [pRepoPath, setPRepoPath] = useState('');
+  const pRepoTouchedRef = useRef(false);
   const [pIncludeReplay, setPIncludeReplay] = useState(true);
 
   // Frontier Co-Design Modal (Claude / Codex / Gemini / Local + Copy MCP prompt)
   const [coDesignOpen, setCoDesignOpen] = useState(false);
-  const [coArchitect, setCoArchitect] = useState('claude');
+  const [coArchitect, setCoArchitect] = useState(() => {
+    const cached = getCached<ArenaOverview>('arena')?.available_architects ?? [];
+    if (cached.includes('local')) return 'local';
+    return cached[0] ?? '';
+  });
+  const coArchitectTouchedRef = useRef(false);
   const [coRepoPath, setCoRepoPath] = useState('');
+  const coRepoTouchedRef = useRef(false);
   const [coFocusNote, setCoFocusNote] = useState('');
   const [coLang, setCoLang] = useState('pt');
   const [mcpCopied, setMcpCopied] = useState(false);
@@ -259,23 +275,33 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       const ov = await fetchCached('arena', () => api.arenaOverview(), {
         maxAgeMs: 25_000,
         force,
+        // C14-M01: Preserve newer accepted blind votes & AI Judge verdicts inside the shared cache!
+        mergeIntoCache: mergeArenaOverviewRuns,
       });
       if (reqSeq !== arenaLoadSeqRef.current) return;
-      setData(ov);
+      setData((prev) => mergeArenaOverviewRuns(ov, prev));
       setProgress(ov.progress);
       setArenaSel((prev) => reconcileArenaOverviewSelection(prev, ov));
       // C13-L02: Functional updater preserves an intentionally selected historical run across SSE refreshes!
       setActiveRunId((curr) =>
         curr && ov.runs.some((r) => r.id === curr) ? curr : ov.runs[0]?.id ?? null
       );
-      if (!pRepoPath && ov.detected_repos?.[0]) {
-        setPRepoPath(ov.detected_repos[0].path);
+      // C14-H03: Reconcile repo & Co-Design architect via functional updaters so mounted listeners
+      // NEVER overwrite explicit user choices (especially `local` -> cloud or repo B -> repo A)!
+      const firstRepo = ov.detected_repos?.[0]?.path;
+      if (firstRepo) {
+        setPRepoPath((curr) => (curr || pRepoTouchedRef.current ? curr : firstRepo));
+        setCoRepoPath((curr) => (curr || coRepoTouchedRef.current ? curr : firstRepo));
       }
-      if (!coRepoPath && ov.detected_repos?.[0]) {
-        setCoRepoPath(ov.detected_repos[0].path);
-      }
-      if (ov.available_architects?.length > 0 && !ov.available_architects.includes(coArchitect)) {
-        setCoArchitect(ov.available_architects[0]);
+      if (ov.available_architects?.length > 0) {
+        const avail = ov.available_architects;
+        setCoArchitect((curr) => {
+          if (curr && avail.includes(curr)) return curr;
+          // If the user explicitly selected an architect (e.g. `local`) and it disappeared,
+          // clear selection and require deliberate re-choice instead of silently switching to cloud!
+          if (coArchitectTouchedRef.current) return '';
+          return avail.includes('local') ? 'local' : avail[0];
+        });
       }
     } catch (err) {
       if (isStaleError(err)) return;
@@ -404,6 +430,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
   async function handleCoDesignSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (!coArchitect || !architects.includes(coArchitect)) {
+      onToast(tr('Selecione um arquiteto disponível antes de continuar.', 'Select an available architect before continuing.'));
+      return;
+    }
     setBusy(`codesign_${coArchitect}`);
     try {
       const r = await api.arenaCoDesign({
@@ -454,9 +484,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     try {
       const updated = await api.arenaJudgeRun(activeRun.id, provider);
       setJudgePickerOpen(false);
-      // C13-M02 + C13-M03: Pure monotonic run merger (NO `setCached` side effect inside React updater
-      // so in-flight authoritative overview refreshes never get killed by StaleRequestError!).
+      // C13-M02 + C13-M03 + C14-M01: Pure monotonic run merger updating BOTH React state AND
+      // shared cache silently (NO epoch bump, so in-flight overview fetches never die!).
       setData((prev) => mergeArenaRunUpdate(prev, updated));
+      patchCachedSilent<ArenaOverview>('arena', (prev) => mergeArenaRunUpdate(prev, updated));
       onToast(
         tr(
           `Avaliação semântica concluída por ${architectLabel(provider, isEn)}!`,
@@ -475,8 +506,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBusy(`vote_${taskId}`);
     try {
       const updated = await api.arenaBlindVote(activeRun.id, taskId, winnerModel);
-      // C13-M02 + C13-M03: Pure monotonic run merger (NO `setCached` side effect inside React updater!).
+      // C13-M02 + C13-M03 + C14-M01: Pure monotonic run merger updating BOTH React state AND
+      // shared cache silently!
       setData((prev) => mergeArenaRunUpdate(prev, updated));
+      patchCachedSilent<ArenaOverview>('arena', (prev) => mergeArenaRunUpdate(prev, updated));
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao registrar voto cego.', 'Failed to record blind vote.'));
     } finally {
@@ -492,6 +525,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('arena');
+      // C14-M05: Immediately schedule replacement Arena fetch so invalidating never strands mounted Arena!
+      void loadArena(true);
       const fb =
         res.state === 'running'
           ? tr(
@@ -1218,16 +1253,12 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               )}
 
               {!blindMode &&
+                !activeRun.cancelled &&
                 activeRun.winner_model &&
                 (() => {
-                  // C13-M11: Never offer "Use winner" for an infrastructure-failed / all-error result!
+                  // C13-M11 + C14-M07 + C14-L02: Never offer "Use winner" for cancelled or all-error runs!
                   const winRow = activeRun.results.find(
-                    (r) =>
-                      r.model === activeRun.winner_model &&
-                      !(
-                        r.tasks.length > 0 &&
-                        r.tasks.every((t) => Boolean(t.error) || t.verified_by === 'error')
-                      )
+                    (r) => r.model === activeRun.winner_model && !isArenaResultAllErrors(r)
                   );
                   if (!winRow || isArenaResultCloud(winRow)) return null;
                   const winEp = resolveArenaModelEndpoint(
@@ -1354,7 +1385,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     key={arch}
                     type="button"
                     className="eq-btn soft sm"
-                    disabled={busy !== null}
+                    disabled={busy !== null || !coArchitect || !architects.includes(coArchitect)}
                     onClick={() => handleJudgeRun(arch)}
                   >
                     <Scale size={11} />{' '}
@@ -2117,7 +2148,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     type="button"
                     className={`eq-btn sm ${pRepoPath === r.path ? 'primary' : 'soft'}`}
                     style={{ fontSize: 11, padding: '2px 8px' }}
-                    onClick={() => setPRepoPath(r.path)}
+                    onClick={() => {
+                      pRepoTouchedRef.current = true;
+                      setPRepoPath(r.path);
+                    }}
                   >
                     {r.name}
                   </button>
@@ -2128,7 +2162,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               className="eq-input mono"
               placeholder={tr('Ex: D:/Dev/meu-projeto', 'e.g. D:/Dev/my-project')}
               value={pRepoPath}
-              onChange={(e) => setPRepoPath(e.target.value)}
+              onChange={(e) => {
+                pRepoTouchedRef.current = true;
+                setPRepoPath(e.target.value);
+              }}
             />
           </div>
 
@@ -2190,7 +2227,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   key={arch}
                   type="button"
                   className={`eq-btn sm ${coArchitect === arch ? 'primary' : 'soft'}`}
-                  onClick={() => setCoArchitect(arch)}
+                  onClick={() => {
+                    coArchitectTouchedRef.current = true;
+                    setCoArchitect(arch);
+                  }}
                 >
                   {coArchitect === arch && <Check size={11} />}
                   {architectLabel(arch, isEn)}
@@ -2208,7 +2248,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 className="eq-input mono"
                 placeholder={tr('Ex: D:/Dev/meu-projeto', 'e.g. D:/Dev/my-project')}
                 value={coRepoPath}
-                onChange={(e) => setCoRepoPath(e.target.value)}
+                onChange={(e) => {
+                  coRepoTouchedRef.current = true;
+                  setCoRepoPath(e.target.value);
+                }}
               />
             </div>
             <div>
@@ -2230,7 +2273,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   type="button"
                   className={`eq-btn sm ${coRepoPath === r.path ? 'primary' : 'soft'}`}
                   style={{ fontSize: 11, padding: '2px 8px' }}
-                  onClick={() => setCoRepoPath(r.path)}
+                  onClick={() => {
+                    coRepoTouchedRef.current = true;
+                    setCoRepoPath(r.path);
+                  }}
                 >
                   {r.name}
                 </button>
@@ -2289,7 +2335,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             <button
               type="submit"
               className="eq-btn primary"
-              disabled={busy !== null}
+              disabled={busy !== null || !coArchitect || !architects.includes(coArchitect)}
             >
               <Wand2 size={12} />
               {busy?.startsWith('codesign_')

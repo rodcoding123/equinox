@@ -23,7 +23,16 @@ import {
   setRemoteToken,
   SetupStatus,
 } from './api';
-import { fetchCached, getCached, invalidateCachedPrefix, isStaleError, prefetchAllViews, prefetchTab } from './cache';
+import {
+  fetchCached,
+  getCached,
+  getCachedIfFresh,
+  invalidateCachedPrefix,
+  isStaleError,
+  patchCachedSilent,
+  prefetchAllViews,
+  prefetchTab,
+} from './cache';
 import { Overlay } from './components/Overlay';
 import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
@@ -38,7 +47,7 @@ import {
   markSetupRefreshFailed,
   nextAi,
   qrSvgToDataUri,
-  syncDualLaneWatermarkWithSetup,
+  reconcileSetupAndWatermark,
   SetupSyncState,
 } from './selectors';
 import { useTheme } from './theme';
@@ -308,9 +317,12 @@ export default function App() {
     const reqSetupSeq = ++setupLoadSeqRef.current;
     const sseSeqAtStart = sseSetupSeqRef.current;
     try {
-      const st = await fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force });
-      // C13-M04: Independent completion path — adopt fulfilled snapshots whenever no NEWER
-      // snapshot has already committed (so a later failing overlap never discards a fulfilled one!).
+      // C14-M02: Bypass `fetchCached` epoch cancellation for forced setup loads so an overlapping
+      // failing replacement request can NEVER discard an earlier fulfilled newer-daemon snapshot!
+      const st =
+        (!force ? getCachedIfFresh<SetupStatus>('setup:status', 12_000) : null) ??
+        (await api.setupStatus());
+      // C13-M04 + C14-M02: Adopt fulfilled snapshots whenever no NEWER snapshot has committed!
       if (reqSetupSeq <= lastCommittedSetupSeqRef.current) return;
       if (pendingSetupRetryTimerRef.current !== null) {
         window.clearTimeout(pendingSetupRetryTimerRef.current);
@@ -318,22 +330,27 @@ export default function App() {
       }
       pendingSetupRetryCountRef.current = 0;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
-      const res = applySetupSnapshot(setupSyncRef.current, st, staleSnapshot);
-      setupSyncRef.current = res.nextState;
-      dualLaneWatermarkRef.current = syncDualLaneWatermarkWithSetup(
-        dualLaneWatermarkRef.current,
-        setupSyncRef.current
+      // C14-M03: Share authoritative retirement history across setup snapshots, SSE & saves!
+      const res = applySetupSnapshot(
+        setupSyncRef.current,
+        st,
+        staleSnapshot,
+        dualLaneWatermarkRef.current.retiredInstanceIds
       );
+      const synced = reconcileSetupAndWatermark(res.nextState, dualLaneWatermarkRef.current);
+      setupSyncRef.current = synced.setupSync;
+      dualLaneWatermarkRef.current = synced.watermark;
       if (res.accepted) {
         lastCommittedSetupSeqRef.current = reqSetupSeq;
-        setSetup(res.nextState.setup);
+        patchCachedSilent<SetupStatus>('setup:status', () => synced.setupSync.setup);
+        setSetup(synced.setupSync.setup);
         setNeedsPairing(false);
       } else if (res.shouldRefetch) {
         invalidateCachedPrefix('setup:');
         setRefreshTick((n) => n + 1);
       }
     } catch (err) {
-      if (reqSetupSeq === setupLoadSeqRef.current) {
+      if (reqSetupSeq === setupLoadSeqRef.current && lastCommittedSetupSeqRef.current < reqSetupSeq) {
         setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
         if (setupSyncRef.current.pendingSseJob !== null) {
           if (isStaleError(err)) {
@@ -470,19 +487,22 @@ export default function App() {
           sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            const sseRes = applySetupSseEvent(setupSyncRef.current, job);
+            const sseRes = applySetupSseEvent(
+              setupSyncRef.current,
+              job,
+              dualLaneWatermarkRef.current.retiredInstanceIds
+            );
             if (!sseRes.accepted) {
-              // F-M02: Reject stale, retired-instance, or duplicate terminal SSE BEFORE any side effect!
+              setupSyncRef.current = sseRes.nextState;
+              // F-M02 + C14-M03: Reject stale, retired-instance, or duplicate terminal SSE BEFORE any side effect!
               return;
             }
             const prevSetup = setupSyncRef.current.setup;
-            setupSyncRef.current = sseRes.nextState;
-            dualLaneWatermarkRef.current = syncDualLaneWatermarkWithSetup(
-              dualLaneWatermarkRef.current,
-              setupSyncRef.current
-            );
-            if (sseRes.nextState.setup !== prevSetup) {
-              setSetup(sseRes.nextState.setup);
+            const synced = reconcileSetupAndWatermark(sseRes.nextState, dualLaneWatermarkRef.current);
+            setupSyncRef.current = synced.setupSync;
+            dualLaneWatermarkRef.current = synced.watermark;
+            if (synced.setupSync.setup !== prevSetup) {
+              setSetup(synced.setupSync.setup);
             }
             if (sseRes.emitTerminalEffects) {
               invalidateCachedPrefix('setup:');
@@ -889,7 +909,10 @@ export default function App() {
             setup={setup}
             dualLaneWatermarkRef={dualLaneWatermarkRef}
             getSetupDaemonState={() => ({
-              retiredInstanceIds: setupSyncRef.current.retiredInstanceIds,
+              retiredInstanceIds: new Set([
+                ...setupSyncRef.current.retiredInstanceIds,
+                ...dualLaneWatermarkRef.current.retiredInstanceIds,
+              ]),
               activeInstanceId:
                 setupSyncRef.current.pendingSseJob?.instance_id ??
                 setupSyncRef.current.setup?.install_job?.instance_id ??
