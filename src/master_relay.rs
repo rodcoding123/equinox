@@ -132,6 +132,9 @@ struct WatchdogInner {
     /// double-spawning the same `(to_provider, canonical_checkout_key)` pair!
     in_flight_wake_keys: HashSet<(String, String)>,
     promoted_msg_ids: HashSet<String>,
+    /// M35-01: Serializes fast Relay failure/revocation against watchdog promotion under the
+    /// shared `state()` mutex so a failure arriving BEFORE promotion never gets overwritten!
+    revoked_session_ids: HashSet<String>,
 }
 
 impl Default for WatchdogInner {
@@ -147,6 +150,7 @@ impl Default for WatchdogInner {
             last_wake_by_key: HashMap::new(),
             in_flight_wake_keys: HashSet::new(),
             promoted_msg_ids: HashSet::new(),
+            revoked_session_ids: HashSet::new(),
         }
     }
 }
@@ -203,26 +207,67 @@ fn norm_provider(p: &str) -> String {
         .unwrap_or_else(|| p.trim().to_ascii_lowercase())
 }
 
-/// M34-03: Restores retry eligibility in watchdog state whenever an uncollected `queued` session
-/// expires or fails before delivery so its messages can be cleanly re-dispatched!
+/// M34-03 + M35-01: Restores retry eligibility in watchdog state AND records `session_id` in
+/// `revoked_session_ids` under the shared `state()` mutex so even a fast Relay failure arriving
+/// BEFORE watchdog promotion can NEVER be overridden by stale promotion bookkeeping!
 fn restore_uncollected_delivery_eligibility(
+    session_id: &str,
     target_provider: &str,
     repo_path: &str,
     revoked_msg_ids: &[String],
 ) {
-    if revoked_msg_ids.is_empty() {
-        return;
-    }
     let prov = norm_provider(target_provider);
     let ck = crate::config::canonical_repo_key(repo_path);
     if let Ok(mut g) = state().lock() {
+        if !session_id.is_empty() {
+            if g.revoked_session_ids.len() >= 512 {
+                g.revoked_session_ids.clear();
+            }
+            g.revoked_session_ids.insert(session_id.to_string());
+        }
         for mid in revoked_msg_ids {
             g.promoted_msg_ids.remove(mid);
         }
-        if !ck.is_empty() {
+        if !revoked_msg_ids.is_empty() && !ck.is_empty() {
             g.last_wake_by_key.remove(&(prov, ck));
         }
     }
+}
+
+/// M35-01: Serializes promotion commitment against concurrent revocation and live SQLite state!
+fn commit_watchdog_dispatch_promotion(
+    db: &Db,
+    sess: &SpawnedSession,
+    wake_key: &(String, String),
+    delivered_ids: &[String],
+    action_pt: String,
+    reservation_guard: &mut WakeReservationGuard,
+) -> bool {
+    let live_ok = db
+        .get_spawned_session(&sess.id)
+        .ok()
+        .flatten()
+        .map(|live| {
+            live.status != "failed"
+                && (delivered_ids.is_empty() || live.delivery_trusted)
+        })
+        .unwrap_or(false);
+    let mut g = state().lock().unwrap();
+    let was_revoked = g.revoked_session_ids.remove(&sess.id);
+    if was_revoked || !live_ok {
+        g.in_flight_wake_keys.remove(wake_key);
+        reservation_guard.disarm();
+        return false;
+    }
+    g.last_wake_by_key.insert(wake_key.clone(), Instant::now());
+    for mid in delivered_ids {
+        g.promoted_msg_ids.insert(mid.clone());
+    }
+    g.auto_wakes_triggered += 1;
+    g.last_action_pt = Some(action_pt);
+    g.in_flight_wake_keys.remove(wake_key);
+    reservation_guard.disarm();
+    true
 }
 
 fn sweep_project_key(raw: &str) -> String {
@@ -259,7 +304,12 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
         Err(_) => return 0,
     };
     let mut latest_reply_by_proj: HashMap<(String, String, String), chrono::DateTime<Utc>> = HashMap::new();
-    let mut latest_reply_by_msg_id: HashMap<(String, String, String), chrono::DateTime<Utc>> = HashMap::new();
+    // M35-02: Retain the authorizing `(session_id, reply_project)` alongside the reply timestamp
+    // so final acknowledgement revalidates live session trust inside a `BEGIN IMMEDIATE` tx!
+    let mut latest_reply_by_msg_id: HashMap<
+        (String, String, String),
+        (chrono::DateTime<Utc>, String, String),
+    > = HashMap::new();
     for m in &all_msgs {
         if !is_peer_provider(&m.from_provider) || is_synthetic_dispatch_subject(&m.subject) {
             continue;
@@ -286,15 +336,16 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
         // M31-03 + M31-04: Share ONE exact checkout-validated classifier with immediate ack!
         match db.classify_session_ack_scope(&from_p, &m.project, Some(&m.thread_id)) {
             crate::db::SessionAckScope::DeliveredIds(ids) => {
+                let tid_clean = m.thread_id.trim().to_string();
                 for mid in ids {
                     latest_reply_by_msg_id
                         .entry((from_p.clone(), to_p.clone(), mid))
                         .and_modify(|cur| {
-                            if dt_utc > *cur {
-                                *cur = dt_utc;
+                            if dt_utc > cur.0 {
+                                *cur = (dt_utc, tid_clean.clone(), m.project.clone());
                             }
                         })
-                        .or_insert(dt_utc);
+                        .or_insert_with(|| (dt_utc, tid_clean.clone(), m.project.clone()));
                 }
             }
             crate::db::SessionAckScope::SuppressFallback => {
@@ -329,16 +380,32 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
         let from_p = norm_provider(&m.from_provider);
         let to_p = norm_provider(&m.to_provider);
         let pk = sweep_project_key(&m.project);
-        let replied_by_id = latest_reply_by_msg_id
-            .get(&(to_p.clone(), from_p.clone(), m.id.clone()))
-            .map(|r| *r > dt_utc)
-            .unwrap_or(false);
+        // M35-02: For session-scoped deliveries, ALWAYS revalidate live session trust atomically
+        // inside `BEGIN IMMEDIATE` before marking `m.id` read (never trust a stale pre-revocation cache!).
+        if let Some((reply_dt, ses_id, reply_proj)) =
+            latest_reply_by_msg_id.get(&(to_p.clone(), from_p.clone(), m.id.clone()))
+        {
+            if *reply_dt > dt_utc
+                && db
+                    .ack_message_if_session_still_trusted_atomic(
+                        &m.id,
+                        ses_id,
+                        &to_p,
+                        &from_p,
+                        reply_proj,
+                    )
+                    .unwrap_or(false)
+            {
+                healed += 1;
+                continue;
+            }
+        }
         let replied_by_proj = !pk.is_empty()
             && latest_reply_by_proj
                 .get(&(to_p, from_p, pk))
                 .map(|r| *r > dt_utc)
                 .unwrap_or(false);
-        if replied_by_id || replied_by_proj {
+        if replied_by_proj {
             if db.mark_agent_message_status(&m.id, "read").unwrap_or(false) {
                 healed += 1;
             }
@@ -851,7 +918,17 @@ async fn spawn_provider_session_internal(
     // reply routing (`reply_project`) so checkouts like `/repos/global` or `/repos/App` NEVER
     // emit bare `project="global"` or `project="App"` in generated `equinox_agent_send` instructions!
     let reply_project = repo_clean.clone();
-    let requester = norm_provider(&req.requested_by);
+    // M35-03: Require a canonical requester identity (`claude | codex | gemini | dashboard`) so
+    // generated reply instructions ALWAYS produce a verifiable, completable `to_provider`!
+    let requester = match crate::db::canonical_peer_provider(&req.requested_by) {
+        Some(p @ ("claude" | "codex" | "gemini" | "dashboard")) => p.to_string(),
+        _ => {
+            return Err(anyhow!(
+                "Solicitante inválido `{}`. Use `claude`, `codex`, `gemini` ou `dashboard`.",
+                req.requested_by
+            ));
+        }
+    };
     let now = Utc::now().to_rfc3339();
     let sid = format!("ses_{}", &Uuid::new_v4().simple().to_string()[..10]);
     // M32-04: Always direct replies back to `requester` (including `"dashboard"`) so immediate
@@ -1249,10 +1326,67 @@ pub fn ack_spawned_session(
         &now,
         crate::db::SessionTransitionActor::ExternalRelay,
     )?;
-    restore_uncollected_delivery_eligibility(&sess.target_provider, &sess.repo_path, &revoked_ids);
+    if !revoked_ids.is_empty() || sess.status == "failed" {
+        restore_uncollected_delivery_eligibility(
+            &sess.id,
+            &sess.target_provider,
+            &sess.repo_path,
+            &revoked_ids,
+        );
+    }
     record_antigravity_relay_heartbeat();
     let _ = tx.send(json!({"type": "master_relay_updated", "session_id": sess.id}).to_string());
     Ok(sess)
+}
+
+/// M35-07 + L35-02: Revalidates checkout integrity and enqueue-time canonical identity for every
+/// queued dispatch BEFORE returning executable prompts to the Antigravity Relay Daemon.
+/// Invalidated worktrees/checkouts are atomically failed with delivery trust & `[Spawn]`
+/// notification revocation and full retry-eligibility restoration!
+pub fn list_validated_queued_dispatches(
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    provider: Option<&str>,
+    limit: usize,
+) -> Vec<SpawnedSession> {
+    let raw = db
+        .list_queued_dispatches_with_expected_keys(provider, limit)
+        .unwrap_or_default();
+    let mut valid = Vec::with_capacity(raw.len());
+    for (sess, stored_ck_opt) in raw {
+        let p = Path::new(&sess.repo_path);
+        let integrity_ok = crate::config::validate_checkout_git_integrity(p);
+        let identity_ok = match stored_ck_opt.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(exp_ck) => crate::config::canonical_repo_key(&sess.repo_path) == exp_ck,
+            None => true,
+        };
+        if integrity_ok && identity_ok {
+            valid.push(sess);
+        } else {
+            let now = Utc::now().to_rfc3339();
+            if let Ok((failed_sess, revoked_ids)) = db.transition_spawned_session_with_revoked(
+                &sess.id,
+                "failed",
+                None,
+                Some("Despacho cancelado: checkout ausente ou alterado antes da coleta.".into()),
+                Some("Checkout invalidado antes da coleta do Relay.".into()),
+                &now,
+                crate::db::SessionTransitionActor::InternalDaemon,
+            ) {
+                restore_uncollected_delivery_eligibility(
+                    &failed_sess.id,
+                    &failed_sess.target_provider,
+                    &failed_sess.repo_path,
+                    &revoked_ids,
+                );
+                let _ = tx.send(
+                    json!({"type": "master_relay_updated", "session_id": failed_sess.id})
+                        .to_string(),
+                );
+            }
+        }
+    }
+    valid
 }
 
 /// Spawns the 45-second Proactive Flow Watchdog inside `equinox serve`.
@@ -1272,13 +1406,27 @@ pub fn spawn_watchdog_loop(
     });
 }
 
-/// M30-02: Explicit alias resolution table separating exact canonical checkout paths from
-/// human display/basename aliases, explicitly flagging colliding aliases as `Ambiguous` instead
-/// of silently guessing via first-writer-wins!
+/// M30-02 + H35-01: Explicit alias resolution table separating exact canonical checkout paths
+/// from human display/basename aliases, retaining invalidated registrations as `Blocked` so
+/// neither aliases nor colliding siblings can silently reroute to a live checkout!
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WatchdogAliasTarget {
     Unique { canon_key: String, repo_path: String },
+    Blocked,
     Ambiguous,
+}
+
+fn path_is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {
+    if candidate_norm.is_empty() || ancestor_norm.is_empty() {
+        return false;
+    }
+    if candidate_norm == ancestor_norm {
+        return true;
+    }
+    candidate_norm
+        .strip_prefix(ancestor_norm)
+        .map(|rest| rest.starts_with('/'))
+        .unwrap_or(false)
 }
 
 /// H34-01: Normalizes a raw directory path WITHOUT Git-root folding so `WatchdogRepoIndex`
@@ -1321,9 +1469,12 @@ fn normalize_raw_dir_identity(raw: &str) -> String {
 struct WatchdogRepoIndex {
     exact_by_canon: HashMap<String, String>,
     alias_by_name: HashMap<String, WatchdogAliasTarget>,
-    /// H34-01: Raw directory identities of every registered checkout BEFORE Git-root folding,
-    /// preventing an invalidated nested checkout from silently collapsing into its live parent!
+    /// H34-01 + H35-01: Raw directory identities of every registered checkout BEFORE Git-root
+    /// folding, preventing invalidated checkouts OR their descendants from collapsing into parents!
     registered_exact_dirs: HashSet<String>,
+    /// H35-01: Registered checkout paths whose directory disappeared OR whose `.git` marker
+    /// vanished (invalidated container worktree OR collapsed onto an ancestor Git root).
+    invalidated_checkouts: HashSet<String>,
 }
 
 impl WatchdogRepoIndex {
@@ -1349,7 +1500,26 @@ impl WatchdogRepoIndex {
                     self.alias_by_name.insert(key, WatchdogAliasTarget::Ambiguous);
                 }
             }
+            Some(WatchdogAliasTarget::Blocked) => {
+                self.alias_by_name.insert(key, WatchdogAliasTarget::Ambiguous);
+            }
             Some(WatchdogAliasTarget::Ambiguous) => {}
+        }
+    }
+
+    fn insert_blocked_alias(&mut self, raw_alias: &str) {
+        let key = raw_alias.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "global" || key.contains('/') || key.contains('\\') {
+            return;
+        }
+        match self.alias_by_name.get(&key) {
+            None => {
+                self.alias_by_name.insert(key, WatchdogAliasTarget::Blocked);
+            }
+            Some(WatchdogAliasTarget::Unique { .. }) => {
+                self.alias_by_name.insert(key, WatchdogAliasTarget::Ambiguous);
+            }
+            Some(WatchdogAliasTarget::Blocked | WatchdogAliasTarget::Ambiguous) => {}
         }
     }
 
@@ -1362,18 +1532,38 @@ impl WatchdogRepoIndex {
         if !raw_norm.is_empty() {
             self.registered_exact_dirs.insert(raw_norm.clone());
         }
-        // H34-01: Never index an invalidated worktree (inside a worktree container whose `.git`
-        // disappeared) as a live checkout or fold it into a parent!
-        if crate::config::is_inside_worktree_container(p)
-            && crate::config::resolve_git_toplevel_path(p).is_none()
-        {
+        // H34-01 + H35-01: Detect invalidated registered checkouts RIGHT AT INDEX TIME:
+        // (1) directory missing, (2) inside a worktree container without intact `.git`, OR
+        // (3) registered checkout whose `.git` vanished and walked upward into a strict ancestor!
+        // Retain its path in `invalidated_checkouts` AND its aliases as `Blocked`/`Ambiguous`
+        // so neither descendants nor sibling basename aliases can reroute silently!
+        let git_root_opt = crate::config::resolve_git_toplevel_path(p);
+        let collapsed_to_ancestor = git_root_opt
+            .as_ref()
+            .map(|root| {
+                let root_norm = normalize_raw_dir_identity(&root.to_string_lossy());
+                !root_norm.is_empty() && root_norm != raw_norm
+            })
+            .unwrap_or(false);
+        let is_invalidated = !p.is_dir()
+            || !crate::config::validate_checkout_git_integrity(p)
+            || collapsed_to_ancestor;
+        if is_invalidated {
+            if !raw_norm.is_empty() {
+                self.invalidated_checkouts.insert(raw_norm);
+            }
+            if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+                self.insert_blocked_alias(dn);
+            }
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                self.insert_blocked_alias(fname);
+            }
             return;
         }
         let canon = crate::config::canonical_repo_key(repo_path);
         if canon.is_empty() {
             return;
         }
-        // Prefer the actual root path (where `raw_norm == canon`) over a collapsed subdirectory!
         match self.exact_by_canon.get(&canon) {
             None => {
                 self.exact_by_canon.insert(canon.clone(), repo_path.to_string());
@@ -1394,18 +1584,29 @@ impl WatchdogRepoIndex {
     }
 
     /// Resolves an exact checkout path OR unambiguous display/basename alias into
-    /// `(canonical_checkout_key, authoritative_repo_path)`. Returns `None` for `"global"`,
-    /// unknown, invalidated worktrees, unexpected ancestor substitutions of separately registered
-    /// checkouts, or `Ambiguous` aliases so autonomous dispatch NEVER routes arbitrarily!
+    /// `(canonical_checkout_key, authoritative_repo_path)`. Enforces:
+    /// - `H35-01`: Rejects invalidated checkouts, ALL descendants of invalidated checkouts
+    ///   (e.g. `/P/custom/src`), blocked/ambiguous aliases, and unexpected ancestor crossing past
+    ///   any deeper independently registered checkout boundary!
+    /// - `M35-06`: Permits legitimate descendants of healthy linked worktrees (e.g.
+    ///   `/P/.equinox-worktrees/live/src` -> `/P/.equinox-worktrees/live`).
     fn resolve(&self, raw: &str) -> Option<(String, String)> {
         if raw.trim().is_empty() {
             return None;
         }
         if raw.contains('/') || raw.contains('\\') {
             let p = Path::new(raw);
-            if crate::config::is_inside_worktree_container(p)
-                && crate::config::resolve_git_toplevel_path(p).is_none()
+            let raw_norm = normalize_raw_dir_identity(raw);
+            // H35-01: Reject any path equal to OR descending from an invalidated registered checkout!
+            if !raw_norm.is_empty()
+                && self
+                    .invalidated_checkouts
+                    .iter()
+                    .any(|inv| path_is_same_or_descendant(&raw_norm, inv))
             {
+                return None;
+            }
+            if !crate::config::validate_checkout_git_integrity(p) {
                 return None;
             }
             let ck = crate::config::canonical_repo_key(raw);
@@ -1413,17 +1614,19 @@ impl WatchdogRepoIndex {
                 return None;
             }
             let rp = self.exact_by_canon.get(&ck)?;
-            // H34-01: If `raw` resolved to a DIFFERENT ancestor checkout (`raw_norm != rp_norm`),
-            // reject ancestor substitution whenever `raw` was independently registered as its own
-            // checkout (e.g. a nested worktree whose `.git` vanished BEFORE initial resolution!)
-            // OR sits inside any worktree container!
-            let raw_norm = normalize_raw_dir_identity(raw);
             let rp_norm = normalize_raw_dir_identity(rp);
-            if raw_norm != rp_norm
-                && (self.registered_exact_dirs.contains(&raw_norm)
-                    || crate::config::is_inside_worktree_container(p))
-            {
-                return None;
+            // H35-01 + M35-06: Only reject ancestor substitution if a MORE SPECIFIC independently
+            // registered checkout boundary sits between `rp` and `raw` (so legitimate descendants
+            // of a healthy worktree like `.equinox-worktrees/live/src` resolve cleanly to `live`!).
+            if raw_norm != rp_norm {
+                let crosses_registered_boundary = self.registered_exact_dirs.iter().any(|reg| {
+                    reg != &rp_norm
+                        && reg.len() > rp_norm.len()
+                        && path_is_same_or_descendant(&raw_norm, reg)
+                });
+                if crosses_registered_boundary {
+                    return None;
+                }
             }
             Some((ck, rp.clone()))
         } else {
@@ -1435,7 +1638,7 @@ impl WatchdogRepoIndex {
                 Some(WatchdogAliasTarget::Unique { canon_key, repo_path }) => {
                     Some((canon_key.clone(), repo_path.clone()))
                 }
-                Some(WatchdogAliasTarget::Ambiguous) | None => None,
+                Some(WatchdogAliasTarget::Blocked | WatchdogAliasTarget::Ambiguous) | None => None,
             }
         }
     }
@@ -1544,6 +1747,7 @@ async fn run_watchdog_patrol_core(
                     "Watchdog expired stale spawned session"
                 );
                 restore_uncollected_delivery_eligibility(
+                    &exp.id,
                     &exp.target_provider,
                     &exp.repo_path,
                     &exp.revoked_msg_ids,
@@ -1870,25 +2074,24 @@ async fn run_watchdog_patrol_core(
         )
         .await;
 
-        // M30-04 + M30-05: Commit cooldown & promote ONLY the delivered messages AFTER successful
-        // dispatch inside the same mutex acquisition that releases `in_flight_wake_keys`! On error,
-        // `reservation_guard` drops and restores full retry eligibility.
-        if dispatch_res.is_ok() {
-            let mut g = state().lock().unwrap();
-            g.last_wake_by_key.insert(wake_key.clone(), Instant::now());
-            for mid in &delivered_ids {
-                g.promoted_msg_ids.insert(mid.clone());
-            }
-            g.auto_wakes_triggered += 1;
-            g.last_action_pt = Some(format!(
+        // M30-04 + M30-05 + M35-01: Commit cooldown & promote ONLY when the dispatched session
+        // is STILL live/trusted in SQLite AND has not been concurrently revoked!
+        if let Ok(sess) = dispatch_res {
+            let action_pt = format!(
                 "Watchdog acordou {} para {} recado(s) de {} em {}",
                 to_p.to_uppercase(),
                 delivered_msgs.len(),
                 from_lbl.to_uppercase(),
                 display_proj
-            ));
-            g.in_flight_wake_keys.remove(&wake_key);
-            reservation_guard.disarm();
+            );
+            let _ = commit_watchdog_dispatch_promotion(
+                db,
+                &sess,
+                &wake_key,
+                &delivered_ids,
+                action_pt,
+                &mut reservation_guard,
+            );
         }
     }
 }
@@ -5199,6 +5402,431 @@ mod tests {
         drop(db);
         drop(db2);
         drop(db3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cycle36_h35_01_m35_01_07_l35_01_02_hardening_suite() {
+        let base = std::env::temp_dir().join(format!("eq_c36_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let parent_p = base.join("ParentP");
+        std::fs::create_dir_all(parent_p.join(".git")).unwrap();
+        let parent_s = parent_p.to_string_lossy().to_string();
+
+        // H35-01 + M35-06: Exercise ALL 8 checkout-boundary cases!
+        let dead_eq_wt = parent_p.join(".equinox-worktrees").join("dead");
+        let dead_team_wt = parent_p.join("team-worktrees").join("dead");
+        let live_eq_wt = parent_p.join(".equinox-worktrees").join("live");
+        let live_eq_wt_src = live_eq_wt.join("src");
+        let custom_wt = parent_p.join("custom");
+        let custom_wt_src = custom_wt.join("src");
+        let parent_src = parent_p.join("src");
+        let dead_shared = parent_p.join(".equinox-worktrees").join("SharedApp");
+        let live_shared = base.join("OtherRoot").join("SharedApp");
+        for d in [
+            &dead_eq_wt,
+            &dead_team_wt,
+            &live_eq_wt_src,
+            &custom_wt_src,
+            &parent_src,
+            &dead_shared,
+            &live_shared,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(live_eq_wt.join(".git"), "gitdir: ../../.git/worktrees/live\n").unwrap();
+        std::fs::create_dir_all(live_shared.join(".git")).unwrap();
+
+        let dead_eq_s = dead_eq_wt.to_string_lossy().to_string();
+        let dead_team_s = dead_team_wt.to_string_lossy().to_string();
+        let live_eq_s = live_eq_wt.to_string_lossy().to_string();
+        let live_eq_src_s = live_eq_wt_src.to_string_lossy().to_string();
+        let custom_s = custom_wt.to_string_lossy().to_string();
+        let custom_src_s = custom_wt_src.to_string_lossy().to_string();
+        let parent_src_s = parent_src.to_string_lossy().to_string();
+        let dead_shared_s = dead_shared.to_string_lossy().to_string();
+        let live_shared_s = live_shared.to_string_lossy().to_string();
+
+        // (a) With parent `/P`, invalidated `/P/custom`, healthy `/P/.equinox-worktrees/live`, and
+        //     colliding dead+live `SharedApp` indexed:
+        let mut idx = WatchdogRepoIndex::default();
+        idx.index_repo(None, &parent_s);
+        idx.index_repo(None, &custom_s);
+        idx.index_repo(None, &live_eq_s);
+        idx.index_repo(None, &dead_shared_s);
+        idx.index_repo(None, &live_shared_s);
+        assert!(idx.resolve(&dead_eq_s).is_none(), "H35-01: .equinox-worktrees/dead rejected");
+        assert!(idx.resolve(&dead_team_s).is_none(), "H35-01: team-worktrees/dead rejected");
+        assert!(idx.resolve(&custom_s).is_none(), "H35-01: invalidated /P/custom rejected");
+        assert!(idx.resolve(&custom_src_s).is_none(), "H35-01: descendant /P/custom/src MUST be rejected!");
+        assert!(idx.resolve("custom").is_none(), "H35-01: alias `custom` MUST be blocked!");
+        assert!(
+            idx.resolve("SharedApp").is_none(),
+            "H35-01: Invalidated `.equinox-worktrees/SharedApp` MUST keep basename `SharedApp` ambiguous!"
+        );
+        assert_eq!(
+            idx.resolve(&parent_src_s).map(|(_, rp)| rp),
+            Some(parent_s.clone()),
+            "H35-01: Ordinary `/P/src` still resolves to `/P`"
+        );
+        assert_eq!(
+            idx.resolve(&live_eq_src_s).map(|(_, rp)| rp),
+            Some(live_eq_s.clone()),
+            "M35-06: Legitimate worktree subdir `.equinox-worktrees/live/src` MUST resolve to `.equinox-worktrees/live`!"
+        );
+        // Also verify reverse index order (live SharedApp first, then dead SharedApp) still blocks alias!
+        let mut idx_rev = WatchdogRepoIndex::default();
+        idx_rev.index_repo(None, &live_shared_s);
+        idx_rev.index_repo(None, &dead_shared_s);
+        assert!(idx_rev.resolve("SharedApp").is_none());
+        // (b) Without parent `/P` indexed: `/P/custom` losing `.git` MUST NOT be accepted with `/P` identity!
+        let mut idx_no_parent = WatchdogRepoIndex::default();
+        idx_no_parent.index_repo(None, &custom_s);
+        assert!(
+            idx_no_parent.resolve(&custom_s).is_none(),
+            "H35-01: Invalidated `/P/custom` without parent indexed MUST be rejected!"
+        );
+        assert!(idx_no_parent.resolve("custom").is_none());
+
+        // M35-07 + L35-02: Queued dispatch revalidates checkout integrity at collection time,
+        // atomically fails invalidated deliveries, revokes trust/IDs, AND retires `[Spawn]` notice!
+        let db = Db::open(&base.join("c36.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        let queued_wt = parent_p.join(".equinox-worktrees").join("queued_live");
+        std::fs::create_dir_all(&queued_wt).unwrap();
+        std::fs::write(queued_wt.join(".git"), "gitdir: ../../.git/worktrees/queued_live\n").unwrap();
+        let queued_wt_s = queued_wt.to_string_lossy().to_string();
+        let q_sess = spawn_provider_session(
+            db.clone(),
+            cfg.clone(),
+            engine.clone(),
+            tx.clone(),
+            SpawnSessionReq {
+                target_provider: "codex".into(),
+                requested_by: "claude".into(),
+                model: None,
+                repo_path: queued_wt_s.clone(),
+                project: None,
+                title: "Queued worktree mission".into(),
+                prompt: "Run inside queued_live".into(),
+                keep_listening: false,
+                allow_parallel: false,
+            },
+        )
+        .await
+        .unwrap();
+        // Verify unread `[Spawn {id}]` notification exists prior to invalidation
+        assert!(
+            db.list_agent_messages(Some("codex"), true, 10)
+                .unwrap()
+                .iter()
+                .any(|m| m.thread_id == q_sess.id && m.subject.starts_with("[Spawn ")),
+            "L35-02 setup: unread `[Spawn]` notice should exist before revocation"
+        );
+        // Strip `.git` marker BEFORE Relay collects dispatch queue!
+        std::fs::remove_file(queued_wt.join(".git")).unwrap();
+        let validated_queue = list_validated_queued_dispatches(&db, &tx, Some("codex"), 20);
+        assert!(
+            validated_queue.is_empty(),
+            "M35-07: Collection-time revalidation MUST NOT return invalidated queued worktree dispatch!"
+        );
+        let failed_q = db.get_spawned_session(&q_sess.id).unwrap().unwrap();
+        assert_eq!(failed_q.status, "failed");
+        assert!(!failed_q.delivery_trusted && failed_q.delivered_msg_ids.is_empty());
+        assert!(
+            !db.list_agent_messages(Some("codex"), true, 10)
+                .unwrap()
+                .iter()
+                .any(|m| m.thread_id == q_sess.id && m.subject.starts_with("[Spawn ")),
+            "L35-02: Revocation MUST retire obsolete unread `[Spawn]` inbox notification!"
+        );
+
+        // M35-01: Test BOTH orderings — Failure BEFORE Promotion AND Promotion BEFORE Failure -> 0 promoted, 0 cooldown!
+        let m35_01_dir = base.join("M3501Repo");
+        std::fs::create_dir_all(&m35_01_dir).unwrap();
+        let m35_01_s = m35_01_dir.to_string_lossy().to_string();
+        let wake_k = ("codex".to_string(), crate::config::canonical_repo_key(&m35_01_s));
+        let sess_race = SpawnedSession {
+            id: "ses_race_fail_first".into(),
+            target_provider: "codex".into(),
+            requested_by: "claude".into(),
+            model: None,
+            repo_path: m35_01_s.clone(),
+            project: "M3501Repo".into(),
+            title: "[Auto-Wake] race".into(),
+            prompt: "p".into(),
+            mode: "antigravity_queue".into(),
+            status: "queued".into(),
+            external_session_id: None,
+            output_summary: None,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            delivered_msg_ids: vec!["msg_race_fail_first".into()],
+            delivery_trusted: true,
+        };
+        db.insert_spawned_session(&sess_race).unwrap();
+        // Fast Relay failure arrives BEFORE watchdog commits promotion!
+        let _ = ack_spawned_session(
+            &db,
+            &tx,
+            &sess_race.id,
+            AckSpawnedSessionReq {
+                status: "failed".into(),
+                external_session_id: None,
+                output_summary: None,
+                error: Some("Relay could not open tab".into()),
+            },
+        )
+        .unwrap();
+        let mut guard1 = WakeReservationGuard::new(wake_k.clone());
+        let committed = commit_watchdog_dispatch_promotion(
+            &db,
+            &sess_race,
+            &wake_k,
+            &["msg_race_fail_first".to_string()],
+            "should skip".into(),
+            &mut guard1,
+        );
+        assert!(!committed, "M35-01: Promotion arriving AFTER Relay failure MUST NOT commit!");
+        {
+            let g = state().lock().unwrap();
+            assert!(!g.promoted_msg_ids.contains("msg_race_fail_first"));
+            assert!(!g.last_wake_by_key.contains_key(&wake_k));
+        }
+
+        // M35-02: Cached acknowledgement authority MUST NOT survive revocation!
+        let t_old = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_m35_02".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: m35_01_s.clone(),
+            subject: "Revocation race task".into(),
+            body: "work".into(),
+            thread_id: "thr_m35_02".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            session_outcome: None,
+            status: "unread".into(),
+            created_at: t_old.clone(),
+        })
+        .unwrap();
+        let sess_rev = SpawnedSession {
+            id: "ses_m35_02_rev".into(),
+            target_provider: "codex".into(),
+            requested_by: "claude".into(),
+            model: None,
+            repo_path: m35_01_s.clone(),
+            project: "M3501Repo".into(),
+            title: "[Auto-Wake] rev".into(),
+            prompt: "p".into(),
+            mode: "antigravity_queue".into(),
+            status: "queued".into(),
+            external_session_id: None,
+            output_summary: None,
+            error: None,
+            created_at: t_old.clone(),
+            started_at: None,
+            finished_at: None,
+            delivered_msg_ids: vec!["msg_m35_02".into()],
+            delivery_trusted: true,
+        };
+        db.insert_spawned_session(&sess_rev).unwrap();
+        // Step 1: Classify while trusted
+        assert_eq!(
+            db.classify_session_ack_scope("codex", &m35_01_s, Some(&sess_rev.id)),
+            crate::db::SessionAckScope::DeliveredIds(vec!["msg_m35_02".into()])
+        );
+        // Step 2: Revoke via pre-collection failure ACK
+        let _ = ack_spawned_session(
+            &db,
+            &tx,
+            &sess_rev.id,
+            AckSpawnedSessionReq {
+                status: "failed".into(),
+                external_session_id: None,
+                output_summary: None,
+                error: Some("failed before collection".into()),
+            },
+        )
+        .unwrap();
+        // Step 3: Attempt to apply previously cached authority -> MUST fail closed (false, still unread)!
+        assert!(
+            !db.ack_message_if_session_still_trusted_atomic(
+                "msg_m35_02",
+                &sess_rev.id,
+                "codex",
+                "claude",
+                &m35_01_s,
+            )
+            .unwrap(),
+            "M35-02: Cached acknowledgement MUST NOT mark message read after session revocation!"
+        );
+        assert!(
+            db.list_agent_messages(Some("codex"), true, 20)
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "msg_m35_02")
+        );
+
+        // M35-03: Non-canonical `frontier` requester rejected; default `dashboard` succeeds & completes!
+        assert!(
+            spawn_provider_session(
+                db.clone(),
+                cfg.clone(),
+                engine.clone(),
+                tx.clone(),
+                SpawnSessionReq {
+                    target_provider: "codex".into(),
+                    requested_by: "frontier".into(),
+                    model: None,
+                    repo_path: m35_01_s.clone(),
+                    project: None,
+                    title: "Legacy frontier requester".into(),
+                    prompt: "Should reject non-canonical requester".into(),
+                    keep_listening: false,
+                    allow_parallel: false,
+                },
+            )
+            .await
+            .is_err(),
+            "M35-03: Non-canonical requester `frontier` MUST be rejected!"
+        );
+        let dash_s = spawn_provider_session(
+            db.clone(),
+            cfg.clone(),
+            engine.clone(),
+            tx.clone(),
+            SpawnSessionReq {
+                target_provider: "codex".into(),
+                requested_by: "dashboard".into(),
+                model: None,
+                repo_path: m35_01_s.clone(),
+                project: None,
+                title: "Default dashboard requester".into(),
+                prompt: "Completable".into(),
+                keep_listening: false,
+                allow_parallel: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dash_s.prompt.contains("to_provider=\"dashboard\""));
+        let _ = orchestrator::send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "dashboard".into(),
+                project: Some(m35_01_s.clone()),
+                subject: "Done".into(),
+                body: "OK".into(),
+                thread_id: Some(dash_s.id.clone()),
+                kind: None,
+                session_outcome: Some(crate::db::AgentMessageOutcome::Succeeded),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_spawned_session(&dash_s.id).unwrap().unwrap().status,
+            "succeeded",
+            "M35-03: Default `dashboard` requester session MUST complete cleanly!"
+        );
+
+        // M35-04: Immediate project-fallback ack rejects spoofed labels (`not-codex`, `openai-observer`)
+        // AND matches canonical aliases (`codex` <-> `openai`)!
+        let db4 = Db::open(&base.join("m35_04.db")).unwrap();
+        db4.insert_agent_message(&AgentMessage {
+            id: "msg_bcast_claude".into(),
+            from_provider: "claude".into(),
+            to_provider: "all".into(),
+            project: m35_01_s.clone(),
+            subject: "Broadcast".into(),
+            body: "FYI".into(),
+            thread_id: "thr_bcast".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            session_outcome: None,
+            status: "unread".into(),
+            created_at: t_old.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            db4.ack_replied_peer_messages_for_thread("not-codex", "claude", &m35_01_s, None).unwrap(),
+            0,
+            "M35-04: Spoofed `not-codex` MUST NOT ack `claude -> all` broadcast!"
+        );
+        assert_eq!(
+            db4.ack_replied_peer_messages_for_thread("openai-observer", "claude", &m35_01_s, None)
+                .unwrap(),
+            0,
+            "M35-04: Spoofed `openai-observer` MUST NOT ack `claude -> all` broadcast!"
+        );
+        db4.insert_agent_message(&AgentMessage {
+            id: "msg_to_openai_alias".into(),
+            from_provider: "claude".into(),
+            to_provider: "openai".into(),
+            project: parent_s.clone(),
+            subject: "Alias target".into(),
+            body: "Work".into(),
+            thread_id: "thr_alias".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            session_outcome: None,
+            status: "unread".into(),
+            created_at: t_old,
+        })
+        .unwrap();
+        assert_eq!(
+            db4.ack_replied_peer_messages_for_thread("codex", "claude", &parent_s, None).unwrap(),
+            1,
+            "M35-04: Canonical `codex` reply MUST acknowledge message stored with supported alias `openai`!"
+        );
+
+        // M35-05: ALL 6 Claude autonomous output classification cases!
+        for (label, payload) in [
+            ("metadata-only", r#"{"session_id":"only-meta"}"#),
+            ("null-result", r#"{"type":"result","result":null}"#),
+            (
+                "pretty-printed-error-then-meta",
+                "{\n  \"is_error\": true,\n  \"result\": \"Pretty rate limit\"\n}\n{\n  \"session_id\": \"s1\"\n}",
+            ),
+            (
+                "error-array-then-ok-obj",
+                "[{\"is_error\":true,\"result\":\"Array boom\"}]\n{\"type\":\"result\",\"result\":\"ok\"}",
+            ),
+        ] {
+            assert!(
+                providers::classify_autonomous_cli_outcome("claude", true, Some(0), payload, "", None, "", None)
+                    .is_err(),
+                "M35-05: Autonomous Claude classifier MUST reject `{label}`!"
+            );
+        }
+        let valid_claude = providers::classify_autonomous_cli_outcome(
+            "claude",
+            true,
+            Some(0),
+            "{\"type\":\"result\",\"result\":\"Done\",\"session_id\":\"s_ok\"}\n{\"session_id\":\"s_ok\"}",
+            "",
+            None,
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(valid_claude, ("Done".to_string(), Some("s_ok".to_string())));
+
+        // L35-01: Strict 4-value MCP outcome parsing contract (NO undocumented aliases!)
+        assert_eq!(crate::db::AgentMessageOutcome::parse("progress"), Some(crate::db::AgentMessageOutcome::Progress));
+        assert_eq!(crate::db::AgentMessageOutcome::parse("blocked"), Some(crate::db::AgentMessageOutcome::Blocked));
+        assert_eq!(crate::db::AgentMessageOutcome::parse("succeeded"), Some(crate::db::AgentMessageOutcome::Succeeded));
+        assert_eq!(crate::db::AgentMessageOutcome::parse("failed"), Some(crate::db::AgentMessageOutcome::Failed));
+        assert_eq!(crate::db::AgentMessageOutcome::parse("completed"), None);
+        assert_eq!(crate::db::AgentMessageOutcome::parse("done"), None);
+        assert_eq!(crate::db::AgentMessageOutcome::parse("error"), None);
+
+        drop(db);
+        drop(db4);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

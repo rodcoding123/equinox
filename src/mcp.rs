@@ -1228,7 +1228,9 @@ async fn dispatch_tool_call(
                 requested_by: args
                     .get("requested_by")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("frontier")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("dashboard")
                     .to_string(),
                 model: args.get("model").and_then(|v| v.as_str()).map(String::from),
                 repo_path: args
@@ -1730,7 +1732,11 @@ fn mcp_tool_definitions() -> Value {
                 "required": ["target_provider", "repo_path", "title", "prompt"],
                 "properties": {
                     "target_provider": { "type": "string", "enum": ["claude", "codex", "gemini", "local"] },
-                    "requested_by": { "type": "string", "description": "Your provider name (claude|codex|gemini)" },
+                    "requested_by": {
+                        "type": "string",
+                        "enum": ["claude", "codex", "gemini", "dashboard"],
+                        "description": "Canonical requester identity (claude|codex|gemini|dashboard); defaults to `dashboard`."
+                    },
                     "model": { "type": "string", "description": "Optional model override (e.g. sonnet, opus, gpt-6.3-astra:high, gemini-4-neon-xhigh)" },
                     "repo_path": { "type": "string" },
                     "project": { "type": "string" },

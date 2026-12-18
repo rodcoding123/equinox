@@ -726,24 +726,48 @@ async fn run_claude_arena_prompt(
         })
 }
 
+fn push_json_objects_recursive(val: serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    match val {
+        serde_json::Value::Object(_) => out.push(val),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                push_json_objects_recursive(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// M35-05: Parses ALL complete JSON values (single-line, pretty-printed multi-line, concatenated
+/// streams, and nested arrays) via `serde_json::StreamDeserializer` so mixed/multi-line output can
+/// never conceal an explicit error object or array entry!
 fn extract_claude_json_objects(stdout: &str) -> Vec<serde_json::Value> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(arr) = val.as_array() {
-            return arr.iter().filter(|v| v.is_object()).cloned().collect();
+    let mut out = Vec::new();
+    let bytes = stdout.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != b'{' && bytes[pos] != b'[' {
+            pos += 1;
         }
-        if val.is_object() {
-            return vec![val];
+        if pos >= bytes.len() {
+            break;
+        }
+        let slice = &stdout[pos..];
+        let mut stream =
+            serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(val)) => {
+                let consumed = stream.byte_offset();
+                push_json_objects_recursive(val, &mut out);
+                pos += consumed.max(1);
+            }
+            Some(Err(_)) | None => {
+                // `{` and `[` are single-byte ASCII, so `pos + 1` is always a valid UTF-8 boundary.
+                pos += 1;
+            }
         }
     }
-    stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-        .filter(|v| v.is_object())
-        .collect()
+    out
 }
 
 fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
@@ -774,21 +798,18 @@ pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromp
     if objs.is_empty() {
         return Err(anyhow!("Saída JSON inválida do Claude CLI"));
     }
-    // M34-05: Scan ALL JSON objects for explicit errors FIRST so trailing metadata lines
-    // (e.g. `{"session_id":"..."}`) can NEVER conceal an earlier `{"is_error":true,...}`!
+    // M34-05 + M35-05: Scan ALL JSON objects (including flattened arrays & pretty-printed blocks)
+    // for explicit errors FIRST so trailing metadata or later objects can NEVER mask a failure!
     if let Some(err_msg) = find_claude_explicit_error(&objs) {
         return Err(anyhow!("{err_msg}"));
     }
-    // M34-05: Require a valid Claude result envelope (`result` string or `type=="result"`) rather
-    // than accepting an arbitrary trailing metadata JSON line as an empty successful completion!
+    // M34-05 + M35-05: Strictly require a non-null string `"result"` envelope (rejects both
+    // metadata-only objects like `{"session_id":...}` AND `{"type":"result","result":null}`!).
     let val = objs
         .iter()
         .rev()
-        .find(|v| {
-            v.get("result").and_then(|r| r.as_str()).is_some()
-                || v.get("type").and_then(|t| t.as_str()) == Some("result")
-        })
-        .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` válido"))?;
+        .find(|v| v.get("result").and_then(|r| r.as_str()).is_some())
+        .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` textual válido"))?;
 
     let content = val
         .get("result")
@@ -1235,6 +1256,9 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     format_diag(stdout)
                 ));
             }
+            // M35-05: Autonomous Claude always executes with `--output-format json` — require a
+            // valid structured result envelope and propagate parsing failures instead of falling
+            // back to raw stdout as success!
             match parse_claude_json_output(stdout, 1000) {
                 Ok(parsed) => {
                     if !ok {
@@ -1247,12 +1271,10 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     });
                     Ok((parsed.content, sid))
                 }
-                Err(_) => {
-                    if !ok {
-                        return Err(anyhow!("Claude falhou ({})", format_diag(stdout)));
-                    }
-                    Ok((stdout.to_string(), None))
-                }
+                Err(parse_err) => Err(anyhow!(
+                    "Claude retornou saída estruturada inválida ({parse_err}; {})",
+                    format_diag(stdout)
+                )),
             }
         }
         "codex" => {

@@ -2180,10 +2180,12 @@ async fn get_master_dispatch_queue(
     {
         crate::master_relay::record_antigravity_relay_heartbeat();
     }
-    let items = state
-        .db
-        .list_queued_dispatches(q.provider.as_deref(), 20)
-        .unwrap_or_default();
+    let items = crate::master_relay::list_validated_queued_dispatches(
+        &state.db,
+        &state.tx,
+        q.provider.as_deref(),
+        20,
+    );
     Json(json!({ "items": items, "count": items.len() }))
 }
 
