@@ -678,6 +678,10 @@ async fn dispatch_tool_call(
                     ))?),
                     None => None,
                 },
+                session_claim_token: args
+                    .get("session_claim_token")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
             };
             let saved = crate::orchestrator::send_agent_message(db, tx, req)
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -1560,6 +1564,10 @@ fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["progress", "blocked", "succeeded", "failed"],
                         "description": "Explicit structured lifecycle outcome for relay sessions: use 'progress' or 'blocked' for intermediate updates (keeps reservation active), and 'succeeded' or 'failed' ONLY when the session reaches its terminal outcome."
+                    },
+                    "session_claim_token": {
+                        "type": "string",
+                        "description": "Relay collector ownership token (`clm_...`) required when completing a claimed `antigravity_queue` session via terminal `session_outcome` (`succeeded` | `failed`)."
                     }
                 },
                 "required": ["from_provider", "to_provider", "subject", "body"]

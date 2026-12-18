@@ -1339,7 +1339,9 @@ pub fn snapshot_checkout_identity_strict(path_raw: &str) -> std::result::Result<
             }
         }
         GitCheckoutState::ConfirmedNonGit => {
-            let ci = path_is_case_insensitive_with_root(&canon_p, None);
+            // M39-04: Pass `Some(&canon_p)` so case-sensitivity probing NEVER initiates a secondary
+            // `resolve_git_toplevel_path` walk — guaranteeing a strict single-observation snapshot!
+            let ci = path_is_case_insensitive_with_root(&canon_p, Some(&canon_p));
             let key = format_resolved_checkout_path(&canon_p, is_posix_abs, ci);
             if key.is_empty() {
                 Err(format!("Chave canônica vazia para `{path_raw}`."))
@@ -1383,30 +1385,67 @@ pub fn validate_persisted_session_checkout(
     live_ck == exp_ck
 }
 
-/// M38-04: Validates real Git `HEAD` syntax — either a symbolic ref (`ref: refs/...`) or a valid
-/// 40-char (SHA-1) / 64-char (SHA-256) hexadecimal object ID.
+/// M38-04 + M39-04: Validates real Git `HEAD` syntax matching `git-check-ref-format(1)`:
+/// - Rejects multi-line `HEAD` files (only ONE non-empty line permitted)
+/// - Symbolic refs (`ref: refs/...`) must have >=2 non-empty `/`-separated components, no `//`,
+///   no `..`, no `@{`, no component starting with `.` or ending with `.` or `.lock`, and no
+///   forbidden characters (`~ ^ : ? * [ \`, whitespace, ASCII control/DEL)
+/// - Detached HEAD must be a 40-char (SHA-1) or 64-char (SHA-256) hexadecimal object ID.
 fn is_valid_git_head_content(raw: &str) -> bool {
-    let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
+    let mut non_empty = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+    let Some(first) = non_empty.next() else {
         return false;
     };
+    if non_empty.next().is_some() {
+        return false;
+    }
     if let Some(target) = first.strip_prefix("ref:") {
         let r = target.trim();
-        return r.starts_with("refs/")
-            && r.len() > 5
-            && !r.ends_with('/')
-            && !r.ends_with('.')
-            && !r.contains("..")
-            && !r.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !r.starts_with("refs/")
+            || r.ends_with('/')
+            || r.ends_with('.')
+            || r.contains("//")
+            || r.contains("..")
+            || r.contains("@{")
+        {
+            return false;
+        }
+        if r.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        }) {
+            return false;
+        }
+        let parts: Vec<&str> = r.split('/').collect();
+        if parts.len() < 2 {
+            return false;
+        }
+        return parts.iter().all(|comp| {
+            !comp.is_empty()
+                && !comp.starts_with('.')
+                && !comp.ends_with('.')
+                && !comp.ends_with(".lock")
+        });
     }
     (first.len() == 40 || first.len() == 64) && first.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// M38-04 + CL-L38-04: Parses `worktree = <path>` inside the `[core]` section of a Git `config`
-/// file so genuine submodule/separate-git-dir `.git` pointers prove checkout ownership while
-/// unowned hijacked main `.git` directories are rejected!
-fn parse_git_config_core_worktree(git_dir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(git_dir.join("config")).ok()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoreWorktreeConfig {
+    None,
+    Unique(PathBuf),
+    Ambiguous,
+}
+
+/// M38-04 + M39-04 + CL-L38-04: Parses ALL `[core] worktree = <path>` declarations in
+/// `<git_dir>/config` and rejects conflicting/ambiguous multi-declarations!
+fn parse_git_config_core_worktree(git_dir: &Path) -> CoreWorktreeConfig {
+    let Ok(raw) = std::fs::read_to_string(git_dir.join("config")) else {
+        return CoreWorktreeConfig::None;
+    };
     let mut in_core = false;
+    let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
@@ -1423,18 +1462,65 @@ fn parse_git_config_core_worktree(git_dir: &Path) -> Option<PathBuf> {
         if let Some((k, v)) = t.split_once('=') {
             if k.trim().eq_ignore_ascii_case("worktree") {
                 let val = v.trim().trim_matches('"');
-                if !val.is_empty() {
-                    let wp = Path::new(val);
-                    return Some(if wp.is_absolute() {
-                        wp.to_path_buf()
-                    } else {
-                        git_dir.join(wp)
-                    });
+                if val.is_empty() {
+                    return CoreWorktreeConfig::Ambiguous;
+                }
+                let wp = Path::new(val);
+                let resolved = if wp.is_absolute() {
+                    wp.to_path_buf()
+                } else {
+                    git_dir.join(wp)
+                };
+                let canon = std::fs::canonicalize(&resolved).ok();
+                match &found {
+                    None => found = Some((resolved, canon)),
+                    Some((prev_raw, prev_canon)) => {
+                        let same = match (prev_canon, &canon) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => prev_raw == &resolved,
+                        };
+                        if !same {
+                            return CoreWorktreeConfig::Ambiguous;
+                        }
+                    }
                 }
             }
         }
     }
-    None
+    match found {
+        Some((p, _)) => CoreWorktreeConfig::Unique(p),
+        None => CoreWorktreeConfig::None,
+    }
+}
+
+/// CL-L39-02 + M39-04: Validates directory `.git` entries, enforcing ownership when `.git` is a
+/// symlink so `/A/.git -> /B/.git` cannot hijack another checkout's main Git directory!
+fn validate_git_dir_entry(checkout_root: &Path, dot_git: &Path) -> bool {
+    if !is_valid_git_admin_dir(dot_git) {
+        return false;
+    }
+    let (Ok(canon_git), Ok(canon_root)) = (
+        std::fs::canonicalize(dot_git),
+        std::fs::canonicalize(checkout_root),
+    ) else {
+        return false;
+    };
+    let wt_cfg = parse_git_config_core_worktree(&canon_git);
+    if canon_git.parent() == Some(canon_root.as_path()) {
+        return match wt_cfg {
+            CoreWorktreeConfig::None => true,
+            CoreWorktreeConfig::Unique(cfg_wt) => std::fs::canonicalize(&cfg_wt)
+                .map(|actual| actual == canon_root)
+                .unwrap_or(false),
+            CoreWorktreeConfig::Ambiguous => false,
+        };
+    }
+    match wt_cfg {
+        CoreWorktreeConfig::Unique(cfg_wt) => std::fs::canonicalize(&cfg_wt)
+            .map(|actual| actual == canon_root)
+            .unwrap_or(false),
+        CoreWorktreeConfig::None | CoreWorktreeConfig::Ambiguous => false,
+    }
 }
 
 /// M37-01 + M38-04: Validates that `git_dir` contains real Git administrative structure:
@@ -1524,10 +1610,10 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
         };
         return actual_canon == expected_canon;
     }
-    // Case B (M38-04 + CL-L38-04): Submodule or separate-git-dir `.git` pointer MUST prove
-    // ownership via `[core] worktree = ...` resolving back to `worktree_root` — rejecting arbitrary
-    // `.git` files pointing at an unrelated checkout's main `.git` directory!
-    let Some(cfg_wt) = parse_git_config_core_worktree(&resolved) else {
+    // Case B (M38-04 + M39-04 + CL-L38-04): Submodule or separate-git-dir `.git` pointer MUST prove
+    // unambiguous ownership via `[core] worktree = ...` resolving back to `worktree_root` —
+    // rejecting conflicting multi-declarations and arbitrary foreign main `.git` directories!
+    let CoreWorktreeConfig::Unique(cfg_wt) = parse_git_config_core_worktree(&resolved) else {
         return false;
     };
     let (Ok(expected_wt), Ok(actual_wt)) = (
@@ -1551,9 +1637,9 @@ pub fn validate_checkout_git_integrity(path: &Path) -> bool {
     )
 }
 
-/// H17-05 + H32-01 + H33-02 + M38-04: Fast, subprocess-free tri-state checkout classifier
-/// returning `ValidGitRoot(root)`, `ConfirmedNonGit`, `MalformedGit`, or `Missing` without ever
-/// walking upward past a corrupt `.git` marker or worktree container boundary into a parent repo!
+/// H17-05 + H32-01 + H33-02 + M38-04 + M39-04 + CL-L39-02: Fast, subprocess-free tri-state
+/// checkout classifier returning `ValidGitRoot(root)`, `ConfirmedNonGit` (ONLY when traversal
+/// genuinely reached the filesystem root!), `MalformedGit`, or `Missing`!
 pub fn inspect_git_checkout_state(path: &Path) -> GitCheckoutState {
     if !path.exists() {
         return GitCheckoutState::Missing;
@@ -1567,16 +1653,15 @@ pub fn inspect_git_checkout_state(path: &Path) -> GitCheckoutState {
         path.to_path_buf()
     };
     let mut cur = start_dir;
-    for step in 0..32 {
+    let mut reached_root = false;
+    for step in 0..256 {
         if step > 0 && is_worktree_container_dir(&cur) {
             return GitCheckoutState::MalformedGit;
         }
         let dot_git = cur.join(".git");
         if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
-            // M37-01 + M38-04: Validate real Git admin metadata + ownership; report `MalformedGit`
-            // explicitly instead of downgrading to non-Git or walking upward into a parent repo!
             let valid_marker = if dot_git.is_dir() {
-                is_valid_git_admin_dir(&dot_git)
+                validate_git_dir_entry(&cur, &dot_git)
             } else if dot_git.is_file() {
                 validate_linked_gitdir_file(&cur, &dot_git)
             } else {
@@ -1585,18 +1670,17 @@ pub fn inspect_git_checkout_state(path: &Path) -> GitCheckoutState {
             if !valid_marker {
                 return GitCheckoutState::MalformedGit;
             }
-            // H33-02: Re-verify the original requested path still exists before accepting any
-            // ancestor substitution so concurrent deletion during traversal cannot redirect!
             if step > 0 && !path.exists() {
                 return GitCheckoutState::MalformedGit;
             }
             return GitCheckoutState::ValidGitRoot(cur);
         }
         if !cur.pop() {
+            reached_root = true;
             break;
         }
     }
-    if is_inside_worktree_container(path) {
+    if !reached_root || is_inside_worktree_container(path) {
         return GitCheckoutState::MalformedGit;
     }
     GitCheckoutState::ConfirmedNonGit

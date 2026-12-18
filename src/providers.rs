@@ -799,25 +799,28 @@ fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
     None
 }
 
-/// M38-07: Identifies whether a Claude JSON object is an eligible terminal result envelope:
-/// - Explicitly typed `"type": "result"`, OR
-/// - Legacy untyped single-envelope JSON carrying `"result"` without a `"type"` field.
-/// Non-result event objects (e.g. `"type": "assistant"`, `"type": "tool_result"`, `"type": 123`)
-/// are NEVER accepted as terminal results even if they contain a `"result"` property!
-fn is_claude_result_envelope(v: &serde_json::Value) -> bool {
+/// M38-07 + M39-08: Identifies whether a Claude JSON object is an eligible terminal result
+/// envelope:
+/// - In multi-object streams (`allow_legacy_untyped == false`), ONLY explicitly typed
+///   `"type": "result"` envelopes are accepted!
+/// - In single-object outputs (`allow_legacy_untyped == true`), legacy untyped `{"result": "..."}`
+///   envelopes without `"type"` are also permitted.
+/// Non-result event objects (`"type": "assistant"`, `"type": 123`, etc.) are NEVER accepted!
+fn is_claude_result_envelope(v: &serde_json::Value, allow_legacy_untyped: bool) -> bool {
     match v.get("type") {
         Some(t) => t.as_str() == Some("result"),
-        None => v.get("result").is_some(),
+        None => allow_legacy_untyped && v.get("result").is_some(),
     }
 }
 
-/// M35-05 + M36-06 + M37-04 + CL-L37-04 + M38-07: Single-pass strict Claude `--output-format json`
-/// parser:
+/// M35-05 + M36-06 + M37-04 + CL-L37-04 + M38-07 + M39-08: Single-pass strict Claude
+/// `--output-format json` parser:
 /// - Parses top-level complete JSON values strictly ONCE (no double parsing, no nested-brace skip)
 /// - Rejects explicit error envelopes AND malformed non-boolean `is_error` fields
-/// - Accepts ONLY genuine terminal result envelopes (`type == "result"` or untyped legacy object),
-///   ignoring non-result event types even when they carry a textual `"result"` property
-/// - Symmetrically rejects ANY result envelope whose `"result"` is null, non-string, or empty
+/// - Rejects ANY result-carrying envelope (`"type":"result"` OR untyped object carrying `"result"`)
+///   whose `"result"` is null, empty, or non-string (stopping trailing `{"result":null}` concealers!)
+/// - Requires explicit `"type":"result"` in multi-object streams (restricting legacy untyped
+///   compatibility strictly to standalone single-object outputs!)
 /// - Extracts BOTH `content` and `session_id` strictly from the SAME validated result envelope!
 fn parse_claude_structured_envelope(
     stdout: &str,
@@ -827,8 +830,12 @@ fn parse_claude_structured_envelope(
     if let Some(err_msg) = find_claude_explicit_error(&objs) {
         return Err(anyhow!("{err_msg}"));
     }
+    let allow_legacy_untyped = objs.len() == 1;
     for v in &objs {
-        if is_claude_result_envelope(v) {
+        let declares_result_field =
+            v.get("type").and_then(|t| t.as_str()) == Some("result")
+                || (v.get("type").is_none() && v.get("result").is_some());
+        if declares_result_field {
             let valid_str = v
                 .get("result")
                 .and_then(|r| r.as_str())
@@ -845,7 +852,7 @@ fn parse_claude_structured_envelope(
         .iter()
         .rev()
         .find(|v| {
-            is_claude_result_envelope(v)
+            is_claude_result_envelope(v, allow_legacy_untyped)
                 && v.get("result")
                     .and_then(|r| r.as_str())
                     .map(|s| !s.trim().is_empty())
@@ -1051,6 +1058,9 @@ fn parse_codex_structured_jsonl(
             Some("turn.started") => {
                 last_turn_completed = false;
                 current_turn_msg = None;
+                // M39-08 + CL-L39-04: Clear previous turn's completed output at new-turn boundary
+                // so a subsequent turn without an agent_message can NEVER return stale output!
+                completed_turn_msg.clear();
             }
             Some("item.started") => {
                 last_turn_completed = false;
@@ -1075,9 +1085,8 @@ fn parse_codex_structured_jsonl(
             Some("turn.completed") => {
                 saw_any_turn_completed = true;
                 last_turn_completed = true;
-                if let Some(m) = current_turn_msg.take() {
-                    completed_turn_msg = m;
-                }
+                // M39-08 + CL-L39-04: Always replace completed turn message with THIS turn's output!
+                completed_turn_msg = current_turn_msg.take().unwrap_or_default();
                 if let Some(u) = val.get("usage") {
                     input_tokens += u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                     output_tokens += u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
@@ -1098,6 +1107,11 @@ fn parse_codex_structured_jsonl(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or(completed_turn_msg);
+    if content.trim().is_empty() {
+        return Err(anyhow!(
+            "Codex concluiu `turn.completed` sem resposta textual no turno final"
+        ));
+    }
 
     Ok(ParsedCodexJsonl {
         content,
@@ -1623,6 +1637,36 @@ mod tests {
             )
             .is_err(),
             "Benchmark Codex malformed JSONL MUST be rejected!"
+        );
+        // M39-08 + CL-L39-04: Reject multi-object untyped Claude envelopes, Codex reusing prior
+        // turn's answer when final turn has no message, and empty silent Codex `turn.completed`!
+        assert!(
+            parse_claude_json_output(
+                "{\"type\":\"system\",\"msg\":\"init\"}\n{\"result\":\"untyped in stream\"}",
+                100,
+            )
+            .is_err(),
+            "M39-08: Multi-object Claude stream MUST require explicit `type == \"result\"`!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                "{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Turn1\"}}\n{\"type\":\"turn.completed\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.completed\"}",
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "M39-08: Codex second completed turn without message MUST NOT return stale Turn1 output!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                "{\"type\":\"turn.completed\"}",
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "M39-08: Standalone empty Codex `turn.completed` without content MUST be rejected!"
         );
     }
 

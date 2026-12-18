@@ -146,6 +146,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/orchestrator/leases/{id}", delete(release_orchestrator_lease))
         .route("/api/orchestrator/messages", post(send_orchestrator_message))
         .route("/api/orchestrator/messages/{id}", patch(ack_orchestrator_message))
+        .route("/api/orchestrator/messages/{id}/rearm", post(rearm_orchestrator_message))
         .route("/api/orchestrator/missions", post(create_orchestrator_mission))
         .route("/api/orchestrator/missions/plan", post(plan_orchestrator_mission))
         .route("/api/orchestrator/missions/{id}/dispatch", post(dispatch_orchestrator_mission_wave))
@@ -2177,11 +2178,15 @@ async fn get_master_dispatch_queue(
     Query(q): Query<DispatchQueueQuery>,
 ) -> impl IntoResponse {
     if q.peek == Some(true) {
-        let items = state
+        return match state
             .db
             .list_queued_dispatches_peek(q.provider.as_deref(), 20)
-            .unwrap_or_default();
-        return Json(json!({ "items": items, "count": items.len(), "peek": true }));
+        {
+            Ok(items) => {
+                Json(json!({ "items": items, "count": items.len(), "peek": true })).into_response()
+            }
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     }
     if q.provider
         .as_deref()
@@ -2190,13 +2195,38 @@ async fn get_master_dispatch_queue(
     {
         crate::master_relay::record_antigravity_relay_heartbeat();
     }
-    let items = crate::master_relay::list_validated_queued_dispatches(
+    match crate::master_relay::try_list_validated_queued_dispatches(
         &state.db,
         &state.tx,
         q.provider.as_deref(),
         20,
-    );
-    Json(json!({ "items": items, "count": items.len() }))
+    ) {
+        Ok(items) => Json(json!({ "items": items, "count": items.len() })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// H39-02 + CL-L39-03: Explicit operator recovery endpoint to re-arm a message whose prior
+/// Relay delivery ended in `'uncertain_timeout'` or `'failed_after_handoff'` (NEVER re-arming
+/// `'active'` or `'completed'` deliveries!).
+async fn rearm_orchestrator_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.rearm_message_delivery(&id) {
+        Ok(true) => {
+            let _ = state
+                .tx
+                .send(json!({"type": "orchestrator_updated", "data": {"rearmed_message_id": id}}).to_string());
+            Json(json!({ "ok": true, "rearmed": true, "message_id": id })).into_response()
+        }
+        Ok(false) => err_json(
+            StatusCode::CONFLICT,
+            "Mensagem não está em estado elegível para rearmamento (`uncertain_timeout` ou `failed_after_handoff`).".to_string(),
+        )
+        .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn ack_master_session(

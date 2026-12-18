@@ -67,6 +67,10 @@ pub struct SendAgentMsgReq {
     /// Only terminal outcomes (`succeeded` | `failed`) complete active `antigravity_queue` sessions!
     #[serde(default)]
     pub session_outcome: Option<crate::db::AgentMessageOutcome>,
+    /// H39-04: Optional Relay collector `claim_token` proving execution ownership when completing
+    /// a claimed `antigravity_queue` session via terminal inbox report (`succeeded` | `failed`).
+    #[serde(default)]
+    pub session_claim_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,9 +468,10 @@ pub fn send_agent_message(
             Some(&msg.created_at),
             Some(&msg.id),
         );
-        // M33-03 + M34-01 + M34-04: Complete active `antigravity_queue` sessions ONLY when the
-        // reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`) from a
-        // verified canonical peer provider on the matching checkout!
+        // M33-03 + M34-01 + M34-04 + H39-04: Complete active claimed `antigravity_queue` sessions
+        // ONLY when the reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`)
+        // AND execution-ownership proof (`session_claim_token` matching the active collector claim
+        // on a `dispatched_to_app`/`running` session, or pre-Cycle 38 `legacy_unclaimed`)!
         if db
             .complete_relay_session_on_verified_reply_with_checkout(
                 &msg.from_provider,
@@ -475,6 +480,9 @@ pub fn send_agent_message(
                 Some(&msg.id),
                 None,
                 None,
+                None,
+                req.session_claim_token.as_deref(),
+                false,
                 &msg.thread_id,
                 msg.session_outcome,
                 &format!("Concluído via resposta inbox: {}", msg.subject),

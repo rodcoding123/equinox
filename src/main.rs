@@ -634,6 +634,7 @@ async fn main() -> Result<()> {
                             thread_id: None,
                             kind: None,
                             session_outcome: None,
+                            session_claim_token: None,
                         },
                     )?,
                 };
