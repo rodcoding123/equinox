@@ -226,6 +226,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [lPreviewPaths, setLPreviewPaths] = useState<string[]>([]);
   const [lSelectedFiles, setLSelectedFiles] = useState<string[]>([]);
   const [lUnsupportedPaths, setLUnsupportedPaths] = useState<string[]>([]);
+  const [lGitStatusUnavailable, setLGitStatusUnavailable] = useState(false);
+  const [lCoordinationRecorded, setLCoordinationRecorded] = useState(false);
 
   // L14-01 + L15-01 + M16-07 + M17-04 + L18-03: Keep structured `string[]` selections verbatim
   // (never split on commas, never trim leading/trailing spaces, never silently drop long paths!).
@@ -259,6 +261,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     setLPreviewPaths(valid);
     setLSelectedFiles(valid);
     setLUnsupportedPaths(unsupported);
+    setLGitStatusUnavailable(Boolean(coordIntent.gitStatusUnavailable));
+    setLCoordinationRecorded(Boolean(coordIntent.coordinationRecorded));
     setLFiles('');
     setLeaseModal(true);
     onClearCoordIntent?.();
@@ -550,6 +554,12 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
+  function closeLeaseModal() {
+    setLeaseModal(false);
+    setLGitStatusUnavailable(false);
+    setLCoordinationRecorded(false);
+  }
+
   async function handleAcquireLease(e: React.FormEvent) {
     e.preventDefault();
     // M17-04 + M19-04 + M21-05: Deduplicate structured literal selections (`literal_files`) and
@@ -576,6 +586,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       setLSelectedFiles([]);
       setLPreviewPaths([]);
       setLUnsupportedPaths([]);
+      setLGitStatusUnavailable(false);
+      setLCoordinationRecorded(false);
       const rejCount = r.rejected?.length ?? 0;
       const rejSuffix =
         rejCount > 0
@@ -2686,7 +2698,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       {/* MODAL: Reserve File Lease */}
       <Overlay
         open={leaseModal}
-        onClose={() => setLeaseModal(false)}
+        onClose={closeLeaseModal}
         variant="modal"
         ariaLabel={t('Reservar arquivos', 'Lock files')}
       >
@@ -2696,7 +2708,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
             type="button"
             className="st-icon-btn"
             aria-label={t('Fechar', 'Close')}
-            onClick={() => setLeaseModal(false)}
+            onClick={closeLeaseModal}
           >
             <X size={14} aria-hidden="true" />
           </button>
@@ -2722,6 +2734,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 setLPreviewPaths([]);
                 setLSelectedFiles([]);
                 setLUnsupportedPaths([]);
+                setLGitStatusUnavailable(false);
+                setLCoordinationRecorded(false);
                 setLFiles('');
               }}
               required
@@ -2764,6 +2778,29 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               })}
             </div>
           )}
+          {lGitStatusUnavailable && (
+            <div
+              role="status"
+              style={{
+                fontSize: 11.5,
+                color: 'var(--eq-amber)',
+                background: 'color-mix(in srgb, var(--eq-amber) 10%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--eq-amber) 28%, transparent)',
+                borderRadius: 8,
+                padding: '6px 10px',
+              }}
+            >
+              {lCoordinationRecorded
+                ? t(
+                    'Status do Git indisponível em 1+ sessão. Coordenação ativa foi registrada, mas alterações concorrentes não puderam ser verificadas automaticamente — informe abaixo os caminhos que deseja proteger.',
+                    'Git status was unavailable in 1+ session. Active coordination is recorded, but concurrent edits could not be verified automatically — enter any paths to protect below.'
+                  )
+                : t(
+                    'Status do Git indisponível em 1+ sessão — a lista detectada pode estar incompleta. Informe abaixo os arquivos ou globs que deseja proteger.',
+                    'Git status was unavailable in 1+ session — detected paths may be incomplete. Enter any additional files or globs to protect below.'
+                  )}
+            </div>
+          )}
           {lUnsupportedPaths.length > 0 && (
             <div
               role="status"
@@ -2802,7 +2839,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
             required={lSelectedFiles.length === 0}
           />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="eq-btn soft" onClick={() => setLeaseModal(false)}>
+            <button type="button" className="eq-btn soft" onClick={closeLeaseModal}>
               {t('Cancelar', 'Cancel')}
             </button>
             <button type="submit" className="eq-btn primary" disabled={busy === 'lease'}>

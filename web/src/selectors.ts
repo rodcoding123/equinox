@@ -398,6 +398,8 @@ export interface NeedCard {
   sourceProvider?: 'claude' | 'codex' | 'gemini';
   detailPaths?: string;
   filesPreview?: string[];
+  gitStatusUnavailable?: boolean;
+  coordinationRecorded?: boolean;
 }
 
 /**
@@ -463,9 +465,25 @@ export function buildNeeds(
       const id = `collision:${pKey || pName}`;
       if (seen.has(id)) continue;
       seen.add(id);
+      const hasUnknownGit = Boolean(b.git_status_unavailable);
+      const hasCoord = Boolean(b.coordination_recorded);
       if (activeAis.length >= 2) {
         const aName = providerName(activeAis[0].provider, locale);
         const bName = providerName(activeAis[1].provider, locale);
+        const title = hasUnknownGit
+          ? hasCoord
+            ? t(
+                `${aName} e ${bName} em ${pName}: status do Git indisponível (coordenação registrada).`,
+                `${aName} and ${bName} in ${pName}: Git status unavailable (coordination recorded).`
+              )
+            : t(
+                `${aName} e ${bName} em ${pName}: status do Git indisponível — verifique conflitos.`,
+                `${aName} and ${bName} in ${pName}: Git status unavailable — verify concurrent edits.`
+              )
+          : t(
+              `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
+              `${aName} and ${bName} are editing ${pName} without file leases.`
+            );
         cards.push({
           id,
           rank: 2,
@@ -473,16 +491,15 @@ export function buildNeeds(
           urgent: true,
           projectKey: pKey,
           kicker: pName,
-          title: t(
-            `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
-            `${aName} and ${bName} are editing ${pName} without file leases.`
-          ),
+          title,
           actionLabel: t('Coordenar no Fluxo', 'Coordinate in Flow'),
           actionKind: 'coordinate',
           project: p,
           blocker: b,
           detailPaths: locale === 'en' ? b.detail_en || b.detail_pt : b.detail_pt,
           filesPreview: Array.isArray(b.files_preview) ? b.files_preview : [],
+          gitStatusUnavailable: hasUnknownGit,
+          coordinationRecorded: hasCoord,
         });
       } else {
         const lone = activeAis[0];
@@ -490,20 +507,35 @@ export function buildNeeds(
         const cnt = lone?.session_count ?? Math.max(2, p?.sessions.length ?? 2);
         cards.push({
           id,
-          rank: 6,
-          tone: 'plain',
-          urgent: false,
+          rank: hasUnknownGit ? 2 : 6,
+          tone: hasUnknownGit ? 'need' : 'plain',
+          urgent: hasUnknownGit,
           projectKey: pKey,
           kicker: pName,
-          title: t(
-            `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} abertas em ${pName}.`,
-            `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} open in ${pName}.`
-          ),
-          actionLabel: t('Ver sessões', 'See sessions'),
-          actionKind: 'summary',
+          title: hasUnknownGit
+            ? hasCoord
+              ? t(
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} em ${pName}: Git indisponível (coordenação registrada).`,
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} in ${pName}: Git status unavailable (coordination recorded).`
+                )
+              : t(
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} em ${pName}: Git indisponível.`,
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} in ${pName}: Git status unavailable.`
+                )
+            : t(
+                `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} abertas em ${pName}.`,
+                `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} open in ${pName}.`
+              ),
+          actionLabel: hasUnknownGit
+            ? t('Coordenar no Fluxo', 'Coordinate in Flow')
+            : t('Ver sessões', 'See sessions'),
+          actionKind: hasUnknownGit ? 'coordinate' : 'summary',
           project: p,
           blocker: b,
           detailPaths: locale === 'en' ? b.detail_en || b.detail_pt : b.detail_pt,
+          filesPreview: Array.isArray(b.files_preview) ? b.files_preview : [],
+          gitStatusUnavailable: hasUnknownGit,
+          coordinationRecorded: hasCoord,
         });
       }
     } else if (b.kind === 'review') {

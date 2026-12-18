@@ -26,9 +26,15 @@ pub struct AgoraBlocker {
     pub action_label: String,
     pub repo_path: Option<String>,
     pub ref_id: Option<String>,
-    /// M16-07: Structured dirty-file paths for collision blockers so FlowView never parses localized prose!
+    /// M16-07 + M24-03: Strictly real dirty-file paths for collision blockers (never diagnostic prose!).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_preview: Vec<String>,
+    /// M24-03: True when Git status discovery failed in 1+ participating session.
+    #[serde(default)]
+    pub git_status_unavailable: bool,
+    /// M24-03: True when active coordination (mission, messages, or leases) was recorded.
+    #[serde(default)]
+    pub coordination_recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +614,36 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         } else {
             col.dirty_files_preview.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
         };
+        let (detail_pt, detail_en) = if col.git_status_unavailable {
+            if col.coordination_recorded {
+                if col.dirty_files_preview.is_empty() {
+                    (
+                        "Status do Git indisponível em 1+ sessão — coordenação ativa registrada, mas alterações concorrentes não puderam ser verificadas.".to_string(),
+                        "Git status unavailable in 1+ session — active coordination recorded, but concurrent edits could not be verified.".to_string(),
+                    )
+                } else {
+                    (
+                        format!("Status do Git indisponível em 1+ sessão (coordenação ativa registrada) — verifique e reserve arquivos ({preview})."),
+                        format!("Git status unavailable in 1+ session (active coordination recorded) — verify and lease files ({preview_en})."),
+                    )
+                }
+            } else if col.dirty_files_preview.is_empty() {
+                (
+                    "Status do Git indisponível em 1+ sessão — verifique alterações concorrentes e reserve os arquivos.".to_string(),
+                    "Git status unavailable in 1+ session — verify concurrent edits and lease files.".to_string(),
+                )
+            } else {
+                (
+                    format!("Status do Git indisponível em 1+ sessão — verifique alterações concorrentes ({preview})."),
+                    format!("Git status unavailable in 1+ session — verify concurrent edits ({preview_en})."),
+                )
+            }
+        } else {
+            (
+                format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
+                format!("Lease files to avoid conflicting overwrites ({preview_en})."),
+            )
+        };
         let (col_key, _) = canonical_bucket_key(&col.project, Some(&col.repo_path));
         blockers.push(AgoraBlocker {
             id: format!("col:{col_key}"),
@@ -616,12 +652,14 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             project_key: Some(col_key),
             title_pt,
             title_en,
-            detail_pt: format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
-            detail_en: format!("Lease files to avoid conflicting overwrites ({preview_en})."),
+            detail_pt,
+            detail_en,
             action_label: "Proteger arquivos".to_string(),
             repo_path: Some(col.repo_path.clone()),
             ref_id: None,
             files_preview: col.dirty_files_preview.clone(),
+            git_status_unavailable: col.git_status_unavailable,
+            coordination_recorded: col.coordination_recorded,
         });
     }
     for p in &projects {
@@ -648,6 +686,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 repo_path: p.repo_path.clone(),
                 ref_id: Some(s.id.clone()),
                 files_preview: Vec::new(),
+                git_status_unavailable: false,
+                coordination_recorded: false,
             });
         }
         if let Some(ref rv) = p.latest_review {
@@ -681,6 +721,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     repo_path: p.repo_path.clone(),
                     ref_id: Some(rv.id.clone()),
                     files_preview: Vec::new(),
+                    git_status_unavailable: false,
+                    coordination_recorded: false,
                 });
             }
         }

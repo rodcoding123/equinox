@@ -312,6 +312,8 @@ export interface RepoCollisionAlert {
   providers: string[];
   session_count: number;
   dirty_files_preview: string[];
+  git_status_unavailable?: boolean;
+  coordination_recorded?: boolean;
 }
 
 export interface AttentionRadar {
@@ -1476,6 +1478,8 @@ export interface AgoraBlocker {
   repo_path: string | null;
   ref_id: string | null;
   files_preview?: string[];
+  git_status_unavailable?: boolean;
+  coordination_recorded?: boolean;
 }
 
 export interface ProviderLanePulse {

@@ -235,7 +235,15 @@ pub struct RepoCollisionAlert {
     pub repo_path: String,
     pub providers: Vec<String>,
     pub session_count: usize,
+    /// M24-03: Strictly real dirty file paths ONLY (never warning prose!) so downstream Studio lease
+    /// pickers can safely preselect every entry without polluting `literal_files`.
     pub dirty_files_preview: Vec<String>,
+    /// M24-03: True when Git status discovery failed in 1+ participating session.
+    #[serde(default)]
+    pub git_status_unavailable: bool,
+    /// M24-03: True when active coordination (mission, messages, or leases) was recorded for this repo.
+    #[serde(default)]
+    pub coordination_recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1985,15 +1993,64 @@ fn compute_attention_radar_for_sessions(
     }
     // Count how many distinct canonical checkouts share each project basename so basename-only
     // messages cannot falsely suppress collisions across two identically-named checkouts!
+    // M24-02: Also remember each checkout's original project name & case-sensitivity mode.
     let mut project_key_counts: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut key_exact_project: HashMap<String, String> = HashMap::new();
+    let mut key_case_insensitive: HashMap<String, bool> = HashMap::new();
     for s in live {
         if let Some(ref rp) = s.repo_path {
             let k = norm_repo_key(rp);
-            let p = s.project.trim().to_ascii_lowercase();
-            if !k.is_empty() && !p.is_empty() {
-                project_key_counts.entry(p).or_default().insert(k);
+            let p_exact = s.project.trim().to_string();
+            let p_low = p_exact.to_ascii_lowercase();
+            if !k.is_empty() && !p_low.is_empty() {
+                project_key_counts.entry(p_low).or_default().insert(k.clone());
+                key_exact_project.entry(k.clone()).or_insert(p_exact);
+                key_case_insensitive.entry(k).or_insert_with(|| {
+                    force_case_insensitive.unwrap_or_else(|| {
+                        crate::orchestrator::repo_is_case_insensitive(Some(std::path::Path::new(rp)))
+                    })
+                });
             }
         }
+    }
+    fn message_mentions_checkout_path(raw_text: &str, checkout_key: &str, case_insensitive: bool) -> bool {
+        if checkout_key.is_empty() {
+            return false;
+        }
+        let hay_norm = raw_text.replace('\\', "/");
+        let (hay, needle) = if case_insensitive {
+            (hay_norm.to_ascii_lowercase(), checkout_key.to_ascii_lowercase())
+        } else {
+            (hay_norm, checkout_key.to_string())
+        };
+        let is_boundary_before = |b: u8| {
+            matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b',' | b';')
+        };
+        let is_boundary_after = |b: u8| {
+            matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b',' | b';' | b':')
+        };
+        let mut offset = 0usize;
+        while let Some(rel) = hay[offset..].find(&needle) {
+            let start = offset + rel;
+            let end = start + needle.len();
+            let before_ok = start == 0 || is_boundary_before(hay.as_bytes()[start - 1]);
+            let after_ok = if end == hay.len() {
+                true
+            } else {
+                let next_b = hay.as_bytes()[end];
+                if next_b == b'/' {
+                    // Allow trailing slash ONLY when followed by a delimiter or end-of-string (not a child subpath!)
+                    end + 1 == hay.len() || is_boundary_after(hay.as_bytes()[end + 1])
+                } else {
+                    is_boundary_after(next_b)
+                }
+            };
+            if before_ok && after_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+        false
     }
     let msg_cutoff = (now - Duration::minutes(60)).to_rfc3339();
     let mut coordinated_msg_keys: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -2003,7 +2060,8 @@ fn compute_attention_radar_for_sessions(
                 && !m.from_provider.eq_ignore_ascii_case("equinox")
                 && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
             {
-                let text = format!("{} {}", m.subject, m.body).to_ascii_lowercase();
+                let raw_text = format!("{} {}", m.subject, m.body);
+                let text_lower = raw_text.to_ascii_lowercase();
                 let is_coord_msg = [
                     "lease",
                     "trava",
@@ -2017,19 +2075,39 @@ fn compute_attention_radar_for_sessions(
                     "coorden",
                 ]
                 .iter()
-                .any(|kw| text.contains(kw));
+                .any(|kw| text_lower.contains(kw));
                 if is_coord_msg {
                     let p_raw = m.project.trim();
                     let p_low = p_raw.to_ascii_lowercase();
-                    // Resolve message target to a canonical checkout key only if unambiguous
+                    // M24-02: Resolve message target to a canonical checkout key ONLY when
+                    // strictly unambiguous under the checkout's filesystem case sensitivity!
                     let target_key = if p_raw.contains('/') || p_raw.contains('\\') {
                         Some(norm_repo_key(p_raw))
                     } else if let Some(keys) = project_key_counts.get(&p_low) {
                         if keys.len() == 1 {
-                            keys.iter().next().cloned()
+                            let sole = keys.iter().next().unwrap();
+                            let ci = *key_case_insensitive.get(sole).unwrap_or(&true);
+                            let exact_proj = key_exact_project.get(sole).map(String::as_str).unwrap_or("");
+                            if ci || exact_proj == p_raw {
+                                Some(sole.clone())
+                            } else {
+                                None
+                            }
                         } else {
-                            // Multiple checkouts share this basename: require explicit checkout path in message text
-                            keys.iter().find(|k| text.contains(k.as_str())).cloned()
+                            // Multiple checkouts share this basename: preserve original case of message
+                            // text and require an UNAMBIGUOUS single checkout path match!
+                            let matched: Vec<&String> = keys
+                                .iter()
+                                .filter(|k| {
+                                    let ci = *key_case_insensitive.get(*k).unwrap_or(&true);
+                                    message_mentions_checkout_path(&raw_text, k, ci)
+                                })
+                                .collect();
+                            if matched.len() == 1 {
+                                Some(matched[0].clone())
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None
@@ -2130,21 +2208,34 @@ fn compute_attention_radar_for_sessions(
                     first.repo_path.as_deref().map(std::path::Path::new),
                 )
             });
-            // H16-04 + M21-04 + L21-02 + L22-02: Require COMPLETE dirty-file coverage using the
-            // authoritative literal-aware, case-sensitivity-aware matcher, and NEVER claim complete
-            // lease coverage when Git dirty-file discovery failed!
+            // H16-04 + M21-04 + L21-02 + L22-02 + M24-04: Require COMPLETE, NON-TRUNCATED dirty-file
+            // coverage across EVERY participating session in `group` (order-independent!), using the
+            // authoritative literal-aware, case-sensitivity-aware matcher, and NEVER claim coverage
+            // when Git discovery failed in any session!
             let leases_cover_collision = !has_unknown_git_state
                 && lease_entries_by_repo
                     .get(&repo_key)
                     .map(|entries| {
-                        let all_dirty = if !first.dirty_files_all.is_empty() {
-                            &first.dirty_files_all
-                        } else {
-                            &first.dirty_files_preview
-                        };
-                        !all_dirty.is_empty()
-                            && all_dirty.len() >= first.dirty_files_count
-                            && all_dirty.iter().all(|f| {
+                        let mut union_dirty: Vec<&str> = Vec::new();
+                        let mut seen_dirty: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                        for sess in &group {
+                            let sess_dirty = if !sess.dirty_files_all.is_empty() {
+                                &sess.dirty_files_all
+                            } else {
+                                &sess.dirty_files_preview
+                            };
+                            if sess.dirty_files_count > 0 && sess_dirty.len() < sess.dirty_files_count {
+                                // Truncated dirty-file snapshot in any participant -> cannot prove full coverage!
+                                return false;
+                            }
+                            for f in sess_dirty {
+                                if seen_dirty.insert(f.as_str()) {
+                                    union_dirty.push(f.as_str());
+                                }
+                            }
+                        }
+                        !union_dirty.is_empty()
+                            && union_dirty.iter().all(|f| {
                                 entries.iter().any(|(h, pat, is_lit)| {
                                     provs.iter().any(|p| p.eq_ignore_ascii_case(h))
                                         && crate::orchestrator::leases_overlap_with_case(
@@ -2186,9 +2277,10 @@ fn compute_attention_radar_for_sessions(
             if (any_dirty || has_unknown_git_state)
                 && (provs.len() >= 2 || very_recent_writers >= 2)
             {
-                // L23-01: Aggregate dirty filenames across ALL sessions in the group (independent of
-                // participant order!), and whenever ANY session has unknown Git state, ALWAYS retain
-                // the unavailable-Git + coordination disclosure alongside any known filenames!
+                // L23-01 + M24-03: Aggregate ONLY real dirty file paths across ALL sessions in the
+                // group (independent of order!), transporting `git_status_unavailable` and
+                // `coordination_recorded` as dedicated structured fields so diagnostic prose NEVER
+                // leaks into selectable `literal_files` leases or gets hidden by 3-file truncation!
                 let mut preview: Vec<String> = Vec::new();
                 for sess in &group {
                     for f in &sess.dirty_files_preview {
@@ -2197,23 +2289,14 @@ fn compute_attention_radar_for_sessions(
                         }
                     }
                 }
-                if has_unknown_git_state {
-                    let note = if is_coordinated {
-                        "(git status indisponível — coordenação ativa registrada, mas alterações concorrentes não puderam ser verificadas)"
-                            .to_string()
-                    } else {
-                        "(git status indisponível — verifique alterações concorrentes)".to_string()
-                    };
-                    if !preview.contains(&note) {
-                        preview.push(note);
-                    }
-                }
                 collisions.push(RepoCollisionAlert {
                     project: first.project.clone(),
                     repo_path: first.repo_path.clone().unwrap_or_default(),
                     providers: provs,
                     session_count: group.len(),
                     dirty_files_preview: preview,
+                    git_status_unavailable: has_unknown_git_state,
+                    coordination_recorded: is_coordinated,
                 });
             }
         }
@@ -3727,11 +3810,16 @@ mod tests {
             "Coordination status must still be preserved separately!"
         );
         assert!(
-            r_mission.collisions[0]
-                .dirty_files_preview
-                .iter()
-                .any(|s| s.contains("git status indisponível")),
-            "Preview must disclose unavailable Git state"
+            r_mission.collisions[0].git_status_unavailable,
+            "Structured git_status_unavailable flag must be true!"
+        );
+        assert!(
+            r_mission.collisions[0].coordination_recorded,
+            "Structured coordination_recorded flag must be true!"
+        );
+        assert!(
+            r_mission.collisions[0].dirty_files_preview.is_empty(),
+            "M24-03: Warning prose MUST NEVER leak into structured dirty_files_preview!"
         );
 
         // 2. Unknown Git state + participant coordination message (no mission) MUST NOT suppress collision alert!
@@ -3755,6 +3843,8 @@ mod tests {
             "Participant coordination message MUST NOT suppress collision alert when Git state is unknown!"
         );
         assert!(r_msg.coordinated_repos.contains(&repo_key_cs));
+        assert!(r_msg.collisions[0].git_status_unavailable);
+        assert!(r_msg.collisions[0].coordination_recorded);
 
         // 3. Known Git state + case-sensitive literal lease `src/A.ts` MUST NOT cover distinct dirty `src/a.ts`!
         let db_case = Db::open(&dir.join("ins_case.db")).unwrap();
@@ -3787,8 +3877,9 @@ mod tests {
             "On case-insensitive filesystem, literal lease `src/A.ts` covers `src/a.ts`"
         );
 
-        // 4. L23-01: Mixed Git discovery results (one known-dirty session + one unknown-Git session)
-        // MUST preserve BOTH dirty filenames AND unavailable-Git warning regardless of session order!
+        // 4. L23-01 + M24-03: Mixed Git discovery results (one known-dirty session + one unknown-Git session)
+        // MUST preserve real dirty filenames ONLY in `dirty_files_preview` AND set structured
+        // `git_status_unavailable = true` in BOTH participant orders!
         let s_known = make_session("sm1", "claude", vec!["src/main.rs"], None);
         let s_unknown = make_session("sm2", "codex", vec![], Some("git status timed out"));
         for ordered in [
@@ -3797,30 +3888,107 @@ mod tests {
         ] {
             let r_mix = compute_attention_radar_for_sessions(&db, &ordered, now, Some(false));
             assert_eq!(r_mix.collisions.len(), 1);
-            let prev = &r_mix.collisions[0].dirty_files_preview;
-            assert!(
-                prev.iter().any(|p| p == "src/main.rs"),
-                "Mixed-state collision must include known dirty filename! got: {prev:?}"
+            assert_eq!(
+                r_mix.collisions[0].dirty_files_preview,
+                vec!["src/main.rs".to_string()],
+                "M24-03: dirty_files_preview must hold ONLY real paths (zero prose) in BOTH orders!"
             );
             assert!(
-                prev.iter().any(|p| p.contains("git status indisponível")),
-                "Mixed-state collision must preserve unavailable-Git disclosure in BOTH orders! got: {prev:?}"
+                r_mix.collisions[0].git_status_unavailable,
+                "Structured git_status_unavailable must be true in BOTH participant orders!"
+            );
+            assert!(r_mix.collisions[0].coordination_recorded);
+        }
+
+        // 5. M24-04: Lease coverage MUST inspect ALL participants' dirty files regardless of order!
+        let db_m24_04 = Db::open(&dir.join("ins_m24_04.db")).unwrap();
+        db_m24_04
+            .insert_file_lease(&crate::db::AgentFileLease {
+                id: "lse_a".into(),
+                repo_path: repo_str.clone(),
+                file_pattern: "a.rs".into(),
+                is_literal: true,
+                holder_provider: "claude".into(),
+                holder_session: "s1".into(),
+                reason: "edit a".into(),
+                expires_at: (now + Duration::minutes(15)).to_rfc3339(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let s_only_a = make_session("oa", "claude", vec!["a.rs"], None);
+        let s_a_and_b = make_session("ab", "codex", vec!["a.rs", "b.rs"], None);
+        for ordered in [
+            vec![s_only_a.clone(), s_a_and_b.clone()],
+            vec![s_a_and_b.clone(), s_only_a.clone()],
+        ] {
+            let r_cov = compute_attention_radar_for_sessions(&db_m24_04, &ordered, now, Some(false));
+            assert_eq!(
+                r_cov.collisions.len(),
+                1,
+                "M24-04: Uncovered `b.rs` in second participant MUST NOT be suppressed in EITHER order!"
             );
         }
 
-        // 5. L23-02: Distinct case-differentiated checkout roots on a case-sensitive filesystem
-        // MUST NOT collide into the same collision group!
-        let mut s_upper = make_session("su1", "claude", vec!["src/x.rs"], None);
-        s_upper.repo_path = Some("/projects/Example".into());
-        let mut s_lower = make_session("sl1", "codex", vec!["src/x.rs"], None);
-        s_lower.repo_path = Some("/projects/example".into());
-        let r_sep_case =
-            compute_attention_radar_for_sessions(&db_case, &[s_upper, s_lower], now, Some(false));
-        assert!(
-            r_sep_case.collisions.is_empty(),
-            "Case-sensitive checkouts `/projects/Example` and `/projects/example` must stay separate!"
-        );
+        // 6. L23-02 + M24-02: Case-sensitive checkout keys AND coordination messages MUST NOT cross
+        // `/projects/Example` vs `/projects/example` in EITHER direction!
+        let make_checkout_pair = |proj: &str, path: &str, prefix: &str| {
+            let mut s1 = make_session(&format!("{prefix}1"), "claude", vec!["src/x.rs"], None);
+            s1.project = proj.into();
+            s1.repo_path = Some(path.into());
+            let mut s2 = make_session(&format!("{prefix}2"), "codex", vec!["src/x.rs"], None);
+            s2.project = proj.into();
+            s2.repo_path = Some(path.into());
+            (s1, s2)
+        };
+        let (eu1, eu2) = make_checkout_pair("Example", "/projects/Example", "eu");
+        let (el1, el2) = make_checkout_pair("example", "/projects/example", "el");
+        let both_checkouts = vec![eu1.clone(), eu2.clone(), el1.clone(), el2.clone()];
 
+        // Direction A: message mentions `/projects/Example` -> credits ONLY `/projects/Example`, leaves `/projects/example` uncoordinated!
+        let db_dir_a = Db::open(&dir.join("ins_m24_02a.db")).unwrap();
+        db_dir_a
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_dir_a".into(),
+                thread_id: "thr_a".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "Example".into(),
+                subject: "handoff /projects/Example".into(),
+                body: "coordenando escopo em /projects/Example".into(),
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_dir_a = compute_attention_radar_for_sessions(&db_dir_a, &both_checkouts, now, Some(false));
+        assert!(r_dir_a.coordinated_repos.contains(&"/projects/Example".to_string()));
+        assert!(!r_dir_a.coordinated_repos.contains(&"/projects/example".to_string()));
+        assert_eq!(r_dir_a.collisions.len(), 1);
+        assert_eq!(r_dir_a.collisions[0].repo_path, "/projects/example");
+
+        // Direction B: message mentions `/projects/example` -> credits ONLY `/projects/example`, leaves `/projects/Example` uncoordinated!
+        let db_dir_b = Db::open(&dir.join("ins_m24_02b.db")).unwrap();
+        db_dir_b
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_dir_b".into(),
+                thread_id: "thr_b".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "example".into(),
+                subject: "handoff /projects/example".into(),
+                body: "coordenando escopo em /projects/example".into(),
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_dir_b = compute_attention_radar_for_sessions(&db_dir_b, &both_checkouts, now, Some(false));
+        assert!(r_dir_b.coordinated_repos.contains(&"/projects/example".to_string()));
+        assert!(!r_dir_b.coordinated_repos.contains(&"/projects/Example".to_string()));
+        assert_eq!(r_dir_b.collisions.len(), 1);
+        assert_eq!(r_dir_b.collisions[0].repo_path, "/projects/Example");
+
+        drop(db_dir_a);
+        drop(db_dir_b);
+        drop(db_m24_04);
         drop(db);
         drop(db_case);
         let _ = std::fs::remove_dir_all(&dir);

@@ -3033,20 +3033,52 @@ fn git_head_root_commits(dir: &Path, canon_git_dir: &Path, canon_common_dir: &Pa
     let sym_ref = String::from_utf8_lossy(&sym.stdout)
         .trim_end_matches(['\r', '\n'])
         .to_string();
-    if !sym_ref.starts_with("refs/") {
-        anyhow::bail!("`symbolic-ref HEAD` inválido `{sym_ref}` em `{}`.", dir.display());
+    // M24-01: Unborn HEAD must strictly reference a branch under `refs/heads/` (never arbitrary `refs/`).
+    if !sym_ref.starts_with("refs/heads/") || sym_ref.len() <= "refs/heads/".len() {
+        anyhow::bail!(
+            "`symbolic-ref HEAD` inválido ou fora de `refs/heads/` (`{sym_ref}`) em `{}`.",
+            dir.display()
+        );
     }
-    // If the branch ref actually exists (in refs or as a loose ref file), then HEAD is NOT unborn — it is corrupt!
+    // M24-01: Require DEFINITIVE evidence of branch absence (`show-ref --verify --quiet` exit == 1)
+    // and healthy ref-store lookup (`show-ref --heads` exit in {0, 1}), rejecting BOTH existing
+    // branches (exit 0 -> corrupt commit) AND operational/packed-refs errors (exit 128 / signal)!
     let show_ref = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["show-ref", "--verify", "--quiet", &sym_ref])
         .output()
         .with_context(|| format!("Falha ao consultar `show-ref` para `{sym_ref}` em `{}`", dir.display()))?;
-    if show_ref.status.success() {
+    match show_ref.status.code() {
+        Some(0) => {
+            anyhow::bail!(
+                "Branch `{sym_ref}` existe em `{}` mas HEAD não resolve para commit válido (histórico corrompido).",
+                dir.display()
+            );
+        }
+        Some(1) => {} // Definitive Git "ref not found"
+        other => {
+            let stderr = String::from_utf8_lossy(&show_ref.stderr);
+            anyhow::bail!(
+                "Erro operacional ao consultar referência `{sym_ref}` em `{}` (exit={other:?}): {}",
+                dir.display(),
+                stderr.trim()
+            );
+        }
+    }
+    let heads_check = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["show-ref", "--heads"])
+        .output()
+        .with_context(|| format!("Falha ao validar ref store (`show-ref --heads`) em `{}`", dir.display()))?;
+    if !matches!(heads_check.status.code(), Some(0) | Some(1)) {
+        let stderr = String::from_utf8_lossy(&heads_check.stderr);
         anyhow::bail!(
-            "Branch `{sym_ref}` existe em `{}` mas HEAD não resolve para commit válido (histórico corrompido).",
-            dir.display()
+            "Ref store (`packed-refs`/heads) ilegível ou corrompido em `{}` (exit={:?}): {}",
+            dir.display(),
+            heads_check.status.code(),
+            stderr.trim()
         );
     }
     let loose_in_git = canon_git_dir.join(&sym_ref);
@@ -6964,14 +6996,23 @@ mod cycle7_verify_tests {
         let sentinel_name = format!(".equinox_fixture_sentinel_{}", Uuid::new_v4().simple());
         let moved_git_name = format!(".git_hidden_{}", &Uuid::new_v4().simple().to_string()[..8]);
         std::fs::write(inplace_git_dir.join(&sentinel_name), "fixture-only").unwrap();
+        let canon_inplace = std::fs::canonicalize(&inplace_git_dir).unwrap();
+        let canon_inplace_str = canon_inplace.to_string_lossy().to_string();
+        let expected_cwd_win = canon_inplace_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_inplace_str)
+            .to_string();
 
+        // L24-01: Verify BOTH expected canonical working directory AND unique sentinel file,
+        // propagate rename failures on BOTH Windows AND Unix (`|| exit 97`), and restore `.git`
+        // via an RAII guard BEFORE any panicking assertion!
         #[cfg(windows)]
         let hide_git_provider = {
             let p = dir.join("mock_hide_git.cmd");
             std::fs::write(
                 &p,
                 format!(
-                    "@echo off\r\nif not exist \"{sentinel_name}\" exit /b 99\r\nattrib -h -s -r \".git\" >nul 2>&1\r\nren \".git\" \"{moved_git_name}\" || exit /b 97\r\necho provider reports success\r\n"
+                    "@echo off\r\nif /i not \"%CD%\"==\"{expected_cwd_win}\" exit /b 96\r\nif not exist \"{sentinel_name}\" exit /b 99\r\nattrib -h -s -r \".git\" >nul 2>&1\r\nren \".git\" \"{moved_git_name}\" || exit /b 97\r\necho provider reports success\r\n"
                 ),
             )
             .unwrap();
@@ -6984,7 +7025,7 @@ mod cycle7_verify_tests {
             std::fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\n[ -f \"{sentinel_name}\" ] || exit 99\n[ -d \".git\" ] || exit 98\nmv .git \"{moved_git_name}\"\necho 'provider reports success'\n"
+                    "#!/bin/sh\n[ \"$(pwd -P)\" = \"{canon_inplace_str}\" ] || exit 96\n[ -f \"{sentinel_name}\" ] || exit 99\n[ -d \".git\" ] || exit 98\nmv .git \"{moved_git_name}\" || exit 97\necho 'provider reports success'\n"
                 ),
             )
             .unwrap();
@@ -6993,6 +7034,18 @@ mod cycle7_verify_tests {
             std::fs::set_permissions(&p, perms).unwrap();
             p
         };
+        let _ = (&expected_cwd_win, &canon_inplace_str);
+        struct RestoreMovedGitGuard {
+            moved: PathBuf,
+            orig: PathBuf,
+        }
+        impl Drop for RestoreMovedGitGuard {
+            fn drop(&mut self) {
+                if self.moved.exists() && !self.orig.exists() {
+                    let _ = std::fs::rename(&self.moved, &self.orig);
+                }
+            }
+        }
         let mut del_cfg = EquinoxConfig::default();
         del_cfg.providers.claude_bin = hide_git_provider.to_string_lossy().to_string();
         let mut inplace_wo = corrupt_wo.clone();
@@ -7004,19 +7057,28 @@ mod cycle7_verify_tests {
         esc_db.insert_work_order(&inplace_wo).unwrap();
 
         let (esc2_tx, mut esc2_rx) = broadcast::channel(8);
-        let inplace_res = rt.block_on(escalate_work_order(
-            &esc_db,
-            &del_cfg,
-            &esc2_tx,
-            &inplace_wo.id,
-            "claude",
-        ));
+        let inplace_res = {
+            let _restore_guard = RestoreMovedGitGuard {
+                moved: inplace_git_dir.join(&moved_git_name),
+                orig: inplace_git_dir.join(".git"),
+            };
+            let res = rt.block_on(escalate_work_order(
+                &esc_db,
+                &del_cfg,
+                &esc2_tx,
+                &inplace_wo.id,
+                "claude",
+            ));
+            // Explicitly restore `.git` before assertions (guard also restores on panic!)
+            if inplace_git_dir.join(&moved_git_name).exists() {
+                std::fs::rename(inplace_git_dir.join(&moved_git_name), inplace_git_dir.join(".git")).unwrap();
+            }
+            res
+        };
         assert!(
             inplace_res.is_err(),
             "M22-02: In-place escalation losing `.git` metadata MUST fail closed!"
         );
-        // Restore `.git` reversibly inside fixture
-        std::fs::rename(inplace_git_dir.join(&moved_git_name), inplace_git_dir.join(".git")).unwrap();
         let persisted_inplace = esc_db.get_work_order(&inplace_wo.id).unwrap().unwrap();
         assert_eq!(persisted_inplace.status, "failed");
         assert_eq!(persisted_inplace.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
@@ -7077,11 +7139,28 @@ mod cycle7_verify_tests {
         );
         let _ = std::fs::remove_dir_all(&corrupt_hist_dir);
 
-        // M23-02 (2/3): Genuinely unborn repo wiped and reinitialized at the SAME location MUST fail closed
-        // via `.git` OS filesystem identity change!
+        // M23-02 (2/3) + M24-01: Operational reference lookup failure (corrupt `packed-refs` OR
+        // non-`refs/heads/` symbolic HEAD) MUST fail closed instead of being misclassified as unborn!
         let unborn_reinit_dir = std::env::temp_dir().join(format!("eqx_m23_unborn_reinit_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&unborn_reinit_dir).unwrap();
         assert!(Command::new("git").arg("-C").arg(&unborn_reinit_dir).args(["init", "-q"]).output().unwrap().status.success());
+        let packed_refs_path = unborn_reinit_dir.join(".git").join("packed-refs");
+        std::fs::write(&packed_refs_path, "CORRUPT_NOT_A_VALID_SHA refs/heads/broken\n").unwrap();
+        assert!(
+            capture_escalation_git_identity(&unborn_reinit_dir).is_err(),
+            "M24-01: Corrupt `packed-refs` operational lookup error MUST fail closed, never pass as unborn!"
+        );
+        std::fs::remove_file(&packed_refs_path).unwrap();
+
+        let orig_head = std::fs::read_to_string(unborn_reinit_dir.join(".git").join("HEAD")).unwrap();
+        std::fs::write(unborn_reinit_dir.join(".git").join("HEAD"), "ref: refs/tags/not-a-branch\n").unwrap();
+        assert!(
+            capture_escalation_git_identity(&unborn_reinit_dir).is_err(),
+            "M24-01: Symbolic HEAD outside `refs/heads/` MUST fail closed!"
+        );
+        std::fs::write(unborn_reinit_dir.join(".git").join("HEAD"), &orig_head).unwrap();
+
+        // Now verify healthy unborn repo succeeds, and wiping+reinitializing at same location fails closed!
         let pre_unborn = capture_escalation_git_identity(&unborn_reinit_dir).unwrap();
         assert!(verify_in_place_escalation_git_identity(&unborn_reinit_dir, &pre_unborn).is_ok());
         std::fs::rename(unborn_reinit_dir.join(".git"), unborn_reinit_dir.join(".git_old")).unwrap();

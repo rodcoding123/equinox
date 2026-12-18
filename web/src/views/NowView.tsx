@@ -855,6 +855,8 @@ export function NowView({
           project: card.kicker,
           provider: firstProv,
           filesPreview: card.filesPreview ?? [],
+          gitStatusUnavailable: card.gitStatusUnavailable,
+          coordinationRecorded: card.coordinationRecorded,
         });
       } else {
         onNavigate('flow');

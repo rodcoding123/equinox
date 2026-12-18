@@ -56,6 +56,8 @@ export interface CoordinateIntent {
   project: string;
   provider?: string;
   filesPreview?: string[];
+  gitStatusUnavailable?: boolean;
+  coordinationRecorded?: boolean;
 }
 
 class ViewErrorBoundary extends Component<
