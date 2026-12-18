@@ -309,6 +309,13 @@ pub struct AgentMessage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAckScope {
+    DeliveredIds(Vec<String>),
+    SuppressFallback,
+    ProjectFallback,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnedSession {
     pub id: String,
@@ -667,8 +674,7 @@ impl Db {
                 error TEXT,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
-                finished_at TEXT,
-                delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
+                finished_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS work_order_steps (
@@ -1072,6 +1078,7 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_insights_created ON insight_reports(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_leases_expires ON agent_file_leases(expires_at);
             CREATE INDEX IF NOT EXISTS idx_agent_msgs_to ON agent_messages(to_provider, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_msgs_status_created ON agent_messages(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_spawned_sessions_status ON spawned_sessions(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_mission_nodes_mid ON mission_nodes(mission_id, position_idx);
             CREATE INDEX IF NOT EXISTS idx_adaptive_traj_pm ON adaptive_trajectory(provider, local_model, created_at DESC);
@@ -1503,6 +1510,21 @@ impl Db {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// M31-02: Returns ALL distinct non-empty work-order checkout paths independently of history
+    /// row caps so colliding basenames (e.g. older `/left/App` behind 40+ newer `/right/App` rows)
+    /// are ALWAYS discovered by the watchdog alias index!
+    pub fn list_distinct_work_order_repo_paths(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT repo_path FROM work_orders WHERE TRIM(repo_path) != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(rows)
     }
 
     pub fn list_work_orders(&self, limit: usize) -> Result<Vec<WorkOrder>> {
@@ -3117,6 +3139,24 @@ impl Db {
         Ok(())
     }
 
+    fn row_to_agent_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
+        let raw_kind: String = r.get(7)?;
+        Ok(AgentMessage {
+            id: r.get(0)?,
+            from_provider: r.get(1)?,
+            to_provider: r.get(2)?,
+            project: r.get(3)?,
+            subject: r.get(4)?,
+            body: r.get(5)?,
+            thread_id: r.get(6)?,
+            kind: AgentMessageKind::parse(&raw_kind),
+            status: r.get(8)?,
+            created_at: r.get(9)?,
+        })
+    }
+
+    /// M31-06: Filters `status = 'unread'` and `to_provider` directly in SQLite BEFORE applying
+    /// `LIMIT` so newer `read` messages or other providers NEVER starve unread inbox items!
     pub fn list_agent_messages(
         &self,
         to_provider: Option<&str>,
@@ -3124,41 +3164,72 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<AgentMessage>> {
         let conn = self.conn.lock().unwrap();
+        let tf = to_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let rows: Vec<AgentMessage> = match (unread_only, tf) {
+            (true, Some(target)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                     FROM agent_messages
+                     WHERE status = 'unread'
+                       AND (LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all')
+                     ORDER BY created_at DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![target, limit as i64], Self::row_to_agent_message)?
+                    .filter_map(|x| x.ok())
+                    .collect()
+            }
+            (true, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                     FROM agent_messages
+                     WHERE status = 'unread'
+                     ORDER BY created_at DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![limit as i64], Self::row_to_agent_message)?
+                    .filter_map(|x| x.ok())
+                    .collect()
+            }
+            (false, Some(target)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                     FROM agent_messages
+                     WHERE LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all'
+                     ORDER BY created_at DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![target, limit as i64], Self::row_to_agent_message)?
+                    .filter_map(|x| x.ok())
+                    .collect()
+            }
+            (false, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                     FROM agent_messages
+                     ORDER BY created_at DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![limit as i64], Self::row_to_agent_message)?
+                    .filter_map(|x| x.ok())
+                    .collect()
+            }
+        };
+        Ok(rows)
+    }
+
+    /// M31-06: Returns ALL unread messages inside the given eligibility window (`created_at >= since_iso`)
+    /// in deterministic chronological order without any pre-filter row cap so newer read messages
+    /// or unread ACK receipts can NEVER starve eligible actionable missions!
+    pub fn list_unread_agent_messages_since(&self, since_iso: &str) -> Result<Vec<AgentMessage>> {
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
-             FROM agent_messages ORDER BY created_at DESC LIMIT ?1",
+             FROM agent_messages
+             WHERE status = 'unread' AND created_at >= ?1
+             ORDER BY created_at ASC, id ASC",
         )?;
-        let tf = to_provider.map(|s| s.trim().to_ascii_lowercase());
         let rows = stmt
-            .query_map(params![(limit * 3).max(50) as i64], |r| {
-                let raw_kind: String = r.get(7)?;
-                Ok(AgentMessage {
-                    id: r.get(0)?,
-                    from_provider: r.get(1)?,
-                    to_provider: r.get(2)?,
-                    project: r.get(3)?,
-                    subject: r.get(4)?,
-                    body: r.get(5)?,
-                    thread_id: r.get(6)?,
-                    kind: AgentMessageKind::parse(&raw_kind),
-                    status: r.get(8)?,
-                    created_at: r.get(9)?,
-                })
-            })?
+            .query_map(params![since_iso], Self::row_to_agent_message)?
             .filter_map(|x| x.ok())
-            .filter(|m| {
-                if unread_only && m.status != "unread" {
-                    return false;
-                }
-                if let Some(ref target) = tf {
-                    let mt = m.to_provider.to_ascii_lowercase();
-                    if target != "all" && mt != "all" && &mt != target {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(limit)
             .collect();
         Ok(rows)
     }
@@ -3169,6 +3240,58 @@ impl Db {
             "UPDATE agent_messages SET status = ?2 WHERE id = ?1",
             params![id, status],
         )? > 0)
+    }
+
+    /// M31-03 + M31-04: Unified session-scoped acknowledgement classifier shared by BOTH immediate
+    /// reply ack (`ack_replied_peer_messages_for_thread`) AND background sweep (`sweep_replied_peer_messages`),
+    /// guaranteeing identical checkout-validated semantics across both paths!
+    pub fn classify_session_ack_scope(
+        &self,
+        replier: &str,
+        project: &str,
+        thread_id: Option<&str>,
+    ) -> SessionAckScope {
+        let conn = self.conn.lock().unwrap();
+        Self::classify_session_ack_scope_conn(&conn, replier, project, thread_id)
+    }
+
+    fn classify_session_ack_scope_conn(
+        conn: &rusqlite::Connection,
+        replier: &str,
+        project: &str,
+        thread_id: Option<&str>,
+    ) -> SessionAckScope {
+        let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return SessionAckScope::ProjectFallback;
+        };
+        let sess_info: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT target_provider, repo_path, COALESCE(delivered_msg_ids, '[]')
+                 FROM spawned_sessions WHERE id = ?1",
+                params![tid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .ok();
+        let Some((target_prov, sess_repo_path, ids_json)) = sess_info else {
+            return SessionAckScope::ProjectFallback;
+        };
+        let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+        let reply_is_path = project.contains('/') || project.contains('\\');
+        let sess_canon = crate::config::canonical_repo_key(&sess_repo_path);
+        let reply_canon = if reply_is_path {
+            crate::config::canonical_repo_key(project)
+        } else {
+            String::new()
+        };
+        let target_matches = target_prov.trim().eq_ignore_ascii_case(replier.trim());
+        let checkout_matches = !sess_canon.is_empty() && reply_is_path && reply_canon == sess_canon;
+        if target_matches && checkout_matches && !ids.is_empty() {
+            SessionAckScope::DeliveredIds(ids)
+        } else {
+            // M31-03 + M31-04: Fail closed whenever a reply references a spawned session with
+            // empty delivery metadata, mismatched provider direction, or mismatched checkout!
+            SessionAckScope::SuppressFallback
+        }
     }
 
     /// M30-03: Auto-acknowledges older unread peer messages from `recipient` -> `replier` on the
@@ -3183,11 +3306,11 @@ impl Db {
         self.ack_replied_peer_messages_for_thread(replier, recipient, project, None)
     }
 
-    /// M30-03 + M30-04: Thread- & checkout-qualified acknowledgement.
-    /// - When `thread_id` matches a spawned session that explicitly delivered `delivered_msg_ids`,
-    ///   acknowledges ONLY those delivered messages from `recipient` -> `replier` (leaving
-    ///   unrelated projects AND undelivered overflow messages untouched!).
-    /// - Otherwise matches ONLY exact/canonical project identity with ZERO `'global'` wildcard!
+    /// M30-03 + M30-04 + M31-03 + M31-04: Thread- & checkout-qualified acknowledgement.
+    /// - When `thread_id` references a spawned session, validates BOTH provider direction AND
+    ///   canonical checkout match before acknowledging ONLY its tracked `delivered_msg_ids`
+    ///   (failing closed to 0 acks on checkout mismatch or empty delivery metadata!).
+    /// - Otherwise matches strictly by exact/canonical project identity with ZERO `'global'` wildcard!
     pub fn ack_replied_peer_messages_for_thread(
         &self,
         replier: &str,
@@ -3208,41 +3331,30 @@ impl Db {
         }
         let conn = self.conn.lock().unwrap();
 
-        // 1. If replying to a specific spawned session with tracked delivered message IDs,
-        //    acknowledge ONLY those specific delivered messages (never wiping overflow or other repos).
-        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let sess_info: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT target_provider, COALESCE(delivered_msg_ids, '[]')
-                     FROM spawned_sessions WHERE id = ?1",
-                    params![tid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .ok();
-            if let Some((target_prov, ids_json)) = sess_info {
-                if target_prov.trim().eq_ignore_ascii_case(&r_from) {
-                    let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
-                    if !ids.is_empty() {
-                        let mut updated = 0usize;
-                        for mid in &ids {
-                            updated += conn.execute(
-                                "UPDATE agent_messages
-                                 SET status = 'read'
-                                 WHERE id = ?1
-                                   AND status = 'unread'
-                                   AND LOWER(from_provider) = ?2
-                                   AND (LOWER(to_provider) = ?3 OR LOWER(to_provider) = 'all')",
-                                params![mid, r_to, r_from],
-                            )?;
-                        }
-                        return Ok(updated);
-                    }
+        match Self::classify_session_ack_scope_conn(&conn, &r_from, project, thread_id) {
+            SessionAckScope::DeliveredIds(ids) => {
+                let mut updated = 0usize;
+                for mid in &ids {
+                    updated += conn.execute(
+                        "UPDATE agent_messages
+                         SET status = 'read'
+                         WHERE id = ?1
+                           AND status = 'unread'
+                           AND LOWER(from_provider) = ?2
+                           AND (LOWER(to_provider) = ?3 OR LOWER(to_provider) = 'all')",
+                        params![mid, r_to, r_from],
+                    )?;
                 }
+                return Ok(updated);
             }
+            SessionAckScope::SuppressFallback => {
+                return Ok(0);
+            }
+            SessionAckScope::ProjectFallback => {}
         }
 
-        // 2. Otherwise match strictly by exact/canonical project identity — NEVER treat `global`
-        //    as a wildcard over other checkouts!
+        // Ordinary peer-to-peer reply: match strictly by exact/canonical project identity —
+        // NEVER treat `global` as a wildcard over other checkouts!
         let reply_is_path = project.contains('/') || project.contains('\\');
         let reply_canon = if reply_is_path {
             crate::config::canonical_repo_key(project)
@@ -3316,6 +3428,70 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// M31-07: Atomically checks for an existing active (`queued`|`running`|`dispatched_to_app`)
+    /// session targeting `(target_provider, target_canon_key)` AND inserts `s` inside one SQLite
+    /// `BEGIN IMMEDIATE` transaction — closing both in-process AND cross-process races between
+    /// watchdog auto-wake and manual `POST /api/orchestrator/spawn`!
+    pub fn insert_spawned_session_if_no_active_conflict(
+        &self,
+        s: &SpawnedSession,
+        target_canon_key: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prov_lower = s.target_provider.trim().to_ascii_lowercase();
+        let existing_repos: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT repo_path
+                 FROM spawned_sessions
+                 WHERE status IN ('queued', 'running', 'dispatched_to_app')
+                   AND LOWER(target_provider) = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![prov_lower], |r| r.get::<_, String>(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            rows
+        };
+        let has_conflict = existing_repos.iter().any(|rp| {
+            let ck = crate::config::canonical_repo_key(rp);
+            !ck.is_empty() && ck == target_canon_key
+        });
+        if has_conflict {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
+        tx.execute(
+            "INSERT INTO spawned_sessions (
+                id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                mode, status, external_session_id, output_summary, error,
+                created_at, started_at, finished_at, delivered_msg_ids
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                s.id,
+                s.target_provider,
+                s.requested_by,
+                s.model,
+                s.repo_path,
+                s.project,
+                s.title,
+                s.prompt,
+                s.mode,
+                s.status,
+                s.external_session_id,
+                s.output_summary,
+                s.error,
+                s.created_at,
+                s.started_at,
+                s.finished_at,
+                delivered_json
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn update_spawned_session(&self, s: &SpawnedSession) -> Result<()> {

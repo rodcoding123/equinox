@@ -433,23 +433,31 @@ pub fn send_agent_message(
         project: req.project.unwrap_or_else(|| "global".into()),
         subject: req.subject.trim().to_string(),
         body: req.body.trim().to_string(),
+        // M31-04: Normalize `thread_id` ONCE at ingestion so immediate ack & sweep lookups
+        // always see the exact same canonical identifier!
         thread_id: req
             .thread_id
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
             .unwrap_or_else(|| format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8])),
         kind: norm_kind,
         status: "unread".into(),
         created_at: Utc::now().to_rfc3339(),
     };
     db.insert_agent_message(&msg)?;
-    // Auto-ack older unread messages from the peer we just replied to (M30-03: checkout/thread-qualified,
-    // NEVER using `global` as a cross-project wildcard!)
-    let _ = db.ack_replied_peer_messages_for_thread(
-        &msg.from_provider,
-        &msg.to_provider,
-        &msg.project,
-        Some(&msg.thread_id),
-    );
+    // M30-03 + M31-04: Exclude synthetic dispatch/failure/completion notifications from implicit
+    // peer acknowledgement so `[Spawn ...]`, `[Falha ...]`, and `[Concluído ...]` NEVER wipe
+    // unrelated pending tasks on the same checkout!
+    if !crate::master_relay::is_synthetic_dispatch_subject(&msg.subject) {
+        let _ = db.ack_replied_peer_messages_for_thread(
+            &msg.from_provider,
+            &msg.to_provider,
+            &msg.project,
+            Some(&msg.thread_id),
+        );
+    }
     let _ = db.log_event(
         "agent_mail",
         &msg.from_provider,
@@ -480,7 +488,9 @@ pub fn create_mission_with_nodes(
         id: format!("msn_{}", &Uuid::new_v4().simple().to_string()[..10]),
         title: req.title.trim().to_string(),
         objective: req.objective.trim().to_string(),
-        repo_path: req.repo_path.trim().to_string(),
+        // M31-01: Preserve authoritative checkout path bytes verbatim (never trimming trailing
+        // POSIX spaces like `/repos/global ` into `/repos/global`!).
+        repo_path: req.repo_path,
         status: "active".into(),
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -911,7 +921,7 @@ pub struct ProjectNote {
 }
 
 fn notes_dir_for(repo_path: Option<&str>) -> PathBuf {
-    if let Some(raw) = repo_path.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = repo_path.filter(|s| !s.trim().is_empty()) {
         let p = Path::new(raw);
         if p.is_dir() {
             return p.join(".equinox").join("notes");

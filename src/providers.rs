@@ -979,6 +979,14 @@ pub async fn run_autonomous_provider_session(
     repo_path: &str,
     prompt: &str,
 ) -> Result<(String, Option<String>)> {
+    // H31-01: NEVER execute an editing-capable autonomous CLI in the daemon's inherited working
+    // directory when `repo_path` is empty, deleted, or not an existing directory!
+    let repo_dir = std::path::Path::new(repo_path);
+    if repo_path.trim().is_empty() || !repo_dir.is_dir() {
+        return Err(anyhow!(
+            "Diretório de checkout ausente ou inválido (`{repo_path}`) — execução autônoma abortada."
+        ));
+    }
     match provider {
         "claude" => {
             let bin = which_binary(&cfg.providers.claude_bin)
@@ -989,9 +997,7 @@ pub async fn run_autonomous_provider_session(
                 args.push(m);
             }
             let mut cmd = build_os_command(&bin, &args);
-            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
-                cmd.current_dir(repo_path);
-            }
+            cmd.current_dir(repo_dir);
             let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
             if let Ok(parsed) = parse_claude_json_output(&stdout, 1000) {
                 let sid = serde_json::from_str::<serde_json::Value>(&stdout)
@@ -1009,11 +1015,17 @@ pub async fn run_autonomous_provider_session(
                 .ok_or_else(|| anyhow!("Codex CLI não encontrado no PATH."))?;
             let out_tmp = std::env::temp_dir().join(format!("eq_codex_sess_{}.txt", Uuid::new_v4().simple()));
             let out_tmp_s = out_tmp.to_string_lossy().to_string();
-            let mut args = vec!["exec", "-s", "workspace-write", "--skip-git-repo-check", "--json", "-o", &out_tmp_s];
-            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
-                args.push("-C");
-                args.push(repo_path);
-            }
+            let mut args = vec![
+                "exec",
+                "-s",
+                "workspace-write",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                &out_tmp_s,
+                "-C",
+                repo_path,
+            ];
             let mut model_clean = String::new();
             let mut eff_cfg = String::new();
             if let Some(m) = model.filter(|s| !s.trim().is_empty() && *s != "default") {
@@ -1070,9 +1082,7 @@ pub async fn run_autonomous_provider_session(
                 args.push(m);
             }
             let mut cmd = build_os_command(&bin, &args);
-            if !repo_path.trim().is_empty() && std::path::Path::new(repo_path).is_dir() {
-                cmd.current_dir(repo_path);
-            }
+            cmd.current_dir(repo_dir);
             let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
             if !ok && stdout.is_empty() {
                 return Err(anyhow!("AGY/Gemini falhou: {}", stderr.chars().take(300).collect::<String>()));

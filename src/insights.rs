@@ -4193,6 +4193,36 @@ mod tests {
         assert!(r_ts_spoof.coordinated_repos.is_empty());
         assert_eq!(r_ts_spoof.collisions.len(), 2);
 
+        // M31-01: Mission creation via `orchestrator::create_mission_with_nodes` MUST preserve
+        // trailing POSIX whitespace verbatim so an active mission for `/repos/global ` NEVER
+        // grants coordination to `/repos/global`!
+        let db_msn_ts = Db::open(&dir.join("ins_m31_01_mission_ts.db")).unwrap();
+        let (tx_msn, _rx_msn) = tokio::sync::broadcast::channel::<String>(8);
+        let created_msn = crate::orchestrator::create_mission_with_nodes(
+            &db_msn_ts,
+            &tx_msn,
+            crate::orchestrator::CreateMissionReq {
+                title: "Trailing-space checkout mission".into(),
+                objective: "Keep /repos/global isolated from /repos/global ".into(),
+                repo_path: "/repos/global ".into(),
+                nodes: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(created_msn.mission.repo_path, "/repos/global ");
+        let r_msn_ts =
+            compute_attention_radar_for_sessions(&db_msn_ts, &trailing_space_dual, now, Some(false));
+        assert!(
+            r_msn_ts.coordinated_repos.contains(&"/repos/global ".to_string()),
+            "M31-01: Mission on `/repos/global ` should coordinate `/repos/global `"
+        );
+        assert!(
+            !r_msn_ts.coordinated_repos.contains(&"/repos/global".to_string()),
+            "M31-01: Mission on `/repos/global ` MUST NOT cross-coordinate `/repos/global`!"
+        );
+        assert_eq!(r_msn_ts.collisions.len(), 1);
+        assert_eq!(r_msn_ts.collisions[0].repo_path, "/repos/global");
+
         // M26-02: Ordinary `Note` (and parsed legacy `""`) messages MUST NEVER qualify as coordination!
         for (idx, (raw_kind, subj, body)) in [
             ("note", "Question", "Please explain the failing test for /projects/example"),
