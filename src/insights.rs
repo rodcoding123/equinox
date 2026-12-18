@@ -1939,34 +1939,62 @@ fn compute_attention_radar_for_sessions(
         None => crate::config::canonical_repo_key(rp),
     };
 
-    // M14-10: Restrict read-only heuristic to explicit read-only instructions AND exclude prompts
-    // that also request edits/fixes/implementation!
-    fn is_read_only_audit_session(s: &telemetry::LiveSession) -> bool {
-        let hay = format!("{} {}", s.title, s.recent_user_goal).to_ascii_lowercase();
-        let ro_markers = [
-            "read-only",
-            "read only",
-            "somente leitura",
-            "do not edit",
-            "não edite",
-            "without modifying",
-            "strictly read-only",
-        ];
-        if !ro_markers.iter().any(|m| hay.contains(m)) {
-            return false;
+    // M27-01 + M27-02: Normalize an explicit absolute checkout-root path strictly without
+    // relative CWD resolution, basename fallback, default `"global"` sentinels, parent/dot
+    // segments, subdirectory Git-root walk-up, or case-insensitive directory folding.
+    fn format_exact_path(raw: &str) -> Option<(String, bool)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("global")
+            || trimmed.contains(['\0', '\r', '\n'])
+        {
+            return None;
         }
-        let write_markers = [
-            "implement ",
-            "fix ",
-            "refactor ",
-            "edit ",
-            "write ",
-            "implemente ",
-            "corrija ",
-            "edite ",
-            "aplique ",
-        ];
-        !write_markers.iter().any(|m| hay.contains(m))
+        let stripped = trimmed
+            .strip_prefix(r"\\?\")
+            .or_else(|| trimmed.strip_prefix("//?/"))
+            .unwrap_or(trimmed);
+        let mut norm = stripped.replace('\\', "/");
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        let bytes = norm.as_bytes();
+        let (is_win_abs, rest) =
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+                norm.replace_range(0..1, &norm[0..1].to_ascii_uppercase());
+                (true, &norm[3..])
+            } else if norm.starts_with('/') && !norm.starts_with("//") && norm.len() > 1 {
+                (false, &norm[1..])
+            } else {
+                return None;
+            };
+        if rest.is_empty() || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return None;
+        }
+        Some((norm, is_win_abs))
+    }
+
+    fn normalize_strict_absolute_checkout_root(raw: &str) -> Option<String> {
+        let (norm, _is_win_abs) = format_exact_path(raw)?;
+        let stripped = raw
+            .trim()
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.trim().strip_prefix("//?/"))
+            .unwrap_or(raw.trim());
+        let p = std::path::Path::new(stripped);
+        if p.exists() {
+            let canon = std::fs::canonicalize(p).ok()?;
+            let (canon_norm, _) = format_exact_path(&canon.to_string_lossy())?;
+            if let Some(git_root) = crate::config::resolve_git_toplevel_path(&canon) {
+                let root_canon = std::fs::canonicalize(&git_root).unwrap_or(git_root);
+                let (root_norm, _) = format_exact_path(&root_canon.to_string_lossy())?;
+                // Reject subdirectories (canon_norm != root_norm) AND wrong-case spellings (norm != root_norm)!
+                if canon_norm != root_norm || norm != root_norm {
+                    return None;
+                }
+            }
+        }
+        Some(norm)
     }
 
     // M21-04: Reuse the authoritative literal-aware `orchestrator::leases_overlap` matcher so
@@ -1994,25 +2022,35 @@ fn compute_attention_radar_for_sessions(
             }
         }
     }
-    // Count how many distinct canonical checkouts share each project basename so basename-only
-    // messages cannot falsely suppress collisions across two identically-named checkouts!
-    // M24-02: Also remember each checkout's original project name & case-sensitivity mode.
-    let mut project_key_counts: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    let mut key_exact_project: HashMap<String, String> = HashMap::new();
-    let mut key_case_insensitive: HashMap<String, bool> = HashMap::new();
+    // M27-01 + M27-02: Map ONLY exact case-preserved absolute checkout-root identities of active
+    // sessions to their `by_repo` key. Basename-only suppression is disabled completely so capped
+    // session discovery (`discover_live_sessions(10)`), `"global"` sentinels, parent-name aliases
+    // (`Acme/web`), relative paths (`./src`), and wrong-case spellings can NEVER misattribute!
+    let mut exact_checkout_to_repo_key: HashMap<String, String> = HashMap::new();
     for s in live {
         if let Some(ref rp) = s.repo_path {
             let k = norm_repo_key(rp);
-            let p_exact = s.project.trim().to_string();
-            let p_low = p_exact.to_ascii_lowercase();
-            if !k.is_empty() && !p_low.is_empty() {
-                project_key_counts.entry(p_low).or_default().insert(k.clone());
-                key_exact_project.entry(k.clone()).or_insert(p_exact);
-                key_case_insensitive.entry(k).or_insert_with(|| {
-                    force_case_insensitive.unwrap_or_else(|| {
-                        crate::orchestrator::repo_is_case_insensitive(Some(std::path::Path::new(rp)))
-                    })
-                });
+            if !k.is_empty() {
+                if let Some((exact_rp, _)) = format_exact_path(rp) {
+                    let p = std::path::Path::new(rp.trim());
+                    if p.exists() {
+                        if let Ok(canon) = std::fs::canonicalize(p) {
+                            if let Some(git_root) = crate::config::resolve_git_toplevel_path(&canon) {
+                                let root_canon = std::fs::canonicalize(&git_root).unwrap_or(git_root);
+                                if let Some((root_exact, _)) = format_exact_path(&root_canon.to_string_lossy()) {
+                                    exact_checkout_to_repo_key.entry(root_exact).or_insert_with(|| k.clone());
+                                }
+                            } else {
+                                exact_checkout_to_repo_key.entry(exact_rp).or_insert_with(|| k.clone());
+                                if let Some((canon_exact, _)) = format_exact_path(&canon.to_string_lossy()) {
+                                    exact_checkout_to_repo_key.entry(canon_exact).or_insert_with(|| k.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        exact_checkout_to_repo_key.entry(exact_rp).or_insert_with(|| k.clone());
+                    }
+                }
             }
         }
     }
@@ -2023,42 +2061,14 @@ fn compute_attention_radar_for_sessions(
             if m.created_at >= msg_cutoff
                 && !m.from_provider.eq_ignore_ascii_case("equinox")
                 && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
+                && m.kind.is_coordination()
             {
-                // M26-01 + M26-02: Require EXPLICIT structured coordination metadata (`kind` in
-                // `{"coordination", "handoff"}`) AND an unambiguous structured `project` checkout
-                // target (exact canonical checkout path OR exact case-matching single active
-                // checkout basename). NEVER scrape free-text `subject`/`body` prose for keywords
-                // or quoted/formatted checkout paths!
-                let kind_norm = m.kind.trim().to_ascii_lowercase();
-                let is_structured_coord = matches!(kind_norm.as_str(), "coordination" | "handoff");
-                if is_structured_coord {
-                    let p_raw = m.project.trim();
-                    let p_low = p_raw.to_ascii_lowercase();
-                    let target_key = if p_raw.contains('/') || p_raw.contains('\\') {
-                        Some(norm_repo_key(p_raw))
-                    } else if let Some(keys) = project_key_counts.get(&p_low) {
-                        if keys.len() == 1 {
-                            let sole = keys.iter().next().unwrap();
-                            let ci = *key_case_insensitive.get(sole).unwrap_or(&true);
-                            let exact_proj = key_exact_project.get(sole).map(String::as_str).unwrap_or("");
-                            if ci || exact_proj == p_raw {
-                                Some(sole.clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            // Multiple active checkouts share this basename: strictly ambiguous
-                            // without an explicit structured checkout path in `m.project`.
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(tk) = target_key.filter(|s| !s.is_empty()) {
-                        let e = coordinated_msg_keys.entry(tk).or_default();
-                        e.insert(m.from_provider.to_ascii_lowercase());
-                        e.insert(m.to_provider.to_ascii_lowercase());
-                    }
+                if let Some(tk) = normalize_strict_absolute_checkout_root(&m.project)
+                    .and_then(|exact| exact_checkout_to_repo_key.get(&exact).cloned())
+                {
+                    let e = coordinated_msg_keys.entry(tk).or_default();
+                    e.insert(m.from_provider.to_ascii_lowercase());
+                    e.insert(m.to_provider.to_ascii_lowercase());
                 }
             }
         }
@@ -2101,8 +2111,9 @@ fn compute_attention_radar_for_sessions(
             )
         };
 
-        // M14-10: Group by exact canonical checkout path (including linked worktrees)
-        if idle_secs <= 300 && !is_read_only_audit_session(s) {
+        // M14-10 + M27-04: Group by exact canonical checkout path, excluding ONLY sessions whose
+        // authoritative provider sandbox/permission metadata explicitly declares read-only mode.
+        if idle_secs <= 300 && !s.is_read_only {
             if let Some(ref rp) = s.repo_path {
                 let k = norm_repo_key(rp);
                 if !k.is_empty() {
@@ -3730,6 +3741,7 @@ mod tests {
             cache_tokens: 0,
             last_active_at: now.to_rfc3339(),
             is_active_now: true,
+            is_read_only: false,
         };
 
         // 1. Unknown Git state + active mission MUST NOT suppress collision alert, AND still records coordination!
@@ -3780,7 +3792,7 @@ mod tests {
             project: repo_str.clone(),
             subject: "Coordenação de escopo".into(),
             body: "Vamos dividir a frente e arquivos reservados".into(),
-            kind: "coordination".into(),
+            kind: crate::db::AgentMessageKind::Coordination,
             status: "unread".into(),
             created_at: now.to_rfc3339(),
         })
@@ -3882,8 +3894,9 @@ mod tests {
             );
         }
 
-        // 6. L23-02 + M24-02 + M26-01 + M26-02: Pure explicit structured coordination metadata
-        // (`kind` in `{"coordination", "handoff"}` + unambiguous structured `project` checkout target).
+        // 6. L23-02 + M24-02 + M26-01..02 + M27-01..02 + M27-04: Strict exact-case absolute
+        // checkout-root attribution, zero basename suppression, typed AgentMessageKind, and
+        // authoritative `LiveSession.is_read_only` exclusion!
         let make_checkout_pair = |proj: &str, path: &str, prefix: &str| {
             let mut s1 = make_session(&format!("{prefix}1"), "claude", vec!["src/x.rs"], None);
             s1.project = proj.into();
@@ -3897,7 +3910,7 @@ mod tests {
         let (el1, el2) = make_checkout_pair("example", "/projects/example", "el");
         let both_checkouts = vec![eu1.clone(), eu2.clone(), el1.clone(), el2.clone()];
 
-        // Direction A: explicit structured `coordination` targeting `/projects/Example` -> credits ONLY `/projects/Example`!
+        // Direction A: explicit structured `Coordination` targeting `/projects/Example` -> credits ONLY `/projects/Example`!
         let db_dir_a = Db::open(&dir.join("ins_m26_dir_a.db")).unwrap();
         db_dir_a
             .insert_agent_message(&crate::db::AgentMessage {
@@ -3908,7 +3921,7 @@ mod tests {
                 project: "/projects/Example".into(),
                 subject: "Scope split".into(),
                 body: "Claude owns backend, Codex owns tests".into(),
-                kind: "coordination".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -3920,7 +3933,7 @@ mod tests {
         assert_eq!(r_dir_a.collisions[0].repo_path, "/projects/example");
         assert!(!r_dir_a.collisions[0].partial_lease_coverage);
 
-        // Direction B: explicit structured `handoff` targeting `/projects/example` -> credits ONLY `/projects/example`!
+        // Direction B: explicit structured `Handoff` targeting `/projects/example` -> credits ONLY `/projects/example`!
         let db_dir_b = Db::open(&dir.join("ins_m26_dir_b.db")).unwrap();
         db_dir_b
             .insert_agent_message(&crate::db::AgentMessage {
@@ -3931,7 +3944,7 @@ mod tests {
                 project: "/projects/example".into(),
                 subject: "Handoff".into(),
                 body: "Passing baton for UI polish".into(),
-                kind: "handoff".into(),
+                kind: crate::db::AgentMessageKind::Handoff,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -3942,94 +3955,122 @@ mod tests {
         assert_eq!(r_dir_b.collisions.len(), 1);
         assert_eq!(r_dir_b.collisions[0].repo_path, "/projects/Example");
 
-        // M26-01: Ambiguous basename (`project: "Example"` or `"example"`) with 2 active checkouts MUST
-        // reject attribution even with `kind: "coordination"` and ANY prose quoting/formatting (`«»`, `**`, `.`)!
-        for (idx, (proj, body)) in [
-            ("Example", "handoff from /projects/Example to /projects/example."),
-            ("example", "handoff from /projects/example to /projects/Example."),
-            ("Example", "handoff from /projects/Example to «/projects/example»."),
-            ("example", "handoff from /projects/example to «/projects/Example»."),
-            ("Example", "handoff from /projects/Example to **/projects/example**."),
-            ("Example", "handoff /projects/Example"),
+        // M26-01 + M27-01 + M27-02: Basename-only, `"global"` sentinel, relative `./src`,
+        // wrong-case paths (even on case-insensitive FS!), parent-alias (`Acme` for `/repos/Acme/web`),
+        // and subdirectories (`<git_root>/src`) MUST ALL be rejected!
+        let (gl1, gl2) = make_checkout_pair("global", "/repos/global", "gl");
+        let (ac1, ac2) = make_checkout_pair("Acme", "/repos/Acme/web", "ac");
+        let (eq1, eq2) = make_checkout_pair("Equinox", "D:/Dev/outfight/Equinox", "eq");
+        let ci_sessions = vec![gl1, gl2, ac1, ac2, eq1, eq2];
+        for (idx, bad_proj) in [
+            "global",
+            "Acme",
+            "Equinox",
+            "equinox",
+            "./src",
+            "../Equinox",
+            "D:/Dev/outfight/equinox",
+            "D:/Dev/outfight/Equinox/src",
+            "/repos/Acme",
+            "/repos/global/../global",
         ]
         .iter()
         .enumerate()
         {
-            let db_amb = Db::open(&dir.join(format!("ins_m26_01_{idx}.db"))).unwrap();
-            db_amb
+            let db_bad = Db::open(&dir.join(format!("ins_m27_01_{idx}.db"))).unwrap();
+            db_bad
                 .insert_agent_message(&crate::db::AgentMessage {
-                    id: format!("msg_amb_{idx}"),
-                    thread_id: format!("thr_amb_{idx}"),
+                    id: format!("msg_bad_{idx}"),
+                    thread_id: format!("thr_bad_{idx}"),
                     from_provider: "claude".into(),
                     to_provider: "codex".into(),
-                    project: (*proj).into(),
+                    project: (*bad_proj).into(),
                     subject: "handoff".into(),
-                    body: (*body).into(),
-                    kind: "coordination".into(),
+                    body: "explicit coordination".into(),
+                    kind: crate::db::AgentMessageKind::Coordination,
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })
                 .unwrap();
-            let r_amb = compute_attention_radar_for_sessions(&db_amb, &both_checkouts, now, Some(false));
-            assert!(
-                r_amb.coordinated_repos.is_empty(),
-                "M26-01: Ambiguous basename `{proj}` with body `{body}` MUST NOT credit either checkout!"
-            );
-            assert_eq!(
-                r_amb.collisions.len(),
-                2,
-                "M26-01: Ambiguous basename `{proj}` MUST keep BOTH collision alerts active!"
-            );
+            // Exercise BOTH case-insensitive (Some(true)) AND case-sensitive (Some(false))!
+            for ci_flag in [Some(true), Some(false)] {
+                let r_bad = compute_attention_radar_for_sessions(&db_bad, &ci_sessions, now, ci_flag);
+                assert!(
+                    r_bad.coordinated_repos.is_empty(),
+                    "M27-01/M27-02: Target `{bad_proj}` (ci={ci_flag:?}) MUST NOT suppress any collision!"
+                );
+                assert_eq!(
+                    r_bad.collisions.len(),
+                    3,
+                    "M27-01/M27-02: Target `{bad_proj}` (ci={ci_flag:?}) MUST keep all 3 collisions active!"
+                );
+            }
         }
 
-        // Single active checkout: unambiguous exact-case basename works, wrong-case basename rejected on CS FS!
-        let single_checkout = vec![eu1.clone(), eu2.clone()];
-        let db_single_ok = Db::open(&dir.join("ins_m26_single_ok.db")).unwrap();
-        db_single_ok
+        // Real on-disk Git checkout: exact root path succeeds while `<root>/src` subdir is rejected!
+        let real_git = dir.join("RealRepo");
+        std::fs::create_dir_all(real_git.join("src")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&real_git)
+                .args(["init", "-q"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let real_git_canon = std::fs::canonicalize(&real_git).unwrap();
+        let real_git_str = real_git_canon
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let real_git_sub = format!("{real_git_str}/src");
+        let (rg1, rg2) = make_checkout_pair("RealRepo", &real_git_str, "rg");
+        let rg_sessions = vec![rg1, rg2];
+
+        let db_rg_sub = Db::open(&dir.join("ins_m27_rg_sub.db")).unwrap();
+        db_rg_sub
             .insert_agent_message(&crate::db::AgentMessage {
-                id: "msg_s_ok".into(),
-                thread_id: "thr_s_ok".into(),
+                id: "msg_rg_sub".into(),
+                thread_id: "thr_rg_sub".into(),
                 from_provider: "claude".into(),
                 to_provider: "codex".into(),
-                project: "Example".into(),
-                subject: "Coordinated".into(),
-                body: "Splitting work".into(),
-                kind: "coordination".into(),
+                project: real_git_sub,
+                subject: "coord".into(),
+                body: "subdir should fail".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
             .unwrap();
-        let r_s_ok = compute_attention_radar_for_sessions(&db_single_ok, &single_checkout, now, Some(false));
-        assert!(r_s_ok.coordinated_repos.contains(&"/projects/Example".to_string()));
-        assert!(r_s_ok.collisions.is_empty());
+        let r_rg_sub = compute_attention_radar_for_sessions(&db_rg_sub, &rg_sessions, now, None);
+        assert!(r_rg_sub.coordinated_repos.is_empty());
+        assert_eq!(r_rg_sub.collisions.len(), 1);
 
-        let db_single_bad = Db::open(&dir.join("ins_m26_single_bad.db")).unwrap();
-        db_single_bad
+        let db_rg_ok = Db::open(&dir.join("ins_m27_rg_ok.db")).unwrap();
+        db_rg_ok
             .insert_agent_message(&crate::db::AgentMessage {
-                id: "msg_s_bad".into(),
-                thread_id: "thr_s_bad".into(),
+                id: "msg_rg_ok".into(),
+                thread_id: "thr_rg_ok".into(),
                 from_provider: "claude".into(),
                 to_provider: "codex".into(),
-                project: "example".into(),
-                subject: "Coordinated".into(),
-                body: "Wrong case".into(),
-                kind: "coordination".into(),
+                project: real_git_str,
+                subject: "coord".into(),
+                body: "exact root succeeds".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
             .unwrap();
-        let r_s_bad = compute_attention_radar_for_sessions(&db_single_bad, &single_checkout, now, Some(false));
-        assert!(r_s_bad.coordinated_repos.is_empty());
-        assert_eq!(r_s_bad.collisions.len(), 1);
+        let r_rg_ok = compute_attention_radar_for_sessions(&db_rg_ok, &rg_sessions, now, None);
+        assert_eq!(r_rg_ok.coordinated_repos.len(), 1);
+        assert!(r_rg_ok.collisions.is_empty());
 
-        // M26-02: Ordinary `note` (and empty legacy `""`) messages MUST NEVER qualify as coordination,
-        // even when mentioning filenames (`src/lease.rs`, `docs/handoff.md`, `/projects/lease-service`),
-        // negative statements (`No lease or handoff exists`), or conversational words (`please`, `release`)!
-        for (idx, (kind, subj, body)) in [
+        // M26-02: Ordinary `Note` (and parsed legacy `""`) messages MUST NEVER qualify as coordination!
+        for (idx, (raw_kind, subj, body)) in [
             ("note", "Question", "Please explain the failing test for /projects/example"),
             ("note", "Changelog", "Prepare release v2.1 notes for /projects/example"),
-            ("note", "Map bug", "Check x/y coordenadas for /projects/example"),
-            ("note", "UI freeze", "App travando ao abrir /projects/example"),
             ("note", "Bug", "Please explain the failing test in src/lease.rs for /projects/example"),
             ("note", "Docs", "Please explain /projects/example/docs/handoff.md"),
             ("note", "Release", "Please review the release notes for /projects/lease-service."),
@@ -4049,7 +4090,7 @@ mod tests {
                     project: "/projects/example".into(),
                     subject: (*subj).into(),
                     body: (*body).into(),
-                    kind: (*kind).into(),
+                    kind: crate::db::AgentMessageKind::parse(raw_kind),
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })
@@ -4057,17 +4098,40 @@ mod tests {
             let r_ord = compute_attention_radar_for_sessions(&db_ord, &both_checkouts, now, Some(false));
             assert!(
                 r_ord.coordinated_repos.is_empty(),
-                "M26-02: Non-coordination message (kind=`{kind}`) `{subj}: {body}` MUST NOT qualify as coordination!"
+                "M26-02: Non-coordination message `{subj}: {body}` MUST NOT qualify as coordination!"
             );
             assert_eq!(
                 r_ord.collisions.len(),
                 2,
-                "M26-02: Non-coordination message (kind=`{kind}`) `{subj}: {body}` MUST NOT suppress any collision!"
+                "M26-02: Non-coordination message `{subj}: {body}` MUST NOT suppress any collision!"
             );
         }
 
-        drop(db_single_ok);
-        drop(db_single_bad);
+        // M27-04: Free-text titles containing "read-only" (`Update read-only mode in settings`,
+        // `Add tests for read-only files`) MUST NOT exclude potential writers; ONLY authoritative
+        // structured `is_read_only = true` excludes a session from collision grouping!
+        let db_ro = Db::open(&dir.join("ins_m27_04.db")).unwrap();
+        let (mut ro_w1, mut ro_w2) = make_checkout_pair("Settings", "/projects/Settings", "row");
+        ro_w1.title = "Update read-only mode in settings".into();
+        ro_w1.recent_user_goal = "Update read-only mode in settings".into();
+        ro_w2.title = "Add tests for read-only files".into();
+        ro_w2.recent_user_goal = "Add tests for read-only files".into();
+        let r_writers = compute_attention_radar_for_sessions(&db_ro, &[ro_w1.clone(), ro_w2.clone()], now, Some(false));
+        assert_eq!(
+            r_writers.collisions.len(),
+            1,
+            "M27-04: Writers mentioning 'read-only' in free text MUST NOT be excluded from collision detection!"
+        );
+        ro_w2.is_read_only = true;
+        let r_auth_ro = compute_attention_radar_for_sessions(&db_ro, &[ro_w1, ro_w2], now, Some(false));
+        assert!(
+            r_auth_ro.collisions.is_empty(),
+            "M27-04: Session with authoritative structured `is_read_only = true` is safely excluded."
+        );
+
+        drop(db_ro);
+        drop(db_rg_sub);
+        drop(db_rg_ok);
         drop(db_dir_a);
         drop(db_dir_b);
         drop(db_m24_04);

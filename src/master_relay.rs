@@ -627,18 +627,25 @@ pub async fn spawn_provider_session(
             finished_at: None,
         };
         db.insert_spawned_session(&sess)?;
-        // Also ensure target sees it in Equinox Agent Inbox + urgent disk cache + native toast!
+        // M27-03: Queued spawn & automatic wake-up inbox notifications MUST stay `note` (never
+        // implicitly promoting ordinary unanswered notes into collision-suppressing `coordination`!)
+        // and carry the authoritative checkout path when available.
+        let inbox_project = if repo_clean.trim().is_empty() {
+            project.clone()
+        } else {
+            repo_clean.clone()
+        };
         let _ = orchestrator::send_agent_message(
             &db,
             &tx,
             SendAgentMsgReq {
                 from_provider: requester.clone(),
                 to_provider: target.clone(),
-                project: Some(project.clone()),
+                project: Some(inbox_project),
                 subject: format!("[Spawn {sid}] {}", req.title.trim()),
                 body: full_prompt,
                 thread_id: Some(sid.clone()),
-                kind: Some("coordination".into()),
+                kind: Some("note".into()),
             },
         );
         sync_urgent_inbox_disk_cache(&db);
@@ -1154,7 +1161,7 @@ mod tests {
             subject: "Onda 1".into(),
             body: "Faca audio".into(),
             thread_id: "thr_1".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: t1,
         })
@@ -1167,7 +1174,7 @@ mod tests {
             subject: "ACK Onda 1".into(),
             body: "Confirmado".into(),
             thread_id: "thr_1".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: t2,
         })
@@ -1195,7 +1202,7 @@ mod tests {
             subject: "Old broadcast".into(),
             body: "Old info".into(),
             thread_id: "thr_2".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: (Utc::now() - chrono::Duration::minutes(90)).to_rfc3339(),
         })
@@ -1208,7 +1215,7 @@ mod tests {
             subject: "Fresh order".into(),
             body: "Run Onda 2".into(),
             thread_id: "thr_3".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
@@ -1224,7 +1231,7 @@ mod tests {
             subject: "[Lote K] ACK Onda 9 — 4 frentes iniciadas".into(),
             body: "Recebido".into(),
             thread_id: "thr_4".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
@@ -1244,13 +1251,60 @@ mod tests {
             subject: "[Lote K] Revisão final pronta".into(),
             body: "Pode revisar".into(),
             thread_id: "thr_5".into(),
-            kind: "note".into(),
+            kind: crate::db::AgentMessageKind::Note,
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
         .unwrap();
         assert_eq!(sync_urgent_inbox_disk_cache(&db), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m27_03_queued_spawn_keeps_note_kind_and_authoritative_repo_path() {
+        let dir = std::env::temp_dir().join(format!("equinox_m27_03_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("relay.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        // Force CLI unavailable so `spawn_provider_session` takes the queued inbox fallback path
+        cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        let repo_path = dir.to_string_lossy().to_string();
+
+        let spawned = spawn_provider_session(
+            db.clone(),
+            cfg,
+            engine,
+            tx,
+            SpawnSessionReq {
+                target_provider: "codex".into(),
+                requested_by: "claude".into(),
+                model: None,
+                repo_path: repo_path.clone(),
+                project: Some("DisplayAlias".into()),
+                title: "[Auto-Wake] 1 recado(s) pendente(s) no Equinox".into(),
+                prompt: "Respond to note about src/lease.rs".into(),
+                keep_listening: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawned.status, "queued");
+        let msgs = db.list_agent_messages(Some("codex"), true, 10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].kind,
+            crate::db::AgentMessageKind::Note,
+            "M27-03: Queued auto-wake / spawn notification MUST NEVER promote a note into Coordination!"
+        );
+        assert_eq!(
+            msgs[0].project, repo_path,
+            "M27-03: Queued spawn notification must preserve authoritative repo_path instead of display alias!"
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

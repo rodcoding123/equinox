@@ -2746,8 +2746,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               className="eq-input mono"
               placeholder={t('Pasta do repo', 'Repo path')}
               value={lRepo}
+              disabled={busy === 'lease'}
               onChange={(e) => {
-                // M17-04 + L18-03: Changing repositories clears ALL repo-derived previews, warnings, and filenames!
+                // M17-04 + L18-03 + L27-01: Changing repositories advances modal generation AND
+                // clears ALL repo-derived previews, warnings, and filenames!
+                leaseModalGenRef.current += 1;
                 setLRepo(e.target.value);
                 setLPreviewPaths([]);
                 setLSelectedFiles([]);
@@ -2762,7 +2765,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               className="eq-input"
               aria-label={t('Provedor', 'Provider')}
               value={lProvider}
-              onChange={(e) => setLProvider(e.target.value)}
+              disabled={busy === 'lease'}
+              onChange={(e) => {
+                leaseModalGenRef.current += 1;
+                setLProvider(e.target.value);
+              }}
             >
               <option value="claude">Claude</option>
               <option value="codex">Codex</option>
@@ -2782,9 +2789,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     key={fp}
                     type="button"
                     aria-pressed={selected}
+                    disabled={busy === 'lease'}
                     className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
                     style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
                     onClick={() => {
+                      leaseModalGenRef.current += 1;
                       setLSelectedFiles((prev) =>
                         prev.includes(fp) ? prev.filter((x) => x !== fp) : [...prev, fp]
                       );
@@ -2853,7 +2862,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   )
             }
             value={lFiles}
-            onChange={(e) => setLFiles(e.target.value)}
+            disabled={busy === 'lease'}
+            onChange={(e) => {
+              leaseModalGenRef.current += 1;
+              setLFiles(e.target.value);
+            }}
             required={lSelectedFiles.length === 0}
           />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

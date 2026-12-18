@@ -246,8 +246,49 @@ pub struct AgentFileLease {
     pub created_at: String,
 }
 
-fn default_agent_msg_kind() -> String {
-    "note".to_string()
+/// N27-01 + M26-02: Strongly-typed structured message kind preventing arbitrary string
+/// drift across DB inserts, MCP callers, and collision-coordination predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentMessageKind {
+    #[default]
+    Note,
+    Coordination,
+    Handoff,
+}
+
+impl AgentMessageKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coordination" => Self::Coordination,
+            "handoff" => Self::Handoff,
+            _ => Self::Note,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Coordination => "coordination",
+            Self::Handoff => "handoff",
+        }
+    }
+
+    pub fn is_coordination(self) -> bool {
+        matches!(self, Self::Coordination | Self::Handoff)
+    }
+}
+
+impl Serialize for AgentMessageKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentMessageKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::parse(&s))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,11 +300,11 @@ pub struct AgentMessage {
     pub subject: String,
     pub body: String,
     pub thread_id: String,
-    /// M26-01 + M26-02: Explicit structured message kind (`"note"` | `"coordination"` | `"handoff"`).
-    /// Only `"coordination"` and `"handoff"` represent intentional cross-AI coordination;
-    /// ordinary `"note"` messages never suppress concurrent-edit collision alerts.
-    #[serde(default = "default_agent_msg_kind")]
-    pub kind: String,
+    /// M26-01 + M26-02 + N27-01: Explicit structured message kind (`note` | `coordination` | `handoff`).
+    /// Only `Coordination` and `Handoff` represent intentional cross-AI coordination;
+    /// ordinary `Note` messages never suppress concurrent-edit collision alerts.
+    #[serde(default)]
+    pub kind: AgentMessageKind,
     pub status: String, // "unread" | "read" | "ack"
     pub created_at: String,
 }
@@ -3051,11 +3092,6 @@ impl Db {
 
     pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let kind = if msg.kind.trim().is_empty() {
-            "note"
-        } else {
-            msg.kind.trim()
-        };
         conn.execute(
             "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -3067,7 +3103,7 @@ impl Db {
                 msg.subject,
                 msg.body,
                 msg.thread_id,
-                kind,
+                msg.kind.as_str(),
                 msg.status,
                 msg.created_at
             ],
@@ -3089,6 +3125,7 @@ impl Db {
         let tf = to_provider.map(|s| s.trim().to_ascii_lowercase());
         let rows = stmt
             .query_map(params![(limit * 3).max(50) as i64], |r| {
+                let raw_kind: String = r.get(7)?;
                 Ok(AgentMessage {
                     id: r.get(0)?,
                     from_provider: r.get(1)?,
@@ -3097,7 +3134,7 @@ impl Db {
                     subject: r.get(4)?,
                     body: r.get(5)?,
                     thread_id: r.get(6)?,
-                    kind: r.get(7)?,
+                    kind: AgentMessageKind::parse(&raw_kind),
                     status: r.get(8)?,
                     created_at: r.get(9)?,
                 })

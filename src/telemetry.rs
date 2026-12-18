@@ -75,6 +75,12 @@ pub struct LiveSession {
     pub cache_tokens: u64,
     pub last_active_at: String,
     pub is_active_now: bool,
+    /// M27-04: Authoritative structured read-only flag derived exclusively from provider
+    /// sandbox/permission metadata (Claude latest `permissionMode == "plan"`, Codex latest
+    /// `turn_context.payload.sandbox_policy.type == "read-only"`). Conservatively `false`
+    /// whenever write capability is uncertain!
+    #[serde(default)]
+    pub is_read_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -836,11 +842,16 @@ fn inspect_claude_session(
     let mut tail_in = 0u64;
     let mut tail_out = 0u64;
     let mut tail_cache = 0u64;
+    let mut head_permission_mode: Option<String> = None;
+    let mut tail_permission_mode: Option<String> = None;
 
     for line in &head {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             if repo_path.is_none() {
                 repo_path = v.get("cwd").and_then(|x| x.as_str()).map(String::from);
+            }
+            if let Some(pm) = v.get("permissionMode").and_then(|x| x.as_str()) {
+                head_permission_mode = Some(pm.trim().to_string());
             }
             if first_user.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
                 if let Some(t) = extract_claude_text(v.pointer("/message/content")) {
@@ -858,6 +869,11 @@ fn inspect_claude_session(
         };
         if repo_path.is_none() {
             repo_path = v.get("cwd").and_then(|x| x.as_str()).map(String::from);
+        }
+        if tail_permission_mode.is_none() {
+            if let Some(pm) = v.get("permissionMode").and_then(|x| x.as_str()) {
+                tail_permission_mode = Some(pm.trim().to_string());
+            }
         }
         let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if kind == "assistant" {
@@ -910,6 +926,12 @@ fn inspect_claude_session(
         format!("Sessão Claude ({project})")
     };
 
+    let latest_permission_mode = tail_permission_mode.or(head_permission_mode);
+    let is_read_only = latest_permission_mode
+        .as_deref()
+        .map(|pm| pm.eq_ignore_ascii_case("plan"))
+        .unwrap_or(false);
+
     Some(LiveSession {
         id: format!("claude:{session_id}"),
         provider: "claude".into(),
@@ -939,6 +961,7 @@ fn inspect_claude_session(
         cache_tokens: tail_cache,
         last_active_at: mtime.to_rfc3339(),
         is_active_now: mtime >= active_cutoff,
+        is_read_only,
     })
 }
 
@@ -960,6 +983,8 @@ fn inspect_codex_session(
     let mut billable = 0u64;
     let mut out_tok = 0u64;
     let mut cache_tok = 0u64;
+    let mut head_sandbox_type: Option<String> = None;
+    let mut tail_sandbox_type: Option<String> = None;
 
     for line in &head {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -972,6 +997,16 @@ fn inspect_codex_session(
             }
             if let Some(cwd) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
                 repo_path = Some(cwd.to_string());
+            }
+        }
+        if t == "turn_context" {
+            if let Some(st) = v.pointer("/payload/sandbox_policy/type").and_then(|x| x.as_str()) {
+                head_sandbox_type = Some(st.trim().to_string());
+            }
+            if repo_path.is_none() {
+                if let Some(cwd) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
+                    repo_path = Some(cwd.to_string());
+                }
             }
         }
         if t == "event_msg"
@@ -1003,7 +1038,16 @@ fn inspect_codex_session(
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(|x| x.as_str()) != Some("event_msg") {
+        let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if t == "turn_context" {
+            if tail_sandbox_type.is_none() {
+                if let Some(st) = v.pointer("/payload/sandbox_policy/type").and_then(|x| x.as_str()) {
+                    tail_sandbox_type = Some(st.trim().to_string());
+                }
+            }
+            continue;
+        }
+        if t != "event_msg" {
             continue;
         }
         let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
@@ -1063,6 +1107,12 @@ fn inspect_codex_session(
         format!("Sessão Codex ({project})")
     };
 
+    let latest_sandbox_type = tail_sandbox_type.or(head_sandbox_type);
+    let is_read_only = latest_sandbox_type
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("read-only"))
+        .unwrap_or(false);
+
     Some(LiveSession {
         id: format!("codex:{session_id}"),
         provider: "codex".into(),
@@ -1092,6 +1142,7 @@ fn inspect_codex_session(
         cache_tokens: cache_tok,
         last_active_at: mtime.to_rfc3339(),
         is_active_now: mtime >= active_cutoff,
+        is_read_only,
     })
 }
 
@@ -1220,6 +1271,7 @@ fn inspect_gemini_session(
         cache_tokens: cache_tok,
         last_active_at: mtime.to_rfc3339(),
         is_active_now: mtime >= active_cutoff,
+        is_read_only: false,
     })
 }
 
@@ -3248,6 +3300,66 @@ mod tests {
         let (xi, _xcw, xcr, xo, _) = parse_codex_file_usage(&cxf, cutoff).unwrap();
         // Pre-reset fresh_in=400, cr=100, out=50 + post-reset fresh_in=150, cr=50, out=25 => (550, 150, 75)
         assert_eq!((xi, xcr, xo), (550, 150, 75));
+
+        // M27-04: Authoritative structured `is_read_only` detection from provider JSONL metadata
+        // (Codex `turn_context.payload.sandbox_policy.type` and Claude `permissionMode`),
+        // tracking latest turn transitions and conservatively defaulting unknown sessions to writable!
+        let mtime = Utc::now();
+        let active_cut = mtime - Duration::minutes(10);
+
+        let cx_ro = dir.join("codex_ro.jsonl");
+        std::fs::write(
+            &cx_ro,
+            "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"ro1\",\"cwd\":\"/tmp/demo\"}}\n\
+             {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n",
+        )
+        .unwrap();
+        assert!(inspect_codex_session(&cx_ro, mtime, active_cut).unwrap().is_read_only);
+
+        let cx_upgraded = dir.join("codex_upgraded.jsonl");
+        std::fs::write(
+            &cx_upgraded,
+            "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"ro2\",\"cwd\":\"/tmp/demo\"}}\n\
+             {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n\
+             {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"workspace-write\"}}}\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_codex_session(&cx_upgraded, mtime, active_cut).unwrap().is_read_only,
+            "M27-04: Latest turn switching from read-only to workspace-write MUST be writable!"
+        );
+
+        let cx_unknown = dir.join("codex_unknown.jsonl");
+        std::fs::write(
+            &cx_unknown,
+            "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"ro3\",\"cwd\":\"/tmp/demo\"}}\n\
+             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Update read-only mode in settings\"}}\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_codex_session(&cx_unknown, mtime, active_cut).unwrap().is_read_only,
+            "M27-04: Uncertain sandbox metadata MUST conservatively retain session as writable!"
+        );
+
+        let cl_plan = dir.join("claude_plan.jsonl");
+        std::fs::write(
+            &cl_plan,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"plan\",\"message\":{\"role\":\"user\",\"content\":\"Audit repo\"}}\n",
+        )
+        .unwrap();
+        assert!(inspect_claude_session(&cl_plan, mtime, active_cut).unwrap().is_read_only);
+
+        let cl_exited = dir.join("claude_exited.jsonl");
+        std::fs::write(
+            &cl_exited,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"plan\",\"message\":{\"role\":\"user\",\"content\":\"Plan read-only mode\"}}\n\
+             {\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"acceptEdits\",\"message\":{\"role\":\"user\",\"content\":\"Proceed with update\"}}\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_claude_session(&cl_exited, mtime, active_cut).unwrap().is_read_only,
+            "M27-04: Claude session exiting plan mode to acceptEdits MUST be writable!"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

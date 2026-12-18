@@ -694,7 +694,7 @@ export interface AgentMessage {
   subject: string;
   body: string;
   thread_id: string;
-  kind?: 'note' | 'coordination' | 'handoff' | string;
+  kind?: 'note' | 'coordination' | 'handoff';
   status: string;
   created_at: string;
 }
