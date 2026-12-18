@@ -3014,10 +3014,12 @@ fn git_head_root_commits(dir: &Path, canon_git_dir: &Path, canon_common_dir: &Pa
     }
 
     // `rev-parse --verify HEAD` failed: distinguish genuinely unborn symbolic ref vs broken/corrupt ref!
+    // L25-03: Use `--no-recurse` so we inspect the IMMEDIATE target of `HEAD` (never letting a
+    // chained symref like `HEAD -> refs/tags/alias -> refs/heads/missing` bypass namespace checks).
     let sym = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .args(["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
         .output()
         .with_context(|| format!("Falha ao consultar symbolic-ref HEAD em `{}`", dir.display()))?;
     if !sym.status.success() {
@@ -3033,12 +3035,40 @@ fn git_head_root_commits(dir: &Path, canon_git_dir: &Path, canon_common_dir: &Pa
     let sym_ref = String::from_utf8_lossy(&sym.stdout)
         .trim_end_matches(['\r', '\n'])
         .to_string();
-    // M24-01: Unborn HEAD must strictly reference a branch under `refs/heads/` (never arbitrary `refs/`).
+    // M24-01 + L25-03: Immediate unborn HEAD target must strictly be a direct branch under `refs/heads/`.
     if !sym_ref.starts_with("refs/heads/") || sym_ref.len() <= "refs/heads/".len() {
         anyhow::bail!(
-            "`symbolic-ref HEAD` inválido ou fora de `refs/heads/` (`{sym_ref}`) em `{}`.",
+            "`symbolic-ref --no-recurse HEAD` inválido ou fora de `refs/heads/` (`{sym_ref}`) em `{}`.",
             dir.display()
         );
+    }
+    // L25-03: Explicitly reject chained symbolic references (e.g. `HEAD -> refs/heads/alias -> refs/heads/missing`)
+    // and operational ref-store errors; a direct unborn branch leaf must exit with code 1 (not a symref).
+    let nested_sym = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "--no-recurse", &sym_ref])
+        .output()
+        .with_context(|| format!("Falha ao validar cadeia symbolic-ref para `{sym_ref}` em `{}`", dir.display()))?;
+    match nested_sym.status.code() {
+        Some(1) => {} // Confirmed NOT a symbolic ref (direct unborn leaf target)
+        Some(0) => {
+            let nested_target = String::from_utf8_lossy(&nested_sym.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            anyhow::bail!(
+                "Cadeia de symbolic-ref não suportada em `{}`: HEAD -> `{sym_ref}` -> `{nested_target}`.",
+                dir.display()
+            );
+        }
+        other => {
+            let stderr = String::from_utf8_lossy(&nested_sym.stderr);
+            anyhow::bail!(
+                "Erro operacional ao validar symbolic-ref `{sym_ref}` em `{}` (exit={other:?}): {}",
+                dir.display(),
+                stderr.trim()
+            );
+        }
     }
     // M24-01: Require DEFINITIVE evidence of branch absence (`show-ref --verify --quiet` exit == 1)
     // and healthy ref-store lookup (`show-ref --heads` exit in {0, 1}), rejecting BOTH existing
@@ -7158,6 +7188,29 @@ mod cycle7_verify_tests {
             capture_escalation_git_identity(&unborn_reinit_dir).is_err(),
             "M24-01: Symbolic HEAD outside `refs/heads/` MUST fail closed!"
         );
+
+        // L25-03: Chained symbolic references MUST fail closed whether the immediate hop is
+        // outside `refs/heads/` (`HEAD -> refs/tags/alias -> refs/heads/missing`) OR inside
+        // `refs/heads/` (`HEAD -> refs/heads/alias -> refs/heads/missing`).
+        let tag_alias = unborn_reinit_dir.join(".git").join("refs").join("tags").join("alias");
+        std::fs::create_dir_all(tag_alias.parent().unwrap()).unwrap();
+        std::fs::write(&tag_alias, "ref: refs/heads/missing\n").unwrap();
+        std::fs::write(unborn_reinit_dir.join(".git").join("HEAD"), "ref: refs/tags/alias\n").unwrap();
+        assert!(
+            capture_escalation_git_identity(&unborn_reinit_dir).is_err(),
+            "L25-03: Chained symbolic ref `HEAD -> refs/tags/alias -> refs/heads/missing` MUST fail closed!"
+        );
+        std::fs::remove_file(&tag_alias).unwrap();
+
+        let head_alias = unborn_reinit_dir.join(".git").join("refs").join("heads").join("alias");
+        std::fs::create_dir_all(head_alias.parent().unwrap()).unwrap();
+        std::fs::write(&head_alias, "ref: refs/heads/missing\n").unwrap();
+        std::fs::write(unborn_reinit_dir.join(".git").join("HEAD"), "ref: refs/heads/alias\n").unwrap();
+        assert!(
+            capture_escalation_git_identity(&unborn_reinit_dir).is_err(),
+            "L25-03: Chained symbolic ref `HEAD -> refs/heads/alias -> refs/heads/missing` MUST fail closed!"
+        );
+        std::fs::remove_file(&head_alias).unwrap();
         std::fs::write(unborn_reinit_dir.join(".git").join("HEAD"), &orig_head).unwrap();
 
         // Now verify healthy unborn repo succeeds, and wiping+reinitializing at same location fails closed!

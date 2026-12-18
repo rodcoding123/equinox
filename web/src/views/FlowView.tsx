@@ -554,10 +554,22 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
-  function closeLeaseModal() {
-    setLeaseModal(false);
+  // L25-01: Clear ALL collision-derived & manual form state atomically so canceling and
+  // reopening the lease modal manually can NEVER retain stale filenames without their warnings!
+  function resetLeaseModalState() {
+    setLRepo('');
+    setLProvider('claude');
+    setLFiles('');
+    setLSelectedFiles([]);
+    setLPreviewPaths([]);
+    setLUnsupportedPaths([]);
     setLGitStatusUnavailable(false);
     setLCoordinationRecorded(false);
+  }
+
+  function closeLeaseModal() {
+    setLeaseModal(false);
+    resetLeaseModalState();
   }
 
   async function handleAcquireLease(e: React.FormEvent) {
@@ -582,12 +594,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         ttl_mins: 30,
       });
       setLeaseModal(false);
-      setLFiles('');
-      setLSelectedFiles([]);
-      setLPreviewPaths([]);
-      setLUnsupportedPaths([]);
-      setLGitStatusUnavailable(false);
-      setLCoordinationRecorded(false);
+      resetLeaseModalState();
       const rejCount = r.rejected?.length ?? 0;
       const rejSuffix =
         rejCount > 0
@@ -1955,6 +1962,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 className="eq-btn soft sm"
                 onClick={() => {
                   setHubDrawerOpen(false);
+                  resetLeaseModalState();
                   setLeaseModal(true);
                 }}
               >

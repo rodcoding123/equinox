@@ -314,6 +314,7 @@ export interface RepoCollisionAlert {
   dirty_files_preview: string[];
   git_status_unavailable?: boolean;
   coordination_recorded?: boolean;
+  partial_lease_coverage?: boolean;
 }
 
 export interface AttentionRadar {
@@ -1480,6 +1481,7 @@ export interface AgoraBlocker {
   files_preview?: string[];
   git_status_unavailable?: boolean;
   coordination_recorded?: boolean;
+  partial_lease_coverage?: boolean;
 }
 
 export interface ProviderLanePulse {

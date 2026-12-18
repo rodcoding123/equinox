@@ -400,6 +400,7 @@ export interface NeedCard {
   filesPreview?: string[];
   gitStatusUnavailable?: boolean;
   coordinationRecorded?: boolean;
+  partialLeaseCoverage?: boolean;
 }
 
 /**
@@ -467,6 +468,7 @@ export function buildNeeds(
       seen.add(id);
       const hasUnknownGit = Boolean(b.git_status_unavailable);
       const hasCoord = Boolean(b.coordination_recorded);
+      const hasPartialLeases = Boolean(b.partial_lease_coverage);
       if (activeAis.length >= 2) {
         const aName = providerName(activeAis[0].provider, locale);
         const bName = providerName(activeAis[1].provider, locale);
@@ -480,10 +482,15 @@ export function buildNeeds(
                 `${aName} e ${bName} em ${pName}: status do Git indisponível — verifique conflitos.`,
                 `${aName} and ${bName} in ${pName}: Git status unavailable — verify concurrent edits.`
               )
-          : t(
-              `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
-              `${aName} and ${bName} are editing ${pName} without file leases.`
-            );
+          : hasPartialLeases
+            ? t(
+                `${aName} e ${bName} em ${pName}: cobertura de travas de arquivo incompleta.`,
+                `${aName} and ${bName} in ${pName}: file lease coverage is incomplete.`
+              )
+            : t(
+                `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
+                `${aName} and ${bName} are editing ${pName} without file leases.`
+              );
         cards.push({
           id,
           rank: 2,
@@ -500,6 +507,7 @@ export function buildNeeds(
           filesPreview: Array.isArray(b.files_preview) ? b.files_preview : [],
           gitStatusUnavailable: hasUnknownGit,
           coordinationRecorded: hasCoord,
+          partialLeaseCoverage: hasPartialLeases,
         });
       } else {
         const lone = activeAis[0];
@@ -522,10 +530,15 @@ export function buildNeeds(
                   `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} em ${pName}: Git indisponível.`,
                   `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} in ${pName}: Git status unavailable.`
                 )
-            : t(
-                `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} abertas em ${pName}.`,
-                `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} open in ${pName}.`
-              ),
+            : hasPartialLeases
+              ? t(
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} em ${pName}: cobertura de travas incompleta.`,
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} in ${pName}: file lease coverage is incomplete.`
+                )
+              : t(
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} abertas em ${pName}.`,
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} open in ${pName}.`
+                ),
           actionLabel: hasUnknownGit
             ? t('Coordenar no Fluxo', 'Coordinate in Flow')
             : t('Ver sessões', 'See sessions'),
@@ -536,6 +549,7 @@ export function buildNeeds(
           filesPreview: Array.isArray(b.files_preview) ? b.files_preview : [],
           gitStatusUnavailable: hasUnknownGit,
           coordinationRecorded: hasCoord,
+          partialLeaseCoverage: hasPartialLeases,
         });
       }
     } else if (b.kind === 'review') {

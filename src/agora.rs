@@ -35,6 +35,9 @@ pub struct AgoraBlocker {
     /// M24-03: True when active coordination (mission, messages, or leases) was recorded.
     #[serde(default)]
     pub coordination_recorded: bool,
+    /// L25-02: True when active file lease(s) exist on this repo but do not cover all dirty files.
+    #[serde(default)]
+    pub partial_lease_coverage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +641,11 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     format!("Git status unavailable in 1+ session — verify concurrent edits ({preview_en})."),
                 )
             }
+        } else if col.partial_lease_coverage {
+            (
+                format!("Cobertura de travas incompleta — reserve os arquivos restantes para evitar sobrescrita ({preview})."),
+                format!("File lease coverage is incomplete — lease the remaining files to avoid overwrites ({preview_en})."),
+            )
         } else {
             (
                 format!("Reserve os arquivos para evitar sobrescrita ({preview})."),
@@ -660,6 +668,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             files_preview: col.dirty_files_preview.clone(),
             git_status_unavailable: col.git_status_unavailable,
             coordination_recorded: col.coordination_recorded,
+            partial_lease_coverage: col.partial_lease_coverage,
         });
     }
     for p in &projects {
@@ -688,6 +697,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 files_preview: Vec::new(),
                 git_status_unavailable: false,
                 coordination_recorded: false,
+                partial_lease_coverage: false,
             });
         }
         if let Some(ref rv) = p.latest_review {
@@ -723,6 +733,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     files_preview: Vec::new(),
                     git_status_unavailable: false,
                     coordination_recorded: false,
+                    partial_lease_coverage: false,
                 });
             }
         }

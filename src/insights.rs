@@ -244,6 +244,9 @@ pub struct RepoCollisionAlert {
     /// M24-03: True when active coordination (mission, messages, or leases) was recorded for this repo.
     #[serde(default)]
     pub coordination_recorded: bool,
+    /// L25-02: True when active file lease(s) exist on this repo but do not cover all dirty files.
+    #[serde(default)]
+    pub partial_lease_coverage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2023,32 +2026,72 @@ fn compute_attention_radar_for_sessions(
         } else {
             (hay_norm, checkout_key.to_string())
         };
-        let is_boundary_before = |b: u8| {
-            matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b',' | b';')
+        // M25-01: Punctuation-aware token boundary checks (UTF-8 safe) so sentence-ending
+        // punctuation (`.`, `!`, `?`, `...`, `.)`, `."`) cleanly terminates a checkout mention
+        // while still rejecting path-prefix extensions (`/projects/example.bak`, `-2`, `_v2`, `/sub`, `/..`).
+        let is_before_boundary = |ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';' | '“' | '‘' | '—' | '–' | '·'
+                )
         };
-        let is_boundary_after = |b: u8| {
-            matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b',' | b';' | b':')
+        let is_hard_after_boundary = |ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '”' | '’' | '—' | '–' | '·' | '…'
+                )
         };
         let mut offset = 0usize;
         while let Some(rel) = hay[offset..].find(&needle) {
             let start = offset + rel;
             let end = start + needle.len();
-            let before_ok = start == 0 || is_boundary_before(hay.as_bytes()[start - 1]);
-            let after_ok = if end == hay.len() {
-                true
+            let before_ok = hay[..start].chars().next_back().map_or(true, is_before_boundary);
+            let rest = &hay[end..];
+            // Never treat parent traversal (`/..`) as a bare reference to this checkout.
+            let after_ok = if rest.starts_with("/..") {
+                false
             } else {
-                let next_b = hay.as_bytes()[end];
-                if next_b == b'/' {
-                    // Allow trailing slash ONLY when followed by a delimiter or end-of-string (not a child subpath!)
-                    end + 1 == hay.len() || is_boundary_after(hay.as_bytes()[end + 1])
-                } else {
-                    is_boundary_after(next_b)
+                let after_slice = rest.strip_prefix('/').unwrap_or(rest);
+                let mut chars = after_slice.chars().peekable();
+                match chars.peek().copied() {
+                    None => true,
+                    Some(ch) if is_hard_after_boundary(ch) => true,
+                    Some('.' | '!' | '?') => {
+                        while matches!(chars.peek(), Some('.' | '!' | '?')) {
+                            chars.next();
+                        }
+                        match chars.peek().copied() {
+                            None => true,
+                            Some(ch) => is_hard_after_boundary(ch),
+                        }
+                    }
+                    Some(_) => false,
                 }
             };
             if before_ok && after_ok {
                 return true;
             }
-            offset = start + 1;
+            offset = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+        }
+        false
+    }
+    fn contains_word_phrase(hay: &str, phrase: &str) -> bool {
+        if phrase.is_empty() {
+            return false;
+        }
+        let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut offset = 0usize;
+        while let Some(rel) = hay[offset..].find(phrase) {
+            let start = offset + rel;
+            let end = start + phrase.len();
+            let before_ok = hay[..start].chars().next_back().map_or(true, |ch| !is_word_char(ch));
+            let after_ok = hay[end..].chars().next().map_or(true, |ch| !is_word_char(ch));
+            if before_ok && after_ok {
+                return true;
+            }
+            offset = start + hay[start..].chars().next().map_or(1, char::len_utf8);
         }
         false
     }
@@ -2061,21 +2104,40 @@ fn compute_attention_radar_for_sessions(
                 && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
             {
                 let raw_text = format!("{} {}", m.subject, m.body);
-                let text_lower = raw_text.to_ascii_lowercase();
+                let text_lower = raw_text.to_lowercase();
+                // M25-02: Require explicit coordination terms with strict word boundaries
+                // so ordinary conversation (`please`, `release`, `coordenadas`, `travando`,
+                // `enfrentei`) NEVER qualifies as active multi-AI coordination!
                 let is_coord_msg = [
-                    "lease",
-                    "trava",
-                    "bastão",
                     "handoff",
-                    "missão",
-                    "mission",
-                    "escopo",
+                    "hand-off",
+                    "hand off",
+                    "lease",
+                    "leases",
+                    "leased",
+                    "leasing",
+                    "file lock",
+                    "file locks",
+                    "coordination",
+                    "coordinating",
+                    "coordinated",
+                    "equinox_lease_files",
+                    "equinox_handoff_session",
+                    "bastão",
+                    "coordenação",
+                    "coordenando",
+                    "coordenar",
+                    "coordenado",
+                    "coordenados",
                     "arquivos reservados",
-                    "frente",
-                    "coorden",
+                    "arquivo reservado",
+                    "reservar arquivos",
+                    "reserva de arquivos",
+                    "trava de arquivo",
+                    "travas de arquivo",
                 ]
                 .iter()
-                .any(|kw| text_lower.contains(kw));
+                .any(|kw| contains_word_phrase(&text_lower, kw));
                 if is_coord_msg {
                     let p_raw = m.project.trim();
                     let p_low = p_raw.to_ascii_lowercase();
@@ -2249,6 +2311,11 @@ fn compute_attention_radar_for_sessions(
                             })
                     })
                     .unwrap_or(false);
+            let has_any_repo_lease = lease_entries_by_repo
+                .get(&repo_key)
+                .map(|entries| !entries.is_empty())
+                .unwrap_or(false);
+            let partial_lease_coverage = has_any_repo_lease && !leases_cover_collision;
             let msg_covers_participants = coordinated_msg_keys
                 .get(&repo_key)
                 .map(|parts| {
@@ -2297,6 +2364,7 @@ fn compute_attention_radar_for_sessions(
                     dirty_files_preview: preview,
                     git_status_unavailable: has_unknown_git_state,
                     coordination_recorded: is_coordinated,
+                    partial_lease_coverage,
                 });
             }
         }
@@ -3927,10 +3995,14 @@ mod tests {
                 1,
                 "M24-04: Uncovered `b.rs` in second participant MUST NOT be suppressed in EITHER order!"
             );
+            assert!(
+                r_cov.collisions[0].partial_lease_coverage,
+                "L25-02: Collision with existing lease on `a.rs` and uncovered `b.rs` MUST report partial_lease_coverage = true!"
+            );
         }
 
-        // 6. L23-02 + M24-02: Case-sensitive checkout keys AND coordination messages MUST NOT cross
-        // `/projects/Example` vs `/projects/example` in EITHER direction!
+        // 6. L23-02 + M24-02 + M25-01 + M25-02: Case-sensitive checkout keys, punctuation-aware
+        // ambiguity rejection, and strict word-boundary coordination classification!
         let make_checkout_pair = |proj: &str, path: &str, prefix: &str| {
             let mut s1 = make_session(&format!("{prefix}1"), "claude", vec!["src/x.rs"], None);
             s1.project = proj.into();
@@ -3964,6 +4036,7 @@ mod tests {
         assert!(!r_dir_a.coordinated_repos.contains(&"/projects/example".to_string()));
         assert_eq!(r_dir_a.collisions.len(), 1);
         assert_eq!(r_dir_a.collisions[0].repo_path, "/projects/example");
+        assert!(!r_dir_a.collisions[0].partial_lease_coverage);
 
         // Direction B: message mentions `/projects/example` -> credits ONLY `/projects/example`, leaves `/projects/Example` uncoordinated!
         let db_dir_b = Db::open(&dir.join("ins_m24_02b.db")).unwrap();
@@ -3986,6 +4059,101 @@ mod tests {
         assert_eq!(r_dir_b.collisions.len(), 1);
         assert_eq!(r_dir_b.collisions[0].repo_path, "/projects/Example");
 
+        // M25-01 (1/3): Sentence-ending punctuation in BOTH directions MUST reject ambiguous two-checkout attribution!
+        for (idx, body) in [
+            "handoff from /projects/Example to /projects/example.",
+            "handoff from /projects/example to /projects/Example.",
+            "handoff from /projects/Example to /projects/example!",
+            "handoff from /projects/example to \"/projects/Example.\"",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let db_amb = Db::open(&dir.join(format!("ins_m25_01_{idx}.db"))).unwrap();
+            db_amb
+                .insert_agent_message(&crate::db::AgentMessage {
+                    id: format!("msg_amb_{idx}"),
+                    thread_id: format!("thr_amb_{idx}"),
+                    from_provider: "claude".into(),
+                    to_provider: "codex".into(),
+                    project: "Example".into(),
+                    subject: "handoff".into(),
+                    body: (*body).into(),
+                    status: "unread".into(),
+                    created_at: now.to_rfc3339(),
+                })
+                .unwrap();
+            let r_amb = compute_attention_radar_for_sessions(&db_amb, &both_checkouts, now, Some(false));
+            assert!(
+                r_amb.coordinated_repos.is_empty(),
+                "M25-01: Ambiguous message `{body}` MUST NOT credit either checkout!"
+            );
+            assert_eq!(
+                r_amb.collisions.len(),
+                2,
+                "M25-01: Ambiguous message `{body}` MUST keep BOTH collision alerts active!"
+            );
+        }
+
+        // M25-01 (2/3): Path-prefix non-matches (`.bak`, `-2`, `/sub`, `/..`) MUST NOT pollute attribution!
+        let db_prefix = Db::open(&dir.join("ins_m25_01_prefix.db")).unwrap();
+        db_prefix
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_prefix".into(),
+                thread_id: "thr_prefix".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "Example".into(),
+                subject: "handoff".into(),
+                body: "handoff /projects/Example. Ignore /projects/example.bak, /projects/example-2, /projects/example/sub, /projects/example/..".into(),
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_prefix = compute_attention_radar_for_sessions(&db_prefix, &both_checkouts, now, Some(false));
+        assert!(r_prefix.coordinated_repos.contains(&"/projects/Example".to_string()));
+        assert!(!r_prefix.coordinated_repos.contains(&"/projects/example".to_string()));
+        assert_eq!(r_prefix.collisions.len(), 1);
+        assert_eq!(r_prefix.collisions[0].repo_path, "/projects/example");
+
+        // M25-02: Ordinary conversational messages (`please`, `release`, `coordenadas`, `travando`)
+        // MUST NEVER qualify as active coordination or suppress a genuine collision!
+        for (idx, (subj, body)) in [
+            ("Question", "Please explain the failing test for /projects/example"),
+            ("Changelog", "Prepare release v2.1 notes for /projects/example"),
+            ("Map bug", "Check x/y coordenadas for /projects/example"),
+            ("UI freeze", "App travando ao abrir /projects/example"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let db_ord = Db::open(&dir.join(format!("ins_m25_02_{idx}.db"))).unwrap();
+            db_ord
+                .insert_agent_message(&crate::db::AgentMessage {
+                    id: format!("msg_ord_{idx}"),
+                    thread_id: format!("thr_ord_{idx}"),
+                    from_provider: "claude".into(),
+                    to_provider: "codex".into(),
+                    project: "/projects/example".into(),
+                    subject: (*subj).into(),
+                    body: (*body).into(),
+                    status: "unread".into(),
+                    created_at: now.to_rfc3339(),
+                })
+                .unwrap();
+            let r_ord = compute_attention_radar_for_sessions(&db_ord, &both_checkouts, now, Some(false));
+            assert!(
+                r_ord.coordinated_repos.is_empty(),
+                "M25-02: Ordinary message `{subj}: {body}` MUST NOT qualify as coordination!"
+            );
+            assert_eq!(
+                r_ord.collisions.len(),
+                2,
+                "M25-02: Ordinary message `{subj}: {body}` MUST NOT suppress any collision!"
+            );
+        }
+
+        drop(db_prefix);
         drop(db_dir_a);
         drop(db_dir_b);
         drop(db_m24_04);
