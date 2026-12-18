@@ -33,9 +33,10 @@ pub(crate) fn next_activation_generation() -> u64 {
     ACTIVATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// C10-M01: Centralized write-locked `local_engine` commit helper shared by `PUT /api/config/local-engine`
-/// and setup activation handlers so EVERY effective local-engine mutation atomically persists config.toml
-/// AND advances `ACTIVATION_GENERATION` while holding `cfg_lock.write()`!
+/// C10-M01 + C11-M01: Centralized write-locked `local_engine` commit helper shared by
+/// `PUT /api/config/local-engine`, setup activation handlers, uninstalls, and CLI onboarding so
+/// EVERY effective local-engine mutation atomically increments persisted `local_engine.config_revision`,
+/// persists `config.toml`, AND advances `ACTIVATION_GENERATION` while holding `cfg_lock.write()`!
 pub(crate) fn commit_local_engine_mutation<T, F>(
     cfg: &mut EquinoxConfig,
     mutate: F,
@@ -43,9 +44,77 @@ pub(crate) fn commit_local_engine_mutation<T, F>(
 where
     F: FnOnce(&mut EquinoxConfig) -> Result<T>,
 {
-    let val = cfg.mutate_locked(mutate)?;
+    let val = cfg.mutate_locked(|c| {
+        let out = mutate(c)?;
+        c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+        Ok(out)
+    })?;
     let act_gen = next_activation_generation();
     Ok((val, act_gen))
+}
+
+/// C11-M01: Conditional activation commit enforcing BOTH in-process `ACTIVATION_GENERATION` AND
+/// cross-process persisted `local_engine.config_revision` inside the file-locked config transaction!
+/// Returns `Ok(None)` without overwriting disk when either an in-process PUT/activation OR an
+/// independent external CLI process modified `local_engine` after `expected_act_gen / expected_disk_rev`!
+pub(crate) fn commit_local_engine_mutation_if_unmodified<T, F>(
+    cfg: &mut EquinoxConfig,
+    expected_act_gen: u64,
+    expected_disk_rev: u64,
+    mutate: F,
+) -> Result<Option<(T, u64)>>
+where
+    F: FnOnce(&mut EquinoxConfig) -> Result<T>,
+{
+    if current_activation_generation() != expected_act_gen {
+        return Ok(None);
+    }
+    let val_opt = cfg.try_mutate_locked(|c| {
+        if c.local_engine.config_revision != expected_disk_rev {
+            return Ok(None);
+        }
+        let out = mutate(c)?;
+        c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+        Ok(Some(out))
+    })?;
+    match val_opt {
+        Some(val) => {
+            let act_gen = next_activation_generation();
+            Ok(Some((val, act_gen)))
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn commit_local_engine_mutation_if_unmodified_at<T, F>(
+    cfg: &mut EquinoxConfig,
+    path: &std::path::Path,
+    expected_act_gen: u64,
+    expected_disk_rev: u64,
+    mutate: F,
+) -> Result<Option<(T, u64)>>
+where
+    F: FnOnce(&mut EquinoxConfig) -> Result<T>,
+{
+    if current_activation_generation() != expected_act_gen {
+        return Ok(None);
+    }
+    let val_opt = EquinoxConfig::try_mutate_locked_at(cfg, path, |c| {
+        if c.local_engine.config_revision != expected_disk_rev {
+            return Ok(None);
+        }
+        let out = mutate(c)?;
+        c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+        Ok(Some(out))
+    })?;
+    match val_opt {
+        Some(val) => {
+            let act_gen = next_activation_generation();
+            Ok(Some((val, act_gen)))
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn current_activation_generation() -> u64 {
@@ -460,58 +529,14 @@ pub async fn get_setup_status(
 
     let (hooks_installed, hooks_providers) = check_hooks_status();
     let magnitude_installed = which_binary("magnitude").is_some();
-    // C10-M03: Prefer the lane-matched authenticated Magnitude probe (coder-lane / configured)
-    // over any unauthenticated fallback probe on the same endpoint!
-    let coder_cfg = cfg.local_engine.for_coder_role();
-    let coder_is_mag = config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
-    let primary_is_mag = config::LocalEngineConfig::is_magnitude_endpoint(&cfg.local_engine.endpoint);
-    let mag_backend = if coder_is_mag {
-        eng_status
-            .discovered_backends
-            .iter()
-            .find(|b| b.name == "coder-lane" && config::LocalEngineConfig::endpoints_equal(&b.endpoint, &coder_cfg.endpoint))
-            .or_else(|| {
-                if coder_cfg.effective_api_key().is_none() {
-                    eng_status.discovered_backends.iter().find(|b| {
-                        config::LocalEngineConfig::endpoints_equal(&b.endpoint, &coder_cfg.endpoint)
-                    })
-                } else {
-                    None
-                }
-            })
-    } else if primary_is_mag {
-        eng_status
-            .discovered_backends
-            .iter()
-            .find(|b| b.name == "configured" && config::LocalEngineConfig::endpoints_equal(&b.endpoint, &cfg.local_engine.endpoint))
-            .or_else(|| {
-                if cfg.local_engine.effective_api_key().is_none() {
-                    eng_status.discovered_backends.iter().find(|b| {
-                        config::LocalEngineConfig::endpoints_equal(&b.endpoint, &cfg.local_engine.endpoint)
-                    })
-                } else {
-                    None
-                }
-            })
-    } else {
-        eng_status.discovered_backends.iter().find(|b| {
-            b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
-        })
-    };
-    let magnitude_online = if coder_is_mag {
-        eng_status.coder_online
-    } else {
-        mag_backend.map(|b| b.online).unwrap_or(false)
-    };
-    let magnitude_endpoint = if coder_is_mag {
-        coder_cfg.endpoint.clone()
-    } else if primary_is_mag {
-        cfg.local_engine.endpoint.clone()
-    } else {
-        mag_backend
-            .map(|b| b.endpoint.clone())
-            .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string())
-    };
+    // C10-M03 + C11-M04: Reuse the single credential-qualified Magnitude lookup shared across
+    // runtime status, setup status, catalog recommendations, and live topology so shared
+    // authenticated primary/coder endpoints NEVER lose `/models` inventory due to probe labels!
+    let (mag_backend, magnitude_endpoint) = LocalEngineManager::find_magnitude_backend_for_config(
+        &eng_status.discovered_backends,
+        &cfg.local_engine,
+    );
+    let magnitude_online = mag_backend.map(|b| b.online).unwrap_or(false);
     let magnitude_models = if magnitude_online {
         mag_backend.map(|b| b.models.clone()).unwrap_or_default()
     } else {
@@ -695,7 +720,15 @@ pub async fn activate_ollama_quick(
     db: &Db,
     tx: &broadcast::Sender<String>,
 ) -> Result<Value> {
-    let cfg_snap = cfg_lock.read().await.clone();
+    // C11-M01: Capture activation generation & persisted config_revision BEFORE async /api/tags preflight!
+    let (cfg_snap, entry_act_gen, entry_disk_rev) = {
+        let guard = cfg_lock.read().await;
+        (
+            guard.clone(),
+            current_activation_generation(),
+            guard.local_engine.config_revision,
+        )
+    };
     let target_ep = resolve_configured_ollama_endpoint(&cfg_snap.local_engine);
     let target_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&target_ep)
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
@@ -730,20 +763,33 @@ pub async fn activate_ollama_quick(
             anyhow!("Ollama está online em {target_base}, mas ainda não há nenhum modelo baixado nele. Rode `ollama pull qwen2.5:7b` ou instale o Qwen4.")
         })?;
 
-    let act_gen = {
+    let committed_gen = {
         let mut cfg = cfg_lock.write().await;
-        cfg.mutate_locked(|c| {
-            // C2-H01: Use centralized setter so changing primary origin clears stale primary api_key!
-            c.local_engine.set_primary_endpoint_with_backend(
-                target_ep.clone(),
-                Some("auto"),
-                Some("ollama"),
-            );
-            c.local_engine.model = chosen_model.clone();
-            Ok(())
-        })?;
-        // F-M03: Advance common activation generation inside cfg_lock write guard!
-        next_activation_generation()
+        commit_local_engine_mutation_if_unmodified(
+            &mut cfg,
+            entry_act_gen,
+            entry_disk_rev,
+            |c| {
+                // C2-H01: Use centralized setter so changing primary origin clears stale primary api_key!
+                c.local_engine.set_primary_endpoint_with_backend(
+                    target_ep.clone(),
+                    Some("auto"),
+                    Some("ollama"),
+                );
+                c.local_engine.model = chosen_model.clone();
+                Ok(())
+            },
+        )?
+        .map(|(_, g)| g)
+    };
+    let Some(act_gen) = committed_gen else {
+        return Ok(json!({
+            "ok": true,
+            "model": chosen_model,
+            "endpoint": target_ep,
+            "status": "superseded",
+            "superseded": true,
+        }));
     };
     EquinoxConfig::invalidate_quota_caches();
     crate::warm_cache::evict_prefix("setup");
@@ -797,6 +843,46 @@ pub fn has_qwen4_fable_files() -> bool {
 
 pub fn is_magnitude_binary_installed() -> bool {
     which_binary("magnitude").is_some()
+}
+
+/// C11-H02: Returns ALL configured Ollama endpoints across primary & coder lanes WITHOUT filtering
+/// out remote/non-loopback origins, so endpoint-less uninstall NEVER mistakes a configured external
+/// Ollama endpoint (e.g. `https://ollama.example:11434/v1`) for an unconfigured default IPv4 daemon!
+pub(crate) fn configured_all_ollama_endpoints_unfiltered(le: &config::LocalEngineConfig) -> Vec<String> {
+    let mut eps: Vec<String> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut push_if_ollama = |lane: &config::LocalEngineConfig| {
+        if lane.mode == "managed_llama_server" {
+            return;
+        }
+        let raw = lane.endpoint.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let is_ollama = lane
+            .primary_backend
+            .as_deref()
+            .map(|b| b.eq_ignore_ascii_case("ollama"))
+            .unwrap_or(false)
+            || config::LocalEngineConfig::is_ollama_endpoint(raw);
+        if !is_ollama {
+            return;
+        }
+        let norm = EquinoxConfig::try_normalize_local_endpoint(raw, &lane.mode)
+            .unwrap_or_else(|_| raw.to_string());
+        let id = config::LocalEngineConfig::canonical_endpoint_identity(&norm)
+            .unwrap_or_else(|| norm.clone());
+        if !seen_ids.contains(&id) {
+            seen_ids.push(id);
+            eps.push(norm);
+        }
+    };
+    push_if_ollama(le);
+    if le.coder_model.is_some() || le.coder_endpoint.is_some() {
+        let coder = le.for_coder_role();
+        push_if_ollama(&coder);
+    }
+    eps
 }
 
 /// F-H02 + F-M06: Returns all distinct configured loopback Ollama endpoints across primary & coder
@@ -940,24 +1026,15 @@ pub async fn recommend_catalog(
     let catalog_ollama_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&catalog_ollama_ep)
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let installed_ollama = detect_ollama_models_at(&catalog_ollama_base).await;
-    let mag_backend = eng_st.discovered_backends.iter().find(|b| {
-        b.online
-            && (b.name == "magnitude"
-                || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
-    });
+    // C11-M04: Reuse shared credential-qualified Magnitude lookup so catalog agrees with Studio & topology!
+    let (mag_backend, catalog_magnitude_ep) = LocalEngineManager::find_magnitude_backend_for_config(
+        &eng_st.discovered_backends,
+        &cfg.local_engine,
+    );
     let installed_magnitude: Vec<String> = mag_backend
+        .filter(|b| b.online)
         .map(|b| b.models.clone())
         .unwrap_or_default();
-    let catalog_magnitude_ep = mag_backend
-        .map(|b| b.endpoint.clone())
-        .or_else(|| {
-            cfg.local_engine
-                .coder_endpoint
-                .as_deref()
-                .filter(|ep| config::LocalEngineConfig::is_magnitude_endpoint(ep))
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
     let (active_triples, active_ollama_models) =
         collect_active_catalog_targets(cfg, &eng_st, &catalog_ollama_ep);
     let active_refs: Vec<(&str, &str, &str)> = active_triples
@@ -1136,6 +1213,16 @@ pub async fn install_or_activate_model_with_backend(
     if trimmed.is_empty() || trimmed.len() > 180 {
         return Err(anyhow!("Identificador de modelo inválido: `{model_id}`."));
     }
+    // C11-M01: Capture in-process activation generation AND persisted on-disk `config_revision`
+    // BEFORE ANY asynchronous preflight (`/api/tags`, filesystem scan, or download reservation)
+    // so an earlier activation can NEVER overwrite a newer PUT, dual-lane save, or CLI edit!
+    let (entry_act_gen, entry_disk_rev) = {
+        let guard = cfg_lock.read().await;
+        (
+            current_activation_generation(),
+            guard.local_engine.config_revision,
+        )
+    };
     let norm_hint = backend_hint
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -1336,24 +1423,45 @@ pub async fn install_or_activate_model_with_backend(
             im.eq_ignore_ascii_case(trimmed)
                 || im.to_ascii_lowercase().starts_with(&format!("{}:", trimmed.to_ascii_lowercase()))
         }) {
-            let _ = engine.unload_managed().await;
-            let act_gen = {
+            // C11-M01: Verify activation baseline BEFORE unloading managed or mutating config!
+            let committed_gen = {
                 let mut cfg = cfg_lock.write().await;
-                cfg.mutate_locked(|c| {
-                    // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
-                    c.local_engine.set_primary_endpoint_with_backend(
-                        target_ollama_ep.clone(),
-                        Some("auto"),
-                        Some("ollama"),
-                    );
-                    c.local_engine.model = matched.clone();
-                    if should_reconcile_coder_to_ollama {
-                        c.local_engine.clear_coder_lane();
-                    }
-                    Ok(())
-                })?;
-                next_activation_generation()
+                commit_local_engine_mutation_if_unmodified(
+                    &mut cfg,
+                    entry_act_gen,
+                    entry_disk_rev,
+                    |c| {
+                        // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
+                        c.local_engine.set_primary_endpoint_with_backend(
+                            target_ollama_ep.clone(),
+                            Some("auto"),
+                            Some("ollama"),
+                        );
+                        c.local_engine.model = matched.clone();
+                        if should_reconcile_coder_to_ollama {
+                            c.local_engine.clear_coder_lane();
+                        }
+                        Ok(())
+                    },
+                )?
+                .map(|(_, g)| g)
             };
+            let Some(act_gen) = committed_gen else {
+                crate::warm_cache::evict_local_engine_caches();
+                return Ok(InstallJobState {
+                    state: "done".to_string(),
+                    percent: 100,
+                    step: "Ativação substituída".to_string(),
+                    message: "Uma configuração mais recente já foi salva; a ativação anterior não sobrescreveu seu motor ativo.".to_string(),
+                    job_id: 0,
+                    instance_id: daemon_instance_id(),
+                    revision: 0,
+                    outcome_code: Some("activation_superseded".to_string()),
+                    model_name: Some(matched.clone()),
+                    backend: Some("ollama".to_string()),
+                });
+            };
+            let _ = engine.unload_managed().await;
             crate::warm_cache::evict_local_engine_caches();
             let mut done = InstallJobState {
                 state: "done".to_string(),
@@ -1430,25 +1538,45 @@ pub async fn install_or_activate_model_with_backend(
                     }
                 }
                 if let Some(mpath) = model_gguf {
-                    let act_gen = {
+                    let committed_gen = {
                         let mut cfg = cfg_lock.write().await;
-                        cfg.mutate_locked(|c| {
-                            // H-01: Route managed endpoint change through credential-clearing setter!
-                            c.local_engine.set_primary_endpoint(
-                                "http://127.0.0.1:8080/v1".to_string(),
-                                Some("managed_llama_server"),
-                            );
-                            c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
-                            c.local_engine.llama_server_bin =
-                                Some(llama_bin.to_string_lossy().replace('\\', "/"));
-                            c.local_engine.model_path = Some(mpath);
-                            c.local_engine.ple_path = ple_gguf;
-                            c.local_engine.gpu_layers = -1;
-                            c.local_engine.lazy_mode = "on".to_string();
-                            c.local_engine.extra_args = vec![];
-                            Ok(())
-                        })?;
-                        next_activation_generation()
+                        commit_local_engine_mutation_if_unmodified(
+                            &mut cfg,
+                            entry_act_gen,
+                            entry_disk_rev,
+                            |c| {
+                                // H-01: Route managed endpoint change through credential-clearing setter!
+                                c.local_engine.set_primary_endpoint(
+                                    "http://127.0.0.1:8080/v1".to_string(),
+                                    Some("managed_llama_server"),
+                                );
+                                c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                                c.local_engine.llama_server_bin =
+                                    Some(llama_bin.to_string_lossy().replace('\\', "/"));
+                                c.local_engine.model_path = Some(mpath);
+                                c.local_engine.ple_path = ple_gguf;
+                                c.local_engine.gpu_layers = -1;
+                                c.local_engine.lazy_mode = "on".to_string();
+                                c.local_engine.extra_args = vec![];
+                                Ok(())
+                            },
+                        )?
+                        .map(|(_, g)| g)
+                    };
+                    let Some(act_gen) = committed_gen else {
+                        crate::warm_cache::evict_local_engine_caches();
+                        return Ok(InstallJobState {
+                            state: "done".to_string(),
+                            percent: 100,
+                            step: "Ativação substituída".to_string(),
+                            message: "Uma configuração mais recente já foi salva; a ativação anterior não sobrescreveu seu motor ativo.".to_string(),
+                            job_id: 0,
+                            instance_id: daemon_instance_id(),
+                            revision: 0,
+                            outcome_code: Some("activation_superseded".to_string()),
+                            model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
+                            backend: Some("llama-server".to_string()),
+                        });
                     };
                     crate::warm_cache::evict_local_engine_caches();
                     let mut done = InstallJobState {
@@ -1472,7 +1600,15 @@ pub async fn install_or_activate_model_with_backend(
                 }
             }
         }
-        return start_qwen4_install(cfg_lock, engine, job, db, tx).await;
+        return start_qwen4_install_with_baseline(
+            cfg_lock,
+            engine,
+            job,
+            db,
+            tx,
+            Some((entry_act_gen, entry_disk_rev)),
+        )
+        .await;
     }
 
     // Ollama model path (`M-06` + `M7`: authoritative live HTTP inventory at `target_ollama_origin`!)
@@ -1484,22 +1620,42 @@ pub async fn install_or_activate_model_with_backend(
     if let Some(matched) = existing.iter().find(|im| {
         im.as_str() == spec.source_ref || im.starts_with(&format!("{}:", spec.source_ref))
     }) {
-        let act_gen = {
+        let committed_gen = {
             let mut cfg = cfg_lock.write().await;
-            cfg.mutate_locked(|c| {
-                // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
-                c.local_engine.set_primary_endpoint_with_backend(
-                    target_ollama_ep.clone(),
-                    Some("auto"),
-                    Some("ollama"),
-                );
-                c.local_engine.model = matched.clone();
-                if should_reconcile_coder_to_ollama {
-                    c.local_engine.clear_coder_lane();
-                }
-                Ok(())
-            })?;
-            next_activation_generation()
+            commit_local_engine_mutation_if_unmodified(
+                &mut cfg,
+                entry_act_gen,
+                entry_disk_rev,
+                |c| {
+                    // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
+                    c.local_engine.set_primary_endpoint_with_backend(
+                        target_ollama_ep.clone(),
+                        Some("auto"),
+                        Some("ollama"),
+                    );
+                    c.local_engine.model = matched.clone();
+                    if should_reconcile_coder_to_ollama {
+                        c.local_engine.clear_coder_lane();
+                    }
+                    Ok(())
+                },
+            )?
+            .map(|(_, g)| g)
+        };
+        let Some(act_gen) = committed_gen else {
+            crate::warm_cache::evict_local_engine_caches();
+            return Ok(InstallJobState {
+                state: "done".to_string(),
+                percent: 100,
+                step: "Ativação substituída".to_string(),
+                message: "Uma configuração mais recente já foi salva; a ativação anterior não sobrescreveu seu motor ativo.".to_string(),
+                job_id: 0,
+                instance_id: daemon_instance_id(),
+                revision: 0,
+                outcome_code: Some("activation_superseded".to_string()),
+                model_name: Some(spec.name.clone()),
+                backend: Some("ollama".to_string()),
+            });
         };
         crate::warm_cache::evict_local_engine_caches();
         let mut done = InstallJobState {
@@ -1519,16 +1675,18 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // C2-M11 + M-09 + M4 + F-M03: Reserve installation state, monotonic `revision`, AND baseline
-    // `reserved_act_gen` atomically INSIDE the job write lock so a newer activation committing
-    // while this download runs is NEVER overwritten when the download completes!
-    let (my_job_id, reserved_act_gen, initial) = {
+    // C2-M11 + M-09 + M4 + F-M03 + C11-M01: Reserve installation state and carry the PRE-PREFLIGHT
+    // `(entry_act_gen, entry_disk_rev)` baseline captured before `/api/tags`, so ANY PUT, dual-lane
+    // save, or independent CLI write that occurred during async inventory discovery ALSO supersedes
+    // this download's activation commit!
+    let reserved_act_gen = entry_act_gen;
+    let reserved_disk_rev = entry_disk_rev;
+    let (my_job_id, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
         let jid = next_install_job_id();
-        let base_gen = current_activation_generation();
         let st = InstallJobState {
             state: "running".to_string(),
             percent: 2,
@@ -1542,7 +1700,7 @@ pub async fn install_or_activate_model_with_backend(
             backend: Some("ollama".to_string()),
         };
         *cur = st.clone();
-        (jid, base_gen, st)
+        (jid, st)
     };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
@@ -1822,57 +1980,65 @@ pub async fn install_or_activate_model_with_backend(
             return;
         };
 
-        // Activate freshly pulled model on the EXACT winning origin ONLY IF no newer activation
-        // committed while the download was running (`M-06` + `F-M03`)!
+        // Activate freshly pulled model on the EXACT winning origin ONLY IF no newer in-process
+        // activation OR external CLI write committed since entry preflight (`M-06` + `F-M03` + `C11-M01`)!
         let act_gen = {
             let mut cfg = cfg_lock.write().await;
-            if current_activation_generation() != reserved_act_gen {
-                drop(cfg);
-                mark_job_superseded_owned(&job, &tx, my_job_id).await;
-                crate::warm_cache::evict_local_engine_caches();
-                let _ = db.log_event(
-                    "engine",
-                    "local",
-                    &format!("{} baixado (ativação preservada)", spec.name),
-                    &final_model_tag,
-                    0,
-                    0,
-                );
-                return;
-            }
-            if let Err(e) = cfg.mutate_locked(|c| {
-                c.local_engine.set_primary_endpoint_with_backend(
-                    target_ollama_ep.clone(),
-                    Some("auto"),
-                    Some("ollama"),
-                );
-                c.local_engine.model = final_model_tag.clone();
-                if should_reconcile_coder_to_ollama {
-                    c.local_engine.clear_coder_lane();
+            match commit_local_engine_mutation_if_unmodified(
+                &mut cfg,
+                reserved_act_gen,
+                reserved_disk_rev,
+                |c| {
+                    c.local_engine.set_primary_endpoint_with_backend(
+                        target_ollama_ep.clone(),
+                        Some("auto"),
+                        Some("ollama"),
+                    );
+                    c.local_engine.model = final_model_tag.clone();
+                    if should_reconcile_coder_to_ollama {
+                        c.local_engine.clear_coder_lane();
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(Some((_, g))) => g,
+                Ok(None) => {
+                    drop(cfg);
+                    mark_job_superseded_owned(&job, &tx, my_job_id).await;
+                    crate::warm_cache::evict_local_engine_caches();
+                    let _ = db.log_event(
+                        "engine",
+                        "local",
+                        &format!("{} baixado (ativação preservada)", spec.name),
+                        &final_model_tag,
+                        0,
+                        0,
+                    );
+                    return;
                 }
-                Ok(())
-            }) {
-                set_job_error_owned(
-                    &job,
-                    &tx,
-                    my_job_id,
-                    format!(
-                        "{} foi baixado, mas falhou ao persistir a ativação em config.toml: {e}",
-                        spec.name
-                    ),
-                )
-                .await;
-                let _ = db.log_event(
-                    "engine",
-                    "local",
-                    &format!("Falha ao ativar {}", spec.name),
-                    &format!("{e}"),
-                    0,
-                    0,
-                );
-                return;
+                Err(e) => {
+                    drop(cfg);
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!(
+                            "{} foi baixado, mas falhou ao persistir a ativação em config.toml: {e}",
+                            spec.name
+                        ),
+                    )
+                    .await;
+                    let _ = db.log_event(
+                        "engine",
+                        "local",
+                        &format!("Falha ao ativar {}", spec.name),
+                        &format!("{e}"),
+                        0,
+                        0,
+                    );
+                    return;
+                }
             }
-            next_activation_generation()
         };
         let cfg_now = cfg_lock.read().await.clone();
         let _ = engine.status(&cfg_now.local_engine).await;
@@ -2177,14 +2343,13 @@ pub async fn uninstall_model_with_backend(
         }
         let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
-            let cleared = cfg.mutate_locked(|c| {
+            let (cleared, _) = commit_local_engine_mutation(&mut cfg, |c| {
                 Ok(reconcile_managed_qwen4_uninstall_config(
                     &mut c.local_engine,
                     &models_dir,
                     unloaded_managed_ep.as_deref(),
                 ))
             })?;
-            let _ = next_activation_generation();
             cleared
         };
         crate::warm_cache::evict_local_engine_caches();
@@ -2211,17 +2376,21 @@ pub async fn uninstall_model_with_backend(
             }
             None => {
                 let cfg_snap = cfg_lock.read().await.clone();
-                let configured_eps = configured_ollama_endpoints_distinct(&cfg_snap.local_engine);
-                if configured_eps.len() > 1 {
+                // C11-H02: Inspect ALL configured Ollama endpoints BEFORE loopback filtering so a
+                // configured non-loopback Ollama (e.g. `https://ollama.example:11434/v1`) NEVER
+                // collapses into an empty list and targets an unrelated `127.0.0.1:11434` daemon!
+                let all_configured_eps =
+                    configured_all_ollama_endpoints_unfiltered(&cfg_snap.local_engine);
+                if all_configured_eps.len() > 1 {
                     return Err(anyhow!(
                         "Desinstalação ambígua para `{trimmed}`: múltiplos servidores Ollama configurados ({}). Informe `endpoint` explicitamente.",
-                        configured_eps.join(", ")
+                        all_configured_eps.join(", ")
                     ));
                 }
-                if let Some(single_ep) = configured_eps.first() {
-                    // F-H02 Cycle 10: Permit endpoint-less fallback to `127.0.0.1:11434/v1` ONLY when
-                    // the sole configured Ollama endpoint IS the canonical default IPv4 installation —
-                    // rejecting IPv6 `[::1]:11434/v1`, secondary loopback, custom ports, and gateways!
+                if let Some(single_ep) = all_configured_eps.first() {
+                    // F-H02 Cycle 10 + C11-H02: Permit endpoint-less fallback to `127.0.0.1:11434/v1`
+                    // ONLY when the sole configured Ollama endpoint IS canonical IPv4 `127.0.0.1:11434` —
+                    // rejecting remote HTTPS, `localhost`, IPv6 `[::1]`, secondary loopback, custom ports, and gateways!
                     if !config::LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint(single_ep) {
                         return Err(anyhow!(
                             "Desinstalação bloqueada sem `endpoint` explícito para `{trimmed}` porque o Ollama configurado ({single_ep}) difere do padrão IPv4 127.0.0.1:11434. Informe `endpoint` para confirmar qual instalação remover."
@@ -2317,7 +2486,7 @@ pub async fn uninstall_model_with_backend(
 
         let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
-            let cleared = cfg.mutate_locked(|c| {
+            let (cleared, _) = commit_local_engine_mutation(&mut cfg, |c| {
                 // H-06 + H5 + F-H03: Reconcile primary ONLY if primary's canonical native Ollama base
                 // (preserving case-sensitive gateway prefix!) ACTUALLY matches the deleted Ollama target!
                 let primary_base =
@@ -2359,7 +2528,6 @@ pub async fn uninstall_model_with_backend(
                 }
                 Ok(did_clear_primary)
             })?;
-            let _ = next_activation_generation();
             cleared
         };
         crate::warm_cache::evict_local_engine_caches();
@@ -2383,7 +2551,7 @@ pub async fn uninstall_model_with_backend(
         let remaining_ollama = detect_ollama_models_at(&fallback_origin).await;
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
-            cfg.mutate_locked(|c| {
+            commit_local_engine_mutation(&mut cfg, |c| {
                 if c.local_engine.model.trim().is_empty() {
                     if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
                         c.local_engine.set_primary_endpoint_with_backend(
@@ -2403,7 +2571,6 @@ pub async fn uninstall_model_with_backend(
                 Ok(())
             })
             .context("Modelo removido, mas falhou ao persistir o modelo reserva em config.toml")?;
-            let _ = next_activation_generation();
         }
         cfg.local_engine.model.clone()
     } else {
@@ -2501,19 +2668,39 @@ pub async fn start_qwen4_install(
     db: Db,
     tx: broadcast::Sender<String>,
 ) -> Result<InstallJobState> {
+    start_qwen4_install_with_baseline(cfg_lock, engine, job, db, tx, None).await
+}
+
+async fn start_qwen4_install_with_baseline(
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    job: Arc<RwLock<InstallJobState>>,
+    db: Db,
+    tx: broadcast::Sender<String>,
+    entry_baseline: Option<(u64, u64)>,
+) -> Result<InstallJobState> {
+    let (reserved_act_gen, reserved_disk_rev) = match entry_baseline {
+        Some(pair) => pair,
+        None => {
+            let guard = cfg_lock.read().await;
+            (
+                current_activation_generation(),
+                guard.local_engine.config_revision,
+            )
+        }
+    };
     let uvx = which_binary("uvx").or_else(|| which_binary("hf")).ok_or_else(|| {
         anyhow!("Não encontrei `uvx` nem `hf` para baixar do Hugging Face. Instale `uv` ou escolha Qwen 4 via Ollama.")
     })?;
 
-    // M-09 + M4 + F-M03: Reserve installation job, monotonic revision, AND baseline activation
-    // generation atomically INSIDE the job write lock so a newer activation won't be clobbered!
-    let (my_job_id, reserved_act_gen, initial) = {
+    // M-09 + M4 + F-M03 + C11-M01: Reserve installation job using the pre-preflight baseline
+    // `(reserved_act_gen, reserved_disk_rev)` so newer in-process or CLI writes are never overwritten!
+    let (my_job_id, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
         let jid = next_install_job_id();
-        let base_gen = current_activation_generation();
         let st = InstallJobState {
             state: "running".to_string(),
             percent: 5,
@@ -2527,7 +2714,7 @@ pub async fn start_qwen4_install(
             backend: Some("llama-server".to_string()),
         };
         *cur = st.clone();
-        (jid, base_gen, st)
+        (jid, st)
     };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
@@ -2677,48 +2864,56 @@ pub async fn start_qwen4_install(
         if let Some(mpath) = model_gguf {
             let qwen_act_gen = {
                 let mut cfg = cfg_lock.write().await;
-                if current_activation_generation() != reserved_act_gen {
-                    drop(cfg);
-                    mark_job_superseded_owned(&job, &tx, my_job_id).await;
-                    crate::warm_cache::evict_local_engine_caches();
-                    return;
+                match commit_local_engine_mutation_if_unmodified(
+                    &mut cfg,
+                    reserved_act_gen,
+                    reserved_disk_rev,
+                    |c| {
+                        // H-01: Clear stale primary credentials when switching to managed llama-server!
+                        c.local_engine.set_primary_endpoint(
+                            "http://127.0.0.1:8080/v1".to_string(),
+                            Some("managed_llama_server"),
+                        );
+                        c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                        c.local_engine.llama_server_bin =
+                            llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
+                        c.local_engine.model_path = Some(mpath);
+                        c.local_engine.ple_path = ple_gguf;
+                        c.local_engine.gpu_layers = -1; // smart --fit on (prevents OOM on 8/12/16GB GPUs)
+                        c.local_engine.lazy_mode = "on".to_string();
+                        c.local_engine.extra_args = vec![];
+                        Ok(())
+                    },
+                ) {
+                    Ok(Some((_, g))) => g,
+                    Ok(None) => {
+                        drop(cfg);
+                        mark_job_superseded_owned(&job, &tx, my_job_id).await;
+                        crate::warm_cache::evict_local_engine_caches();
+                        return;
+                    }
+                    Err(e) => {
+                        drop(cfg);
+                        set_job_error_owned(
+                            &job,
+                            &tx,
+                            my_job_id,
+                            format!(
+                                "Qwen4-35B foi baixado, mas falhou ao persistir a configuração em config.toml: {e}"
+                            ),
+                        )
+                        .await;
+                        let _ = db.log_event(
+                            "engine",
+                            "local",
+                            "Falha ao ativar Qwen4-35B Coding (Fable-5)",
+                            &format!("{e}"),
+                            0,
+                            0,
+                        );
+                        return;
+                    }
                 }
-                if let Err(e) = cfg.mutate_locked(|c| {
-                    // H-01: Clear stale primary credentials when switching to managed llama-server!
-                    c.local_engine.set_primary_endpoint(
-                        "http://127.0.0.1:8080/v1".to_string(),
-                        Some("managed_llama_server"),
-                    );
-                    c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
-                    c.local_engine.llama_server_bin =
-                        llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
-                    c.local_engine.model_path = Some(mpath);
-                    c.local_engine.ple_path = ple_gguf;
-                    c.local_engine.gpu_layers = -1; // smart --fit on (prevents OOM on 8/12/16GB GPUs)
-                    c.local_engine.lazy_mode = "on".to_string();
-                    c.local_engine.extra_args = vec![];
-                    Ok(())
-                }) {
-                    set_job_error_owned(
-                        &job,
-                        &tx,
-                        my_job_id,
-                        format!(
-                            "Qwen4-35B foi baixado, mas falhou ao persistir a configuração em config.toml: {e}"
-                        ),
-                    )
-                    .await;
-                    let _ = db.log_event(
-                        "engine",
-                        "local",
-                        "Falha ao ativar Qwen4-35B Coding (Fable-5)",
-                        &format!("{e}"),
-                        0,
-                        0,
-                    );
-                    return;
-                }
-                next_activation_generation()
             };
             crate::warm_cache::evict_local_engine_caches();
 
@@ -5022,7 +5217,7 @@ pub async fn run_onboard_cli(
                     .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(&resolved_coder_model)))
                     .unwrap_or(false);
 
-                cfg.mutate_locked(|c| {
+                let _ = commit_local_engine_mutation(cfg, |c| {
                     c.local_engine.set_coder_endpoint(
                         Some("http://127.0.0.1:10100/inference/v1".to_string()),
                         Some("magnitude".to_string()),
@@ -5046,7 +5241,7 @@ pub async fn run_onboard_cli(
             }
             "ollama" => {
                 // M-12 + C2-H01: Clear stale primary credentials on origin change AND clear coder overrides so 100% offline claim is truthful!
-                cfg.mutate_locked(|c| {
+                let _ = commit_local_engine_mutation(cfg, |c| {
                     c.local_engine
                         .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
                     c.local_engine.clear_coder_lane();
@@ -6326,6 +6521,7 @@ mod tests {
                 coder_ready: true,
                 coder_online: true,
                 coder_model_present: true,
+                coder_lazy_load_capable: false,
                 managed_pid: None,
                 idle_seconds: None,
                 idle_unload_secs: 600,
@@ -7314,6 +7510,295 @@ mod tests {
             .unwrap();
             assert!(gen_dl > 0);
             assert!(!sup_dl);
+
+            // 8) Cycle 12 C11-H02: Endpoint-less uninstall when configured with remote HTTPS Ollama
+            //    (`https://ollama.example:11434/v1`) MUST BE REJECTED (NEVER falling back to 127.0.0.1:11434)!
+            {
+                let mut ext_ol_cfg = EquinoxConfig::default();
+                ext_ol_cfg.local_engine.mode = "external".into();
+                ext_ol_cfg.local_engine.endpoint = "https://ollama.example:11434/v1".into();
+                ext_ol_cfg.local_engine.primary_backend = Some("ollama".into());
+                ext_ol_cfg.local_engine.model = "shared:latest".into();
+                let ext_lock = Arc::new(RwLock::new(ext_ol_cfg.clone()));
+                let ext_eng = LocalEngineManager::new_for_test(&ext_ol_cfg.local_engine, Some(16_384), None);
+                let ext_err = uninstall_model_with_backend(
+                    "shared:latest",
+                    Some("ollama"),
+                    None,
+                    ext_lock,
+                    ext_eng,
+                    db.clone(),
+                    tx.clone(),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    ext_err.contains("ollama.example") && ext_err.to_ascii_lowercase().contains("endpoint"),
+                    "C11-H02: Endpoint-less uninstall with external HTTPS Ollama MUST reject implicit IPv4 fallback! got: {ext_err}"
+                );
+            }
+
+            // 9) Cycle 12 C11-M01:
+            //    (a) Delayed `/api/tags` preflight on activation A while PUT B commits -> A MUST NOT overwrite B!
+            //    (b) Independent CLI write bumping persisted on-disk `config_revision` blocks stale activation!
+            {
+                let tags_gate = Arc::new(tokio::sync::Notify::new());
+                let tags_arrived = Arc::new(tokio::sync::Notify::new());
+                let tg = tags_gate.clone();
+                let ta = tags_arrived.clone();
+                let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let slow_addr = slow_listener.local_addr().unwrap();
+                let slow_ep = format!("http://{slow_addr}/v1");
+                let slow_srv = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = slow_listener.accept().await else { break };
+                        let tg = tg.clone();
+                        let ta = ta.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if req.starts_with("GET /api/tags") {
+                                ta.notify_one();
+                                tg.notified().await;
+                                let body = r#"{"models":[{"name":"stale-a:7b"}]}"#;
+                                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else {
+                                let body = r#"{"data":[{"id":"stale-a:7b"}]}"#;
+                                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            }
+                        });
+                    }
+                });
+
+                let mut pre_cfg = EquinoxConfig::default();
+                pre_cfg.local_engine.set_primary_endpoint_with_backend(slow_ep.clone(), Some("auto"), Some("ollama"));
+                let pre_lock = Arc::new(RwLock::new(pre_cfg.clone()));
+                let pre_eng = LocalEngineManager::new_for_test(&pre_cfg.local_engine, Some(16_384), None);
+                let pre_job = Arc::new(RwLock::new(InstallJobState::default()));
+
+                let a_lock = pre_lock.clone();
+                let a_eng = pre_eng.clone();
+                let a_job = pre_job.clone();
+                let a_db = db.clone();
+                let a_tx = tx.clone();
+                let a_ep = slow_ep.clone();
+                let handle_a = tokio::spawn(async move {
+                    install_or_activate_model_with_backend(
+                        "stale-a:7b",
+                        Some("ollama"),
+                        Some(&a_ep),
+                        a_lock,
+                        a_eng,
+                        a_job,
+                        a_db,
+                        a_tx,
+                    )
+                    .await
+                });
+                // Wait until A is paused inside async `/api/tags` preflight!
+                tags_arrived.notified().await;
+                // Now PUT B commits a newer operator config!
+                {
+                    let mut w = pre_lock.write().await;
+                    commit_local_engine_mutation(&mut w, |c| {
+                        c.local_engine.model = "operator-put-b:latest".into();
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                // Release A's delayed `/api/tags` response!
+                tags_gate.notify_waiters();
+                let res_a = handle_a.await.unwrap().unwrap();
+                assert_eq!(
+                    res_a.outcome_code.as_deref(),
+                    Some("activation_superseded"),
+                    "C11-M01: Delayed preflight activation A MUST be superseded by concurrent PUT B!"
+                );
+                assert_eq!(
+                    pre_lock.read().await.local_engine.model,
+                    "operator-put-b:latest",
+                    "C11-M01: Operator PUT B MUST survive A's delayed /api/tags preflight!"
+                );
+                slow_srv.abort();
+
+                // (b) Cross-process disk `config_revision` test via explicit temp config file:
+                let cfg_path = dir.join("cli_race_config.toml");
+                let mut daemon_cfg = EquinoxConfig::default();
+                daemon_cfg.local_engine.model = "initial-model".into();
+                daemon_cfg.save_to(&cfg_path).unwrap();
+                let snap_gen = current_activation_generation();
+                let snap_rev = daemon_cfg.local_engine.config_revision;
+                // Independent CLI process edits the SAME config file and bumps config_revision on disk!
+                let mut cli_cfg = EquinoxConfig::load_from(&cfg_path).unwrap();
+                EquinoxConfig::mutate_locked_at(&mut cli_cfg, &cfg_path, |c| {
+                    c.local_engine.model = "cli-chosen-model".into();
+                    c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+                    Ok(())
+                })
+                .unwrap();
+                // Daemon's in-process ACTIVATION_GENERATION did NOT change, yet disk revision DID!
+                let daemon_attempt = commit_local_engine_mutation_if_unmodified_at(
+                    &mut daemon_cfg,
+                    &cfg_path,
+                    snap_gen,
+                    snap_rev,
+                    |c| {
+                        c.local_engine.model = "stale-daemon-activation".into();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(
+                    daemon_attempt.is_none(),
+                    "C11-M01: On-disk config_revision bump from independent CLI MUST block stale daemon commit!"
+                );
+                let persisted = EquinoxConfig::load_from(&cfg_path).unwrap();
+                assert_eq!(persisted.local_engine.model, "cli-chosen-model");
+                assert_eq!(daemon_cfg.local_engine.model, "cli-chosen-model");
+            }
+
+            // 10) Cycle 12 C11-M02: True concurrent dual-lane supersession + single-probe count!
+            {
+                let gate_a = Arc::new(tokio::sync::Notify::new());
+                let seen_first = Arc::new(tokio::sync::Notify::new());
+                let req_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let ga = gate_a.clone();
+                let sf = seen_first.clone();
+                let ri = req_idx.clone();
+                let dl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dl_addr = dl_listener.local_addr().unwrap();
+                let dl_ep = format!("http://{dl_addr}/v1");
+                let dl_srv = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = dl_listener.accept().await else { break };
+                        let ga = ga.clone();
+                        let sf = sf.clone();
+                        let ri = ri.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let _ = sock.read(&mut buf).await;
+                            let idx = ri.fetch_add(1, Ordering::SeqCst);
+                            if idx == 0 {
+                                sf.notify_one();
+                                ga.notified().await;
+                            }
+                            let body = r#"{"data":[{"id":"dl-a"},{"id":"dl-b"}]}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+
+                let mut dl_cfg = EquinoxConfig::default();
+                dl_cfg.local_engine.mode = "external".into();
+                dl_cfg.local_engine.endpoint = dl_ep.clone();
+                dl_cfg.local_engine.model = "dl-a".into();
+                let dl_lock = Arc::new(RwLock::new(dl_cfg.clone()));
+                let dl_eng = LocalEngineManager::new_for_test(&dl_cfg.local_engine, Some(16_384), None);
+
+                let l1 = dl_lock.clone();
+                let e1 = dl_eng.clone();
+                let t1 = tx.clone();
+                let h1 = tokio::spawn(async move {
+                    configure_dual_lane_with_status(
+                        &l1,
+                        &e1,
+                        &t1,
+                        DualLaneConfigReq {
+                            primary_endpoint: None,
+                            primary_model: Some("dl-a".into()),
+                            coder_model: None,
+                            coder_endpoint: None,
+                            coder_backend: None,
+                            clear_coder_lane: true,
+                            allow_remote_endpoint: false,
+                        },
+                    )
+                    .await
+                });
+                // Wait until Request A is paused inside its single `engine.status()` probe!
+                seen_first.notified().await;
+                // Request B runs to completion and advances `ACTIVATION_GENERATION`!
+                let (_sb, _stb, gen_b, sup_b) = configure_dual_lane_with_status(
+                    &dl_lock,
+                    &dl_eng,
+                    &tx,
+                    DualLaneConfigReq {
+                        primary_endpoint: None,
+                        primary_model: Some("dl-b".into()),
+                        coder_model: None,
+                        coder_endpoint: None,
+                        coder_backend: None,
+                        clear_coder_lane: true,
+                        allow_remote_endpoint: false,
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(!sup_b, "C11-M02: Newer Request B MUST NOT be superseded!");
+                // Release Request A's stalled status probe!
+                gate_a.notify_waiters();
+                let (_sa, _sta, gen_a, sup_a) = h1.await.unwrap().unwrap();
+                assert!(gen_a < gen_b);
+                assert!(
+                    sup_a,
+                    "C11-M02: Stale Request A whose probe finished after Request B MUST return superseded=true!"
+                );
+                assert_eq!(
+                    dl_eng.outbound_request_count(),
+                    2,
+                    "C11-M02: Two dual-lane requests MUST execute exactly 1 probe each (total 2, not 4)!"
+                );
+                dl_srv.abort();
+            }
+
+            // 11) Cycle 12 C11-M04: `get_setup_status` on primary + coder sharing authenticated
+            //     Magnitude endpoint MUST report `magnitude_online=true` AND non-empty `magnitude_models`!
+            {
+                let mag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mag_addr = mag_listener.local_addr().unwrap();
+                let mag_srv = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = mag_listener.accept().await else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req_lower = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                            let resp = if req_lower.contains("authorization: bearer setup-shared-tok") {
+                                let body = r#"{"data":[{"id":"qwen3-coder-30b-a3b"},{"id":"mag-2"}]}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string()
+                            };
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                let shared_mag_ep = format!("http://{mag_addr}/inference/v1");
+                let mut m_cfg = EquinoxConfig::default();
+                m_cfg.local_engine.mode = "external".into();
+                m_cfg.local_engine.endpoint = shared_mag_ep.clone();
+                m_cfg.local_engine.model = "qwen3-coder-30b-a3b".into();
+                m_cfg.local_engine.api_key = Some("setup-shared-tok".into());
+                m_cfg.local_engine.coder_endpoint = Some(shared_mag_ep.clone());
+                m_cfg.local_engine.coder_backend = Some("magnitude".into());
+                m_cfg.local_engine.coder_model = Some("qwen3-coder-30b-a3b".into());
+                m_cfg.local_engine.coder_api_key = None; // inherits primary api_key
+                let m_eng = LocalEngineManager::new_for_test(&m_cfg.local_engine, Some(16_384), None);
+                let m_job = Arc::new(RwLock::new(InstallJobState::default()));
+                let st = get_setup_status(&m_cfg, &m_eng, &m_job).await;
+                assert!(st.magnitude_online, "C11-M04: Shared authenticated Magnitude MUST report magnitude_online=true!");
+                assert_eq!(
+                    st.magnitude_models.len(),
+                    2,
+                    "C11-M04: Shared authenticated Magnitude MUST preserve `/models` inventory in get_setup_status!"
+                );
+                mag_srv.abort();
+            }
 
             pull_srv.abort();
         }

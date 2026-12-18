@@ -1095,17 +1095,22 @@ export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
 }
 
 /**
- * F-L03 + C10-L01: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
- * `LocalEngineConfig::parse_http_endpoint_url` + `is_loopback_url` (rejects ALL Unicode control
- * characters `U+0000..=U+001F` / `U+007F..=U+009F`, whitespace, empty `?` / `#` delimiters,
- * `https://127.example.test/v1`, userinfo, and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
+ * F-L03 + C10-L01 + C11-L01: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
+ * `LocalEngineConfig::parse_http_endpoint_url` + `is_loopback_url`:
+ * - Rejects ALL Unicode Cc control characters (`U+0000..=U+001F`, `U+007F..=U+009F`, including
+ *   boundary NEL `\u0085`) and BOM `\uFEFF` BEFORE `.trim()` (1:1 parity with Rust `char::is_control()`!)
+ * - Rejects embedded whitespace, raw `?` / `#` delimiters, `https://127.example.test/v1`, userinfo,
+ *   and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`.
  */
-const INVALID_ENDPOINT_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\s]/;
+const RAW_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\uFEFF]/;
+const INVALID_ENDPOINT_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\uFEFF\s]/;
 
 export function isLoopbackEndpointUrl(raw: string): boolean {
+  // C11-L01: Reject control characters BEFORE `.trim()` identically to Rust!
+  if (RAW_CONTROL_CHAR_RE.test(raw)) return false;
   const tRaw = raw.trim();
   if (!tRaw) return false;
-  // F-L03 + C10-L01: Reject control chars, embedded whitespace, and raw `?` / `#` BEFORE WHATWG URL normalization!
+  // F-L03 + C10-L01: Reject embedded whitespace and raw `?` / `#` BEFORE WHATWG URL normalization!
   if (INVALID_ENDPOINT_CHAR_RE.test(tRaw) || tRaw.includes('?') || tRaw.includes('#')) return false;
   try {
     const u = new URL(tRaw);
@@ -1129,15 +1134,17 @@ export function isLoopbackEndpointUrl(raw: string): boolean {
 export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-studio' | 'custom';
 
 /**
- * F-L03 + C10-L01: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
+ * F-L03 + C10-L01 + C11-L01: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
  * `LocalEngineConfig::backend_kind_for_endpoint` and `is_magnitude_endpoint`:
- * - Rejects Unicode control chars, embedded whitespace, and raw `?`/`#` before URL normalization (returns `custom`)
+ * - Rejects Unicode control chars (BEFORE `.trim()`!), embedded whitespace, and raw `?`/`#` (returns `custom`)
  * - Reserved ports `:11434` (ollama), `:8080` (llama-server), `:1234` (lm-studio), `:10100` (magnitude)
  * - Exact path `/inference/v1` (NOT suffix `/Team/inference/v1`!) on non-reserved ports -> `magnitude`
  * - Everything else -> `custom`.
  */
 export function classifyEndpointToBackend(epRaw?: string | null): EndpointBackendKind | null {
-  const ep = epRaw?.trim() ?? '';
+  if (epRaw == null) return null;
+  if (RAW_CONTROL_CHAR_RE.test(epRaw)) return 'custom';
+  const ep = epRaw.trim();
   if (!ep) return null;
   if (INVALID_ENDPOINT_CHAR_RE.test(ep) || ep.includes('?') || ep.includes('#')) return 'custom';
   try {
@@ -1387,12 +1394,16 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   const nextInst = (rec.merged.instance_id || '').trim();
 
   if (curSetup && setupInst && nextInst && setupInst !== nextInst) {
-    // F-M02 + C10-M08: New daemon instance detected via SSE — retire previous daemon and buffer
-    // the new daemon's latest job WITHOUT mutating `curSetup` into a mixed-instance object, AND
-    // coalesce the replacement HTTP fetch (`inFlightRefreshInstanceId === nextInst`) so rapid
-    // progress SSE events NEVER abort or starve adoption of daemon B's snapshot!
+    // F-M02 + C10-M08 + C11-M09: New daemon instance detected via SSE — retire previous daemon and
+    // buffer the new daemon's latest job WITHOUT mutating `curSetup` into a mixed-instance object:
+    // - Non-terminal progress events (`!tKey`) coalesce into any already in-flight refresh (`shouldRefetch: false`)
+    //   without invalidating `setup:`, preventing progress storms from starving adoption (`C10-M08`).
+    // - Terminal events (`Boolean(tKey)`) ALWAYS return `shouldRefetch: true` so the post-terminal
+    //   invalidation of `setup:` schedules an immediate fresh replacement snapshot instead of stranding
+    //   the previous daemon on `StaleRequestError` (`C11-M09`)!
     retired.add(setupInst);
     const alreadyFetchingTarget = state.inFlightRefreshInstanceId === nextInst;
+    const shouldRefetch = Boolean(tKey) || !alreadyFetchingTarget;
     return {
       nextState: {
         setup: curSetup,
@@ -1403,13 +1414,12 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
       },
       accepted: true,
       emitTerminalEffects: Boolean(tKey),
-      shouldRefetch: !alreadyFetchingTarget,
+      shouldRefetch,
     };
   }
 
   if (!curSetup) {
-    const alreadyFetchingTarget = Boolean(nextInst && state.inFlightRefreshInstanceId === nextInst);
-    const triggerFetch = Boolean(tKey) && !alreadyFetchingTarget;
+    const triggerFetch = Boolean(tKey);
     return {
       nextState: {
         setup: null,
@@ -1443,19 +1453,29 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
  * credential-scoped readiness fields (`coder_ready`, `coder_online`, `coder_model_present`) —
  * NEVER from an endpoint-only scan of `discovered_backends`!
  */
+export type DualLaneModalOutcome =
+  | 'superseded'
+  | 'magnitude_ready'
+  | 'magnitude_model_missing'
+  | 'magnitude_offline'
+  | 'saved';
+
+export interface DualLaneResponseShape {
+  superseded?: boolean;
+  instance_id?: string | null;
+  activation_generation?: number;
+  status?: {
+    coder_ready?: boolean;
+    coder_online?: boolean;
+    coder_model_present?: boolean;
+  } | null;
+}
+
 export function evaluateDualLaneModalOutcome(
-  res: {
-    superseded?: boolean;
-    activation_generation?: number;
-    status?: {
-      coder_ready?: boolean;
-      coder_online?: boolean;
-      coder_model_present?: boolean;
-    } | null;
-  },
+  res: DualLaneResponseShape,
   backend: string,
   lastSeenGeneration = 0
-): 'superseded' | 'magnitude_ready' | 'magnitude_model_missing' | 'magnitude_offline' | 'saved' {
+): DualLaneModalOutcome {
   if (
     res.superseded ||
     (typeof res.activation_generation === 'number' && res.activation_generation < lastSeenGeneration)
@@ -1476,6 +1496,95 @@ export function evaluateDualLaneModalOutcome(
 }
 
 /**
+ * C11-M02: App-scoped, daemon-instance-aware Dual-Lane watermark that survives modal unmount/remount
+ * AND daemon restarts (resetting generation tracking cleanly when `instance_id` changes while
+ * rejecting delayed responses from retired daemon instances or older client request sequences!).
+ */
+export interface DualLaneWatermark {
+  instanceId: string | null;
+  maxGeneration: number;
+  retiredInstanceIds: ReadonlySet<string>;
+  latestRequestSeq: number;
+}
+
+export function createDualLaneWatermark(): DualLaneWatermark {
+  return {
+    instanceId: null,
+    maxGeneration: 0,
+    retiredInstanceIds: new Set<string>(),
+    latestRequestSeq: 0,
+  };
+}
+
+export function beginDualLaneRequest(watermark: DualLaneWatermark): {
+  next: DualLaneWatermark;
+  requestSeq: number;
+} {
+  const requestSeq = watermark.latestRequestSeq + 1;
+  return {
+    next: { ...watermark, latestRequestSeq: requestSeq },
+    requestSeq,
+  };
+}
+
+export function reconcileDualLaneResponse(
+  watermark: DualLaneWatermark,
+  requestSeq: number,
+  res: DualLaneResponseShape,
+  backend: string
+): {
+  next: DualLaneWatermark;
+  outcome: DualLaneModalOutcome;
+  applyUiSideEffects: boolean;
+} {
+  const respInst = (res.instance_id || '').trim() || null;
+  const respGen = typeof res.activation_generation === 'number' ? res.activation_generation : null;
+
+  // 1) Delayed response from a retired daemon instance -> strictly superseded!
+  if (respInst && watermark.retiredInstanceIds.has(respInst)) {
+    return { next: watermark, outcome: 'superseded', applyUiSideEffects: false };
+  }
+
+  // 2) Stale client submission from an earlier modal/click after a newer request was dispatched!
+  if (requestSeq < watermark.latestRequestSeq) {
+    return { next: watermark, outcome: 'superseded', applyUiSideEffects: false };
+  }
+
+  // 3) Daemon restarted (`instance_id` changed to a brand-new non-retired daemon):
+  //    Retire old instance and reset `maxGeneration` so generation `1` on the new daemon succeeds!
+  if (respInst && watermark.instanceId && respInst !== watermark.instanceId) {
+    const retired = new Set(watermark.retiredInstanceIds);
+    retired.add(watermark.instanceId);
+    const nextWatermark: DualLaneWatermark = {
+      instanceId: respInst,
+      maxGeneration: respGen ?? 0,
+      retiredInstanceIds: retired,
+      latestRequestSeq: watermark.latestRequestSeq,
+    };
+    const outcome = evaluateDualLaneModalOutcome(res, backend, 0);
+    return {
+      next: nextWatermark,
+      outcome,
+      applyUiSideEffects: outcome !== 'superseded',
+    };
+  }
+
+  // 4) Same daemon instance (or first observed response): enforce monotonic generation watermark!
+  const outcome = evaluateDualLaneModalOutcome(res, backend, watermark.maxGeneration);
+  const nextWatermark: DualLaneWatermark = {
+    instanceId: respInst ?? watermark.instanceId,
+    maxGeneration: respGen !== null ? Math.max(watermark.maxGeneration, respGen) : watermark.maxGeneration,
+    retiredInstanceIds: watermark.retiredInstanceIds,
+    latestRequestSeq: watermark.latestRequestSeq,
+  };
+  return {
+    next: nextWatermark,
+    outcome,
+    applyUiSideEffects: outcome !== 'superseded',
+  };
+}
+
+/**
  * C10-H03: Determines whether an `ArenaModelResult` is a cloud target strictly from recorded
  * `provider_kind` (preventing local Ollama models with slash names like `codex/gpt-5:high` from
  * being misclassified as cloud!).
@@ -1489,14 +1598,18 @@ export function isArenaResultCloud(mr: { provider_kind?: string | null; model?: 
 }
 
 /**
- * F-H02 + C10-M06: Resolves explicit recorded Ollama endpoint provenance for an Arena model result.
- * NEVER silently substitutes the current custom overview gateway for a legacy run that lacks both
- * `modelEndpointBase` and `runOllamaBase` (returns `undefined` so the UI asks for explicit confirmation!).
+ * F-H02 + C10-M06 + C11-M10: Resolves explicit recorded Ollama endpoint provenance for an Arena
+ * model result. NEVER silently substitutes the current custom overview gateway for a legacy run
+ * that lacks both `modelEndpointBase` and `runOllamaBase`, AND returns `undefined` whenever
+ * `originInferredLegacy === true` so reused unknown-origin legacy records still require explicit
+ * server confirmation!
  */
 export function resolveArenaModelEndpoint(
   modelEndpointBase?: string | null,
-  runOllamaBase?: string | null
+  runOllamaBase?: string | null,
+  originInferredLegacy?: boolean
 ): string | undefined {
+  if (originInferredLegacy) return undefined;
   const fromBase = (b?: string | null) => {
     const t = b?.trim().replace(/\/+$/, '');
     return t ? `${t}/v1` : undefined;
@@ -1525,28 +1638,307 @@ export function isArenaLocalModelActive(
 }
 
 /**
- * C10-M06: Collision-free historical grouping key separating same-name models across endpoints
- * and separating local Ollama models from cloud targets.
+ * C10-M06 + C11-M08 + C11-M10: Collision-free canonical target identifier matching Rust's
+ * `arena_model_result_key` byte-for-byte — separates same-name models across endpoints, separates
+ * local Ollama models from cloud targets, and preserves `local:legacy-unknown:...` for inferred legacy reuse!
  */
 export function arenaModelHistoryKey(
-  mr: { model: string; provider_kind?: string | null; endpoint_base?: string | null },
+  mr: {
+    model: string;
+    provider_kind?: string | null;
+    endpoint_base?: string | null;
+    origin_inferred_legacy?: boolean;
+  },
   runOllamaBase?: string | null
 ): string {
   if (isArenaResultCloud(mr)) {
     return `cloud:${(mr.provider_kind || 'cloud').toLowerCase()}:${mr.model}`;
   }
-  const ep = resolveArenaModelEndpoint(mr.endpoint_base, runOllamaBase) ?? 'legacy-unknown';
+  const ep =
+    resolveArenaModelEndpoint(mr.endpoint_base, runOllamaBase, mr.origin_inferred_legacy) ??
+    'legacy-unknown';
   return `local:${ep}:${mr.model}`;
 }
 
 /**
- * N-L01 + C10-L02: Pure Hugging Face search & background-refresh coordinator keeping manual-search
- * loading ownership (`manualSeq`) strictly separate from result ordering (`resultSeq` + `lastCommittedSeq`):
- * - Overlapping auto-refresh can NEVER strand the Search button disabled (`N-L01`), AND
- * - A failed background auto-refresh (`gems === null`) NEVER wipes successful manual search results (`C10-L02`)!
+ * C11-M07: Endpoint-bound Arena selection state that:
+ * - Binds local model selections to the exact Ollama gateway endpoint they were chosen from;
+ * - Clears local selections & notifies the user when the gateway changes (NEVER migrating to another server!);
+ * - Distinguishes initial default population from an intentionally empty local selection (e.g. cloud-only run!).
+ */
+export interface ArenaSelectionState {
+  initialized: boolean;
+  boundOllamaEndpoint: string | null;
+  localModels: string[];
+  cloudModels: string[];
+  endpointChangedNotice: boolean;
+}
+
+export function createArenaSelectionState(
+  cachedOverview?: { installed_models?: string[]; ollama_endpoint?: string | null } | null
+): ArenaSelectionState {
+  if (cachedOverview) {
+    return {
+      initialized: true,
+      boundOllamaEndpoint: cachedOverview.ollama_endpoint?.trim() || null,
+      localModels: [...(cachedOverview.installed_models ?? [])],
+      cloudModels: [],
+      endpointChangedNotice: false,
+    };
+  }
+  return {
+    initialized: false,
+    boundOllamaEndpoint: null,
+    localModels: [],
+    cloudModels: [],
+    endpointChangedNotice: false,
+  };
+}
+
+export function reconcileArenaOverviewSelection(
+  state: ArenaSelectionState,
+  overview: { installed_models: string[]; ollama_endpoint?: string | null }
+): ArenaSelectionState {
+  const nextEp = overview.ollama_endpoint?.trim() || null;
+  if (!state.initialized) {
+    return {
+      initialized: true,
+      boundOllamaEndpoint: nextEp,
+      localModels: [...overview.installed_models],
+      cloudModels: state.cloudModels,
+      endpointChangedNotice: false,
+    };
+  }
+  const endpointChanged =
+    state.boundOllamaEndpoint !== null && nextEp !== null
+      ? !endpointsEqualCaseSensitivePath(state.boundOllamaEndpoint, nextEp)
+      : state.boundOllamaEndpoint !== nextEp && state.localModels.length > 0;
+  if (endpointChanged) {
+    return {
+      initialized: true,
+      boundOllamaEndpoint: nextEp,
+      localModels: [],
+      cloudModels: state.cloudModels,
+      endpointChangedNotice: state.localModels.length > 0,
+    };
+  }
+  const avail = new Set(overview.installed_models);
+  const kept = state.localModels.filter((m) => avail.has(m));
+  return {
+    initialized: true,
+    boundOllamaEndpoint: nextEp ?? state.boundOllamaEndpoint,
+    localModels: kept,
+    cloudModels: state.cloudModels,
+    endpointChangedNotice: state.endpointChangedNotice,
+  };
+}
+
+export function toggleArenaLocalSelection(
+  state: ArenaSelectionState,
+  model: string,
+  currentOverviewEndpoint?: string | null
+): ArenaSelectionState {
+  const nextLocal = state.localModels.includes(model)
+    ? state.localModels.filter((m) => m !== model)
+    : [...state.localModels, model];
+  return {
+    ...state,
+    initialized: true,
+    boundOllamaEndpoint: currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint,
+    localModels: nextLocal,
+    endpointChangedNotice: false,
+  };
+}
+
+export function setArenaLocalSelection(
+  state: ArenaSelectionState,
+  models: string[],
+  currentOverviewEndpoint?: string | null
+): ArenaSelectionState {
+  return {
+    ...state,
+    initialized: true,
+    boundOllamaEndpoint: currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint,
+    localModels: [...models],
+    endpointChangedNotice: false,
+  };
+}
+
+export function toggleArenaCloudSelection(
+  state: ArenaSelectionState,
+  model: string
+): ArenaSelectionState {
+  const nextCloud = state.cloudModels.includes(model)
+    ? state.cloudModels.filter((m) => m !== model)
+    : [...state.cloudModels, model];
+  return {
+    ...state,
+    initialized: true,
+    cloudModels: nextCloud,
+  };
+}
+
+export function addArenaCloudSelection(
+  state: ArenaSelectionState,
+  model: string
+): ArenaSelectionState {
+  if (state.cloudModels.includes(model)) return state;
+  return {
+    ...state,
+    initialized: true,
+    cloudModels: [...state.cloudModels, model],
+  };
+}
+
+export function buildArenaRunPayload(
+  state: ArenaSelectionState,
+  suite: string,
+  skipTested: boolean
+): {
+  suite: string;
+  targets: Array<{ kind: 'local' | 'cloud'; model: string; endpoint?: string }>;
+  ollama_endpoint?: string;
+  skip_tested: boolean;
+} {
+  const boundEp = state.boundOllamaEndpoint || undefined;
+  const targets: Array<{ kind: 'local' | 'cloud'; model: string; endpoint?: string }> = [
+    ...state.localModels.map((m) => ({
+      kind: 'local' as const,
+      model: m,
+      ...(boundEp ? { endpoint: boundEp } : {}),
+    })),
+    ...state.cloudModels.map((m) => ({
+      kind: 'cloud' as const,
+      model: m,
+    })),
+  ];
+  return {
+    suite,
+    targets,
+    ...(state.localModels.length > 0 && boundEp ? { ollama_endpoint: boundEp } : {}),
+    skip_tested: skipTested,
+  };
+}
+
+/**
+ * C11-M08: Typed Arena Blind A/B vote tally & AI Judge lookup helpers that strictly key by
+ * canonical `arenaModelHistoryKey`, falling back to legacy bare model names ONLY when unambiguous
+ * within `run.results` (so local `codex/gpt-5:high` and cloud `codex/gpt-5:high` NEVER share votes or scores!).
+ */
+type ArenaTargetLike = {
+  model: string;
+  provider_kind?: string | null;
+  endpoint_base?: string | null;
+  origin_inferred_legacy?: boolean;
+};
+
+type ArenaRunLike = {
+  ollama_base?: string | null;
+  results: ArenaTargetLike[];
+  blind_votes?: Record<string, string> | null;
+};
+
+function countModelNames(results: ArenaTargetLike[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const r of results) {
+    const k = r.model.trim().toLowerCase();
+    m.set(k, (m.get(k) || 0) + 1);
+  }
+  return m;
+}
+
+export function resolveArenaBlindVoteKeyForRun(
+  rawVote: string | undefined | null,
+  run: ArenaRunLike | null | undefined
+): string | null {
+  if (!rawVote || !run) return null;
+  const trimmed = rawVote.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === 'tie') return 'tie';
+  const keys = run.results.map((mr) => ({
+    mr,
+    key: arenaModelHistoryKey(mr, run.ollama_base),
+  }));
+  const exact = keys.find((x) => x.key.toLowerCase() === trimmed.toLowerCase());
+  if (exact) return exact.key;
+  if (trimmed.startsWith('local:') || trimmed.startsWith('cloud:')) {
+    return null;
+  }
+  const bareMatches = keys.filter(
+    (x) => x.mr.model.trim().toLowerCase() === trimmed.toLowerCase()
+  );
+  return bareMatches.length === 1 ? bareMatches[0].key : null;
+}
+
+export function resolveArenaBlindVoteMatchesTarget(
+  rawVote: string | undefined | null,
+  mr: ArenaTargetLike,
+  run: ArenaRunLike | null | undefined
+): boolean {
+  const resolved = resolveArenaBlindVoteKeyForRun(rawVote, run);
+  if (!resolved || resolved === 'tie' || !run) return false;
+  return resolved === arenaModelHistoryKey(mr, run.ollama_base);
+}
+
+export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
+  totalVotes: number;
+  counts: Record<string, number>;
+  ties: number;
+} {
+  if (!run) return { totalVotes: 0, counts: {}, ties: 0 };
+  const votes = run.blind_votes || {};
+  const counts: Record<string, number> = {};
+  let ties = 0;
+  let totalVotes = 0;
+  for (const raw of Object.values(votes)) {
+    if (!raw || !raw.trim()) continue;
+    totalVotes += 1;
+    const resolved = resolveArenaBlindVoteKeyForRun(raw, run);
+    if (resolved === 'tie') ties += 1;
+    else if (resolved) counts[resolved] = (counts[resolved] || 0) + 1;
+  }
+  return { totalVotes, counts, ties };
+}
+
+export function resolveArenaJudgeEntry<V>(
+  map: Record<string, V> | undefined | null,
+  mr: ArenaTargetLike,
+  run: ArenaRunLike | null | undefined
+): V | undefined {
+  if (!map || !run) return undefined;
+  const targetKey = arenaModelHistoryKey(mr, run.ollama_base);
+  if (Object.prototype.hasOwnProperty.call(map, targetKey)) {
+    return map[targetKey];
+  }
+  const targetLower = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(map)) {
+    if (k.trim().toLowerCase() === targetLower) return v;
+  }
+  // Legacy bare model fallback ONLY when unambiguous within this run!
+  const counts = countModelNames(run.results);
+  const bareLower = mr.model.trim().toLowerCase();
+  if ((counts.get(bareLower) || 0) !== 1) return undefined;
+  for (const [k, v] of Object.entries(map)) {
+    const t = k.trim();
+    if (!t.startsWith('local:') && !t.startsWith('cloud:') && t.toLowerCase() === bareLower) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * N-L01 + C10-L02 + C11-L02: Pure Hugging Face search & background-refresh coordinator keeping
+ * manual-search loading ownership (`manualSeq`) strictly separate from result ordering (`resultSeq`
+ * + `lastCommittedSeq`) AND tracking which query produced the displayed results (`resultsQuery`):
+ * - Overlapping auto-refresh can NEVER strand the Search button disabled (`N-L01`),
+ * - A failed background auto-refresh (`gems === null`) NEVER wipes successful manual search results (`C10-L02`), AND
+ * - A failed NEW manual query (`gamma`) clears stale results from an earlier query (`beta`) so the UI
+ *   never displays results belonging to a different query (`C11-L02`)!
  */
 export interface HfSearchState<G = unknown> {
   query: string;
+  resultsQuery: string;
   results: G[] | null;
   searching: boolean;
   resultSeq: number;
@@ -1557,6 +1949,7 @@ export interface HfSearchState<G = unknown> {
 export function createHfSearchState<G = unknown>(): HfSearchState<G> {
   return {
     query: '',
+    resultsQuery: '',
     results: null,
     searching: false,
     resultSeq: 0,
@@ -1606,9 +1999,18 @@ export function settleManualHfSearch<G>(
     resultSeq > state.lastCommittedSeq &&
     state.query.trim() === query;
   const clearLoading = state.manualSeq === manualSeq;
+  // C11-L02: If the latest manual search for a NEW query fails, clear mismatched results belonging
+  // to an earlier query instead of displaying stale results under the new query text!
+  const clearMismatchedOnFail =
+    gems === null &&
+    clearLoading &&
+    state.query.trim() === query &&
+    state.results !== null &&
+    state.resultsQuery !== query;
   return {
     ...state,
-    results: acceptResults ? gems : state.results,
+    results: acceptResults ? gems : clearMismatchedOnFail ? null : state.results,
+    resultsQuery: acceptResults ? query : clearMismatchedOnFail ? '' : state.resultsQuery,
     lastCommittedSeq: acceptResults ? resultSeq : state.lastCommittedSeq,
     searching: clearLoading ? false : state.searching,
   };
@@ -1629,13 +2031,14 @@ export function settleAutoHfRefresh<G>(
   ) {
     return state;
   }
-  return { ...state, results: gems, lastCommittedSeq: resultSeq };
+  return { ...state, results: gems, resultsQuery: query, lastCommittedSeq: resultSeq };
 }
 
 export function clearHfSearchState<G>(state: HfSearchState<G>): HfSearchState<G> {
   const nextSeq = state.resultSeq + 1;
   return {
     query: '',
+    resultsQuery: '',
     results: null,
     searching: false,
     resultSeq: nextSeq,

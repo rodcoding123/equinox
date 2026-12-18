@@ -37,6 +37,7 @@ export interface EngineRuntimeStatus {
   coder_ready?: boolean;
   coder_online?: boolean;
   coder_model_present?: boolean;
+  coder_lazy_load_capable?: boolean;
   managed_pid: number | null;
   idle_seconds: number | null;
   idle_unload_secs: number;
@@ -2178,6 +2179,7 @@ export interface ArenaModelResult {
   total_output_tokens?: number;
   est_cost_usd?: number;
   endpoint_base?: string;
+  origin_inferred_legacy?: boolean;
 }
 
 export interface ArenaJudgeVerdict {
@@ -2512,6 +2514,7 @@ export const api = {
     req<{
       ok: boolean;
       superseded?: boolean;
+      instance_id?: string;
       activation_generation?: number;
       local_engine: LocalEngineConfig;
       status: EngineRuntimeStatus;

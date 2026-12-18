@@ -1465,6 +1465,9 @@ async fn update_local_engine_config(
             {
                 new_le.coder_api_key = c.local_engine.coder_api_key.clone();
             }
+            // C11-M01: Preserve on-disk `config_revision` before `commit_local_engine_mutation`
+            // increments it monotonically (preventing omitted JSON fields from resetting it to 0!).
+            new_le.config_revision = c.local_engine.config_revision;
             c.local_engine = new_le;
             Ok(c.local_engine.clone())
         }) {
@@ -1480,6 +1483,7 @@ async fn update_local_engine_config(
         Json(json!({
             "local_engine": saved_le.redacted_for_api(),
             "status": st,
+            "instance_id": setup::daemon_instance_id(),
             "activation_generation": act_gen,
             "superseded": superseded
         })),
@@ -1491,8 +1495,8 @@ async fn configure_dual_lane_api(
     State(state): State<AppState>,
     Json(req): Json<setup::DualLaneConfigReq>,
 ) -> impl IntoResponse {
-    // C10-M02: Single-probed dual-lane configuration whose `superseded` flag is evaluated AFTER
-    // the sole async status probe completes — ZERO duplicate probes and ZERO stale `superseded: false`!
+    // C10-M02 + C11-M02: Single-probed dual-lane configuration whose `superseded` flag is evaluated
+    // AFTER the sole async status probe completes, scoped by `instance_id` for restart-safe watermarks!
     match setup::configure_dual_lane_with_status(&state.cfg, &state.engine, &state.tx, req).await {
         Ok((saved_le, st, act_gen, superseded)) => {
             warm_cache::evict_local_engine_caches();
@@ -1501,6 +1505,7 @@ async fn configure_dual_lane_api(
                 Json(json!({
                     "ok": true,
                     "superseded": superseded,
+                    "instance_id": setup::daemon_instance_id(),
                     "activation_generation": act_gen,
                     "local_engine": saved_le.redacted_for_api(),
                     "status": st,

@@ -27,7 +27,6 @@ import {
   ArenaOverview,
   ArenaProgressState,
   ArenaRunResult,
-  ArenaTargetSpec,
   ArenaTask,
   ArenaTaskOutcome,
   CatalogResponse,
@@ -35,11 +34,22 @@ import {
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import {
+  addArenaCloudSelection,
   arenaModelHistoryKey,
+  ArenaSelectionState,
+  buildArenaRunPayload,
+  computeArenaBlindTally,
+  createArenaSelectionState,
   formatInstallJobFeedback,
   isArenaLocalModelActive,
   isArenaResultCloud,
+  reconcileArenaOverviewSelection,
+  resolveArenaBlindVoteMatchesTarget,
+  resolveArenaJudgeEntry,
   resolveArenaModelEndpoint,
+  setArenaLocalSelection,
+  toggleArenaCloudSelection,
+  toggleArenaLocalSelection,
 } from '../selectors';
 import { useLocale } from '../i18n';
 
@@ -164,13 +174,13 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     useEn && en && en.trim().length > 0 ? en : pt || '';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
-  // C10-H03: Keep local Ollama and cloud subscription selections strictly separated so a local
-  // namespaced Ollama tag (e.g. `codex/gpt-5:high`) NEVER collides with or dispatches as cloud!
-  const [selectedLocalModels, setSelectedLocalModels] = useState<string[]>(() => {
-    const cached = getCached<ArenaOverview>('arena');
-    return cached?.installed_models ?? [];
-  });
-  const [selectedCloudModels, setSelectedCloudModels] = useState<string[]>([]);
+  // C10-H03 + C11-M07: Endpoint-bound Arena selection state separating local vs cloud targets,
+  // clearing local selections on gateway switches, and preserving intentional empty local selections!
+  const [arenaSel, setArenaSel] = useState<ArenaSelectionState>(() =>
+    createArenaSelectionState(getCached<ArenaOverview>('arena'))
+  );
+  const selectedLocalModels = arenaSel.localModels;
+  const selectedCloudModels = arenaSel.cloudModels;
   const [legacyActivateConfirm, setLegacyActivateConfirm] = useState<{ model: string } | null>(null);
   const [progress, setProgress] = useState<ArenaProgressState>(
     () =>
@@ -189,7 +199,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   );
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [inspectedCell, setInspectedCell] = useState<{
+    targetKey: string;
     model: string;
+    providerLabel: string;
     outcome: ArenaTaskOutcome;
   } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -247,12 +259,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       });
       setData(ov);
       setProgress(ov.progress);
-      setSelectedLocalModels((prev) => {
-        if (prev.length === 0) return ov.installed_models;
-        const avail = new Set(ov.installed_models);
-        const kept = prev.filter((m) => avail.has(m));
-        return kept.length > 0 ? kept : ov.installed_models;
-      });
+      setArenaSel((prev) => reconcileArenaOverviewSelection(prev, ov));
       if (!activeRunId && ov.runs[0]) {
         setActiveRunId(ov.runs[0].id);
       }
@@ -307,15 +314,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   }, []);
 
   function toggleLocalModel(m: string) {
-    setSelectedLocalModels((prev) =>
-      prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]
-    );
+    setArenaSel((prev) => toggleArenaLocalSelection(prev, m, data?.ollama_endpoint));
   }
 
   function toggleCloudModel(m: string) {
-    setSelectedCloudModels((prev) =>
-      prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]
-    );
+    setArenaSel((prev) => toggleArenaCloudSelection(prev, m));
   }
 
   const totalSelectedCount = selectedLocalModels.length + selectedCloudModels.length;
@@ -331,25 +334,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBlindMode(false);
     setBlindReveal(false);
     try {
-      // C10-H03 + C10-M06: Submit explicit typed targets (local vs cloud) + bound Ollama endpoint
-      // so backend NEVER misclassifies namespaced local tags OR silently redirects across gateways!
-      const targets: ArenaTargetSpec[] = [
-        ...selectedLocalModels.map((m): ArenaTargetSpec => ({
-          kind: 'local',
-          model: m,
-          ...(data?.ollama_endpoint ? { endpoint: data.ollama_endpoint } : {}),
-        })),
-        ...selectedCloudModels.map((m): ArenaTargetSpec => ({
-          kind: 'cloud',
-          model: m,
-        })),
-      ];
-      const prog = await api.arenaRun({
-        suite: selectedSuite,
-        targets,
-        ollama_endpoint: data?.ollama_endpoint,
-        skip_tested: effectiveSkip,
-      });
+      // C10-H03 + C10-M06 + C11-M07: Submit explicit typed targets bound strictly to
+      // `arenaSel.boundOllamaEndpoint` so selections NEVER migrate across gateways!
+      const payload = buildArenaRunPayload(arenaSel, selectedSuite, effectiveSkip);
+      const prog = await api.arenaRun(payload);
       setProgress(prog);
       onToast(
         effectiveSkip && reusedSelected.length > 0
@@ -605,20 +593,22 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   async function handleActivateWinner(
     model: string,
     endpointBase?: string | null,
-    explicitEndpointOverride?: string
+    originInferredLegacy?: boolean,
+    explicitEndpointOverride?: string,
+    busyKey?: string
   ) {
-    // F-H02 + C10-M06: Resolve strictly from recorded run/model provenance (NEVER silently falling
-    // back to a custom current overview gateway!). When legacy provenance is unknown, require an
-    // explicit user endpoint choice via inline confirmation!
+    // F-H02 + C10-M06 + C11-M10: Resolve strictly from recorded run/model provenance (NEVER
+    // silently falling back to a custom current overview gateway OR fabricating provenance for
+    // reused unknown-origin legacy records!).
     const endpoint =
       explicitEndpointOverride ||
-      resolveArenaModelEndpoint(endpointBase, activeRun?.ollama_base);
+      resolveArenaModelEndpoint(endpointBase, activeRun?.ollama_base, originInferredLegacy);
     if (!endpoint) {
       setLegacyActivateConfirm({ model });
       return;
     }
     setLegacyActivateConfirm(null);
-    setBusy(`act_${model}`);
+    setBusy(busyKey || `act_${model}`);
     try {
       const res = await api.setupInstallModel(model, { backend: 'ollama', endpoint });
       invalidateCachedPrefix('models:');
@@ -722,21 +712,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     return 'gray';
   };
 
-  // Blind A/B summary tally
-  const blindTally = useMemo(() => {
-    if (!activeRun) return { totalVotes: 0, counts: {} as Record<string, number>, ties: 0 };
-    const votes = activeRun.blind_votes || {};
-    const counts: Record<string, number> = {};
-    let ties = 0;
-    let totalVotes = 0;
-    for (const v of Object.values(votes)) {
-      if (!v) continue;
-      totalVotes += 1;
-      if (v === 'tie') ties += 1;
-      else counts[v] = (counts[v] || 0) + 1;
-    }
-    return { totalVotes, counts, ties };
-  }, [activeRun]);
+  // C11-M08: Typed Blind A/B summary tally (separates local vs cloud competitors with identical names!)
+  const blindTally = useMemo(() => computeArenaBlindTally(activeRun), [activeRun]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -865,10 +842,12 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   className="eq-btn ghost sm"
                   style={{ padding: '1px 6px', fontSize: 11 }}
                   onClick={() => {
-                    setSelectedLocalModels(
-                      selectedLocalModels.length === installedModels.length
-                        ? []
-                        : [...installedModels]
+                    setArenaSel((prev) =>
+                      setArenaLocalSelection(
+                        prev,
+                        prev.localModels.length === installedModels.length ? [] : [...installedModels],
+                        data?.ollama_endpoint
+                      )
                     );
                   }}
                 >
@@ -879,6 +858,24 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               )}
             </div>
           </div>
+          {arenaSel.endpointChangedNotice && (
+            <div
+              style={{
+                marginBottom: 8,
+                padding: '6px 10px',
+                borderRadius: 8,
+                fontSize: 11.5,
+                background: 'rgba(217, 119, 6, 0.08)',
+                border: '1px solid var(--eq-line)',
+                color: 'var(--eq-ink-2)',
+              }}
+            >
+              {tr(
+                `O servidor Ollama mudou para ${arenaSel.boundOllamaEndpoint || 'outro endereço'}. Selecione novamente os modelos locais que deseja testar neste servidor.`,
+                `The Ollama gateway changed to ${arenaSel.boundOllamaEndpoint || 'another endpoint'}. Please reselect the local models to benchmark on this server.`
+              )}
+            </div>
+          )}
           {installedModels.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
               {tr(
@@ -985,7 +982,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       return;
                     }
                     if (!selectedCloudModels.includes(v)) {
-                      setSelectedCloudModels((prev) => [...prev, v]);
+                      setArenaSel((prev) => addArenaCloudSelection(prev, v));
                     }
                     setCustomCloudInput('');
                   }}
@@ -1223,10 +1220,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 activeRun.winner_model &&
                 (() => {
                   const winRow =
-                    activeRun.results.find((r) => r.model === activeRun.winner_model) ??
-                    activeRun.results[0];
+                    activeRun.results.find((r) => r.rank === 1) ?? activeRun.results[0];
                   if (!winRow || isArenaResultCloud(winRow)) return null;
-                  const winEp = resolveArenaModelEndpoint(winRow.endpoint_base, activeRun.ollama_base);
+                  const winEp = resolveArenaModelEndpoint(
+                    winRow.endpoint_base,
+                    activeRun.ollama_base,
+                    winRow.origin_inferred_legacy
+                  );
+                  const winKey = arenaModelHistoryKey(winRow, activeRun.ollama_base);
                   const winIsActive = isArenaLocalModelActive(
                     winRow.model,
                     winEp,
@@ -1237,8 +1238,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   return (
                     <button
                       className="eq-btn primary sm"
-                      disabled={busy === `act_${winRow.model}`}
-                      onClick={() => void handleActivateWinner(winRow.model, winRow.endpoint_base)}
+                      disabled={busy === `act_${winKey}`}
+                      onClick={() =>
+                        void handleActivateWinner(
+                          winRow.model,
+                          winRow.endpoint_base,
+                          winRow.origin_inferred_legacy,
+                          undefined,
+                          `act_${winKey}`
+                        )
+                      }
                     >
                       {tr('Ativar vencedor', 'Use winner')}
                     </button>
@@ -1276,6 +1285,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       void handleActivateWinner(
                         legacyActivateConfirm.model,
                         null,
+                        false,
                         data.ollama_endpoint
                       )
                     }
@@ -1291,6 +1301,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       void handleActivateWinner(
                         legacyActivateConfirm.model,
                         null,
+                        false,
                         'http://127.0.0.1:11434/v1'
                       )
                     }
@@ -1403,11 +1414,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   }}
                 >
                   <strong>{tr('Placar Cego:', 'Blind Score:')}</strong>
-                  {activeRun.results.slice(0, 2).map((mr) => (
-                    <span key={mr.model} className="eq-pill green mono">
-                      {mr.model}: {tn(blindTally.counts[mr.model] || 0, ['vitória', 'vitórias'], ['win', 'wins'])}
-                    </span>
-                  ))}
+                  {activeRun.results.slice(0, 2).map((mr) => {
+                    const mrKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                    const mrIsCloud = isArenaResultCloud(mr);
+                    const mrBadge = cloudProviderBadge(mr.provider_kind, isEn);
+                    return (
+                      <span key={mrKey} className="eq-pill green mono">
+                        {mr.model} ({mrIsCloud ? mrBadge.label : 'Local'}):{' '}
+                        {tn(blindTally.counts[mrKey] || 0, ['vitória', 'vitórias'], ['win', 'wins'])}
+                      </span>
+                    );
+                  })}
                   {blindTally.ties > 0 && (
                     <span className="eq-pill gray">
                       {tr('Empates:', 'Ties:')} {blindTally.ties}
@@ -1422,9 +1439,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 const flipped = isFlippedPair(activeRun.id, tRef.task_id);
                 const leftModel = flipped ? m1 : m0;
                 const rightModel = flipped ? m0 : m1;
+                const leftKey = arenaModelHistoryKey(leftModel, activeRun.ollama_base);
+                const rightKey = arenaModelHistoryKey(rightModel, activeRun.ollama_base);
                 const leftTask = leftModel.tasks[idx];
                 const rightTask = rightModel.tasks[idx];
                 const currentVote = activeRun.blind_votes?.[tRef.task_id];
+                const leftVoted = resolveArenaBlindVoteMatchesTarget(currentVote, leftModel, activeRun);
+                const rightVoted = resolveArenaBlindVoteMatchesTarget(currentVote, rightModel, activeRun);
+                const leftRevealLabel = `${leftModel.model} (${isArenaResultCloud(leftModel) ? cloudProviderBadge(leftModel.provider_kind, isEn).label : 'Local'})`;
+                const rightRevealLabel = `${rightModel.model} (${isArenaResultCloud(rightModel) ? cloudProviderBadge(rightModel.provider_kind, isEn).label : 'Local'})`;
 
                 return (
                   <div
@@ -1458,10 +1481,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <button
                           type="button"
                           disabled={busy === `vote_${tRef.task_id}`}
-                          className={`eq-btn sm ${currentVote === leftModel.model ? 'primary' : 'soft'}`}
-                          onClick={() => handleBlindVote(tRef.task_id, leftModel.model)}
+                          className={`eq-btn sm ${leftVoted ? 'primary' : 'soft'}`}
+                          onClick={() => handleBlindVote(tRef.task_id, leftKey)}
                         >
-                          {blindReveal ? leftModel.model : tr('Modelo A', 'Model A')} {tr('melhor', 'better')}
+                          {blindReveal ? leftRevealLabel : tr('Modelo A', 'Model A')} {tr('melhor', 'better')}
                         </button>
                         <button
                           type="button"
@@ -1474,10 +1497,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <button
                           type="button"
                           disabled={busy === `vote_${tRef.task_id}`}
-                          className={`eq-btn sm ${currentVote === rightModel.model ? 'primary' : 'soft'}`}
-                          onClick={() => handleBlindVote(tRef.task_id, rightModel.model)}
+                          className={`eq-btn sm ${rightVoted ? 'primary' : 'soft'}`}
+                          onClick={() => handleBlindVote(tRef.task_id, rightKey)}
                         >
-                          {blindReveal ? rightModel.model : tr('Modelo B', 'Model B')} {tr('melhor', 'better')}
+                          {blindReveal ? rightRevealLabel : tr('Modelo B', 'Model B')} {tr('melhor', 'better')}
                         </button>
                       </div>
                     </div>
@@ -1491,10 +1514,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       }}
                     >
                       {[
-                        { label: tr('Modelo A', 'Model A'), mr: leftModel, outcome: leftTask },
-                        { label: tr('Modelo B', 'Model B'), mr: rightModel, outcome: rightTask },
+                        { label: tr('Modelo A', 'Model A'), reveal: leftRevealLabel, mr: leftModel, outcome: leftTask },
+                        { label: tr('Modelo B', 'Model B'), reveal: rightRevealLabel, mr: rightModel, outcome: rightTask },
                       ].map((side) => {
-                        const isVoted = currentVote === side.mr.model;
+                        const isVoted = resolveArenaBlindVoteMatchesTarget(currentVote, side.mr, activeRun);
                         return (
                           <div
                             key={side.label}
@@ -1507,7 +1530,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                               <span style={{ fontSize: 12, fontWeight: 600 }} className={blindReveal ? 'mono' : ''}>
-                                {blindReveal ? `${side.label} → ${side.mr.model}` : side.label}
+                                {blindReveal ? `${side.label} → ${side.reveal}` : side.label}
                               </span>
                               {side.outcome && (
                                 <span style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
@@ -1571,11 +1594,24 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               {activeRun.results.map((mr) => {
                 const isCloud = isArenaResultCloud(mr);
                 const provBadge = cloudProviderBadge(mr.provider_kind, isEn);
-                const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
-                const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
-                const bWins = blindTally.counts[mr.model] || 0;
+                const hKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                const jScore = resolveArenaJudgeEntry(
+                  activeRun.judge_verdict?.model_scores,
+                  mr,
+                  activeRun
+                );
+                const jNote = resolveArenaJudgeEntry(
+                  activeRun.judge_verdict?.model_notes,
+                  mr,
+                  activeRun
+                );
+                const bWins = blindTally.counts[hKey] || 0;
                 const mCtx = isCloud ? null : (mr.system_context ?? activeRun.system_context ?? null);
-                const rowEp = resolveArenaModelEndpoint(mr.endpoint_base, activeRun.ollama_base);
+                const rowEp = resolveArenaModelEndpoint(
+                  mr.endpoint_base,
+                  activeRun.ollama_base,
+                  mr.origin_inferred_legacy
+                );
                 const rowIsActive =
                   !isCloud &&
                   isArenaLocalModelActive(
@@ -1584,7 +1620,6 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     data?.active_model,
                     data?.active_model_endpoint
                   );
-                const hKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
                 const hist = historyByModel[hKey] ?? [];
                 const histOpen = expandedHistoryModel === hKey;
                 const minTps = hist.length > 1 ? Math.min(...hist.map((h) => h.tps)) : 0;
@@ -1700,8 +1735,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         {!isCloud && !rowIsActive && (
                           <button
                             className="eq-btn soft sm"
-                            disabled={busy === `act_${mr.model}`}
-                            onClick={() => handleActivateWinner(mr.model, mr.endpoint_base)}
+                            disabled={busy === `act_${hKey}`}
+                            onClick={() =>
+                              void handleActivateWinner(
+                                mr.model,
+                                mr.endpoint_base,
+                                mr.origin_inferred_legacy,
+                                undefined,
+                                `act_${hKey}`
+                              )
+                            }
                           >
                             {tr('Usar', 'Use')}
                           </button>
@@ -1770,11 +1813,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     <thead>
                       <tr style={{ borderBottom: '1px solid var(--eq-line)', textAlign: 'left', color: 'var(--eq-ink-3)' }}>
                         <th style={{ padding: '6px 8px 6px 0', fontWeight: 600 }}>{tr('Tarefa', 'Task')}</th>
-                        {activeRun.results.map((mr) => (
-                          <th key={mr.model} className="mono" style={{ padding: '6px 8px', fontWeight: 600, fontSize: 11.5 }}>
-                            {mr.model}
-                          </th>
-                        ))}
+                        {activeRun.results.map((mr) => {
+                          const colKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                          const colBadge = cloudProviderBadge(mr.provider_kind, isEn);
+                          return (
+                            <th key={colKey} className="mono" style={{ padding: '6px 8px', fontWeight: 600, fontSize: 11.5 }}>
+                              {mr.model}
+                              <span style={{ fontFamily: 'inherit', fontWeight: 400, opacity: 0.65, marginLeft: 4 }}>
+                                ({isArenaResultCloud(mr) ? colBadge.label : 'Local'})
+                              </span>
+                            </th>
+                          );
+                        })}
                       </tr>
                     </thead>
                     <tbody>
@@ -1785,13 +1835,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
                           </td>
                           {activeRun.results.map((mr) => {
+                            const colKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                            const colLabel = isArenaResultCloud(mr)
+                              ? cloudProviderBadge(mr.provider_kind, isEn).label
+                              : 'Local';
                             const cell = mr.tasks[idx];
-                            if (!cell) return <td key={mr.model} style={{ padding: '7px 8px' }}>—</td>;
+                            if (!cell) return <td key={colKey} style={{ padding: '7px 8px' }}>—</td>;
                             const selected =
-                              inspectedCell?.model === mr.model &&
+                              inspectedCell?.targetKey === colKey &&
                               inspectedCell?.outcome.task_id === cell.task_id;
                             return (
-                              <td key={mr.model} style={{ padding: '7px 8px' }}>
+                              <td key={colKey} style={{ padding: '7px 8px' }}>
                                 <button
                                   type="button"
                                   className={`eq-pill ${scoreTone(cell.total_score)}`}
@@ -1800,7 +1854,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                     border: selected ? '1.5px solid var(--eq-ink-1)' : '1px solid transparent',
                                     fontVariantNumeric: 'tabular-nums',
                                   }}
-                                  onClick={() => setInspectedCell({ model: mr.model, outcome: cell })}
+                                  onClick={() =>
+                                    setInspectedCell({
+                                      targetKey: colKey,
+                                      model: mr.model,
+                                      providerLabel: colLabel,
+                                      outcome: cell,
+                                    })
+                                  }
                                 >
                                   {activeRun.rubric_version === 'v2_unified_50_25_15_10'
                                     ? `${cell.strict_passed ? '✓' : '✗'} ${cell.total_score} · ${cell.tokens_per_sec.toFixed(0)} t/s`
@@ -1828,6 +1889,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
                         <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <span className="mono">{inspectedCell.model}</span>
+                          <span className="eq-pill gray" style={{ fontSize: 11 }}>{inspectedCell.providerLabel}</span>
                           <span>— {inspectedCell.outcome.task_title}</span>
                           {(() => {
                             const vb = verifierLabel(inspectedCell.outcome.verified_by, isEn);

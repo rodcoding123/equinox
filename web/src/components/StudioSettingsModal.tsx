@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, MutableRefObject, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
@@ -20,12 +20,15 @@ import type { ShowToastFn } from '../App';
 import { invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
+  beginDualLaneRequest,
   classifyEndpointToBackend,
+  createDualLaneWatermark,
+  DualLaneWatermark,
   endpointsEqualCaseSensitivePath,
-  evaluateDualLaneModalOutcome,
   formatInstallJobFeedback,
   isLoopbackEndpointUrl,
   qrSvgToDataUri,
+  reconcileDualLaneResponse,
   shouldResetRemoteConsent,
 } from '../selectors';
 import { Overlay } from './Overlay';
@@ -34,11 +37,17 @@ const LocalModelExplorer = lazy(() =>
   import('./LocalModelExplorer').then((m) => ({ default: m.LocalModelExplorer }))
 );
 
+// C11-M02: Module-level fallback watermark when StudioSettingsModal is mounted without a hoisted ref
+const fallbackDualLaneWatermarkRef: MutableRefObject<DualLaneWatermark> = {
+  current: createDualLaneWatermark(),
+};
+
 export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote';
 
 interface Props {
   initialTab: SettingsTab;
   setup: SetupStatus | null;
+  dualLaneWatermarkRef?: MutableRefObject<DualLaneWatermark>;
   onClose: () => void;
   onRefresh: () => void;
   onToast: ShowToastFn;
@@ -47,6 +56,7 @@ interface Props {
 export function StudioSettingsModal({
   initialTab,
   setup,
+  dualLaneWatermarkRef,
   onClose,
   onRefresh,
   onToast,
@@ -79,7 +89,14 @@ export function StudioSettingsModal({
 
   const installRunning = setup?.install_job?.state === 'running';
   const dualMutating = busy === 'dual_lane' || installRunning;
-  const lastDualGenRef = useRef<number>(0);
+  const watermarkRef = dualLaneWatermarkRef ?? fallbackDualLaneWatermarkRef;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setTab(initialTab);
@@ -230,124 +247,119 @@ export function StudioSettingsModal({
       return;
     }
     setBusy('dual_lane');
+    // C11-M02: Register request sequence in the App-scoped watermark BEFORE awaiting network so
+    // modal remounts and daemon restarts deterministically suppress ALL stale post-response effects!
+    const started = beginDualLaneRequest(watermarkRef.current);
+    watermarkRef.current = started.next;
+    const reqSeq = started.requestSeq;
     try {
       const configuredPrimaryEp = (setup?.configured_local_endpoint || setup?.active_local_endpoint || '').trim();
       const keptInheritedRouting =
         isOriginallyInherited &&
         coderBackend === deriveBackendFromSetup(setup!) &&
         endpointsEqualCaseSensitivePath(chosenEp, configuredPrimaryEp);
+      let res: Awaited<ReturnType<typeof api.setupDualLane>>;
+      let toastMessage = '';
       if (coderBackend === 'same') {
-        const res = await api.setupDualLane({ clear_coder_lane: true });
-        const outcome = evaluateDualLaneModalOutcome(res, 'same', lastDualGenRef.current);
-        if (typeof res.activation_generation === 'number') {
-          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
-        }
-        if (outcome !== 'superseded') {
-          onToast(t('Faixa única restaurada (mesmo modelo para tudo).', 'Single-lane restored (same model for all roles).'));
-        }
+        res = await api.setupDualLane({ clear_coder_lane: true });
+        toastMessage = t(
+          'Faixa única restaurada (mesmo modelo para tudo).',
+          'Single-lane restored (same model for all roles).'
+        );
       } else if (keptInheritedRouting) {
         // M-07: Submit explicit `coder_model` (including `""` when clearing!) so inherited primary
         // routing is preserved AND clearing the model override is honored by the backend!
         const chosenModel = coderModelInput.trim();
-        const res = await api.setupDualLane({
+        res = await api.setupDualLane({
           coder_model: chosenModel,
         });
-        const outcome = evaluateDualLaneModalOutcome(res, coderBackend, lastDualGenRef.current);
-        if (typeof res.activation_generation === 'number') {
-          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
-        }
-        if (outcome !== 'superseded') {
-          onToast(
-            t(
-              `Modelo da faixa Coder salvo (${chosenModel || 'padrão'}, herdando o endpoint principal).`,
-              `Coder lane model saved (${chosenModel || 'default'}, inheriting primary endpoint).`
-            )
-          );
-        }
+        toastMessage = t(
+          `Modelo da faixa Coder salvo (${chosenModel || 'padrão'}, herdando o endpoint principal).`,
+          `Coder lane model saved (${chosenModel || 'default'}, inheriting primary endpoint).`
+        );
       } else if (coderBackend === 'magnitude') {
         const chosenModel =
           coderModelInput.trim() ||
           setup?.magnitude_models?.[0] ||
           'qwen3-coder-30b-a3b';
-        // C2-M09 + L-04 + F-M03 + C10-M02 + C10-M03: Preserve loaded/edited endpoint, reconcile
-        // monotonic `activation_generation`, and evaluate readiness strictly from server-computed
-        // credential-scoped fields (`coder_online` / `coder_model_present`)!
-        const res = await api.setupDualLane({
+        res = await api.setupDualLane({
           coder_backend: 'magnitude',
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        const magOutcome = evaluateDualLaneModalOutcome(res, 'magnitude', lastDualGenRef.current);
-        if (typeof res.activation_generation === 'number') {
-          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        const recMag = reconcileDualLaneResponse(watermarkRef.current, reqSeq, res, 'magnitude');
+        watermarkRef.current = recMag.next;
+        if (!recMag.applyUiSideEffects) return;
+        toastMessage = formatInstallJobFeedback(
+          {
+            state: 'done',
+            percent: 100,
+            step: '',
+            message: '',
+            outcome_code: recMag.outcome,
+            model_name: chosenModel,
+            backend: 'magnitude',
+          },
+          locale
+        );
+        if (toastMessage) onToast(toastMessage);
+        if (mountedRef.current) {
+          setDualDirty(false);
+          setDualOpen(false);
         }
-        if (magOutcome !== 'superseded') {
-          onToast(
-            formatInstallJobFeedback(
-              {
-                state: 'done',
-                percent: 100,
-                step: '',
-                message: '',
-                outcome_code: magOutcome,
-                model_name: chosenModel,
-                backend: 'magnitude',
-              },
-              locale
-            )
-          );
-        }
+        invalidateCachedPrefix('setup:');
+        invalidateCachedPrefix('models:');
+        invalidateCachedPrefix('topology');
+        window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
+        onRefresh();
+        return;
       } else if (coderBackend === 'ollama') {
         const chosenModel = coderModelInput.trim();
-        const res = await api.setupDualLane({
+        res = await api.setupDualLane({
           coder_backend: 'ollama',
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        const outcome = evaluateDualLaneModalOutcome(res, 'ollama', lastDualGenRef.current);
-        if (typeof res.activation_generation === 'number') {
-          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
-        }
-        if (outcome !== 'superseded') {
-          onToast(
-            t(
-              `Configuração da faixa Coder salva (Ollama · ${chosenModel || 'padrão'}).`,
-              `Coder lane configuration saved (Ollama · ${chosenModel || 'default'}).`
-            )
-          );
-        }
+        toastMessage = t(
+          `Configuração da faixa Coder salva (Ollama · ${chosenModel || 'padrão'}).`,
+          `Coder lane configuration saved (Ollama · ${chosenModel || 'default'}).`
+        );
       } else {
         const chosenModel = coderModelInput.trim();
-        const res = await api.setupDualLane({
+        res = await api.setupDualLane({
           coder_backend: coderBackend,
           coder_endpoint: chosenEp || undefined,
           coder_model: chosenModel,
           allow_remote_endpoint: coderBackend === 'custom' && isRemoteEp && allowRemoteEndpoint,
         });
-        const outcome = evaluateDualLaneModalOutcome(res, coderBackend, lastDualGenRef.current);
-        if (typeof res.activation_generation === 'number') {
-          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
-        }
-        if (outcome !== 'superseded') {
-          onToast(
-            t(
-              `Configuração da faixa Coder salva (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`,
-              `Coder lane configuration saved (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`
-            )
-          );
-        }
+        toastMessage = t(
+          `Configuração da faixa Coder salva (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`,
+          `Coder lane configuration saved (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`
+        );
       }
-      setDualDirty(false);
-      setDualOpen(false);
+      const reconciled = reconcileDualLaneResponse(watermarkRef.current, reqSeq, res, coderBackend);
+      watermarkRef.current = reconciled.next;
+      if (!reconciled.applyUiSideEffects) {
+        return;
+      }
+      if (toastMessage) onToast(toastMessage);
+      if (mountedRef.current) {
+        setDualDirty(false);
+        setDualOpen(false);
+      }
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('topology');
       window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : t('Falha ao salvar Dual-Lane.', 'Failed to save Dual-Lane.'));
+      if (reqSeq === watermarkRef.current.latestRequestSeq) {
+        onToast(err instanceof Error ? err.message : t('Falha ao salvar Dual-Lane.', 'Failed to save Dual-Lane.'));
+      }
     } finally {
-      setBusy(null);
+      if (mountedRef.current) {
+        setBusy(null);
+      }
     }
   }
 

@@ -59,10 +59,22 @@ const {
   applySetupSseEvent,
   markSetupRefreshFailed,
   evaluateDualLaneModalOutcome,
+  createDualLaneWatermark,
+  beginDualLaneRequest,
+  reconcileDualLaneResponse,
   isArenaResultCloud,
   isArenaLocalModelActive,
   arenaModelHistoryKey,
   resolveArenaModelEndpoint,
+  createArenaSelectionState,
+  reconcileArenaOverviewSelection,
+  toggleArenaLocalSelection,
+  setArenaLocalSelection,
+  toggleArenaCloudSelection,
+  buildArenaRunPayload,
+  computeArenaBlindTally,
+  resolveArenaBlindVoteMatchesTarget,
+  resolveArenaJudgeEntry,
   formatInstallJobFeedback,
   createHfSearchState,
   startManualHfSearch,
@@ -494,6 +506,346 @@ assert.ok(magMissEn.includes('magnitude pull'));
     'C10-L02: Failed automatic HF refresh MUST NOT discard successful manual search results!'
   );
   assert.equal(hf2.searching, false);
+
+  // Counterexample D (C11-L02): Successful 'beta' search -> NEW manual 'gamma' search fails ->
+  // MUST clear mismatched 'beta' results instead of showing 'beta' results under query 'gamma'!
+  let hf3 = createHfSearchState();
+  const sBeta = startManualHfSearch(hf3, 'beta');
+  hf3 = settleManualHfSearch(sBeta.next, sBeta.query, sBeta.resultSeq, sBeta.manualSeq, ['beta']);
+  assert.deepEqual(hf3.results, ['beta']);
+  assert.equal(hf3.resultsQuery, 'beta');
+  const sGamma = startManualHfSearch(hf3, 'gamma');
+  hf3 = settleManualHfSearch(sGamma.next, sGamma.query, sGamma.resultSeq, sGamma.manualSeq, null);
+  assert.equal(hf3.query, 'gamma');
+  assert.equal(hf3.searching, false);
+  assert.equal(
+    hf3.results,
+    null,
+    'C11-L02: Failed new manual query gamma MUST NOT continue displaying stale beta results!'
+  );
+  assert.equal(hf3.resultsQuery, '');
 }
 
-console.log('CYCLE11_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 7. Cycle 12 C11-L01: Boundary Unicode control characters (trailing/leading U+0085 NEL, BOM, C0/C1)
+//    MUST be rejected BEFORE `.trim()` identically to Rust's `parse_http_endpoint_url`!
+for (const bad of [
+  'http://localhost:11434/v1\u0085',
+  '\u0085http://localhost:11434/v1',
+  'http://127.0.0.1:11434/v1\u0085',
+  'http://127.0.0.1:11434/v1\uFEFF',
+  '\thttp://127.0.0.1:11434/v1',
+  'http://127.0.0.1:11434/v1\n',
+]) {
+  assert.equal(isLoopbackEndpointUrl(bad), false, `C11-L01: Must reject boundary control URL: ${JSON.stringify(bad)}`);
+  assert.equal(classifyEndpointToBackend(bad), 'custom', `C11-L01: Must classify control URL as custom: ${JSON.stringify(bad)}`);
+}
+// Ordinary ASCII spaces at boundaries still trim cleanly on both Rust & JS:
+assert.equal(isLoopbackEndpointUrl('  http://127.0.0.1:11434/v1  '), true);
+assert.equal(classifyEndpointToBackend('  http://127.0.0.1:11434/v1  '), 'ollama');
+
+// 8. Cycle 12 C11-M02: App-scoped, daemon-instance-aware DualLaneWatermark survives modal remounts
+//    AND daemon restarts (gen 9 on daemon A -> gen 1 on daemon B!), and blocks ALL side effects on superseded responses!
+{
+  // (a) Modal remount counterexample: Modal A submits gen 11, closes & reopens -> Modal B submits gen 12 ->
+  //     Response 12 arrives first, then Response 11 arrives late -> Response 11 MUST suppress toast & refresh!
+  let wm = createDualLaneWatermark();
+  const reqA = beginDualLaneRequest(wm);
+  wm = reqA.next;
+  const reqB = beginDualLaneRequest(wm);
+  wm = reqB.next;
+
+  const toasts = [];
+  const refreshes = [];
+  const applyResp = (reqSeq, res, label) => {
+    const r = reconcileDualLaneResponse(wm, reqSeq, res, 'ollama');
+    wm = r.next;
+    if (r.applyUiSideEffects) {
+      toasts.push(label);
+      refreshes.push(label);
+    }
+    return r;
+  };
+  const rNew = applyResp(reqB.requestSeq, { instance_id: 'inst-A', activation_generation: 12, superseded: false }, 'new');
+  assert.equal(rNew.outcome, 'saved');
+  assert.equal(rNew.applyUiSideEffects, true);
+  const rOld = applyResp(reqA.requestSeq, { instance_id: 'inst-A', activation_generation: 11, superseded: false }, 'old');
+  assert.equal(rOld.outcome, 'superseded');
+  assert.equal(rOld.applyUiSideEffects, false);
+  assert.deepEqual(toasts, ['new'], 'C11-M02: Remounted older response MUST NOT emit toast!');
+  assert.deepEqual(refreshes, ['new'], 'C11-M02: Remounted older response MUST NOT trigger refresh or close editor!');
+
+  // (b) Daemon restart counterexample: Observed gen 9 on daemon A -> daemon restarts -> gen 1 on daemon B!
+  let wm2 = createDualLaneWatermark();
+  const r1 = beginDualLaneRequest(wm2);
+  wm2 = r1.next;
+  const s1 = reconcileDualLaneResponse(wm2, r1.requestSeq, { instance_id: 'daemon-A', activation_generation: 9, superseded: false }, 'ollama');
+  wm2 = s1.next;
+  assert.equal(s1.outcome, 'saved');
+
+  const r2 = beginDualLaneRequest(wm2);
+  wm2 = r2.next;
+  const s2 = reconcileDualLaneResponse(wm2, r2.requestSeq, { instance_id: 'daemon-B', activation_generation: 1, superseded: false }, 'ollama');
+  wm2 = s2.next;
+  assert.equal(s2.outcome, 'saved', 'C11-M02: First valid save (gen 1) after daemon restart MUST NOT be suppressed!');
+  assert.equal(s2.applyUiSideEffects, true);
+
+  // Delayed packet from retired daemon-A (even with higher gen 10!) MUST be rejected!
+  const r3 = beginDualLaneRequest(wm2);
+  wm2 = r3.next;
+  const s3 = reconcileDualLaneResponse(wm2, r3.requestSeq, { instance_id: 'daemon-A', activation_generation: 10, superseded: false }, 'ollama');
+  assert.equal(s3.outcome, 'superseded');
+  assert.equal(s3.applyUiSideEffects, false);
+}
+
+// 9. Cycle 12 C11-M07: Arena local selection bound strictly to endpoint + preserves intentional empty selection!
+{
+  let sel = createArenaSelectionState({
+    installed_models: ['same', 'extra'],
+    ollama_endpoint: 'http://127.0.0.1:18080/Team/v1',
+  });
+  // Select only 'same' on /Team/v1
+  sel = setArenaLocalSelection(sel, ['same'], 'http://127.0.0.1:18080/Team/v1');
+  assert.deepEqual(sel.localModels, ['same']);
+
+  // Gateway changes to /Other/v1 which ALSO has 'same' -> MUST clear local selection (NEVER migrate!)
+  sel = reconcileArenaOverviewSelection(sel, {
+    installed_models: ['same', 'other'],
+    ollama_endpoint: 'http://127.0.0.1:18080/Other/v1',
+  });
+  assert.deepEqual(
+    sel.localModels,
+    [],
+    'C11-M07: Local selection MUST be cleared on gateway change instead of silently migrating to /Other/v1!'
+  );
+  assert.equal(sel.endpointChangedNotice, true);
+  assert.equal(sel.boundOllamaEndpoint, 'http://127.0.0.1:18080/Other/v1');
+
+  // Intentional empty local selection (cloud-only run) MUST survive overview reload!
+  sel = toggleArenaCloudSelection(sel, 'claude/opus');
+  sel = reconcileArenaOverviewSelection(sel, {
+    installed_models: ['same', 'extra'],
+    ollama_endpoint: 'http://127.0.0.1:18080/Other/v1',
+  });
+  assert.deepEqual(
+    sel.localModels,
+    [],
+    'C11-M07: Intentional empty local selection MUST NOT be repopulated with all installed models!'
+  );
+  const cloudOnlyPayload = buildArenaRunPayload(sel, 'personal', false);
+  assert.deepEqual(cloudOnlyPayload.targets, [{ kind: 'cloud', model: 'claude/opus' }]);
+  assert.equal(cloudOnlyPayload.ollama_endpoint, undefined);
+
+  // Removed model `[gone]` MUST collapse to `[]` instead of auto-selecting all other models!
+  sel = toggleArenaLocalSelection(sel, 'gone', 'http://127.0.0.1:18080/Other/v1');
+  assert.deepEqual(sel.localModels, ['gone']);
+  sel = reconcileArenaOverviewSelection(sel, {
+    installed_models: ['same', 'extra'],
+    ollama_endpoint: 'http://127.0.0.1:18080/Other/v1',
+  });
+  assert.deepEqual(
+    sel.localModels,
+    [],
+    'C11-M07: When previously selected local model disappears, refresh MUST NOT auto-select unrelated models!'
+  );
+}
+
+// 10. Cycle 12 C11-M08 + C11-M10: Typed blind votes, AI judge scores, and `origin_inferred_legacy` preservation!
+{
+  const localTarget = {
+    model: 'codex/gpt-5:high',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+  };
+  const cloudTarget = {
+    model: 'codex/gpt-5:high',
+    provider_kind: 'codex',
+  };
+  const localKey = arenaModelHistoryKey(localTarget, 'http://127.0.0.1:11434');
+  const cloudKey = arenaModelHistoryKey(cloudTarget, 'http://127.0.0.1:11434');
+  assert.equal(localKey, 'local:http://127.0.0.1:11434/v1:codex/gpt-5:high');
+  assert.equal(cloudKey, 'cloud:codex:codex/gpt-5:high');
+
+  const collisionRun = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [localTarget, cloudTarget],
+    blind_votes: { t1: localKey },
+  };
+  const tally = computeArenaBlindTally(collisionRun);
+  assert.equal(tally.counts[localKey], 1, 'C11-M08: Local vote MUST credit ONLY local competitor!');
+  assert.equal(tally.counts[cloudKey] || 0, 0, 'C11-M08: Local vote MUST NOT credit same-name cloud competitor!');
+  assert.equal(resolveArenaBlindVoteMatchesTarget(localKey, localTarget, collisionRun), true);
+  assert.equal(resolveArenaBlindVoteMatchesTarget(localKey, cloudTarget, collisionRun), false);
+
+  // Ambiguous legacy bare vote in colliding run MUST NOT double-credit both rows!
+  const legacyAmbigTally = computeArenaBlindTally({
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [localTarget, cloudTarget],
+    blind_votes: { t1: 'codex/gpt-5:high' },
+  });
+  assert.equal(legacyAmbigTally.counts[localKey] || 0, 0);
+  assert.equal(legacyAmbigTally.counts[cloudKey] || 0, 0);
+
+  // Judge entry lookup strictly isolates typed keys and never leaks ambiguous bare keys!
+  const judgeScores = { [localKey]: 84, [cloudKey]: 95, 'codex/gpt-5:high': 50 };
+  assert.equal(resolveArenaJudgeEntry(judgeScores, localTarget, collisionRun), 84);
+  assert.equal(resolveArenaJudgeEntry(judgeScores, cloudTarget, collisionRun), 95);
+
+  // C11-M10: Reused unknown-origin legacy record inside a new run with `ollama_base` MUST still
+  // return `undefined` from `resolveArenaModelEndpoint` so legacy confirmation is NEVER bypassed!
+  assert.equal(
+    resolveArenaModelEndpoint(undefined, 'http://127.0.0.1:11434', true),
+    undefined,
+    'C11-M10: origin_inferred_legacy=true MUST suppress run.ollama_base fallback!'
+  );
+  assert.equal(
+    arenaModelHistoryKey(
+      { model: 'legacy-m:7b', provider_kind: 'local', endpoint_base: null, origin_inferred_legacy: true },
+      'http://127.0.0.1:11434'
+    ),
+    'local:legacy-unknown:legacy-m:7b'
+  );
+}
+
+// 11. Cycle 12 C11-M09: Combined `src/cache.ts` + `src/selectors.ts` integration test proving that
+//     a terminal daemon-B SSE arriving mid-flight during a coalesced B replacement fetch recovers
+//     deterministically to daemon B instead of stranding daemon A on `StaleRequestError`!
+{
+  const cacheMod = loadTsModule('src/cache.ts', {
+    './api': { api: {} },
+  });
+  const { fetchCached, invalidateCachedPrefix, isStaleError } = cacheMod;
+
+  let sync = createSetupSyncState();
+  let visibleSetup = null;
+  let loadSeq = 0;
+  let sseSeq = 0;
+  let fetchCount = 0;
+  const pendingResolvers = [];
+
+  const snapA = {
+    coder_model: 'model-A',
+    install_job: { instance_id: 'A', state: 'idle', revision: 0, percent: 0, step: '', message: '' },
+  };
+  const initRes = applySetupSnapshot(sync, snapA, false);
+  sync = initRes.nextState;
+  visibleSetup = sync.setup;
+  assert.equal(visibleSetup.coder_model, 'model-A');
+
+  const triggerLoadCore = (force) => {
+    const reqLoadSeq = ++loadSeq;
+    const sseSeqAtStart = sseSeq;
+    return fetchCached(
+      'setup:status',
+      () =>
+        new Promise((resolve) => {
+          fetchCount += 1;
+          pendingResolvers.push(resolve);
+        }),
+      { maxAgeMs: 12_000, force }
+    )
+      .then((st) => {
+        if (reqLoadSeq !== loadSeq) return 'superseded_seq';
+        const staleSnapshot = sseSeq > sseSeqAtStart;
+        const r = applySetupSnapshot(sync, st, staleSnapshot);
+        sync = r.nextState;
+        if (r.accepted) {
+          visibleSetup = sync.setup;
+          return 'accepted';
+        }
+        if (r.shouldRefetch) {
+          invalidateCachedPrefix('setup:');
+          return triggerLoadCore(true);
+        }
+        return 'ignored';
+      })
+      .catch((err) => {
+        if (reqLoadSeq === loadSeq) {
+          sync = markSetupRefreshFailed(sync);
+          if (isStaleError(err) && sync.pendingSseJob !== null) {
+            return triggerLoadCore(true);
+          }
+        }
+        return isStaleError(err) ? 'stale_superseded' : 'error';
+      });
+  };
+
+  let fetch1Promise = null;
+  let fetch2Promise = null;
+
+  // Step 1: 5 rapid running SSE progress events from daemon B -> coalesced into 1 replacement fetch!
+  for (let rev = 1; rev <= 5; rev++) {
+    sseSeq += 1;
+    const evRes = applySetupSseEvent(sync, {
+      instance_id: 'B',
+      state: 'running',
+      revision: rev,
+      percent: rev * 10,
+      step: 'pulling',
+      message: '',
+    });
+    sync = evRes.nextState;
+    if (evRes.shouldRefetch) {
+      invalidateCachedPrefix('setup:');
+      fetch1Promise = triggerLoadCore(true);
+    }
+  }
+  assert.equal(fetchCount, 1, 'C10-M08: 5 rapid progress events MUST coalesce into exactly 1 fetch');
+  assert.equal(sync.pendingSseJob.revision, 5);
+  assert.equal(visibleSetup.coder_model, 'model-A');
+
+  // Step 2: Terminal B `done` rev 6 arrives WHILE fetch 1 is still in flight!
+  sseSeq += 1;
+  const termRes = applySetupSseEvent(sync, {
+    instance_id: 'B',
+    state: 'done',
+    revision: 6,
+    percent: 100,
+    step: 'Done',
+    message: 'Installed',
+    outcome_code: 'ollama_downloaded',
+  });
+  sync = termRes.nextState;
+  assert.equal(termRes.emitTerminalEffects, true);
+  assert.equal(
+    termRes.shouldRefetch,
+    true,
+    'C11-M09: Terminal SSE during in-flight replacement fetch MUST schedule a post-terminal refetch!'
+  );
+  // App.tsx invalidates `setup:` AND immediately triggers the post-terminal fetch!
+  invalidateCachedPrefix('setup:');
+  fetch2Promise = triggerLoadCore(true);
+  assert.equal(fetchCount, 2, 'C11-M09: Post-terminal replacement fetch MUST be scheduled immediately!');
+
+  // Step 3: Fetch 1 resolves first (pre-completion B payload) -> absorbed/superseded cleanly!
+  pendingResolvers[0]({
+    coder_model: 'model-B-pre',
+    install_job: { instance_id: 'B', state: 'running', revision: 2, percent: 20, step: '', message: '' },
+  });
+  // Step 4: Fetch 2 resolves with post-completion daemon B snapshot -> adopted atomically!
+  pendingResolvers[1]({
+    coder_model: 'model-B-final',
+    install_job: {
+      instance_id: 'B',
+      state: 'done',
+      revision: 6,
+      percent: 100,
+      step: 'Done',
+      message: 'Installed',
+      outcome_code: 'ollama_downloaded',
+    },
+  });
+
+  const [r1, r2] = await Promise.all([fetch1Promise, fetch2Promise]);
+  assert.ok(r1 === 'superseded_seq' || r1 === 'stale_superseded');
+  assert.equal(r2, 'accepted');
+  assert.equal(
+    visibleSetup.install_job.instance_id,
+    'B',
+    'C11-M09: Daemon B MUST be visibly adopted after terminal SSE mid-flight!'
+  );
+  assert.equal(visibleSetup.coder_model, 'model-B-final');
+  assert.equal(sync.pendingSseJob, null);
+  assert.equal(sync.inFlightRefreshInstanceId, null);
+}
+
+console.log('CYCLE12_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

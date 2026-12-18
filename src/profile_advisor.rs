@@ -239,7 +239,10 @@ fn sniff_repo_stacks(repo_path: &str, stacks: &mut Vec<String>, seen: &mut HashS
     }
 }
 
-/// Extracts real Arena performance + Blind A/B votes + AI Judge scores from SQLite runs.
+/// Extracts real LOCAL Arena performance + Blind A/B votes + AI Judge scores from SQLite runs.
+/// C11-M08: Strictly filters out cloud targets and matches typed Arena target keys first (falling
+/// back to legacy bare model names ONLY when unambiguous within the run!) so cloud and local
+/// results with identical names never bleed into local hardware recommendations!
 pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
     let mut map: HashMap<String, ArenaModelEvidence> = HashMap::new();
     let Ok(rows) = db.list_arena_runs(25) else {
@@ -249,29 +252,67 @@ pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
         let Ok(run) = serde_json::from_str::<ArenaRunResult>(&payload) else {
             continue;
         };
-        let mut blind_counts: HashMap<String, u32> = HashMap::new();
+        let mut model_name_counts: HashMap<String, usize> = HashMap::new();
+        for r in &run.results {
+            *model_name_counts.entry(norm_key(&r.model)).or_insert(0) += 1;
+        }
+        let mut typed_blind_counts: HashMap<String, u32> = HashMap::new();
+        let mut legacy_blind_counts: HashMap<String, u32> = HashMap::new();
         for winner in run.blind_votes.values() {
-            if winner != "tie" && !winner.trim().is_empty() {
-                *blind_counts.entry(norm_key(winner)).or_insert(0) += 1;
+            let trimmed = winner.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("tie") {
+                continue;
+            }
+            if trimmed.starts_with("local:") || trimmed.starts_with("cloud:") {
+                *typed_blind_counts.entry(trimmed.to_ascii_lowercase()).or_insert(0) += 1;
+            } else {
+                *legacy_blind_counts.entry(norm_key(trimmed)).or_insert(0) += 1;
             }
         }
         for mr in &run.results {
+            // C11-M08: Exclude cloud benchmark competitors from local GPU model recommendations!
+            let is_local = mr.provider_kind.trim().is_empty()
+                || mr.provider_kind.eq_ignore_ascii_case("local");
+            if !is_local {
+                continue;
+            }
             let k = norm_key(&mr.model);
             if k.is_empty() {
                 continue;
             }
-            let judge_sc = run
-                .judge_verdict
-                .as_ref()
-                .and_then(|jv| {
-                    jv.model_scores.get(&mr.model).copied().or_else(|| {
+            let typed_key_lower =
+                crate::arena::arena_model_result_key(mr, run.ollama_base.as_deref())
+                    .to_ascii_lowercase();
+            let is_unambiguous_bare = model_name_counts.get(&k).copied().unwrap_or(0) == 1;
+            let judge_sc = run.judge_verdict.as_ref().and_then(|jv| {
+                jv.model_scores
+                    .iter()
+                    .find(|(jm, _)| jm.trim().to_ascii_lowercase() == typed_key_lower)
+                    .map(|(_, v)| *v)
+                    .or_else(|| {
+                        if !is_unambiguous_bare {
+                            return None;
+                        }
                         jv.model_scores
                             .iter()
-                            .find(|(jm, _)| norm_key(jm) == k)
+                            .find(|(jm, _)| {
+                                let t = jm.trim();
+                                !t.starts_with("local:")
+                                    && !t.starts_with("cloud:")
+                                    && norm_key(t) == k
+                            })
                             .map(|(_, v)| *v)
                     })
-                });
-            let bwins = blind_counts.get(&k).copied().unwrap_or(0);
+            });
+            let bwins = typed_blind_counts
+                .get(&typed_key_lower)
+                .copied()
+                .unwrap_or(0)
+                + if is_unambiguous_bare {
+                    legacy_blind_counts.get(&k).copied().unwrap_or(0)
+                } else {
+                    0
+                };
 
             let entry = map.entry(k).or_insert_with(|| ArenaModelEvidence {
                 model: mr.model.clone(),
@@ -1598,6 +1639,7 @@ mod tests {
                 total_output_tokens: 80,
                 est_cost_usd: 0.0,
                 endpoint_base: None,
+                origin_inferred_legacy: false,
             }],
             blind_votes,
             judge_verdict: None,
@@ -1660,6 +1702,104 @@ mod tests {
         let w_squad = build_ai_squad(&w_prof, Some(qwen));
         assert!(w_squad.iter().any(|s| s.id == "strategy"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c11_m08_profile_advisor_isolates_local_vs_cloud_same_name_arena_evidence() {
+        let dir = std::env::temp_dir().join(format!("equinox_c12_pa_m08_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+
+        let local_key = "local:http://127.0.0.1:11434/v1:codex/gpt-5:high";
+        let cloud_key = "cloud:codex:codex/gpt-5:high";
+        let mut blind_votes = HashMap::new();
+        blind_votes.insert("t1".into(), local_key.into());
+        blind_votes.insert("t2".into(), cloud_key.into());
+        let mut j_scores = HashMap::new();
+        j_scores.insert(local_key.into(), 82.0f32);
+        j_scores.insert(cloud_key.into(), 99.0f32);
+
+        let mk = |pk: &str, score: f32, ep: Option<String>| ArenaModelResult {
+            model: "codex/gpt-5:high".into(),
+            rank: 1,
+            overall_score: score,
+            quality_avg: score,
+            speed_avg_tps: 45.0,
+            avg_latency_secs: 1.0,
+            checks_passed: 2,
+            checks_total: 2,
+            pass_rate_pct: 100.0,
+            tasks: vec![],
+            system_context: None,
+            tested_at: None,
+            reused_from_run_id: None,
+            correctness_avg: score,
+            compliance_avg: score,
+            resilience_avg: score,
+            efficiency_avg: score,
+            strict_pass_count: 2,
+            strict_pass_rate_pct: 100.0,
+            provider_kind: pk.into(),
+            resolved_model: None,
+            total_input_tokens: 0,
+            total_output_tokens: 50,
+            est_cost_usd: 0.0,
+            endpoint_base: ep,
+            origin_inferred_legacy: false,
+        };
+        let run = ArenaRunResult {
+            id: "arn_pa_m08".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código & Tools".into(),
+            suite_label_en: "Code & Tools".into(),
+            models_tested: vec!["codex/gpt-5:high".into(), "codex/gpt-5:high".into()],
+            tasks_count: 2,
+            winner_model: Some("codex/gpt-5:high".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 2.0,
+            cancelled: false,
+            results: vec![
+                mk("local", 80.0, Some("http://127.0.0.1:11434".into())),
+                mk("codex", 99.0, None),
+            ],
+            blind_votes,
+            judge_verdict: Some(crate::arena::ArenaJudgeVerdict {
+                judge_provider: "local".into(),
+                judged_at: chrono::Utc::now().to_rfc3339(),
+                summary_pt: "ok".into(),
+                model_scores: j_scores,
+                model_notes: HashMap::new(),
+            }),
+            tasks_fingerprint: "fp".into(),
+            ollama_base: Some("http://127.0.0.1:11434".into()),
+            system_context: None,
+            fresh_models_count: 2,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run.id,
+            &run.suite,
+            run.winner_model.as_deref(),
+            &run.summary_pt,
+            &serde_json::to_string(&run).unwrap(),
+            &run.created_at,
+        )
+        .unwrap();
+
+        let evidence = collect_arena_evidence(&db);
+        let ev = evidence
+            .get(&norm_key("codex/gpt-5:high"))
+            .expect("local evidence should be collected");
+        assert_eq!(ev.runs_count, 1, "C11-M08: Cloud target MUST NOT inflate local runs_count!");
+        assert!((ev.best_score - 80.0).abs() < 0.1, "C11-M08: Cloud score (99) MUST NOT bleed into local best_score (80)! got {}", ev.best_score);
+        assert_eq!(ev.blind_wins, 1, "C11-M08: Cloud blind win MUST NOT be credited to local competitor!");
+        assert_eq!(ev.judge_score, Some(82.0), "C11-M08: Cloud judge score (99) MUST NOT override local judge score (82)!");
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

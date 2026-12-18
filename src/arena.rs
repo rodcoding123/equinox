@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -23,7 +23,15 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 static ARENA_RUNNING: AtomicBool = AtomicBool::new(false);
-static ARENA_CANCEL: AtomicBool = AtomicBool::new(false);
+/// C11-L03: Per-run sequence & cancellation token so an older run's teardown can NEVER clear a
+/// cancellation targeting a newer run, and availability is released ONLY AFTER teardown finishes!
+static ARENA_NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+static ARENA_ACTIVE_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+static ARENA_CANCELLED_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_arena_run_cancelled(run_seq: u64) -> bool {
+    run_seq != 0 && ARENA_CANCELLED_RUN_SEQ.load(Ordering::SeqCst) == run_seq
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArenaProgressState {
@@ -54,8 +62,9 @@ pub fn get_progress() -> ArenaProgressState {
 }
 
 pub fn request_cancel() -> bool {
-    if ARENA_RUNNING.load(Ordering::SeqCst) {
-        ARENA_CANCEL.store(true, Ordering::SeqCst);
+    let active_seq = ARENA_ACTIVE_RUN_SEQ.load(Ordering::SeqCst);
+    if ARENA_RUNNING.load(Ordering::SeqCst) && active_seq != 0 {
+        ARENA_CANCELLED_RUN_SEQ.store(active_seq, Ordering::SeqCst);
         true
     } else {
         false
@@ -165,6 +174,87 @@ pub struct ArenaModelResult {
     /// F-M04: Canonical native Ollama API base that produced this local model result (None for cloud/legacy default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_base: Option<String>,
+    /// C11-M10: True when this local result was reused from a legacy record whose original
+    /// execution endpoint was never recorded — prevents reuse from fabricating provenance and
+    /// ensures winner activation still prompts for explicit server confirmation!
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub origin_inferred_legacy: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// C11-M08: Canonical typed target identifier matching frontend `arenaModelHistoryKey` byte-for-byte
+/// (`cloud:<provider>:<model>`, `local:<endpoint/v1>:<model>`, or `local:legacy-unknown:<model>`)
+/// so local and cloud competitors with identical names NEVER collide in votes, judging, or recommendations!
+pub fn arena_model_result_key(mr: &ArenaModelResult, run_ollama_base: Option<&str>) -> String {
+    let model = mr.model.trim();
+    let pkind = mr.provider_kind.trim().to_ascii_lowercase();
+    if !pkind.is_empty() && pkind != "local" {
+        return format!("cloud:{pkind}:{model}");
+    }
+    if mr.origin_inferred_legacy {
+        return format!("local:legacy-unknown:{model}");
+    }
+    let resolved_base = mr
+        .endpoint_base
+        .as_deref()
+        .or(run_ollama_base)
+        .and_then(|b| {
+            let trimmed = b.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    config::LocalEngineConfig::canonicalize_native_ollama_base(trimmed)
+                        .unwrap_or_else(|| trimmed.to_string()),
+                )
+            }
+        });
+    match resolved_base {
+        Some(base) => format!("local:{base}/v1:{model}"),
+        None => format!("local:legacy-unknown:{model}"),
+    }
+}
+
+/// C11-M08: Resolves an incoming target key (either canonical typed key or unambiguous legacy bare
+/// model name) against `run.results`, returning `Err` on ambiguity when both local and cloud share a name!
+fn resolve_arena_result_key_for_run(run: &ArenaRunResult, raw_key: &str) -> Result<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Identificador de alvo Arena vazio."));
+    }
+    let typed_pairs: Vec<(String, &ArenaModelResult)> = run
+        .results
+        .iter()
+        .map(|mr| (arena_model_result_key(mr, run.ollama_base.as_deref()), mr))
+        .collect();
+    if let Some((exact_key, _)) = typed_pairs
+        .iter()
+        .find(|(tk, _)| tk.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(exact_key.clone());
+    }
+    if trimmed.starts_with("local:") || trimmed.starts_with("cloud:") {
+        return Err(anyhow!(
+            "Alvo tipado `{trimmed}` não corresponde a nenhum competidor desta execução Arena."
+        ));
+    }
+    let bare_matches: Vec<&String> = typed_pairs
+        .iter()
+        .filter(|(_, mr)| mr.model.eq_ignore_ascii_case(trimmed))
+        .map(|(tk, _)| tk)
+        .collect();
+    match bare_matches.len() {
+        1 => Ok(bare_matches[0].clone()),
+        n if n > 1 => Err(anyhow!(
+            "Alvo Arena ambíguo `{trimmed}` ({n} competidores compartilham este nome). Informe o identificador tipado completo."
+        )),
+        _ => Err(anyhow!(
+            "Modelo `{trimmed}` não encontrado nesta execução Arena."
+        )),
+    }
 }
 
 fn default_provider_local() -> String {
@@ -1648,9 +1738,15 @@ pub async fn judge_arena_run(
 
     let mut transcript = String::new();
     for mr in &run.results {
+        let target_key = arena_model_result_key(mr, run.ollama_base.as_deref());
+        let origin_tag = if mr.provider_kind.trim().is_empty() || mr.provider_kind.eq_ignore_ascii_case("local") {
+            "local".to_string()
+        } else {
+            format!("cloud:{}", mr.provider_kind)
+        };
         transcript.push_str(&format!(
-            "\n=== MODELO: {} (auto: {:.1}/100, {:.0} tok/s) ===\n",
-            mr.model, mr.overall_score, mr.speed_avg_tps
+            "\n=== ALVO: {} [modelo: {} ({})] (auto: {:.1}/100, {:.0} tok/s) ===\n",
+            target_key, mr.model, origin_tag, mr.overall_score, mr.speed_avg_tps
         ));
         for t in &mr.tasks {
             let preview: String = t.output_preview.chars().take(360).collect();
@@ -1662,13 +1758,14 @@ pub async fn judge_arena_run(
     }
 
     let prompt = format!(
-        r#"You are an impartial senior engineering judge evaluating local LLM benchmark outputs on the user's GPU.
-Compare the models strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
+        r#"You are an impartial senior engineering judge evaluating LLM benchmark outputs.
+Compare the competitors strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
+Use the EXACT competitor target key shown after `ALVO:` (e.g. `local:http://127.0.0.1:11434/v1:...` or `cloud:codex:...`) as the JSON map keys!
 Return ONLY valid raw JSON (no markdown fences):
 {{
   "summary_pt": "1-2 sentences in Brazilian Portuguese declaring the true semantic winner and why",
-  "model_scores": {{ "<exact_model_name>": 0..100 }},
-  "model_notes": {{ "<exact_model_name>": "1 sharp sentence in PT-BR on strengths & flaws" }}
+  "model_scores": {{ "<exact_target_key>": 0..100 }},
+  "model_notes": {{ "<exact_target_key>": "1 sharp sentence in PT-BR on strengths & flaws" }}
 }}
 
 OUTPUTS TO JUDGE:
@@ -1697,22 +1794,7 @@ OUTPUTS TO JUDGE:
         .and_then(|v| v.as_str())
         .unwrap_or("Avaliação semântica concluída.")
         .to_string();
-    let mut model_scores = HashMap::new();
-    if let Some(obj) = val.get("model_scores").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(n) = v.as_f64() {
-                model_scores.insert(k.clone(), (n as f32).clamp(0.0, 100.0));
-            }
-        }
-    }
-    let mut model_notes = HashMap::new();
-    if let Some(obj) = val.get("model_notes").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                model_notes.insert(k.clone(), s.to_string());
-            }
-        }
-    }
+    let (model_scores, model_notes) = parse_judge_maps_typed(&run, &val);
 
     run.judge_verdict = Some(ArenaJudgeVerdict {
         judge_provider: judge,
@@ -1726,7 +1808,39 @@ OUTPUTS TO JUDGE:
     Ok(run)
 }
 
+/// C11-M08: Normalizes AI judge `model_scores` and `model_notes` onto canonical typed target keys,
+/// accepting bare model names ONLY when unambiguous within `run.results` so identical local & cloud
+/// target names NEVER collapse onto each other!
+fn parse_judge_maps_typed(
+    run: &ArenaRunResult,
+    val: &Value,
+) -> (HashMap<String, f32>, HashMap<String, String>) {
+    let mut model_scores = HashMap::new();
+    if let Some(obj) = val.get("model_scores").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(n) = v.as_f64() {
+                if let Ok(canon_k) = resolve_arena_result_key_for_run(run, k) {
+                    model_scores.insert(canon_k, (n as f32).clamp(0.0, 100.0));
+                }
+            }
+        }
+    }
+    let mut model_notes = HashMap::new();
+    if let Some(obj) = val.get("model_notes").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if let Ok(canon_k) = resolve_arena_result_key_for_run(run, k) {
+                    model_notes.insert(canon_k, s.to_string());
+                }
+            }
+        }
+    }
+    (model_scores, model_notes)
+}
+
 /// Persists an unbiased Blind A/B Human Duel vote on a completed Arena run.
+/// C11-M08: Resolves & persists votes under the canonical typed target key (or `"tie"`), rejecting
+/// ambiguous bare model names when both local and cloud competitors share the same name!
 pub fn record_blind_vote(
     db: &Db,
     run_id: &str,
@@ -1737,8 +1851,14 @@ pub fn record_blind_vote(
         .get_arena_run(run_id)?
         .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
     let mut run: ArenaRunResult = serde_json::from_str(&raw)?;
+    let trimmed_winner = winner_model.trim();
+    let stored_winner = if trimmed_winner.eq_ignore_ascii_case("tie") {
+        "tie".to_string()
+    } else {
+        resolve_arena_result_key_for_run(&run, trimmed_winner)?
+    };
     run.blind_votes
-        .insert(task_id.trim().to_string(), winner_model.trim().to_string());
+        .insert(task_id.trim().to_string(), stored_winner);
     let updated_json = serde_json::to_string(&run)?;
     db.update_arena_run_payload(run_id, &updated_json)?;
     Ok(run)
@@ -2181,9 +2301,15 @@ pub fn find_reusable_model_results_typed(
                     continue;
                 }
             }
-            // F-M04: Scope local Ollama reuse strictly by canonical native API base (case-sensitive path!).
+            // F-M04 + C11-M10: Scope local Ollama reuse strictly by canonical native API base
+            // (case-sensitive path!) AND preserve unknown/inferred legacy origin WITHOUT fabricating provenance!
+            let mut inferred_legacy_origin = false;
             if !is_cloud {
-                let explicit_origin = mr.endpoint_base.as_deref().or(run.ollama_base.as_deref());
+                let explicit_origin = if mr.origin_inferred_legacy {
+                    None
+                } else {
+                    mr.endpoint_base.as_deref().or(run.ollama_base.as_deref())
+                };
                 // F-M04 Cycle 10: Legacy ID-only fallback (empty `tasks_fingerprint`) is permitted
                 // EXCLUSIVELY for genuinely legacy default-origin records (`explicit_origin.is_none()`)
                 // when querying the canonical default `http://127.0.0.1:11434` base — NEVER on custom endpoints!
@@ -2192,6 +2318,7 @@ pub fn find_reusable_model_results_typed(
                 {
                     continue;
                 }
+                inferred_legacy_origin = mr.origin_inferred_legacy || explicit_origin.is_none();
                 let mr_canon_base = explicit_origin
                     .and_then(config::LocalEngineConfig::canonicalize_native_ollama_base)
                     .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
@@ -2209,8 +2336,18 @@ pub fn find_reusable_model_results_typed(
                 if cloned.tested_at.is_none() {
                     cloned.tested_at = Some(run.created_at.clone());
                 }
-                if !is_cloud && cloned.endpoint_base.is_none() {
-                    cloned.endpoint_base = Some(canonical_target_base.clone());
+                if !is_cloud {
+                    if inferred_legacy_origin {
+                        // C11-M10: NEVER fabricate `endpoint_base` when reusing an unknown-origin legacy record!
+                        cloned.endpoint_base = None;
+                        cloned.origin_inferred_legacy = true;
+                    } else if cloned.endpoint_base.is_none() {
+                        cloned.endpoint_base = run
+                            .ollama_base
+                            .as_deref()
+                            .and_then(config::LocalEngineConfig::canonicalize_native_ollama_base);
+                        cloned.origin_inferred_legacy = false;
+                    }
                 }
                 let origin_id = cloned
                     .reused_from_run_id
@@ -2713,20 +2850,29 @@ pub async fn start_arena_run_with_config(
     {
         return Err(anyhow!("Já existe um benchmark Arena rodando na sua GPU."));
     }
-    // C10-M09: Construct RAII reset guard IMMEDIATELY after acquiring `ARENA_RUNNING` so ANY early
-    // initialization error (including `db.list_arena_tasks()?`) automatically releases the flag!
-    struct ArenaRunningGuard;
+    // C10-M09 + C11-L03: Construct RAII reset guard IMMEDIATELY after acquiring `ARENA_RUNNING`,
+    // assign a unique `run_seq` for isolated cancellation, and perform ALL teardown (clearing
+    // `live_progress().running` and `ARENA_ACTIVE_RUN_SEQ`) BEFORE releasing `ARENA_RUNNING`!
+    let run_seq = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    ARENA_ACTIVE_RUN_SEQ.store(run_seq, Ordering::SeqCst);
+    struct ArenaRunningGuard {
+        run_seq: u64,
+    }
     impl Drop for ArenaRunningGuard {
         fn drop(&mut self) {
-            ARENA_RUNNING.store(false, Ordering::SeqCst);
-            ARENA_CANCEL.store(false, Ordering::SeqCst);
             if let Ok(mut g) = live_progress().lock() {
                 g.running = false;
             }
+            let _ = ARENA_ACTIVE_RUN_SEQ.compare_exchange(
+                self.run_seq,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            ARENA_RUNNING.store(false, Ordering::SeqCst);
         }
     }
-    let run_guard = ArenaRunningGuard;
-    ARENA_CANCEL.store(false, Ordering::SeqCst);
+    let run_guard = ArenaRunningGuard { run_seq };
 
     let _ = ensure_builtin_tasks(&db);
     let all_tasks = db.list_arena_tasks()?;
@@ -2765,9 +2911,26 @@ pub async fn start_arena_run_with_config(
     }
 
     let ollama_base = resolve_arena_local_ollama_base(&run_cfg.local_engine);
-    let installed = setup::detect_ollama_models_live_http(&ollama_base)
-        .await
-        .unwrap_or_default();
+    // C11-H01: NEVER turn `/api/tags` failures into an empty Vec (`unwrap_or_default()`) for local,
+    // auto-discovered, or legacy untyped requests — fail closed so a local Ollama model named like a
+    // cloud target (`codex/gpt-5:high`) can NEVER silently escape to a cloud subscription CLI!
+    let is_pure_explicit_cloud = !req.targets.is_empty()
+        && req
+            .targets
+            .iter()
+            .filter(|s| !s.model.trim().is_empty())
+            .all(|s| s.kind.trim().eq_ignore_ascii_case("cloud"));
+    let installed = if is_pure_explicit_cloud {
+        Vec::new()
+    } else {
+        setup::detect_ollama_models_live_http(&ollama_base)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "Falha ao consultar inventário local do Ollama em `{ollama_base}/api/tags` ({e}). Benchmark cancelado (fail-closed)."
+                )
+            })?
+    };
     let targets = resolve_arena_targets(&req, &installed, &ollama_base)?;
 
     if targets.is_empty() {
@@ -2876,7 +3039,7 @@ pub async fn start_arena_run_with_config(
         let mut cancelled = false;
 
         for (mi, target) in targets_to_run.iter().enumerate() {
-            if ARENA_CANCEL.load(Ordering::SeqCst) {
+            if is_arena_run_cancelled(run_seq) {
                 cancelled = true;
                 break;
             }
@@ -2914,7 +3077,7 @@ pub async fn start_arena_run_with_config(
                     );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-                // C2-H03 + H-04 + C10-M05: Participate in the unified GPU residency coordinator during Arena warmup!
+                // C2-H03 + H-04 + C10-M05 + C11-M06: Participate in the unified GPU residency coordinator during Arena warmup!
                 if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
                     let preload_st = gpu_guard.preload_state;
                     let epoch = gpu_guard.ownership_epoch;
@@ -2923,7 +3086,17 @@ pub async fn start_arena_run_with_config(
                         .is_ok();
                     drop(gpu_guard);
                     if warm_ok {
-                        engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
+                        let _ = engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
+                    } else {
+                        engine
+                            .reconcile_ollama_post_lock_observation(
+                                target_ollama_base,
+                                &model,
+                                preload_st,
+                                preload_st,
+                                epoch,
+                            )
+                            .await;
                     }
                 }
                 Some(ctx)
@@ -2936,7 +3109,7 @@ pub async fn start_arena_run_with_config(
             let mut resolved_model: Option<String> = None;
 
             for (ti, task) in selected_tasks.iter().enumerate() {
-                if ARENA_CANCEL.load(Ordering::SeqCst) {
+                if is_arena_run_cancelled(run_seq) {
                     cancelled = true;
                     break;
                 }
@@ -3014,17 +3187,37 @@ pub async fn start_arena_run_with_config(
                     } else {
                         512
                     };
-                    // C2-H03 + H-04 + C10-M05: Hold shared GPU residency read guard across every Arena local benchmark prompt!
+                    // C2-H03 + H-04 + C10-M05 + C11-M06: Hold shared GPU residency read guard across every Arena local benchmark prompt!
                     let arena_res = match engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
                         Ok(gpu_guard) => {
                             let preload_st = gpu_guard.preload_state;
                             let epoch = gpu_guard.ownership_epoch;
                             let r = run_single_ollama_prompt(&client, target_ollama_base, &model, &task.prompt, max_tok).await;
                             drop(gpu_guard);
-                            if r.is_ok() {
-                                engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
+                            match r {
+                                Ok(ok_val) => {
+                                    if let Err(pe) = engine
+                                        .record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch)
+                                        .await
+                                    {
+                                        Err(pe)
+                                    } else {
+                                        Ok(ok_val)
+                                    }
+                                }
+                                Err(e) => {
+                                    engine
+                                        .reconcile_ollama_post_lock_observation(
+                                            target_ollama_base,
+                                            &model,
+                                            preload_st,
+                                            preload_st,
+                                            epoch,
+                                        )
+                                        .await;
+                                    Err(e)
+                                }
                             }
-                            r
                         }
                         Err(e) => Err(e),
                     };
@@ -3158,6 +3351,7 @@ pub async fn start_arena_run_with_config(
                     total_output_tokens: total_out_tok,
                     est_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
                     endpoint_base: model_endpoint_base,
+                    origin_inferred_legacy: false,
                 });
             }
         }
@@ -3464,6 +3658,7 @@ mod tests {
                 total_output_tokens: 40,
                 est_cost_usd: 0.0,
                 endpoint_base: Some("http://127.0.0.1:11434".into()),
+                origin_inferred_legacy: false,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
@@ -3665,6 +3860,7 @@ mod tests {
                 total_output_tokens: 40,
                 est_cost_usd: 0.01,
                 endpoint_base: None,
+                origin_inferred_legacy: false,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
@@ -3939,6 +4135,7 @@ mod tests {
                     total_output_tokens: 50,
                     est_cost_usd: 0.0,
                     endpoint_base: None,
+                    origin_inferred_legacy: false,
                 }],
                 blind_votes: HashMap::new(),
                 judge_verdict: None,
@@ -4033,6 +4230,298 @@ mod tests {
             srv.abort();
             drop(db);
             let _ = std::fs::remove_file(&db_path);
+        }
+
+        // Cycle 12 Regressions: C11-H01, C11-M08, C11-M10, C11-L03
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // 1) C11-H01: Ollama `/api/tags` returning HTTP 401 MUST FAIL CLOSED for BOTH legacy
+            //    untyped `models: ["codex/gpt-5:high"]` AND typed local MCP targets — ZERO cloud escape!
+            let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_401 = listener_401.local_addr().unwrap();
+            let srv_401 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener_401.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    });
+                }
+            });
+            let dir = std::env::temp_dir().join(format!("equinox_c12_arena_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Db::open(&dir.join("arena_c12.db")).unwrap();
+            let mut fail_cfg = EquinoxConfig::default();
+            fail_cfg.local_engine.set_primary_endpoint_with_backend(
+                format!("http://{addr_401}/v1"),
+                Some("auto"),
+                Some("ollama"),
+            );
+            let eng = crate::llm::LocalEngineManager::new_for_test(
+                &fail_cfg.local_engine,
+                Some(16_384),
+                None,
+            );
+            let (tx, _) = broadcast::channel::<String>(8);
+
+            // Legacy untyped request with cloud-shaped local model name:
+            let legacy_err = start_arena_run_with_config(
+                db.clone(),
+                fail_cfg.clone(),
+                eng.clone(),
+                tx.clone(),
+                StartArenaRunReq {
+                    suite: Some("codigo_tools".into()),
+                    models: vec!["codex/gpt-5:high".into()],
+                    targets: vec![],
+                    ollama_endpoint: None,
+                    task_ids: vec![],
+                    skip_tested: false,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                legacy_err.contains("fail-closed") || legacy_err.contains("/api/tags"),
+                "C11-H01: Legacy untyped Arena request MUST fail closed when /api/tags returns 401! got: {legacy_err}"
+            );
+            assert!(!ARENA_RUNNING.load(Ordering::SeqCst));
+
+            // MCP-style explicit local target with cloud-shaped model name:
+            let mcp_local_err = start_arena_run_with_config(
+                db.clone(),
+                fail_cfg.clone(),
+                eng.clone(),
+                tx.clone(),
+                StartArenaRunReq {
+                    suite: Some("codigo_tools".into()),
+                    models: vec![],
+                    targets: vec![ArenaTargetSpec {
+                        kind: "local".into(),
+                        model: "codex/gpt-5:high".into(),
+                        endpoint: None,
+                    }],
+                    ollama_endpoint: None,
+                    task_ids: vec![],
+                    skip_tested: false,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                mcp_local_err.contains("fail-closed") || mcp_local_err.contains("/api/tags"),
+                "C11-H01: Typed local MCP Arena request MUST fail closed when /api/tags returns 401! got: {mcp_local_err}"
+            );
+            srv_401.abort();
+
+            // 2) C11-M08: Same-name local + cloud competitors MUST keep distinct keys in blind voting & judging!
+            let now = Utc::now().to_rfc3339();
+            let mk_mr = |provider_kind: &str, ep: Option<String>, inferred: bool| ArenaModelResult {
+                model: "codex/gpt-5:high".into(),
+                rank: 1,
+                overall_score: 88.0,
+                quality_avg: 88.0,
+                speed_avg_tps: 40.0,
+                avg_latency_secs: 1.0,
+                checks_passed: 1,
+                checks_total: 1,
+                pass_rate_pct: 100.0,
+                tasks: vec![],
+                system_context: None,
+                tested_at: Some(now.clone()),
+                reused_from_run_id: None,
+                correctness_avg: 88.0,
+                compliance_avg: 88.0,
+                resilience_avg: 88.0,
+                efficiency_avg: 88.0,
+                strict_pass_count: 1,
+                strict_pass_rate_pct: 100.0,
+                provider_kind: provider_kind.into(),
+                resolved_model: None,
+                total_input_tokens: 0,
+                total_output_tokens: 40,
+                est_cost_usd: 0.0,
+                endpoint_base: ep,
+                origin_inferred_legacy: inferred,
+            };
+            let local_mr = mk_mr("local", Some("http://127.0.0.1:11434".into()), false);
+            let cloud_mr = mk_mr("codex", None, false);
+            let local_key = arena_model_result_key(&local_mr, Some("http://127.0.0.1:11434"));
+            let cloud_key = arena_model_result_key(&cloud_mr, Some("http://127.0.0.1:11434"));
+            assert_eq!(local_key, "local:http://127.0.0.1:11434/v1:codex/gpt-5:high");
+            assert_eq!(cloud_key, "cloud:codex:codex/gpt-5:high");
+            assert_ne!(local_key, cloud_key);
+
+            let collision_run = ArenaRunResult {
+                id: "arn_c12_m08".into(),
+                suite: "codigo_tools".into(),
+                suite_label_pt: "Código & Tools".into(),
+                suite_label_en: "Code & Tools".into(),
+                models_tested: vec!["codex/gpt-5:high".into(), "codex/gpt-5:high".into()],
+                tasks_count: 1,
+                winner_model: Some("codex/gpt-5:high".into()),
+                summary_pt: "ok".into(),
+                summary_en: "ok".into(),
+                duration_secs: 1.0,
+                cancelled: false,
+                results: vec![local_mr, cloud_mr],
+                blind_votes: HashMap::new(),
+                judge_verdict: None,
+                tasks_fingerprint: "fp_m08".into(),
+                ollama_base: Some("http://127.0.0.1:11434".into()),
+                system_context: None,
+                fresh_models_count: 2,
+                reused_models_count: 0,
+                rubric_version: "v2".into(),
+                created_at: now.clone(),
+            };
+            db.insert_arena_run(
+                &collision_run.id,
+                &collision_run.suite,
+                collision_run.winner_model.as_deref(),
+                &collision_run.summary_pt,
+                &serde_json::to_string(&collision_run).unwrap(),
+                &now,
+            )
+            .unwrap();
+            // Bare ambiguous vote MUST be rejected!
+            let ambig_vote = record_blind_vote(&db, "arn_c12_m08", "t1", "codex/gpt-5:high");
+            assert!(
+                ambig_vote.is_err(),
+                "C11-M08: Ambiguous bare vote for colliding local & cloud model name MUST be rejected!"
+            );
+            // Typed vote persists cleanly under exact typed key!
+            let voted = record_blind_vote(&db, "arn_c12_m08", "t1", &local_key).unwrap();
+            assert_eq!(voted.blind_votes.get("t1").map(String::as_str), Some(local_key.as_str()));
+
+            // Judge map parser rejects ambiguous bare keys and preserves distinct typed scores!
+            let judge_val = json!({
+                "model_scores": {
+                    local_key.clone(): 91.0,
+                    cloud_key.clone(): 77.0,
+                    "codex/gpt-5:high": 50.0
+                },
+                "model_notes": {
+                    local_key.clone(): "local note",
+                    cloud_key.clone(): "cloud note"
+                }
+            });
+            let (j_scores, j_notes) = parse_judge_maps_typed(&voted, &judge_val);
+            assert_eq!(j_scores.get(&local_key).copied(), Some(91.0));
+            assert_eq!(j_scores.get(&cloud_key).copied(), Some(77.0));
+            assert_eq!(j_scores.len(), 2);
+            assert_eq!(j_notes.get(&local_key).map(String::as_str), Some("local note"));
+            assert_eq!(j_notes.get(&cloud_key).map(String::as_str), Some("cloud note"));
+
+            // 3) C11-M10: Reusing an unknown-origin legacy local result MUST preserve `endpoint_base: None`
+            //    and set `origin_inferred_legacy: true` instead of fabricating `http://127.0.0.1:11434`!
+            let legacy_task = ArenaTaskRow {
+                id: "t_leg".into(),
+                suite: "codigo_tools".into(),
+                title: "Legacy".into(),
+                category: "coding".into(),
+                prompt: "p".into(),
+                must_contain: vec![],
+                must_not_contain: vec![],
+                require_json: false,
+                max_words: None,
+                weight: 1,
+                enabled: true,
+                is_builtin: true,
+                curated_by: "builtin".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let mut leg_mr = mk_mr("local", None, false);
+            leg_mr.model = "legacy-local:7b".into();
+            leg_mr.tasks = vec![ArenaTaskOutcome {
+                task_id: "t_leg".into(),
+                task_title: "Legacy".into(),
+                category: "coding".into(),
+                weight: 1,
+                quality_score: 80,
+                speed_score: 80,
+                total_score: 80,
+                passed_checks: 1,
+                total_checks: 1,
+                checks: vec![],
+                duration_ms: 500,
+                tokens_per_sec: 40.0,
+                output_tokens: 30,
+                output_preview: "ok".into(),
+                error: None,
+                correctness_score: 80,
+                compliance_score: 80,
+                resilience_score: 80,
+                efficiency_score: 80,
+                strict_passed: true,
+                verified_by: "static_rubric".into(),
+            }];
+            let legacy_run = ArenaRunResult {
+                id: "arn_legacy_unknown".into(),
+                suite: "codigo_tools".into(),
+                suite_label_pt: "Código & Tools".into(),
+                suite_label_en: "Code & Tools".into(),
+                models_tested: vec!["legacy-local:7b".into()],
+                tasks_count: 1,
+                winner_model: Some("legacy-local:7b".into()),
+                summary_pt: "ok".into(),
+                summary_en: "ok".into(),
+                duration_secs: 1.0,
+                cancelled: false,
+                results: vec![leg_mr],
+                blind_votes: HashMap::new(),
+                judge_verdict: None,
+                tasks_fingerprint: String::new(),
+                ollama_base: None,
+                system_context: None,
+                fresh_models_count: 1,
+                reused_models_count: 0,
+                rubric_version: "v1".into(),
+                created_at: now.clone(),
+            };
+            let reusable = find_reusable_model_results_typed(
+                &[legacy_run],
+                "codigo_tools",
+                &[legacy_task],
+                "fp_new",
+                "http://127.0.0.1:11434",
+            );
+            let (reused_mr, _, _) = reusable
+                .get(&(false, "legacy-local:7b".into()))
+                .expect("legacy default-origin local result should be reusable on 127.0.0.1:11434");
+            assert!(
+                reused_mr.endpoint_base.is_none(),
+                "C11-M10: Reused unknown-origin legacy result MUST NOT fabricate endpoint_base!"
+            );
+            assert!(
+                reused_mr.origin_inferred_legacy,
+                "C11-M10: Reused unknown-origin legacy result MUST carry origin_inferred_legacy=true!"
+            );
+            // Even when placed inside a new mixed run that has `run.ollama_base = Some("http://127.0.0.1:11434")`,
+            // its typed key MUST remain `local:legacy-unknown:legacy-local:7b`!
+            assert_eq!(
+                arena_model_result_key(reused_mr, Some("http://127.0.0.1:11434")),
+                "local:legacy-unknown:legacy-local:7b"
+            );
+
+            // 4) C11-L03: Per-run cancel sequence isolates Run 1 cancellation from Run 2!
+            let seq1 = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            let seq2 = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            ARENA_CANCELLED_RUN_SEQ.store(seq1, Ordering::SeqCst);
+            assert!(is_arena_run_cancelled(seq1));
+            assert!(
+                !is_arena_run_cancelled(seq2),
+                "C11-L03: Cancellation of Run 1 MUST NOT bleed into Run 2!"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

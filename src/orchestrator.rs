@@ -2310,9 +2310,11 @@ pub async fn build_live_topology_snapshot_with_epoch(
         None
     };
     let model_placement = cfg.estimated_model_placement(queue.vram_total_mb);
-    let mag_backend = eng_st.discovered_backends.iter().find(|b| {
-        b.name == "magnitude" || crate::config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
-    });
+    // C11-M04: Reuse the single credential-qualified Magnitude lookup shared with status/setup/catalog!
+    let (mag_backend, mag_endpoint) = crate::llm::LocalEngineManager::find_magnitude_backend_for_config(
+        &eng_st.discovered_backends,
+        &cfg.local_engine,
+    );
     let mag_online = mag_backend.map(|b| b.online).unwrap_or(false);
     let mag_installed = crate::setup::is_magnitude_binary_installed();
     let mag_coder_active = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
@@ -2321,19 +2323,21 @@ pub async fn build_live_topology_snapshot_with_epoch(
     } else {
         None
     };
-    let mag_endpoint = mag_backend
-        .map(|b| b.endpoint.clone())
-        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
     // C2-L03: Derive dashboard URL from the validated discovered Magnitude endpoint origin!
     let mag_dashboard_url = crate::llm::endpoint_origin_base(&mag_endpoint)
         .unwrap_or_else(|| "http://127.0.0.1:10100".to_string());
+    let mag_models = if mag_online {
+        mag_backend.map(|b| b.models.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let magnitude_status = Some(MagnitudeTopologyStatus {
         installed: mag_installed,
         online: mag_online,
         endpoint: mag_endpoint,
         dashboard_url: mag_dashboard_url,
-        models_count: mag_backend.map(|b| b.models.len()).unwrap_or(0),
-        models: mag_backend.map(|b| b.models.clone()).unwrap_or_default(),
+        models_count: mag_models.len(),
+        models: mag_models,
         coder_lane_active: mag_coder_active,
         tier_summary: mag_hw.map(|h| h.tier_summary),
     });

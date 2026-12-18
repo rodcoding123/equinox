@@ -611,6 +611,14 @@ pub struct LocalEngineConfig {
     pub spec_mtp: bool,
     pub lazy_mode: String,
     pub extra_args: Vec<String>,
+    /// C11-M01: Persisted monotonic configuration revision incremented on every `local_engine`
+    /// mutation inside `mutate_locked`, enabling cross-process supersession detection (e.g. CLI onboarding)!
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub config_revision: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// L-01 + H-01: Dedicated public API response DTO for `LocalEngineConfig` that structurally omits
@@ -634,6 +642,10 @@ pub struct PublicLocalEngineConfig {
     pub spec_mtp: bool,
     pub lazy_mode: String,
     pub extra_args: Vec<String>,
+    /// C11-M01: Persisted monotonic configuration revision incremented on every `local_engine`
+    /// mutation inside `mutate_locked`, enabling cross-process supersession detection (e.g. CLI onboarding)!
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub config_revision: u64,
 }
 
 impl LocalEngineConfig {
@@ -669,11 +681,20 @@ impl LocalEngineConfig {
             spec_mtp: self.spec_mtp,
             lazy_mode: self.lazy_mode.clone(),
             extra_args: self.extra_args.clone(),
+            config_revision: self.config_revision,
         }
     }
 
-    /// Parses an HTTP(S) URL rejecting embedded credentials, queries, and fragments.
+    /// Parses an HTTP(S) URL rejecting raw control characters (even at boundaries before trimming!),
+    /// embedded whitespace, embedded credentials, queries, and fragments (`F-L03` + `C11-L01`).
     pub fn parse_http_endpoint_url(raw: &str) -> Result<reqwest::Url> {
+        // C11-L01: Reject ALL Unicode control characters BEFORE `.trim()` so boundary NEL (`\u{0085}`)
+        // and C0/C1 controls behave identically in Rust and JavaScript!
+        if raw.chars().any(|c| c.is_control()) {
+            return Err(anyhow!(
+                "Endpoint inválido — contém caracteres de controle."
+            ));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("Endpoint vazio — informe uma URL `http://` ou `https://`."));
@@ -1292,6 +1313,7 @@ impl Default for EquinoxConfig {
                 spec_mtp: true,
                 lazy_mode: "auto".to_string(),
                 extra_args: vec![],
+                config_revision: 0,
             },
             routing: RoutingConfig {
                 default_worker_max_steps: 16,
@@ -1392,6 +1414,61 @@ impl EquinoxConfig {
     }
 
     /// H18-03: Centralized interprocess reload -> modify -> atomic save transaction.
+    /// C11-M01: Conditional transactional helper returning `Ok(None)` without writing disk when
+    /// `mutate` detects a stale persisted `config_revision` (refreshing `*self` from disk!).
+    pub fn try_mutate_locked<T, F>(&mut self, mutate: F) -> Result<Option<T>>
+    where
+        F: FnOnce(&mut EquinoxConfig) -> Result<Option<T>>,
+    {
+        if cfg!(test) {
+            let mut candidate = self.clone();
+            if let Some(val) = mutate(&mut candidate)? {
+                candidate.save()?;
+                *self = candidate;
+                return Ok(Some(val));
+            }
+            return Ok(None);
+        }
+        let path = Self::config_path();
+        Self::try_mutate_locked_at(self, &path, mutate)
+    }
+
+    /// C11-M01: Explicit-path conditional transactional helper used by production `try_mutate_locked`
+    /// and cross-process CLI-vs-daemon config-revision regression tests!
+    pub fn try_mutate_locked_at<T, F>(
+        in_mem: &mut EquinoxConfig,
+        path: &Path,
+        mutate: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnOnce(&mut EquinoxConfig) -> Result<Option<T>>,
+    {
+        let lock_path = path.with_extension("toml.lock");
+        with_file_lock(&lock_path, || {
+            let exists = path
+                .try_exists()
+                .with_context(|| format!("Failed checking persisted config {}", path.display()))?;
+            let mut candidate = if exists {
+                Self::load_from(path).with_context(|| {
+                    format!("Failed reloading persisted config {}", path.display())
+                })?
+            } else {
+                in_mem.clone()
+            };
+            match mutate(&mut candidate)? {
+                Some(val) => {
+                    candidate.save_to(path)?;
+                    *in_mem = candidate;
+                    Ok(Some(val))
+                }
+                None => {
+                    *in_mem = candidate;
+                    Ok(None)
+                }
+            }
+        })
+    }
+
     /// Acquires the OS exclusive file lock (`LockFileEx` / `flock`), reloads the latest persisted
     /// config from disk (propagating reload errors instead of silently overwriting with stale
     /// memory!), executes `mutate(&mut candidate)`, atomically saves to disk, and commits `*self = candidate`.
@@ -5193,6 +5270,8 @@ mod tests {
             "http://127.0.0.1:11434/a\u{0001}b",
             "http://127.0.0.1:11434/a\u{007F}b",
             "http://127.0.0.1:11434/a\u{0085}b",
+            "http://localhost:11434/v1\u{0085}",
+            "\u{0085}http://localhost:11434/v1",
         ] {
             assert!(
                 LocalEngineConfig::parse_http_endpoint_url(bad_ep).is_err(),

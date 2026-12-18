@@ -23,7 +23,7 @@ import {
   setRemoteToken,
   SetupStatus,
 } from './api';
-import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefetchTab } from './cache';
+import { fetchCached, getCached, invalidateCachedPrefix, isStaleError, prefetchAllViews, prefetchTab } from './cache';
 import { Overlay } from './components/Overlay';
 import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
@@ -31,7 +31,9 @@ import {
   applySetupSnapshot,
   applySetupSseEvent,
   buildNeeds,
+  createDualLaneWatermark,
   createSetupSyncState,
+  DualLaneWatermark,
   formatInstallJobFeedback,
   markSetupRefreshFailed,
   nextAi,
@@ -267,6 +269,9 @@ export default function App() {
   const loadSeqRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
   const setupSyncRef = useRef<SetupSyncState<SetupStatus>>(createSetupSyncState<SetupStatus>());
+  // C11-M02: Hoist Dual-Lane watermark ABOVE StudioSettingsModal mount so remounting Settings
+  // or daemon restarts NEVER permit stale older saves to emit toasts or clobber editor state!
+  const dualLaneWatermarkRef = useRef<DualLaneWatermark>(createDualLaneWatermark());
   const localeRef = useRef(locale);
   useEffect(() => {
     localeRef.current = locale;
@@ -293,10 +298,15 @@ export default function App() {
         setRefreshTick((n) => n + 1);
       }
       setNeedsPairing(false);
-    } catch {
-      // C10-M08: Clear in-flight pending-daemon lock on error so subsequent SSE or refresh retries cleanly!
+    } catch (err) {
+      // C10-M08 + C11-M09: Clear in-flight pending-daemon lock on error, AND if an invalidation
+      // superseded the sole in-flight fetch while a foreign-daemon job is still pending adoption,
+      // deterministically schedule a replacement refresh!
       if (reqLoadSeq === loadSeqRef.current) {
         setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
+        if (isStaleError(err) && setupSyncRef.current.pendingSseJob !== null) {
+          setRefreshTick((n) => n + 1);
+        }
       }
       // handled by auth-required event if remote 401
     }
@@ -821,6 +831,7 @@ export default function App() {
           <StudioSettingsModal
             initialTab={settingsTab}
             setup={setup}
+            dualLaneWatermarkRef={dualLaneWatermarkRef}
             onClose={() => setSettingsTab(null)}
             onRefresh={() => setRefreshTick((n) => n + 1)}
             onToast={showToast}

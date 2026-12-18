@@ -884,6 +884,18 @@ async fn dispatch_tool_call(
                 .unwrap_or(115)
                 .clamp(10, 180);
 
+            // C11-H01: MCP `equinox_arena_run` documents `models` strictly as local Ollama models —
+            // convert them into explicit typed `kind: "local"` targets so a transient Ollama inventory
+            // failure can NEVER silently route a namespaced local tag (e.g. `codex/gpt-5:high`) to cloud!
+            let typed_targets: Vec<crate::arena::ArenaTargetSpec> = models
+                .into_iter()
+                .map(|m| crate::arena::ArenaTargetSpec {
+                    kind: "local".to_string(),
+                    model: m,
+                    endpoint: None,
+                })
+                .collect();
+
             let cfg_snap = cfg_lock.read().await.clone();
             let progress = crate::arena::start_arena_run_with_config(
                 db.clone(),
@@ -892,8 +904,8 @@ async fn dispatch_tool_call(
                 tx.clone(),
                 crate::arena::StartArenaRunReq {
                     suite: suite.clone(),
-                    models,
-                    targets: Vec::new(),
+                    models: Vec::new(),
+                    targets: typed_targets,
                     ollama_endpoint: None,
                     task_ids,
                     skip_tested,
