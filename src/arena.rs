@@ -825,7 +825,7 @@ pub fn scan_repo_dna(repo_path: &str) -> Option<RepoDna> {
                 .strip_prefix(root)
                 .unwrap_or(path)
                 .to_string_lossy()
-                .replace('\\', "/");
+                .into_owned();
             let snippet = redact_secrets(&lines.join("\n"));
             if ext == "py" {
                 add_lang("Python");
@@ -854,7 +854,7 @@ pub fn scan_repo_dna(repo_path: &str) -> Option<RepoDna> {
 
     Some(RepoDna {
         repo_name,
-        repo_path: root.to_string_lossy().replace('\\', "/"),
+        repo_path: root.to_string_lossy().into_owned(),
         languages: langs,
         frameworks,
         recent_commits,
@@ -1041,6 +1041,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1058,6 +1059,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1075,6 +1077,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1092,6 +1095,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1109,6 +1113,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1126,6 +1131,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1143,6 +1149,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1160,6 +1167,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1177,6 +1185,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1194,6 +1203,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1211,6 +1221,7 @@ pub fn ensure_builtin_tasks(db: &Db) -> Result<()> {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -1254,6 +1265,7 @@ fn generate_profile_suite_inner(
         enabled: true,
         is_builtin: false,
         curated_by: by.into(),
+        local_only: by == "repo_dna" || by == "replay",
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1682,6 +1694,17 @@ pub fn curate_tasks_from_frontier(
     replace_personal: bool,
     incoming: Vec<UpsertArenaTaskReq>,
 ) -> Result<Vec<ArenaTaskRow>> {
+    curate_tasks_from_frontier_with_sensitivity(db, tx, curated_by, replace_personal, false, incoming)
+}
+
+pub fn curate_tasks_from_frontier_with_sensitivity(
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    curated_by: &str,
+    replace_personal: bool,
+    force_local_only: bool,
+    incoming: Vec<UpsertArenaTaskReq>,
+) -> Result<Vec<ArenaTaskRow>> {
     if incoming.is_empty() {
         return Err(anyhow!("Envie pelo menos 1 tarefa em `tasks`."));
     }
@@ -1701,12 +1724,21 @@ pub fn curate_tasks_from_frontier(
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("cur_{}_{}", &Uuid::new_v4().simple().to_string()[..6], idx));
+        let suite = item
+            .suite
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "personal".to_string());
+        let task_curator = item.curated_by.unwrap_or_else(|| curator.clone());
+        let task_curator_low = task_curator.trim().to_ascii_lowercase();
+        let local_only = force_local_only
+            || suite.trim().eq_ignore_ascii_case("personal")
+            || matches!(
+                task_curator_low.as_str(),
+                "local" | "repo_dna" | "replay" | "ai_codesign"
+            );
         let row = ArenaTaskRow {
             id,
-            suite: item
-                .suite
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "personal".to_string()),
+            suite,
             title: item.title.trim().to_string(),
             category: if item.category.trim().is_empty() {
                 "coding".to_string()
@@ -1721,7 +1753,8 @@ pub fn curate_tasks_from_frontier(
             weight: item.weight.unwrap_or(2).clamp(1, 3),
             enabled: item.enabled.unwrap_or(true),
             is_builtin: false,
-            curated_by: item.curated_by.unwrap_or_else(|| curator.clone()),
+            curated_by: task_curator,
+            local_only,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -1749,9 +1782,20 @@ pub fn curate_tasks_from_frontier(
 /// a bespoke JSON benchmark suite crafted specifically for THIS user!
 /// C15-H01: Resolves the Co-Design target repo strictly honoring explicit omission and preventing
 /// implicit repo fallback for external cloud architects (`claude`/`codex`/`gemini`).
-/// C18-H03: Validates outbound cloud benchmark eligibility upfront (fail-closed!).
-/// - Auto-harvested `repo_dna` / `replay` tasks stay local-only unless explicitly approved.
-/// - Unisolated `gemini` benchmark runner is blocked on personal/sensitive tasks even if approved.
+/// C18-H03 + C19-H02: Centralized sensitivity predicate shared across cloud gating and consent!
+fn is_arena_task_sensitive(t: &ArenaTaskRow) -> bool {
+    let curator_low = t.curated_by.trim().to_ascii_lowercase();
+    t.local_only
+        || t.suite.trim().eq_ignore_ascii_case("personal")
+        || matches!(
+            curator_low.as_str(),
+            "repo_dna" | "replay" | "local" | "ai_codesign"
+        )
+}
+
+/// C18-H03 + C19-H02: Validates outbound cloud benchmark eligibility upfront (fail-closed!).
+/// - Sensitive / `local_only` / auto-harvested / co-designed tasks stay local-only unless explicitly approved.
+/// - Unisolated `gemini` benchmark runner is blocked on sensitive tasks even if approved.
 fn validate_arena_cloud_policy(
     selected_tasks: &[ArenaTaskRow],
     targets: &[ArenaResolvedTarget],
@@ -1761,17 +1805,12 @@ fn validate_arena_cloud_policy(
     if !has_cloud {
         return Ok(());
     }
-    let has_auto_personal = selected_tasks
-        .iter()
-        .any(|t| t.curated_by == "repo_dna" || t.curated_by == "replay");
-    if has_auto_personal && !allow_external_personal_tasks {
+    let has_sensitive = selected_tasks.iter().any(is_arena_task_sensitive);
+    if has_sensitive && !allow_external_personal_tasks {
         return Err(anyhow!(
-            "Tarefas pessoais com código do repositório ou histórico de prompts ficam apenas na GPU local por padrão. Remova competidores da nuvem ou aprove explicitamente o envio externo."
+            "Tarefas pessoais ou sensíveis (repositório, histórico ou co-criadas localmente) ficam apenas na GPU local por padrão. Remova competidores da nuvem ou aprove explicitamente o envio externo."
         ));
     }
-    let has_personal_or_sensitive = selected_tasks.iter().any(|t| {
-        t.suite == "personal" || t.curated_by == "repo_dna" || t.curated_by == "replay"
-    });
     let has_gemini = targets.iter().any(|t| match t {
         ArenaResolvedTarget::Cloud { model, provider } => {
             provider.eq_ignore_ascii_case("gemini")
@@ -1779,7 +1818,7 @@ fn validate_arena_cloud_policy(
         }
         ArenaResolvedTarget::Local { .. } => false,
     });
-    if has_personal_or_sensitive && has_gemini {
+    if has_sensitive && has_gemini {
         return Err(anyhow!(
             "Competidor `gemini` bloqueado para tarefas pessoais/sensíveis (fail-closed): CLI sem modo tool-disabled/no-MCP verificado."
         ));
@@ -2007,7 +2046,19 @@ USER CONTEXT:
             )
         })?;
 
-    let saved = curate_tasks_from_frontier(db, tx, &architect, true, parsed_tasks)?;
+    let force_local_only = architect == "local"
+        || dna.is_some()
+        || !replays.is_empty()
+        || !past_failures.is_empty()
+        || !digest.is_empty();
+    let saved = curate_tasks_from_frontier_with_sensitivity(
+        db,
+        tx,
+        &architect,
+        true,
+        force_local_only,
+        parsed_tasks,
+    )?;
     let msg = format!(
         "{} co-criou {} tarefas sob medida usando seu DNA real{}!",
         architect.to_uppercase(),
@@ -2207,17 +2258,16 @@ pub fn record_blind_vote(
         let task_exists_in_run = run
             .results
             .iter()
-            .any(|mr| mr.tasks.iter().any(|t| t.task_id == tid));
+            .any(|mr| mr.tasks.iter().any(|t| t.task_id.trim() == tid));
         if !task_exists_in_run {
             return Err(anyhow!(
                 "Tarefa `{tid}` não pertence a esta execução Arena (`{run_id}`)."
             ));
         }
-        // C17-M04: Require at least 2 DISTINCT canonical competitors with responses for `tid`
-        // (prevents historical duplicate rows from enabling self-comparison votes!).
+        // C17-M04 + C19-M04: Require at least 2 DISTINCT canonical competitors with trimmed `tid`!
         let mut distinct_for_task: Vec<String> = Vec::new();
         for mr in &run.results {
-            if !mr.tasks.iter().any(|t| t.task_id == tid) {
+            if !mr.tasks.iter().any(|t| t.task_id.trim() == tid) {
                 continue;
             }
             let cand_key = arena_model_result_key(mr, run.ollama_base.as_deref());
@@ -2236,7 +2286,7 @@ pub fn record_blind_vote(
             let canon = resolve_arena_result_key_for_run(&run, trimmed_winner)?;
             let competitor_has_task = run.results.iter().any(|mr| {
                 arena_typed_key_matches_result(&canon, mr, run.ollama_base.as_deref())
-                    && mr.tasks.iter().any(|t| t.task_id == tid)
+                    && mr.tasks.iter().any(|t| t.task_id.trim() == tid)
             });
             if !competitor_has_task {
                 return Err(anyhow!(
@@ -2776,6 +2826,15 @@ pub fn find_reusable_model_results(
 /// C16-L01: Canonical read-side normalizer shared across `get_arena_overview`, `judge_arena_run`,
 /// and `record_blind_vote` so cancelled runs NEVER regain a stale winner or winner summary!
 pub fn normalize_arena_run_for_read(run: &mut ArenaRunResult) {
+    // C19-M04: Normalize stored task IDs consistently on read!
+    for mr in &mut run.results {
+        for t in &mut mr.tasks {
+            let trimmed = t.task_id.trim();
+            if trimmed.len() != t.task_id.len() {
+                t.task_id = trimmed.to_string();
+            }
+        }
+    }
     if run.suite_label_en.is_empty() {
         run.suite_label_en = suite_label_en(&run.suite).to_string();
     }
@@ -4006,6 +4065,7 @@ mod tests {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -4104,6 +4164,7 @@ mod tests {
             enabled: true,
             is_builtin: true,
             curated_by: "builtin".into(),
+            local_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -4990,6 +5051,7 @@ mod tests {
                 enabled: true,
                 is_builtin: true,
                 curated_by: "builtin".into(),
+            local_only: false,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
@@ -5464,6 +5526,7 @@ mod tests {
                     is_builtin: false,
                     enabled: true,
                     curated_by: by.into(),
+                    local_only: by == "repo_dna" || by == "replay" || by == "local" || suite == "personal",
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };
@@ -5477,8 +5540,48 @@ mod tests {
                 };
                 assert!(validate_arena_cloud_policy(&[mk_task("p1", "personal", "repo_dna")], &[codex_t.clone()], false).is_err());
                 assert!(validate_arena_cloud_policy(&[mk_task("p2", "personal", "replay")], &[codex_t.clone()], false).is_err());
-                assert!(validate_arena_cloud_policy(&[mk_task("p1", "personal", "repo_dna")], &[codex_t], true).is_ok());
-                assert!(validate_arena_cloud_policy(&[mk_task("p3", "personal", "user")], &[gemini_t], true).is_err());
+                assert!(validate_arena_cloud_policy(&[mk_task("p_loc", "custom", "local")], &[codex_t.clone()], false).is_err());
+                assert!(validate_arena_cloud_policy(&[mk_task("p1", "personal", "repo_dna")], &[codex_t.clone()], true).is_ok());
+                assert!(validate_arena_cloud_policy(&[mk_task("p3", "personal", "user")], &[gemini_t.clone()], true).is_err());
+                assert!(validate_arena_cloud_policy(&[mk_task("p_loc", "custom", "local")], &[gemini_t], true).is_err());
+
+                // C19-H02: Sticky `local_only` cannot be downgraded by subsequent upsert/edit!
+                let mut sticky = mk_task("c19_sticky", "personal", "local");
+                sticky.local_only = true;
+                db.upsert_arena_task(&sticky).unwrap();
+                let mut downgrade = sticky.clone();
+                downgrade.suite = "custom".into();
+                downgrade.curated_by = "user".into();
+                downgrade.local_only = false;
+                db.upsert_arena_task(&downgrade).unwrap();
+                let reloaded = db
+                    .list_arena_tasks()
+                    .unwrap()
+                    .into_iter()
+                    .find(|t| t.id == "c19_sticky")
+                    .unwrap();
+                assert!(reloaded.local_only, "C19-H02: local_only MUST remain sticky across edits!");
+                assert!(validate_arena_cloud_policy(&[reloaded], &[codex_t], false).is_err());
+
+                // C19-M04: Padded stored task_id (`" x "`) matches peer `"x"` in record_blind_vote!
+                let mut pad_run = emb_run.clone();
+                pad_run.id = "arn_c19_padded_tid".into();
+                pad_run.results[0].tasks[0].task_id = " x ".into();
+                pad_run.results[1].tasks[0].task_id = "x".into();
+                db.insert_arena_run(
+                    &pad_run.id,
+                    &pad_run.suite,
+                    None,
+                    "ok",
+                    &serde_json::to_string(&pad_run).unwrap(),
+                    &now,
+                )
+                .unwrap();
+                assert!(
+                    record_blind_vote(&db, "arn_c19_padded_tid", "x", "tie").is_ok(),
+                    "C19-M04: Trimmed vote MUST match padded stored task_id!"
+                );
+
                 let san = prepare_arena_cloud_prompt("oops password=p,ExampleOnly42").unwrap();
                 assert!(!san.contains("ExampleOnly42"));
             }

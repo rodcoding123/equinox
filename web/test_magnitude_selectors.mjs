@@ -59,6 +59,7 @@ const {
   isSetupSseConfigChanging,
   selectDistinctBlindDuelPair,
   computeArenaBlindDuelPairTally,
+  resolveNormalizedArenaBlindVote,
   createSetupSyncState,
   applySetupSnapshot,
   applySetupSseEvent,
@@ -2045,4 +2046,101 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(pt.counts[kGamma], 1);
 }
 
-console.log('CYCLE19_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 19a. C19-M01 + C19-L03: Running progress non-starvation & revisionless job_id upgrade!
+{
+  // 5 successive running progress events (revs 2..6) with HTTP snapshots 1 rev behind (1..5) MUST all accept!
+  let s = createSetupSyncState();
+  s = applySetupSnapshot(s, {
+    instance_id: 'A',
+    coder_model: 'old',
+    install_job: { instance_id: 'A', revision: 1, state: 'running', percent: 10, step: 'pull', message: '' },
+  }).nextState;
+  for (let rev = 2; rev <= 6; rev++) {
+    const sse = applySetupSseEvent(s, {
+      instance_id: 'A',
+      revision: rev,
+      state: 'running',
+      percent: rev * 10,
+      step: 'pull',
+      message: '',
+    });
+    assert.equal(sse.accepted, true);
+    assert.equal(isSetupSseConfigChanging(sse, 'A', { instance_id: 'A', revision: rev, state: 'running', percent: rev * 10, step: 'pull', message: '' }), false);
+    const snap = applySetupSnapshot(
+      sse.nextState,
+      {
+        instance_id: 'A',
+        coder_model: `cfg_${rev}`,
+        install_job: { instance_id: 'A', revision: rev - 1, state: 'running', percent: (rev - 1) * 10, step: 'pull', message: '' },
+      },
+      false
+    );
+    assert.equal(snap.accepted, true, `C19-M01: Coherent HTTP snapshot rev ${rev - 1} behind running rev ${rev} MUST be accepted!`);
+    assert.equal(snap.nextState.setup.coder_model, `cfg_${rev}`, 'C19-M01: Refreshed config MUST commit!');
+    assert.equal(snap.nextState.setup.install_job.revision, rev, 'C19-M01: Newer running progress MUST be preserved!');
+    s = snap.nextState;
+  }
+
+  // Repeated B running ticks while displayed setup is A MUST NOT look config-changing once pendingSseJob is B!
+  assert.equal(
+    isSetupSseConfigChanging({ accepted: true, emitTerminalEffects: false }, 'A', { instance_id: 'B', revision: 1, state: 'running', percent: 10, step: 'pull', message: '' }),
+    true
+  );
+  assert.equal(
+    isSetupSseConfigChanging({ accepted: true, emitTerminalEffects: false }, 'B', { instance_id: 'B', revision: 2, state: 'running', percent: 20, step: 'pull', message: '' }),
+    false,
+    'C19-M01: Subsequent B progress ticks MUST NOT be classified as config-changing!'
+  );
+
+  // C19-L03: daemon B job 1 done (no rev) -> job 2 running rev 3 MUST advance to job 2!
+  const j1Done = { instance_id: 'B', job_id: 1, state: 'done', percent: 100, step: 'done', message: '' };
+  const j2Run = { instance_id: 'B', job_id: 2, revision: 3, state: 'running', percent: 25, step: 'pull', message: '' };
+  assert.equal(mergeInstallJobState(j1Done, j2Run).job_id, 2, 'C19-L03: Newer job_id MUST supersede revisionless terminal job!');
+  const idle0 = { instance_id: 'B', job_id: 0, revision: 0, state: 'idle', percent: 0, step: '', message: '' };
+  assert.equal(mergeInstallJobState(j1Done, idle0), j1Done, 'C19-L03: Revisionless terminal MUST still block idle rev 0!');
+}
+
+// 19b. C19-M03: Duplicate canonical rows resolve task answers order-independently!
+{
+  const mk = (score, ans) => ({
+    model: 'A',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+    overall_score: score,
+    tasks: [{ task_id: 't1', total_score: score, output_preview: ans }],
+  });
+  const peer = {
+    model: 'C',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+    overall_score: 50,
+    tasks: [{ task_id: 't1', total_score: 50, output_preview: 'mid' }],
+  };
+  const p1 = selectDistinctBlindDuelPair({ ollama_base: 'http://127.0.0.1:11434', results: [mk(10, 'low'), mk(90, 'high'), peer] });
+  const p2 = selectDistinctBlindDuelPair({ ollama_base: 'http://127.0.0.1:11434', results: [mk(90, 'high'), mk(10, 'low'), peer] });
+  assert.equal(p1[0].overall_score, 90);
+  assert.equal(p1[0].tasks[0].output_preview, 'high', 'C19-M03: Order (low, high) MUST select high answer!');
+  assert.equal(p2[0].overall_score, 90);
+  assert.equal(p2[0].tasks[0].output_preview, 'high', 'C19-M03: Order (high, low) MUST select high answer!');
+}
+
+// 19c. C19-M04: Padded task_id (`" x "`) and padded vote key (`" x "`) agree across pair, tally, and render!
+{
+  const run = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      { model: 'Alpha', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: ' x ', output_preview: 'a' }] },
+      { model: 'Beta', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 'x', output_preview: 'b' }] },
+    ],
+    blind_votes: { ' x ': 'tie' },
+  };
+  const pair = selectDistinctBlindDuelPair(run);
+  assert.ok(pair);
+  assert.equal(pair[0].tasks[0].task_id, 'x');
+  assert.equal(pair[1].tasks[0].task_id, 'x');
+  assert.equal(computeArenaBlindTally(run).totalVotes, 1);
+  assert.equal(computeArenaBlindDuelPairTally(run, pair).eligibleVotesCount, 1);
+  assert.equal(resolveNormalizedArenaBlindVote(run.blind_votes, 'x'), 'tie');
+}
+
+console.log('CYCLE20_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

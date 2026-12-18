@@ -226,17 +226,17 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){1,})(')",
         )
         .expect("env_sq");
-        // C18-L01: Restrict env_unquoted strictly to `=` assignments (never standalone TS/YAML `password: string;`)
-        // and consume full non-whitespace values so embedded punctuation/suffixes cannot leak!
+        // C18-L01 + C19-H01: Restrict env_unquoted strictly to `=` assignments (never standalone TS/YAML `password: string;`)
+        // and consume full non-whitespace values (including interior quotes!) so suffixes cannot leak!
         let env_unquoted = Regex::new(
-            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*[ \t]*=[ \t]*)([^\s'"\r\n]+)"#,
+            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*[ \t]*)(=)([ \t]*)([^\s'"`\r\n][^\s\r\n]*)"#,
         )
         .expect("env_unquoted");
-        // C16-H02 + C17-H01 + C18-H01 + C18-L01: Unified inline unquoted credential matcher covering
-        // ALL punctuation inside secret values (`#`, `,`, `;`, `)`, `}`, `&`, etc.) and short values >= 1 char,
-        // paired with `classify_inline_unquoted` for comparison/type-annotation/trailing-delim parity!
+        // C16-H02 + C17-H01 + C18-H01 + C18-L01 + C19-H01: Unified inline unquoted credential matcher
+        // whose first value char cannot be a quote/whitespace, while consuming ALL subsequent non-whitespace
+        // chars (including interior `'`, `"`, `` ` ``, `#`, `,`, `;`, `)`, `}`) so no suffix can escape!
         let inline_unquoted = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*[ \t]*)(:=|=|:)([ \t]*)([^\s'"`\r\n]+)"#
+            r#"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*[ \t]*)(:=|=|:)([ \t]*)([^\s'"`\r\n][^\s\r\n]*)"#
         ))
         .expect("inline_unquoted");
         let unresolved_markers = [
@@ -873,30 +873,36 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
     out = re
         .env_unquoted
         .replace_all(&out, |caps: &regex::Captures| {
-            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let head = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let op = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let ws = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
             let vl = val.to_ascii_lowercase();
-            if val.starts_with('=')
-                || val.starts_with('>')
+            if (ws.is_empty() && matches!(val, "=" | "==" | ">"))
                 || val == "[REDACTED_SECRET]"
                 || val == "[REDACTED]"
                 || matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
             {
                 caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
             } else {
-                format!("{prefix}[REDACTED_SECRET]")
+                format!("{head}{op}{ws}[REDACTED_SECRET]")
             }
         })
         .into_owned();
+    let inline_src = out.clone();
     out = re
         .inline_unquoted
-        .replace_all(&out, |caps: &regex::Captures| {
+        .replace_all(&inline_src, |caps: &regex::Captures| {
+            let m = caps.get(0).unwrap();
             let head = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let op = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let ws = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-            match classify_inline_unquoted(op, val) {
-                InlineUnquotedClass::Safe => caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string(),
+            let ls = inline_src[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let le = inline_src[m.end()..].find('\n').map(|i| m.end() + i).unwrap_or(inline_src.len());
+            let in_decl = line_is_code_decl(&inline_src[ls..le]);
+            match classify_inline_unquoted(op, ws, val, in_decl) {
+                InlineUnquotedClass::Safe => m.as_str().to_string(),
                 InlineUnquotedClass::Secret { trailing } => {
                     format!("{head}{op}{ws}[REDACTED_SECRET]{trailing}")
                 }
@@ -911,15 +917,54 @@ enum InlineUnquotedClass<'a> {
     Secret { trailing: &'a str },
 }
 
-/// C18-H01 + C18-L01: Single shared classifier used 1:1 by both `redact_secrets_in_diff` and
-/// `has_unresolved_secret_marker_single`:
-/// - Excludes comparison/arrow operators (`==`, `===`, `=>`).
-/// - Rejects partial placeholder continuations like `[REDACTED_SECRET]leak` as unresolved secrets.
-/// - Splits trailing punctuation ONLY from the end of `val` so interior `,`, `;`, `)`, `}`, `#`
-///   inside credential values are 100% consumed and redacted with zero suffix leakage.
-/// - Exempts primitive/type keywords and short alphabetic identifier types after `:` only.
-fn classify_inline_unquoted<'a>(op: &str, val: &'a str) -> InlineUnquotedClass<'a> {
-    if op == "=" && (val.starts_with('=') || val.starts_with('>')) {
+/// C19-L02: Recognizes source code declaration lines so comma-separated typed parameters
+/// (e.g. `function f(token: ID, n: number) {}`) are exempted without relaxing diagnostic text.
+fn line_is_code_decl(line: &str) -> bool {
+    let stripped = line
+        .strip_prefix('+')
+        .or_else(|| line.strip_prefix('-'))
+        .unwrap_or(line)
+        .trim_start();
+    [
+        "function ",
+        "async function ",
+        "export function ",
+        "export async function ",
+        "export interface ",
+        "export type ",
+        "fn ",
+        "pub fn ",
+        "pub async fn ",
+        "async fn ",
+        "def ",
+        "async def ",
+        "interface ",
+        "type ",
+        "struct ",
+        "pub struct ",
+        "class ",
+        "constructor(",
+    ]
+    .iter()
+    .any(|p| stripped.starts_with(p))
+}
+
+/// C18-H01 + C18-L01 + C19-H01 + C19-L02: Single shared classifier used 1:1 by both
+/// `redact_secrets_in_diff` and `has_unresolved_secret_marker_single`:
+/// - Excludes comparison/arrow operators ONLY with exact operator adjacency (`ws.is_empty()` and
+///   `val` strictly `"=" | "==" | ">"` — NEVER `password = >secret` or `password=>secret`).
+/// - Rejects partial placeholder continuations like `[REDACTED_SECRET]leak` or `[REDACTED_SECRET]'s`.
+/// - Splits trailing punctuation ONLY from the end of `val` so interior punctuation/quotes inside
+///   credential values are 100% consumed and redacted with zero suffix leakage.
+/// - Exempts primitive/type keywords and short alphabetic identifier types after `:` only (allowing
+///   trailing `,` only on recognized declaration lines).
+fn classify_inline_unquoted<'a>(
+    op: &str,
+    ws: &str,
+    val: &'a str,
+    in_decl_line: bool,
+) -> InlineUnquotedClass<'a> {
+    if op == "=" && ws.is_empty() && matches!(val, "=" | "==" | ">") {
         return InlineUnquotedClass::Safe;
     }
     for ph in ["[REDACTED_SECRET]", "[REDACTED]"] {
@@ -986,11 +1031,9 @@ fn classify_inline_unquoted<'a>(op: &str, val: &'a str) -> InlineUnquotedClass<'
                 | "f64"
                 | "readonly"
         );
-        let is_decl_ident_type = trailing
-            .chars()
-            .next()
-            .is_some_and(|c| matches!(c, ')' | ';' | '{' | '|' | '&' | '>'))
-            && !core.is_empty()
+        let is_decl_ident_type = trailing.chars().next().is_some_and(|c| {
+            matches!(c, ')' | ';' | '{' | '|' | '&' | '>') || (in_decl_line && c == ',')
+        }) && !core.is_empty()
             && core.len() <= 24
             && core.chars().all(|c| c.is_ascii_alphabetic());
         if is_known_type || is_decl_ident_type {
@@ -1039,9 +1082,17 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
         }
     }
     for cap in re.inline_unquoted.captures_iter(text) {
+        let m = cap.get(0).unwrap();
         let op = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let ws = cap.get(3).map(|m| m.as_str()).unwrap_or("");
         let val = cap.get(4).map(|m| m.as_str()).unwrap_or("");
-        if matches!(classify_inline_unquoted(op, val), InlineUnquotedClass::Secret { .. }) {
+        let ls = text[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let le = text[m.end()..].find('\n').map(|i| m.end() + i).unwrap_or(text.len());
+        let in_decl = line_is_code_decl(&text[ls..le]);
+        if matches!(
+            classify_inline_unquoted(op, ws, val, in_decl),
+            InlineUnquotedClass::Secret { .. }
+        ) {
             return true;
         }
     }
@@ -4018,6 +4069,10 @@ mod tests {
             ("Database failed password=\"ab\"", "\"ab\""),
             ("Database failed password='p1'", "'p1'"),
             ("Database failed password=[REDACTED_SECRET]leak", "leak"),
+            ("Database failed password=p'ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=[REDACTED_SECRET]'ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password = >ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=>ExampleOnly42", "ExampleOnly42"),
         ];
         for (raw, forbidden) in cases {
             assert!(
@@ -4039,6 +4094,7 @@ mod tests {
         let safe_lines = [
             "const ok = token === oldToken",
             "function f(token: ID) {}",
+            "function f(token: ID, n: number) {}",
             "password: string;",
         ];
         for line in safe_lines {

@@ -501,7 +501,9 @@ export default function App() {
         if (msg.type === 'setup_updated') {
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            const prevSetupInst = setupSyncRef.current.setup?.install_job?.instance_id;
+            const effectivePrevInst =
+              setupSyncRef.current.pendingSseJob?.instance_id ||
+              setupSyncRef.current.setup?.install_job?.instance_id;
             const sseRes = applySetupSseEvent(
               setupSyncRef.current,
               job,
@@ -512,9 +514,9 @@ export default function App() {
               // F-M02 + C14-M03: Reject stale, retired-instance, or duplicate terminal SSE BEFORE any side effect!
               return;
             }
-            // C18-M01: Advance snapshot invalidation sequence ONLY on accepted config-changing events
-            // (terminal or daemon switch) so 650ms running progress ticks never starve snapshots!
-            if (isSetupSseConfigChanging(sseRes, prevSetupInst, job)) {
+            // C18-M01 + C19-M01: Compare against effective pending-or-displayed instance so repeated
+            // running progress ticks from B while displayed setup is still A don't starve snapshots!
+            if (isSetupSseConfigChanging(sseRes, effectivePrevInst, job)) {
               sseSetupSeqRef.current += 1;
             }
             const prevSetup = setupSyncRef.current.setup;

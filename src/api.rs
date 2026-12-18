@@ -3424,12 +3424,20 @@ async fn upsert_arena_task_api(
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let suite = req
+        .suite
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "custom".to_string());
+    let curated_by = req
+        .curated_by
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "user".to_string());
+    let curated_low = curated_by.trim().to_ascii_lowercase();
+    let local_only = suite.trim().eq_ignore_ascii_case("personal")
+        || matches!(curated_low.as_str(), "repo_dna" | "replay" | "local" | "ai_codesign");
     let row = crate::db::ArenaTaskRow {
         id,
-        suite: req
-            .suite
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "custom".to_string()),
+        suite,
         title: req.title.trim().to_string(),
         category: req.category.trim().to_string(),
         prompt: req.prompt.trim().to_string(),
@@ -3440,10 +3448,8 @@ async fn upsert_arena_task_api(
         weight: req.weight.unwrap_or(2).clamp(1, 3),
         enabled: req.enabled.unwrap_or(true),
         is_builtin: false,
-        curated_by: req
-            .curated_by
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "user".to_string()),
+        curated_by,
+        local_only,
         created_at: now.clone(),
         updated_at: now,
     };

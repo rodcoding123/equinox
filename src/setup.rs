@@ -3846,39 +3846,48 @@ pub fn set_provider_protocols(
 ) -> Result<String> {
     let block = equinox_protocol_block(offload_mode);
     let mut touched = 0usize;
-    for path in protocol_target_files() {
-        if let Some(parent) = path.parent() {
-            if !enabled && !path.exists() {
-                continue;
+    let write_res: Result<()> = (|| {
+        for path in protocol_target_files() {
+            if let Some(parent) = path.parent() {
+                if !enabled && !path.exists() {
+                    continue;
+                }
+                std::fs::create_dir_all(parent)?;
             }
-            std::fs::create_dir_all(parent)?;
-        }
-        let existing = if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
-            let bak = path.with_extension("md.equinox.bak");
-            if !bak.exists() {
-                let _ = std::fs::write(&bak, &raw);
-            }
-            raw
-        } else {
-            String::new()
-        };
-
-        let cleaned = strip_fenced_block(&existing);
-        let updated = if enabled {
-            if cleaned.trim().is_empty() {
-                format!("{block}\n")
+            let existing = if path.exists() {
+                let raw = std::fs::read_to_string(&path)?;
+                let bak = path.with_extension("md.equinox.bak");
+                if !bak.exists() {
+                    let _ = std::fs::write(&bak, &raw);
+                }
+                raw
             } else {
-                format!("{}\n\n{}\n", cleaned.trim_end(), block)
-            }
-        } else if cleaned.trim().is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", cleaned.trim_end())
-        };
+                String::new()
+            };
 
-        std::fs::write(&path, updated)?;
-        touched += 1;
+            let cleaned = strip_fenced_block(&existing);
+            let updated = if enabled {
+                if cleaned.trim().is_empty() {
+                    format!("{block}\n")
+                } else {
+                    format!("{}\n\n{}\n", cleaned.trim_end(), block)
+                }
+            } else if cleaned.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", cleaned.trim_end())
+            };
+
+            std::fs::write(&path, updated)?;
+            touched += 1;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        if touched > 0 {
+            bump_setup_revision();
+        }
+        return Err(e);
     }
 
     let skills_touched = sync_offload_skill(enabled).unwrap_or(0);
@@ -3918,6 +3927,8 @@ pub async fn set_offload_mode(
             c.routing.offload_mode = normalized.to_string();
             Ok(())
         })?;
+        // C19-M02: Advance setup revision immediately after config commit (even if protocol sync fails!).
+        bump_setup_revision();
     }
     let sync_msg = set_provider_protocols(true, normalized, db, tx)?;
     let friendly = if normalized == "maximum" {
@@ -4818,6 +4829,8 @@ pub async fn set_hooks_enforcement(
             c.routing.enforce_hooks = enabled;
             Ok(())
         })?;
+        // C19-M02: Advance setup revision immediately after config commit (even if hook sync fails!).
+        bump_setup_revision();
     }
 
     let mut synced: Vec<&str> = Vec::new();
@@ -4840,6 +4853,7 @@ pub async fn set_hooks_enforcement(
     }
 
     if !errors.is_empty() && synced.is_empty() {
+        bump_setup_revision();
         return Err(anyhow!("Falha ao configurar hooks: {}", errors.join(" | ")));
     }
 
@@ -8181,5 +8195,19 @@ mod tests {
             crate::warm_cache::get("setup:status:v2").is_none(),
             "C18-M03: setup:status:v2 cache MUST be evicted on setup revision bump!"
         );
+    }
+
+    #[test]
+    fn c19_m02_setup_revision_advances_before_fallible_followup() {
+        let before = current_setup_revision();
+        crate::warm_cache::put("setup:status:v2", json!({ "status": { "ok": true } }), 25);
+        // Simulate committed config mutation followed by an Err path in downstream sync.
+        let res: Result<()> = (|| {
+            bump_setup_revision();
+            Err(anyhow!("simulated filesystem write error"))
+        })();
+        assert!(res.is_err());
+        assert!(current_setup_revision() > before);
+        assert!(crate::warm_cache::get("setup:status:v2").is_none());
     }
 }

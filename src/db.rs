@@ -1447,6 +1447,7 @@ impl Db {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 is_builtin INTEGER NOT NULL DEFAULT 0,
                 curated_by TEXT NOT NULL DEFAULT 'builtin',
+                local_only INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1560,6 +1561,7 @@ impl Db {
             ("work_orders", "verified_patch_sha256", "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT"),
             ("work_orders", "failure_category", "ALTER TABLE work_orders ADD COLUMN failure_category TEXT"),
             ("arena_tasks", "curated_by", "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'"),
+            ("arena_tasks", "local_only", "ALTER TABLE arena_tasks ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0"),
             ("events", "work_order_id", "ALTER TABLE events ADD COLUMN work_order_id TEXT"),
             ("agent_file_leases", "is_literal", "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0"),
             ("agent_messages", "kind", "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'"),
@@ -9601,7 +9603,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
-                    require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at
+                    require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at, local_only
              FROM arena_tasks
              ORDER BY is_builtin ASC, suite ASC, created_at ASC",
         )?;
@@ -9625,6 +9627,7 @@ impl Db {
                     curated_by: r.get(12)?,
                     created_at: r.get(13)?,
                     updated_at: r.get(14)?,
+                    local_only: r.get::<_, i64>(15).unwrap_or(0) != 0,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -9636,15 +9639,17 @@ impl Db {
         conn.execute(
             "INSERT INTO arena_tasks (
                 id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
-                require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                require_json, max_words, weight, enabled, is_builtin, curated_by, local_only, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET
                 suite=excluded.suite, title=excluded.title, category=excluded.category,
                 prompt=excluded.prompt, must_contain_json=excluded.must_contain_json,
                 must_not_contain_json=excluded.must_not_contain_json,
                 require_json=excluded.require_json, max_words=excluded.max_words,
                 weight=excluded.weight, enabled=excluded.enabled,
-                curated_by=excluded.curated_by, updated_at=excluded.updated_at",
+                curated_by=excluded.curated_by,
+                local_only=MAX(arena_tasks.local_only, excluded.local_only),
+                updated_at=excluded.updated_at",
             params![
                 t.id,
                 t.suite,
@@ -9659,6 +9664,7 @@ impl Db {
                 if t.enabled { 1 } else { 0 },
                 if t.is_builtin { 1 } else { 0 },
                 t.curated_by,
+                if t.local_only { 1 } else { 0 },
                 t.created_at,
                 t.updated_at,
             ],
@@ -10071,6 +10077,9 @@ pub struct ArenaTaskRow {
     pub is_builtin: bool,
     #[serde(default = "default_curated_by")]
     pub curated_by: String,
+    /// C19-H02: Server-controlled sticky privacy flag; once true, edits/imports can never downgrade it.
+    #[serde(default)]
+    pub local_only: bool,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -60,6 +60,7 @@ import {
   resolveArenaBlindVoteMatchesTarget,
   resolveArenaJudgeEntry,
   resolveArenaModelEndpoint,
+  resolveNormalizedArenaBlindVote,
   selectDistinctBlindDuelPair,
   setArenaLocalSelection,
   toggleArenaCloudSelection,
@@ -475,7 +476,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   }
 
   async function handleCopyMcpPrompt() {
-    const repoHint = coRepoPath.trim() ? ` (repo: ${coRepoPath.trim()})` : '';
+    const repoHint = coRepoPath.trim() ? ` (repo: ${coRepoPath})` : '';
     const focusHint = coFocusNote.trim()
       ? tr(` Foco extra: ${coFocusNote.trim()}.`, ` Extra focus: ${coFocusNote.trim()}.`)
       : '';
@@ -1463,13 +1464,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           {/* BLIND A/B HUMAN DUEL VIEW */}
           {effectiveBlindMode && duelPair ? (() => {
             const [m0, m1] = duelPair;
-            // C16-M06 + C17-M04: Join Blind A/B Duel pairs strictly by `task_id` across two DISTINCT canonical competitors.
+            // C16-M06 + C17-M04 + C19-M04: Join Blind A/B Duel pairs strictly by trimmed `task_id` across two DISTINCT canonical competitors.
             const duelTasks: ArenaTaskOutcome[] = [];
             const seenTaskIds = new Set<string>();
             for (const t of [...(m0?.tasks ?? []), ...(m1?.tasks ?? [])]) {
-              if (t.task_id && !seenTaskIds.has(t.task_id)) {
-                seenTaskIds.add(t.task_id);
-                duelTasks.push(t);
+              const tid = (t.task_id || '').trim();
+              if (tid && !seenTaskIds.has(tid)) {
+                seenTaskIds.add(tid);
+                duelTasks.push({ ...t, task_id: tid });
               }
             }
             const pairTally = computeArenaBlindDuelPairTally(activeRun, duelPair);
@@ -1528,15 +1530,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               )}
 
               {duelTasks.map((tRef) => {
-                  const flipped = isFlippedPair(activeRun.id, tRef.task_id);
+                  const tRefTid = (tRef.task_id || '').trim();
+                  const flipped = isFlippedPair(activeRun.id, tRefTid);
                   const leftModel = flipped ? m1 : m0;
                   const rightModel = flipped ? m0 : m1;
                   const leftKey = arenaModelHistoryKey(leftModel, activeRun.ollama_base);
                   const rightKey = arenaModelHistoryKey(rightModel, activeRun.ollama_base);
-                  const leftTask = leftModel.tasks.find((t) => t.task_id === tRef.task_id);
-                  const rightTask = rightModel.tasks.find((t) => t.task_id === tRef.task_id);
+                  const leftTask = leftModel.tasks.find((t) => (t.task_id || '').trim() === tRefTid);
+                  const rightTask = rightModel.tasks.find((t) => (t.task_id || '').trim() === tRefTid);
                   const pairIncomplete = !leftTask || !rightTask;
-                  const currentVote = activeRun.blind_votes?.[tRef.task_id];
+                  const currentVote = resolveNormalizedArenaBlindVote(activeRun.blind_votes, tRefTid);
                   const leftVoted = resolveArenaBlindVoteMatchesTarget(currentVote, leftModel, activeRun);
                   const rightVoted = resolveArenaBlindVoteMatchesTarget(currentVote, rightModel, activeRun);
                   const leftRevealLabel = `${leftModel.model} (${isArenaResultCloud(leftModel) ? cloudProviderBadge(leftModel.provider_kind, isEn).label : 'Local'})`;

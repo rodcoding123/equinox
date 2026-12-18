@@ -1376,14 +1376,17 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     }
   }
 
-  // Non-barrier same-daemon behind-revision guard:
+  // C19-M01: Allow a coherent same-daemon HTTP snapshot arriving behind an active `running` progress
+  // tick (when no terminal barrier is active!) to merge refreshed configuration while keeping the newer
+  // running progress via `mergeInstallJobState`. Reject behind-revision snapshots only for terminal states!
   const setupInst = (state.setup?.install_job?.instance_id || '').trim();
   if (baseInst && inInst && baseInst === inInst) {
     const baseHasRev = typeof baselineJob?.revision === 'number' && Number.isFinite(baselineJob.revision);
     const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
     const behindRev = baseHasRev && inHasRev && (incoming.install_job.revision as number) < (baselineJob!.revision as number);
     const pendingTerminal = isTerminalOrSupersededJob(state.pendingSseJob);
-    if ((pendingTerminal && (behindRev || staleSnapshot)) || (setupInst && setupInst === inInst && behindRev)) {
+    const baselineTerminal = isTerminalOrSupersededJob(baselineJob);
+    if ((pendingTerminal && (behindRev || staleSnapshot)) || (setupInst && setupInst === inInst && baselineTerminal && behindRev)) {
       return {
         nextState: {
           ...state,
@@ -1585,14 +1588,19 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   };
 }
 
+/**
+ * C19-M01: Pass `effectivePrevInst` (`pendingSseJob?.instance_id || setup?.install_job?.instance_id`)
+ * captured BEFORE applying the incoming SSE event so repeated running ticks from daemon B while
+ * displayed `setup` still belongs to A are NOT misclassified as configuration-changing!
+ */
 export function isSetupSseConfigChanging(
   sseRes: { accepted: boolean; emitTerminalEffects: boolean },
-  prevSetupInst: string | null | undefined,
+  effectivePrevInst: string | null | undefined,
   incomingJob: InstallJobState
 ): boolean {
   if (!sseRes.accepted) return false;
   if (sseRes.emitTerminalEffects) return true;
-  const p = (prevSetupInst || '').trim();
+  const p = (effectivePrevInst || '').trim();
   const n = (incomingJob.instance_id || '').trim();
   return Boolean(p && n && p !== n);
 }
@@ -2331,46 +2339,127 @@ export function resolveArenaBlindVoteMatchesTarget(
 }
 
 /**
- * C17-M04 + C18-M04: Deterministically selects two DISTINCT canonical competitors maximizing shared
- * `task_id` overlap (merging duplicate canonical rows order-independently first). Returns `null`
- * whenever fewer than 2 distinct canonical competitors exist OR zero tasks are shared!
+ * C19-M04: Single shared trimmed-key blind-vote normalizer reused across global tally,
+ * pair tally, and Blind Duel rendering (exact trimmed key wins; non-exact padded aliases
+ * kept iff unambiguous).
+ */
+export function normalizeArenaBlindVotes(
+  votes: Record<string, string> | undefined | null
+): Map<string, string> {
+  const exactVotes = new Map<string, string>();
+  const aliasVotes = new Map<string, Set<string>>();
+  for (const [rawTid, rawWinner] of Object.entries(votes || {})) {
+    const tid = rawTid.trim();
+    if (!tid) continue;
+    const winner = typeof rawWinner === 'string' ? rawWinner.trim() : '';
+    if (rawTid === tid) {
+      exactVotes.set(tid, winner);
+    } else {
+      const set = aliasVotes.get(tid) ?? new Set<string>();
+      set.add(winner);
+      aliasVotes.set(tid, set);
+    }
+  }
+  const normalizedVotes = new Map<string, string>();
+  for (const [tid, winner] of exactVotes.entries()) {
+    if (winner) normalizedVotes.set(tid, winner);
+  }
+  for (const [tid, winners] of aliasVotes.entries()) {
+    if (!exactVotes.has(tid) && winners.size === 1) {
+      const [only] = winners;
+      if (only) normalizedVotes.set(tid, only);
+    }
+  }
+  return normalizedVotes;
+}
+
+export function resolveNormalizedArenaBlindVote(
+  votes: Record<string, string> | undefined | null,
+  taskId: string
+): string | undefined {
+  const tid = taskId.trim();
+  if (!tid) return undefined;
+  return normalizeArenaBlindVotes(votes).get(tid);
+}
+
+type TaskOutcomeLike = {
+  task_id?: string;
+  total_score?: number;
+  error?: string | null;
+  output_preview?: string | null;
+};
+
+function compareDuplicateOutcomes(
+  cand: { outcome: TaskOutcomeLike; rowScore: number },
+  prev: { outcome: TaskOutcomeLike; rowScore: number }
+): number {
+  if (cand.rowScore !== prev.rowScore) return cand.rowScore - prev.rowScore;
+  const cTot = cand.outcome.total_score ?? 0;
+  const pTot = prev.outcome.total_score ?? 0;
+  if (cTot !== pTot) return cTot - pTot;
+  const cOk = !cand.outcome.error ? 1 : 0;
+  const pOk = !prev.outcome.error ? 1 : 0;
+  if (cOk !== pOk) return cOk - pOk;
+  const cNonEmpty = (cand.outcome.output_preview || '').trim().length > 0 ? 1 : 0;
+  const pNonEmpty = (prev.outcome.output_preview || '').trim().length > 0 ? 1 : 0;
+  if (cNonEmpty !== pNonEmpty) return cNonEmpty - pNonEmpty;
+  const cText = String(cand.outcome.output_preview || cand.outcome.error || '');
+  const pText = String(prev.outcome.output_preview || prev.outcome.error || '');
+  return cText.localeCompare(pText);
+}
+
+/**
+ * C17-M04 + C18-M04 + C19-M03 + C19-M04: Deterministically selects two DISTINCT canonical
+ * competitors maximizing shared trimmed `task_id` overlap. Duplicate canonical rows resolve
+ * task outcomes order-independently (row score -> outcome score -> non-error -> non-empty -> text)
+ * and normalize every emitted `task_id`!
  */
 export function selectDistinctBlindDuelPair<M extends ArenaTargetLike>(
   run: { ollama_base?: string | null; results: M[] } | null | undefined
 ): [M, M] | null {
   if (!run || !run.results?.length) return null;
-  const byKey = new Map<string, M>();
-  const taskIdSets = new Map<string, Set<string>>();
+  const repByKey = new Map<string, M>();
+  const outcomesByKey = new Map<string, Map<string, { outcome: TaskOutcomeLike; rowScore: number }>>();
   for (const mr of run.results) {
     const k = arenaModelHistoryKey(mr, run.ollama_base);
-    const prev = byKey.get(k);
-    const tSet = taskIdSets.get(k) ?? new Set<string>();
-    if (!prev) {
-      const clonedTasks: Array<{ task_id?: string }> = [];
-      for (const t of mr.tasks || []) {
-        const tid = (t.task_id || '').trim();
-        if (tid && !tSet.has(tid)) {
-          tSet.add(tid);
-          clonedTasks.push(t);
-        }
-      }
-      byKey.set(k, { ...mr, tasks: clonedTasks });
-      taskIdSets.set(k, tSet);
+    const rowScore = (mr as { overall_score?: number }).overall_score ?? 0;
+    const prevRep = repByKey.get(k);
+    if (!prevRep) {
+      repByKey.set(k, mr);
     } else {
-      const mergedTasks = [...(prev.tasks || [])];
-      for (const t of mr.tasks || []) {
-        const tid = (t.task_id || '').trim();
-        if (tid && !tSet.has(tid)) {
-          tSet.add(tid);
-          mergedTasks.push(t);
-        }
+      const prevScore = (prevRep as { overall_score?: number }).overall_score ?? 0;
+      const prevLen = prevRep.tasks?.length ?? 0;
+      const mrLen = mr.tasks?.length ?? 0;
+      if (
+        rowScore > prevScore ||
+        (rowScore === prevScore && mrLen > prevLen) ||
+        (rowScore === prevScore && mrLen === prevLen && mr.model.localeCompare(prevRep.model) < 0)
+      ) {
+        repByKey.set(k, mr);
       }
-      const prevScore = (prev as { overall_score?: number }).overall_score ?? 0;
-      const mrScore = (mr as { overall_score?: number }).overall_score ?? 0;
-      const rep = mrScore > prevScore ? mr : prev;
-      byKey.set(k, { ...rep, tasks: mergedTasks });
-      taskIdSets.set(k, tSet);
     }
+    const oMap = outcomesByKey.get(k) ?? new Map<string, { outcome: TaskOutcomeLike; rowScore: number }>();
+    for (const t of mr.tasks || []) {
+      const tid = (t.task_id || '').trim();
+      if (!tid) continue;
+      const cand = { outcome: { ...t, task_id: tid }, rowScore };
+      const prev = oMap.get(tid);
+      if (!prev || compareDuplicateOutcomes(cand, prev) > 0) {
+        oMap.set(tid, cand);
+      }
+    }
+    outcomesByKey.set(k, oMap);
+  }
+  const byKey = new Map<string, M>();
+  const taskIdSets = new Map<string, Set<string>>();
+  for (const [k, rep] of repByKey.entries()) {
+    const oMap = outcomesByKey.get(k)!;
+    const sortedTids = [...oMap.keys()].sort((a, b) => a.localeCompare(b));
+    byKey.set(k, {
+      ...rep,
+      tasks: sortedTids.map((tid) => oMap.get(tid)!.outcome),
+    });
+    taskIdSets.set(k, new Set(sortedTids));
   }
   const sortedKeys = [...byKey.keys()].sort((a, b) => a.localeCompare(b));
   if (sortedKeys.length < 2) return null;
@@ -2404,8 +2493,8 @@ export function selectDistinctBlindDuelPair<M extends ArenaTargetLike>(
 }
 
 /**
- * C18-M04: Computes Blind Duel tally strictly over the shared `task_id`s of the selected pair so
- * the header counter and revealed score banner ALWAYS agree 100%!
+ * C18-M04 + C19-M04: Computes Blind Duel tally strictly over the shared trimmed `task_id`s of the
+ * selected pair using the shared normalized vote map!
  */
 export function computeArenaBlindDuelPairTally<M extends ArenaTargetLike>(
   run: ArenaRunLike | null | undefined,
@@ -2431,13 +2520,13 @@ export function computeArenaBlindDuelPairTally<M extends ArenaTargetLike>(
   for (const tid of s0) {
     if (s1.has(tid)) eligibleTaskIds.push(tid);
   }
-  const votes = run.blind_votes || {};
+  const normalizedVotes = normalizeArenaBlindVotes(run.blind_votes);
   const counts: Record<string, number> = {};
   let ties = 0;
   let eligibleVotesCount = 0;
   for (const tid of eligibleTaskIds) {
-    const raw = votes[tid];
-    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const raw = normalizedVotes.get(tid);
+    if (!raw) continue;
     const nv = raw.trim().toLowerCase();
     if (nv === 'tie') {
       ties += 1;
@@ -2489,34 +2578,7 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
   if (distinctCanonicalKeys.size < 2) {
     return { totalVotes: 0, counts: {}, ties: 0 };
   }
-  // C13-M07 + C15-M04 + C16-L02: Deterministic trimmed-key resolution:
-  // 1) Exact trimmed key (`rawTid === tid`) always wins (even if `""` or `"tie"`).
-  // 2) Otherwise, if multiple non-exact padded aliases exist for `tid` and disagree, DROP `tid`
-  //    deterministically instead of letting object key order pick a winner!
-  const exactVotes = new Map<string, string>();
-  const aliasVotes = new Map<string, Set<string>>();
-  for (const [rawTid, rawWinner] of Object.entries(votes)) {
-    const tid = rawTid.trim();
-    if (!tid) continue;
-    const winner = typeof rawWinner === 'string' ? rawWinner.trim() : '';
-    if (rawTid === tid) {
-      exactVotes.set(tid, winner);
-    } else {
-      const set = aliasVotes.get(tid) ?? new Set<string>();
-      set.add(winner);
-      aliasVotes.set(tid, set);
-    }
-  }
-  const normalizedVotes = new Map<string, string>();
-  for (const [tid, winner] of exactVotes.entries()) {
-    if (winner) normalizedVotes.set(tid, winner);
-  }
-  for (const [tid, winners] of aliasVotes.entries()) {
-    if (!exactVotes.has(tid) && winners.size === 1) {
-      const [only] = winners;
-      if (only) normalizedVotes.set(tid, only);
-    }
-  }
+  const normalizedVotes = normalizeArenaBlindVotes(votes);
   const counts: Record<string, number> = {};
   let ties = 0;
   let totalVotes = 0;
@@ -2735,24 +2797,26 @@ export function mergeInstallJobState(
     }
   }
 
-  // C18-M01: A revisionless terminal/superseded job MUST NOT regress to a non-terminal job (e.g. idle rev 0)!
-  if (!prevHasRev && isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
-    return prev;
-  }
-
+  // C19-L03: Check demonstrably newer `job_id` BEFORE the revisionless terminal fallback so
+  // `daemon B job 1 done (no rev)` -> `daemon B job 2 running rev 3` is permitted while
+  // `done (no rev)` -> `idle rev 0` remains blocked!
   const prevId = prev.job_id ?? 0;
   const inId = incoming.job_id ?? 0;
 
   if (prevId > 0 && inId > 0) {
     if (inId < prevId) return prev;
-    if (inId === prevId) {
-      if (isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
-        return prev;
-      }
-      if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
-        return prev;
-      }
+    if (inId > prevId) return incoming;
+    if (isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
+      return prev;
     }
+    if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
+      return prev;
+    }
+  }
+
+  // C18-M01: A revisionless terminal/superseded job MUST NOT regress to a non-terminal job (e.g. idle rev 0)!
+  if (!prevHasRev && isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
+    return prev;
   }
 
   if (opts?.staleSnapshot) {
