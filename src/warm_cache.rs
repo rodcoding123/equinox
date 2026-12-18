@@ -27,6 +27,9 @@ struct CacheEntry {
 struct WarmCacheStore {
     entries: HashMap<String, CacheEntry>,
     in_flight: HashSet<String>,
+    /// C2-M10: Monotonic epoch bumped on every `evict_prefix`, preventing stale in-flight
+    /// background refreshes from republishing pre-mutation setup/catalog/topology state!
+    epoch: u64,
     last_warm_ms: u64,
     last_warm_at: Option<String>,
 }
@@ -40,6 +43,7 @@ fn store() -> &'static Mutex<WarmCacheStore> {
         Mutex::new(WarmCacheStore {
             entries: HashMap::new(),
             in_flight: HashSet::new(),
+            epoch: 0,
             last_warm_ms: 0,
             last_warm_at: None,
         })
@@ -60,6 +64,32 @@ pub fn get(key: &str) -> Option<CacheLookup> {
         value: entry.payload.clone(),
         stale: entry.updated_at.elapsed() >= entry.soft_ttl,
     })
+}
+
+/// C2-M10: Returns the current monotonic cache epoch BEFORE initiating an async refresh.
+pub fn current_epoch() -> u64 {
+    store().lock().map(|g| g.epoch).unwrap_or(0)
+}
+
+/// C2-M10: Publishes `payload` ONLY if no `evict_prefix` occurred since `expected_epoch` was captured!
+/// Always clears `in_flight` so callers never deadlock waiting on a discarded stale refresh.
+pub fn put_if_epoch(key: &str, payload: Value, soft_ttl_secs: u64, expected_epoch: u64) -> bool {
+    if let Ok(mut g) = store().lock() {
+        g.in_flight.remove(key);
+        if g.epoch != expected_epoch {
+            return false;
+        }
+        g.entries.insert(
+            key.to_string(),
+            CacheEntry {
+                payload,
+                updated_at: Instant::now(),
+                soft_ttl: Duration::from_secs(soft_ttl_secs),
+            },
+        );
+        return true;
+    }
+    false
 }
 
 pub fn put(key: &str, payload: Value, soft_ttl_secs: u64) {
@@ -107,9 +137,11 @@ pub fn mark_stale_prefix(prefix: &str) {
     }
 }
 
-/// Hard-evicts matching keys (used right after explicit user config changes like Plan prices or Hooks).
+/// Hard-evicts matching keys (used right after explicit user config changes like Plan prices, Dual-Lane, or Hooks)
+/// and bumps the monotonic cache epoch so in-flight refreshes cannot republish stale state (`C2-M10`)!
 pub fn evict_prefix(prefix: &str) {
     if let Ok(mut g) = store().lock() {
+        g.epoch = g.epoch.saturating_add(1);
         g.entries.retain(|k, _| !k.starts_with(prefix));
     }
 }
@@ -204,10 +236,10 @@ pub fn spawn_background_prewarmer(
             // Skip heavy refresh if a local GPU job is actively running right now
             if worker::queue_is_empty() {
                 let t0 = Instant::now();
-                // M17-01: Capture config snapshot AND quota epoch atomically under the read lock!
-                let (cfg, quota_epoch) = {
+                // M17-01 + C2-M10: Capture config snapshot, quota epoch, AND warm cache epoch atomically!
+                let (cfg, quota_epoch, warm_epoch) = {
                     let g = cfg_lock.read().await;
-                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                    (g.clone(), EquinoxConfig::quota_cache_epoch(), current_epoch())
                 };
 
                 // 1. Warm the unified 30d session_facets RAM cache ONCE on a blocking thread
@@ -227,9 +259,9 @@ pub fn spawn_background_prewarmer(
                     compute_overview_json(&db, &cfg, &engine),
                     setup::get_setup_status(&cfg, &engine, &install_job),
                 );
-                put("overview", ov_json, 25);
+                put_if_epoch("overview", ov_json, 25, warm_epoch);
                 if let Ok(v) = serde_json::to_value(&setup_st) {
-                    put("setup:status", v, 25);
+                    put_if_epoch("setup:status", v, 25, warm_epoch);
                 }
 
                 // 3. Warm Agora snapshot (blocking git/session scan off async pool)

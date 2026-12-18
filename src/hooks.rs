@@ -670,11 +670,9 @@ pub fn evaluate_pre_tool(
         return PreToolDecision::Allow;
     }
 
-    // Safety Guard 2: Anti-crash RAM floor (including hybrid GPU+RAM spill!) if a cold launch is needed
-    if !env.local_endpoint_online
-        && env.available_ram_mb > 0
-        && env.available_ram_mb < env.required_free_ram_mb
-    {
+    // Safety Guard 2 (C2-M05): Anti-crash RAM floor (including hybrid GPU+RAM/Magnitude MoE spill!)
+    // Applied independently of mere TCP port reachability whenever cold load RAM is measured!
+    if env.available_ram_mb > 0 && env.available_ram_mb < env.required_free_ram_mb {
         return PreToolDecision::Allow;
     }
 
@@ -759,14 +757,14 @@ fn probe_hook_env(
         .map(|a| a.spec.code.clone())
         .unwrap_or_else(|| "L1".to_string());
     let within_resource_budget = allowance.as_ref().map(|a| a.within_budget).unwrap_or(true);
-    // M-07: Check readiness and disk weights for the ACTUAL CODER LANE (`for_coder_role`) so a fast
-    // Ollama primary being online NEVER causes hooks to force offload to an offline Magnitude coder!
+    // M-07 + C2-M05: Model-aware readiness check for the ACTUAL CODER LANE (`for_coder_role`) so a
+    // fast Ollama primary or an online Magnitude port missing the configured model NEVER forces offload!
     let coder_cfg = cfg.local_engine.for_coder_role();
     let coder_is_magnitude = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let local_endpoint_online = if coder_cfg.mode == "managed_llama_server" || coder_is_magnitude || cfg.local_engine.is_dual_lane_active() {
-        is_endpoint_reachable(&coder_cfg.endpoint)
+        is_coder_endpoint_model_ready(&coder_cfg)
     } else {
-        is_endpoint_reachable(&coder_cfg.endpoint)
+        is_coder_endpoint_model_ready(&coder_cfg)
             || is_endpoint_reachable("http://127.0.0.1:11434/v1")
     };
     let local_model_on_disk = coder_cfg
@@ -775,19 +773,20 @@ fn probe_hook_env(
         .map(|p| !p.trim().is_empty() && Path::new(p).is_file())
         .unwrap_or(false);
 
-    let (available_ram_mb, required_free_ram_mb) = if !local_endpoint_online || coder_is_magnitude {
+    // C2-M05: Always evaluate RAM admission when endpoint is offline OR coder is Magnitude/unconfirmed-resident!
+    let (available_ram_mb, required_free_ram_mb) = {
         let mut sys = System::new();
         sys.refresh_memory();
         let avail = sys.available_memory() / (1024 * 1024);
-        // Check VRAM when evaluating managed_llama_server or Magnitude MoE spill requirements
-        let vram_total = if (local_model_on_disk && coder_cfg.mode == "managed_llama_server") || coder_is_magnitude {
+        let vram_total = if (local_model_on_disk && coder_cfg.mode == "managed_llama_server")
+            || coder_is_magnitude
+            || !local_endpoint_online
+        {
             crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb)
         } else {
             None
         };
         (avail, cfg.effective_min_free_ram_mb(vram_total))
-    } else {
-        (0, cfg.routing.min_free_ram_mb.max(1024))
     };
 
     let recent_failed_wo = db
@@ -843,6 +842,83 @@ fn probe_hook_env(
         adaptive_max_lines,
         adaptive_level_code,
         within_resource_budget,
+    }
+}
+
+/// C2-M05: Model-aware synchronous loopback HTTP `/models` probe (<150ms) verifying that the
+/// configured coder backend actually serves valid OpenAI `/models` JSON AND lists `coder_cfg.model`
+/// (or empty lazy-load list for Magnitude) before hooks force offload!
+fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -> bool {
+    use std::io::{Read, Write};
+    let Ok(url) = crate::config::LocalEngineConfig::parse_http_endpoint_url(&coder_cfg.endpoint) else {
+        return false;
+    };
+    if url.scheme() != "http" || !crate::config::LocalEngineConfig::is_loopback_url(&url) {
+        return is_endpoint_reachable(&coder_cfg.endpoint);
+    }
+    let Some(host_raw) = url.host_str() else {
+        return false;
+    };
+    let host_ip = if host_raw.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw)
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let addr_str = if host_ip.contains(':') {
+        format!("[{host_ip}]:{port}")
+    } else {
+        format!("{host_ip}:{port}")
+    };
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(180)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let models_path = format!("{}/models", url.path().trim_end_matches('/'));
+    let req = format!(
+        "GET {models_path} HTTP/1.1\r\nHost: {host_raw}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = stream.take(128 * 1024).read_to_end(&mut buf);
+    let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let header = String::from_utf8_lossy(&buf[..sep]);
+    let status_ok = header
+        .lines()
+        .next()
+        .map(|l| l.contains(" 200 "))
+        .unwrap_or(false);
+    if !status_ok {
+        return false;
+    }
+    let body = &buf[sep + 4..];
+    let Some(models) = crate::llm::parse_openai_models_response(body) else {
+        return false;
+    };
+    let want = coder_cfg.model.trim();
+    if want.is_empty() {
+        return true;
+    }
+    let is_mag = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
+    if is_mag {
+        models.is_empty() || models.iter().any(|m| m.eq_ignore_ascii_case(want))
+    } else {
+        models
+            .iter()
+            .any(|m| crate::llm::ollama_model_matches(m, want))
     }
 }
 

@@ -782,7 +782,8 @@ pub async fn run_autoresearch_shootout(
         if !LocalEngineManager::is_loopback_endpoint(&b.endpoint) {
             continue;
         }
-        let b_kind = crate::config::LocalEngineConfig::backend_kind_for_endpoint(&b.endpoint, &cfg.local_engine.mode).to_string();
+        // C2-M07: Classify each candidate independently from its OWN endpoint (NEVER inherit primary's `managed_llama_server` mode!)
+        let b_kind = crate::config::LocalEngineConfig::backend_kind_for_endpoint(&b.endpoint, "external").to_string();
         let mut group = Vec::new();
         for m in b.models {
             let key = (b.endpoint.to_ascii_lowercase(), m.to_ascii_lowercase());
@@ -816,6 +817,29 @@ pub async fn run_autoresearch_shootout(
 
     for (backend_kind, endpoint, model_name) in &candidates {
         let model_cfg = build_isolated_shootout_candidate_cfg(&cfg.local_engine, backend_kind, endpoint, model_name);
+        let mut cand_full_cfg = cfg.clone();
+        cand_full_cfg.local_engine = model_cfg.clone();
+
+        // C2-H05: Enforce the EXACT same spill-aware cold-load RAM admission guard as worker queue admission!
+        if let Err(skip_reason) = crate::worker::check_candidate_cold_load_admission(&cand_full_cfg, engine).await {
+            let placement = cand_full_cfg.estimated_model_placement(vram_total_mb);
+            scores.push(AutoResearchModelScore {
+                model: model_name.clone(),
+                backend: backend_kind.clone(),
+                endpoint: endpoint.clone(),
+                placement,
+                overall_score: 0.0,
+                accuracy_pct: 0.0,
+                zero_refusal_pct: 0.0,
+                avg_latency_ms: 0,
+                est_tok_per_sec: 0.0,
+                vram_clean: false,
+                tasks_passed: 0,
+                tasks_total: suite.len().max(1),
+                notes: format!("Ignorado pela proteção anti-crash RAM: {skip_reason}"),
+            });
+            continue;
+        }
 
         let mut passed = 0usize;
         let mut refusals = 0usize;
@@ -849,10 +873,8 @@ pub async fn run_autoresearch_shootout(
             }
         }
 
-        // M-09: Determine truthful ModelPlacement — query `/api/ps` at the candidate's ACTUAL Ollama origin
+        // M-09 + C2-M02: Determine truthful ModelPlacement — query `/api/ps` at the candidate's ACTUAL Ollama origin
         // (bounded 512 KiB, no redirects), matching ONLY `model_name`, and report `Unknown` on failure!
-        let mut cand_full_cfg = cfg.clone();
-        cand_full_cfg.local_engine = model_cfg.clone();
         let mut placement = cand_full_cfg.estimated_model_placement(vram_total_mb);
         if backend_kind == "ollama" {
             let mut measured = false;
@@ -862,7 +884,7 @@ pub async fn run_autoresearch_shootout(
             ) {
                 if let Ok(r) = c.get(format!("{origin}/api/ps")).send().await {
                     if r.status().is_success() {
-                        if let Some(bytes) = crate::llm::read_response_bytes_bounded(r, 512 * 1024).await {
+                        if let Ok(bytes) = crate::llm::read_response_bytes_bounded(r, 512 * 1024).await {
                             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
                                 if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
                                     if let Some(m) = arr.iter().find(|item| {
@@ -1009,9 +1031,13 @@ fn build_isolated_shootout_candidate_cfg(
     model_cfg.coder_model = None;
     model_cfg.coder_endpoint = None;
     model_cfg.coder_backend = None;
-    // H-06: Strip all secrets for discovered local shootout candidates!
+    // H-06 + C2-M07: Strip all secrets AND unrelated managed llama-server file paths for discovered shootout candidates!
     model_cfg.api_key = None;
     model_cfg.coder_api_key = None;
+    if backend_kind != "llama-server" {
+        model_cfg.model_path = None;
+        model_cfg.ple_path = None;
+    }
     if backend_kind == "magnitude" || backend_kind == "lm-studio" || backend_kind == "custom" {
         model_cfg.mode = "external".into();
     } else if backend_kind == "ollama" {
@@ -1233,6 +1259,36 @@ mod tests {
         );
         assert_eq!(cand_le.api_key, None, "H-06: Shootout candidate MUST strip primary api_key!");
         assert_eq!(cand_le.coder_api_key, None);
+
+        // C2-M07: Managed primary metadata MUST NOT corrupt Ollama/Magnitude shootout candidate classification or paths!
+        base_le.mode = "managed_llama_server".into();
+        base_le.model_path = Some("qwen4.gguf".into());
+        base_le.ple_path = Some("engram.gguf".into());
+        let ollama_cand = build_isolated_shootout_candidate_cfg(
+            &base_le,
+            "ollama",
+            "http://127.0.0.1:11434/v1",
+            "granite4:tiny-h",
+        );
+        assert_eq!(ollama_cand.mode, "auto");
+        assert_eq!(ollama_cand.model_path, None);
+        assert_eq!(ollama_cand.ple_path, None);
+        assert_eq!(
+            crate::config::LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:11434/v1", "external"),
+            "ollama"
+        );
+        // C2-H05: Cold 80B Magnitude shootout candidate under 8 GiB free RAM on 16 GiB VRAM MUST fail admission!
+        let mut mag80_full = crate::config::EquinoxConfig::default();
+        mag80_full.local_engine = build_isolated_shootout_candidate_cfg(
+            &base_le,
+            "magnitude",
+            "http://127.0.0.1:10100/inference/v1",
+            "qwen3-next-80b-a3b",
+        );
+        assert!(
+            crate::worker::evaluate_cold_load_ram_admission(&mag80_full, false, 8192, Some(16_384)).is_err(),
+            "C2-H05: Cold 80B Magnitude shootout candidate with 8 GiB free RAM MUST be blocked!"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

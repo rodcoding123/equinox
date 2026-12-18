@@ -4997,13 +4997,14 @@ impl Db {
         })
     }
 
-    /// M31-06 + L39-01: Filters `status = 'unread'` and `to_provider` directly in SQLite BEFORE
-    /// `LIMIT` and propagates row errors cleanly (zero silent `filter_map(|x| x.ok())`!).
-    pub fn list_agent_messages(
+    /// C2-L01: Paginated unread/all inbox query so callers filtering by repository identity can scan
+    /// past >128 unrelated messages without burying older relevant directives!
+    pub fn list_agent_messages_paged(
         &self,
         to_provider: Option<&str>,
         unread_only: bool,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<AgentMessage>> {
         let conn = self.conn.lock().unwrap();
         let tf = to_provider
@@ -5016,9 +5017,9 @@ impl Db {
                      FROM agent_messages
                      WHERE status = 'unread'
                        AND (LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all')
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2 OFFSET ?3",
                 )?;
-                stmt.query_map(params![target, limit as i64], Self::row_to_agent_message)?
+                stmt.query_map(params![target, limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             }
             (true, None) => {
@@ -5026,9 +5027,9 @@ impl Db {
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE status = 'unread'
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit as i64], Self::row_to_agent_message)?
+                stmt.query_map(params![limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             }
             (false, Some(target)) => {
@@ -5036,22 +5037,82 @@ impl Db {
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all'
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2 OFFSET ?3",
                 )?;
-                stmt.query_map(params![target, limit as i64], Self::row_to_agent_message)?
+                stmt.query_map(params![target, limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             }
             (false, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1 OFFSET ?2",
                 )?;
-                stmt.query_map(params![limit as i64], Self::row_to_agent_message)?
+                stmt.query_map(params![limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
         Ok(rows)
+    }
+
+    /// C2-H02: Detects whether ANY OTHER distinct checkout/lease/work-order path in Equinox shares
+    /// the same basename as `filter_norm`, making a bare single-segment mail alias (e.g. `"Equinox"`)
+    /// ambiguous between two different repositories (`D:/CompanyA/Equinox` vs `D:/CompanyB/Equinox`)!
+    pub fn has_distinct_repos_with_basename(
+        &self,
+        basename: &str,
+        filter_norm: &str,
+        case_insensitive: bool,
+    ) -> bool {
+        let base_trimmed = basename.trim();
+        if base_trimmed.is_empty() || filter_norm.trim().is_empty() {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap();
+        let queries = [
+            "SELECT DISTINCT repo_path FROM file_leases",
+            "SELECT DISTINCT repo_path FROM work_orders",
+            "SELECT DISTINCT repo_path FROM known_checkouts",
+        ];
+        for sql in queries {
+            let Ok(mut stmt) = conn.prepare(sql) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+                continue;
+            };
+            for rp in rows.flatten() {
+                let norm = crate::config::normalize_raw_dir_identity(&rp);
+                if norm.is_empty() || norm == filter_norm {
+                    continue;
+                }
+                let other_base = std::path::Path::new(&rp)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim();
+                let same_base = if case_insensitive {
+                    other_base.eq_ignore_ascii_case(base_trimmed)
+                } else {
+                    other_base == base_trimmed
+                };
+                if same_base {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// M31-06 + L39-01: Filters `status = 'unread'` and `to_provider` directly in SQLite BEFORE
+    /// `LIMIT` and propagates row errors cleanly (zero silent `filter_map(|x| x.ok())`!).
+    pub fn list_agent_messages(
+        &self,
+        to_provider: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AgentMessage>> {
+        self.list_agent_messages_paged(to_provider, unread_only, limit, 0)
     }
 
     /// M31-06 + M39-07 + CL-L38-02: Returns ALL unread messages inside the given eligibility window

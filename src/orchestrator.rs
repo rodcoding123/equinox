@@ -1197,11 +1197,17 @@ fn lease_repo_matches_filter(lease_repo: &str, filter_raw: &str) -> bool {
     false
 }
 
-/// H-02: Unambiguous project identity matching for Agent Mail:
+/// H-02 + C2-H02: Unambiguous project identity matching for Agent Mail:
 /// - `"global"` matches any repo.
+/// - Canonical scope keys (`repo:<hash>:<name>`) match strictly against `canonical_repo_scope(filter_raw)`.
 /// - Path-like project values (containing `/`, `\`, or `:`) MUST match canonically via `lease_repo_matches_filter`.
-/// - Bare single-segment project aliases match ONLY the target repo's final component, respecting filesystem case sensitivity.
-fn mail_project_matches_filter(mail_project: &str, filter_raw: &str) -> bool {
+/// - Bare single-segment aliases match ONLY when `!basename_is_ambiguous` (i.e. NO other distinct checkout
+///   shares the same basename!), preventing `D:/CompanyA/Equinox` <-> `D:/CompanyB/Equinox` cross-leakage!
+fn mail_project_matches_filter(
+    mail_project: &str,
+    filter_raw: &str,
+    basename_is_ambiguous: bool,
+) -> bool {
     let trimmed = mail_project.trim();
     if trimmed.is_empty() {
         return false;
@@ -1209,8 +1215,14 @@ fn mail_project_matches_filter(mail_project: &str, filter_raw: &str) -> bool {
     if trimmed.eq_ignore_ascii_case("global") {
         return true;
     }
+    if trimmed.starts_with("repo:") {
+        return trimmed == crate::config::canonical_repo_scope(filter_raw);
+    }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':') {
         return lease_repo_matches_filter(trimmed, filter_raw);
+    }
+    if basename_is_ambiguous {
+        return false;
     }
     let f_base = Path::new(filter_raw)
         .file_name()
@@ -1228,25 +1240,53 @@ fn mail_project_matches_filter(mail_project: &str, filter_raw: &str) -> bool {
 }
 
 /// Repo-scoped orchestrator context snippet: when `repo_filter` is `Some(path)`, ONLY includes
-/// File Leases for that exact canonical repository (and for `local` workers, only unread messages
-/// matching that project or `"global"`), querying a wide unread window BEFORE filtering (`L-01`).
+/// File Leases for that exact canonical repository and paginates unread inbox messages until
+/// 4 matching directives are collected (never buried behind 128+ unrelated messages — `C2-L01`!).
 pub fn build_orchestrator_context_snippet_for_repo(
     db: &Db,
     caller_provider: &str,
     repo_filter: Option<&str>,
 ) -> String {
     let filter_trimmed = repo_filter.map(str::trim).filter(|s| !s.is_empty());
-    // L-01: Fetch a wide unread window before repo filtering so unrelated inbox traffic cannot bury relevant messages!
-    let fetch_limit = if filter_trimmed.is_some() { 128 } else { 16 };
-    let mut unread = db
-        .list_agent_messages(Some(caller_provider), true, fetch_limit)
-        .unwrap_or_default();
+    let mut unread = Vec::new();
     if let Some(rf) = filter_trimmed {
-        if caller_provider.eq_ignore_ascii_case("local") {
-            unread.retain(|m| mail_project_matches_filter(&m.project, rf));
+        let f_norm = crate::config::normalize_raw_dir_identity(rf);
+        let f_base = Path::new(rf)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        let ci = repo_is_case_insensitive(Some(Path::new(rf)));
+        let ambiguous = db.has_distinct_repos_with_basename(f_base, &f_norm, ci);
+        let is_local = caller_provider.eq_ignore_ascii_case("local");
+        let page_size = 64usize;
+        let mut offset = 0usize;
+        loop {
+            let page = db
+                .list_agent_messages_paged(Some(caller_provider), true, page_size, offset)
+                .unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            for m in page {
+                if !is_local || mail_project_matches_filter(&m.project, rf, ambiguous) {
+                    unread.push(m);
+                    if unread.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if unread.len() >= 4 || page_len < page_size || offset >= 2048 {
+                break;
+            }
+            offset += page_size;
         }
+    } else {
+        unread = db
+            .list_agent_messages(Some(caller_provider), true, 4)
+            .unwrap_or_default();
     }
-    unread.truncate(4);
     let mut leases = db.list_active_leases(None).unwrap_or_default();
     if let Some(rf) = filter_trimmed {
         leases.retain(|l| lease_repo_matches_filter(&l.repo_path, rf));
@@ -1368,11 +1408,32 @@ mod tests {
             "H-02: Lease from distinct path with identical basename MUST NOT match!"
         );
         // Path-like mail project from CompanyB/Equinox MUST NOT match Projects/Equinox!
-        assert!(!mail_project_matches_filter("D:/CompanyB/Equinox", "D:/Projects/Equinox"));
-        assert!(mail_project_matches_filter("D:/Projects/Equinox", "D:/Projects/Equinox"));
-        assert!(mail_project_matches_filter("global", "D:/Projects/Equinox"));
+        assert!(!mail_project_matches_filter("D:/CompanyB/Equinox", "D:/Projects/Equinox", true));
+        assert!(mail_project_matches_filter("D:/Projects/Equinox", "D:/Projects/Equinox", true));
+        assert!(mail_project_matches_filter("global", "D:/Projects/Equinox", true));
+        // C2-H02: Bare alias `"Equinox"` MUST NOT match when both `Projects/Equinox` and `CompanyB/Equinox` exist!
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "claude".into(),
+                to_provider: "local".into(),
+                project: Some("Equinox".into()),
+                subject: "AMBIGUOUS_BARE_ALIAS_SECRET".into(),
+                body: "Must not leak when two repos share basename Equinox".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        let ambig_snip = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
+        assert!(
+            !ambig_snip.contains("AMBIGUOUS_BARE_ALIAS_SECRET"),
+            "C2-H02: Ambiguous bare alias MUST NOT match when two distinct repos share basename!"
+        );
 
-        // L-01: Relevant directive MUST NOT disappear behind 10 unrelated newer messages!
+        // C2-L01: Relevant directive MUST NOT disappear behind 140 unrelated newer messages!
         let _ = send_agent_message(
             &db,
             &tx,
@@ -1388,7 +1449,7 @@ mod tests {
                 session_claim_token: None,
             },
         );
-        for i in 0..10 {
+        for i in 0..140 {
             let _ = send_agent_message(
                 &db,
                 &tx,
@@ -1408,10 +1469,10 @@ mod tests {
         let eq_snip_after_noise = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
         assert!(
             eq_snip_after_noise.contains("CRITICAL_EQUINOX_DIRECTIVE"),
-            "L-01: Relevant directive MUST survive behind 10 unrelated messages!"
+            "C2-L01: Relevant directive MUST survive behind 140 unrelated messages!"
         );
         assert!(
-            !eq_snip_after_noise.contains("Noise #9"),
+            !eq_snip_after_noise.contains("Noise #139"),
             "H-02: Unrelated project mail MUST be excluded!"
         );
 
@@ -2178,13 +2239,17 @@ pub async fn build_live_topology_snapshot_with_epoch(
     } else {
         None
     };
+    let mag_endpoint = mag_backend
+        .map(|b| b.endpoint.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
+    // C2-L03: Derive dashboard URL from the validated discovered Magnitude endpoint origin!
+    let mag_dashboard_url = crate::llm::endpoint_origin_base(&mag_endpoint)
+        .unwrap_or_else(|| "http://127.0.0.1:10100".to_string());
     let magnitude_status = Some(MagnitudeTopologyStatus {
         installed: mag_installed,
         online: mag_online,
-        endpoint: mag_backend
-            .map(|b| b.endpoint.clone())
-            .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string()),
-        dashboard_url: "http://127.0.0.1:10100".to_string(),
+        endpoint: mag_endpoint,
+        dashboard_url: mag_dashboard_url,
         models_count: mag_backend.map(|b| b.models.len()).unwrap_or(0),
         models: mag_backend.map(|b| b.models.clone()).unwrap_or_default(),
         coder_lane_active: mag_coder_active,

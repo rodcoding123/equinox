@@ -727,13 +727,18 @@ impl LocalEngineConfig {
         Ok(s)
     }
 
-    /// Returns `true` when `endpoint` targets a Magnitude local inference server (`:10100` or exact `/inference/v1` path).
+    /// C2-M04: Returns `true` when `endpoint` canonically targets a Magnitude server:
+    /// exact port `:10100`, OR exact path `/inference/v1` on a non-reserved port (never collides with
+    /// Ollama `:11434`, llama-server `:8080`, or LM Studio `:1234`).
     pub fn is_magnitude_endpoint(endpoint: &str) -> bool {
         let Ok(url) = Self::parse_http_endpoint_url(endpoint) else {
             return false;
         };
         if url.port() == Some(10100) {
             return true;
+        }
+        if matches!(url.port(), Some(11434 | 8080 | 1234)) {
+            return false;
         }
         let path_trimmed = url.path().trim_end_matches('/');
         path_trimmed.eq_ignore_ascii_case("/inference/v1")
@@ -768,19 +773,69 @@ impl LocalEngineConfig {
         }
     }
 
-    /// Classifies an endpoint + mode into a canonical backend identifier using parsed URL boundaries.
+    /// C2-M04 + C2-M07: Single mutually exclusive canonical backend classification.
+    /// Explicit known backend ports ALWAYS win over inherited `mode == "managed_llama_server"` so
+    /// Ollama (`:11434`), Magnitude (`:10100`), and LM Studio (`:1234`) are never misclassified!
     pub fn backend_kind_for_endpoint(endpoint: &str, mode: &str) -> &'static str {
         if Self::is_magnitude_endpoint(endpoint) {
             "magnitude"
-        } else if mode == "managed_llama_server" || Self::is_llama_server_endpoint(endpoint) {
-            "llama-server"
         } else if Self::is_ollama_endpoint(endpoint) {
             "ollama"
         } else if Self::is_lm_studio_endpoint(endpoint) {
             "lm-studio"
+        } else if Self::is_llama_server_endpoint(endpoint) || mode == "managed_llama_server" {
+            "llama-server"
         } else {
             "custom"
         }
+    }
+
+    /// C2-H01: Centralized primary-endpoint setter — normalizes endpoint and AUTOMATICALLY clears
+    /// `api_key` whenever the canonical `(scheme, host, port)` origin changes!
+    pub fn set_primary_endpoint(&mut self, new_endpoint: String, new_mode: Option<&str>) {
+        let prev_origin = Self::endpoint_origin(&self.endpoint);
+        let eff_mode = new_mode.unwrap_or(&self.mode).to_string();
+        let norm = EquinoxConfig::normalize_local_endpoint(&new_endpoint, &eff_mode);
+        let next_origin = Self::endpoint_origin(&norm);
+        if next_origin != prev_origin {
+            self.api_key = None;
+        }
+        self.endpoint = norm;
+        if let Some(m) = new_mode {
+            self.mode = m.to_string();
+        }
+    }
+
+    /// C2-H01: Centralized coder-endpoint setter — clears `coder_api_key` whenever the coder origin changes!
+    pub fn set_coder_endpoint(
+        &mut self,
+        new_endpoint: Option<String>,
+        new_backend: Option<String>,
+    ) {
+        let prev_origin = self
+            .coder_endpoint
+            .as_deref()
+            .and_then(Self::endpoint_origin);
+        let norm_ep = new_endpoint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| EquinoxConfig::normalize_local_endpoint(&s, "external"));
+        let next_origin = norm_ep.as_deref().and_then(Self::endpoint_origin);
+        if next_origin != prev_origin {
+            self.coder_api_key = None;
+        }
+        self.coder_endpoint = norm_ep;
+        self.coder_backend = new_backend
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// Clears the entire dedicated coder lane including any coder-scoped credential (`C2-H01`).
+    pub fn clear_coder_lane(&mut self) {
+        self.coder_model = None;
+        self.coder_endpoint = None;
+        self.coder_backend = None;
+        self.coder_api_key = None;
     }
 
     /// Returns `true` when Dual-Lane routing is active (coder lane uses a distinct model, endpoint, or backend).
@@ -1387,6 +1442,23 @@ static MAGNITUDE_HW_CACHE: std::sync::OnceLock<
 static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+fn kill_process_tree_and_reap(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid = child.id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_readonly_cli_json_bounded(
     bin: &str,
     args: &[&str],
@@ -1409,10 +1481,11 @@ fn run_readonly_cli_json_bounded(
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
 
-    // M-01: Concurrently drain stdout on a dedicated thread with a strict byte cap so large JSON
-    // payloads (>64 KiB pipe buffer) NEVER deadlock waiting for child exit AND runaway output is cut off!
+    // M-01 + C2-M01: Concurrently drain stdout on a detached reader thread with a strict byte cap
+    // and bounded timeout — NEVER block on `reader_handle.join()` when a timeout, overflow, or
+    // descendant holding an inherited stdout handle occurs!
     let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(1);
-    let reader_handle = std::thread::spawn(move || {
+    let _reader_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut limited = stdout.take(MAX_CLI_JSON_BYTES + 1);
         let res = match limited.read_to_end(&mut buf) {
@@ -1429,10 +1502,8 @@ fn run_readonly_cli_json_bounded(
         if reader_result.is_none() {
             if let Ok(res) = rx.try_recv() {
                 if res.is_none() {
-                    // Stdout overflowed 256 KiB cap — terminate & reap immediately!
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader_handle.join();
+                    // Stdout overflowed 256 KiB cap — terminate process tree & return immediately!
+                    kill_process_tree_and_reap(&mut child);
                     return None;
                 }
                 reader_result = Some(res);
@@ -1442,49 +1513,39 @@ fn run_readonly_cli_json_bounded(
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader_handle.join();
+                    kill_process_tree_and_reap(&mut child);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
+                kill_process_tree_and_reap(&mut child);
                 return None;
             }
         }
     };
 
     if !exit_ok {
-        let _ = reader_handle.join();
         return None;
     }
 
     let bytes = match reader_result {
         Some(Some(b)) => b,
-        Some(None) => {
-            let _ = reader_handle.join();
-            return None;
-        }
+        Some(None) => return None,
         None => {
+            // Bounded wait for EOF even if an orphaned descendant kept stdout open (`C2-M01`)!
             let rem = deadline
                 .saturating_duration_since(std::time::Instant::now())
-                .max(std::time::Duration::from_millis(150));
+                .min(std::time::Duration::from_millis(250));
             match rx.recv_timeout(rem) {
                 Ok(Some(b)) => b,
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader_handle.join();
+                    kill_process_tree_and_reap(&mut child);
                     return None;
                 }
             }
         }
     };
-    let _ = reader_handle.join();
     let text = String::from_utf8_lossy(&bytes);
     serde_json::from_str::<serde_json::Value>(text.trim()).ok()
 }
@@ -1938,6 +1999,31 @@ pub fn is_inside_worktree_container(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// C2-H02: Deterministic, collision-free repository scope key (`repo:<12-hex-hash>:<basename>`)
+/// so distinct repositories with identical basenames (`D:/CompanyA/Equinox` vs `D:/CompanyB/Equinox`)
+/// NEVER share memory namespaces!
+pub fn canonical_repo_scope(repo_path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let p = Path::new(repo_path);
+    let root = resolve_git_toplevel_path(p)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|| repo_path.to_string());
+    let norm = normalize_raw_dir_identity(&root);
+    if norm.is_empty() {
+        return "global".to_string();
+    }
+    let base = Path::new(&root)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo");
+    let mut hasher = Sha256::new();
+    hasher.update(norm.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    format!("repo:{}:{base}", &hex[..12])
 }
 
 /// H34-01 + H36-01: Normalizes a raw directory path WITHOUT Git-root folding so durable checkout
@@ -4236,25 +4322,63 @@ mod tests {
 
     #[test]
     fn readonly_cli_json_drains_large_pipe_and_enforces_cap() {
-        // M-01: Verify >80 KiB JSON stdout drains without pipe-buffer deadlock, and >300 KiB is rejected!
+        // M-01 + C2-M01 + C2-L02: Mandatory assertions (NO `if let Some` silent skip!) verifying:
+        // 1) >80 KiB JSON stdout drains without pipe-buffer deadlock
+        // 2) >300 KiB stdout is rejected cleanly
+        // 3) Contradictory port/path backend classification (`C2-M04`) and `set_primary_endpoint` key clearing (`C2-H01`)
+        // 4) Collision-free `canonical_repo_scope` (`C2-H02`)
         #[cfg(windows)]
-        let (bin, ok_args, big_args): (&str, Vec<&str>, Vec<&str>) = (
-            "pwsh",
-            vec!["-NoProfile", "-Command", "$p = 'x' * 90000; Write-Output ('{\"pad\":\"' + $p + '\"}')"],
-            vec!["-NoProfile", "-Command", "$p = 'x' * 310000; Write-Output ('{\"pad\":\"' + $p + '\"}')"],
+        let (bin, ok_args, big_args, hang_args): (&str, Vec<&str>, Vec<&str>, Vec<&str>) = (
+            "powershell",
+            vec!["-NoProfile", "-Command", "$p = 'x' * 90000; [Console]::Out.Write('{\"pad\":\"' + $p + '\"}')"],
+            vec!["-NoProfile", "-Command", "$p = 'x' * 310000; [Console]::Out.Write('{\"pad\":\"' + $p + '\"}')"],
+            vec!["-NoProfile", "-Command", "Start-Sleep -Seconds 10; [Console]::Out.Write('{\"ok\":true}')"],
         );
         #[cfg(not(windows))]
-        let (bin, ok_args, big_args): (&str, Vec<&str>, Vec<&str>) = (
+        let (bin, ok_args, big_args, hang_args): (&str, Vec<&str>, Vec<&str>, Vec<&str>) = (
             "sh",
             vec!["-c", "printf '{\"pad\":\"%090000d\"}' 0"],
             vec!["-c", "printf '{\"pad\":\"%0310000d\"}' 0"],
+            vec!["-c", "sleep 10; printf '{\"ok\":true}'"],
         );
-        if let Some(val) = run_readonly_cli_json_bounded(bin, &ok_args, 5000) {
-            assert_eq!(val["pad"].as_str().map(str::len), Some(90_000));
-            assert!(
-                run_readonly_cli_json_bounded(bin, &big_args, 5000).is_none(),
-                "M-01: CLI output exceeding 256 KiB cap MUST be rejected!"
-            );
-        }
+        let val = run_readonly_cli_json_bounded(bin, &ok_args, 8000)
+            .expect("C2-L02: >80 KiB JSON drain MUST succeed (mandatory assertion)!");
+        assert_eq!(val["pad"].as_str().map(str::len), Some(90_000));
+        assert!(
+            run_readonly_cli_json_bounded(bin, &big_args, 8000).is_none(),
+            "M-01: CLI output exceeding 256 KiB cap MUST be rejected!"
+        );
+        let t0 = std::time::Instant::now();
+        assert!(
+            run_readonly_cli_json_bounded(bin, &hang_args, 350).is_none(),
+            "C2-M01: Timed-out subprocess MUST return None!"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(4),
+            "C2-M01: Timed-out subprocess MUST return promptly without hanging!"
+        );
+
+        // C2-M04: Ollama port with `/inference/v1` path MUST NOT classify as BOTH Ollama and Magnitude!
+        let dual_ep = "http://127.0.0.1:11434/inference/v1";
+        assert!(LocalEngineConfig::is_ollama_endpoint(dual_ep));
+        assert!(!LocalEngineConfig::is_magnitude_endpoint(dual_ep));
+        assert_eq!(LocalEngineConfig::backend_kind_for_endpoint(dual_ep, "managed_llama_server"), "ollama");
+        assert_eq!(
+            LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:1234/v1", "managed_llama_server"),
+            "lm-studio"
+        );
+
+        // C2-H01: `set_primary_endpoint` clears `api_key` when origin changes, keeps when origin matches!
+        let mut le = EquinoxConfig::default().local_engine;
+        le.endpoint = "https://remote.example/v1".into();
+        le.api_key = Some("sk-remote".into());
+        le.set_primary_endpoint("http://127.0.0.1:11434/v1".into(), Some("auto"));
+        assert_eq!(le.api_key, None, "C2-H01: Changing primary origin MUST clear primary api_key!");
+
+        // C2-H02: Same-basename repos MUST produce distinct canonical memory scopes!
+        let s_a = canonical_repo_scope("D:/CompanyA/Equinox");
+        let s_b = canonical_repo_scope("D:/CompanyB/Equinox");
+        assert_ne!(s_a, s_b, "C2-H02: Same-basename repos MUST NOT share a memory scope!");
+        assert!(s_a.starts_with("repo:") && s_b.starts_with("repo:"));
     }
 }

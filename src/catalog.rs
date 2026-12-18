@@ -1194,15 +1194,21 @@ pub fn recommend_for_hardware_with_backends(
                     let headroom = round1((usable_vram_gb - total_needed).max(0.0));
                     let spill = round1((total_needed - usable_vram_gb).max(0.0));
                     if spill <= 0.0 {
+                        // C2-M03: Align catalog placement with runtime `config::estimated_model_placement` —
+                        // Magnitude MoEs keep conservative tiered `VramRam` classification until runtime
+                        // zero-spill telemetry is confirmed!
                         (
                             "ideal".to_string(),
-                            "100% VRAM (Magnitude)".to_string(),
-                            format!("{:.1} GB + {:.1} GB ctx cabem inteiros na GPU ({:.1} GB livres)", m.size_gb, m.kv_cache_gb, headroom),
+                            "VRAM + RAM (Magnitude)".to_string(),
+                            format!(
+                                "{:.1} GB + {:.1} GB ctx com folga na GPU ({:.1} GB) + tiering dinâmico Magnitude",
+                                m.size_gb, m.kv_cache_gb, headroom
+                            ),
                             total_needed,
                             0.0,
                             headroom,
                             40,
-                            crate::config::ModelPlacement::VramOnly,
+                            crate::config::ModelPlacement::VramRam,
                         )
                     } else if effective_vram_gb >= m.min_vram_gb && ram_gb >= m.min_ram_gb {
                         let uses_nvme = spill > (ram_gb * 0.55);

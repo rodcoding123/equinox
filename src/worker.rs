@@ -179,9 +179,9 @@ impl Drop for QueueSlotGuard {
     }
 }
 
-/// H-03: Pure cold-load RAM admission check for the resolved coder lane.
+/// H-03 + C2-H05: Pure cold-load RAM admission check for the resolved coder/candidate lane.
 /// Exempts admission ONLY when `coder_model_resident == true` (exact model on exact backend verified loaded).
-fn evaluate_cold_load_ram_admission(
+pub fn evaluate_cold_load_ram_admission(
     cfg: &EquinoxConfig,
     coder_model_resident: bool,
     ram_available_mb: u64,
@@ -197,6 +197,44 @@ fn evaluate_cold_load_ram_admission(
     } else {
         Err((min_ram, spill_mb))
     }
+}
+
+/// C2-H05: Shared spill-aware cold-load RAM admission guard reused by BOTH worker queue admission
+/// and AutoResearch shootout candidates!
+pub async fn check_candidate_cold_load_admission(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> std::result::Result<(), String> {
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let resident = engine.is_model_resident(&coder_cfg).await;
+    let hw = crate::config::detect_hardware();
+    let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+    match evaluate_cold_load_ram_admission(cfg, resident, hw.ram_available_mb, vram_total) {
+        Ok(()) => Ok(()),
+        Err((min_ram, spill_mb)) => Err(format!(
+            "RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB · spill ~{:.1} GB) para carregar `{}`",
+            hw.ram_available_mb as f64 / 1024.0,
+            min_ram as f64 / 1024.0,
+            spill_mb as f64 / 1024.0,
+            coder_cfg.model
+        )),
+    }
+}
+
+/// M-08 + C2-M06: Finalizes `wo.verify_passed` ensuring a failed optional verification followed by
+/// an unverified edit NEVER disappears into `None` (unverified success)!
+fn resolve_final_verify_passed(
+    last_verify_passed: Option<bool>,
+    last_optional_verify_passed: Option<bool>,
+    had_optional_verify_failure: bool,
+) -> Option<bool> {
+    last_verify_passed.or_else(|| {
+        if last_optional_verify_passed == Some(false) || had_optional_verify_failure {
+            Some(false)
+        } else {
+            None
+        }
+    })
 }
 
 /// M-08: Evaluates whether verification is currently failing for the LATEST edit generation,
@@ -1063,14 +1101,13 @@ pub async fn execute_work_order(
     };
     let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
 
-    let scope = repo
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("global");
     let repo_filter_str = effective_repo_root.to_string_lossy().to_string();
+    // C2-H02: Derive deterministic collision-free scope key (`repo:<hash>:<basename>`) instead of
+    // bare `repo.file_name()` so `D:/CompanyA/Equinox` and `D:/CompanyB/Equinox` NEVER collide!
+    let scope = crate::config::canonical_repo_scope(&repo_filter_str);
     let digest = brain::build_compact_digest_for_repo(
         &db,
-        Some(scope),
+        Some(&scope),
         Some(&repo_filter_str),
         "local",
         2400,
@@ -1158,10 +1195,11 @@ Rules:
     let mut last_verify_failure_category: Option<WorkOrderFailureCategory> = None;
     let mut last_verified_patch_sha: Option<String> = None;
     let mut in_place_verify_digest: Option<String> = None;
-    // M-08: Track edit and verification generations separately for official vs optional commands!
+    // M-08 + C2-M06: Track edit/verify generations AND outstanding optional failure obligation separately!
     let mut edit_gen: u64 = 0;
     let mut official_verify_gen: Option<u64> = None;
     let mut optional_verify_gen: Option<u64> = None;
+    let mut had_optional_verify_failure = false;
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
@@ -1333,7 +1371,8 @@ Rules:
                     || lower.starts_with("next, ")
                     || lower.starts_with("let me ")
                     || lower.starts_with("agora vou"));
-            let unverified_edits = edited_since_official && wo.verify_cmd.is_some();
+            let unverified_edits = (edited_since_official && wo.verify_cmd.is_some())
+                || (had_optional_verify_failure && optional_verify_gen != Some(edit_gen));
             let rem_secs_turn = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
 
             // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop (own budget — L16-01!) OR prose-only turn while verification is failing!
@@ -1667,6 +1706,9 @@ Rules:
                     optional_verify_gen = None;
                     last_verify_passed = Some(ok);
                     last_optional_verify_passed = None;
+                    if ok {
+                        had_optional_verify_failure = false;
+                    }
                     last_verify_output = Some(output.clone());
                     last_verify_failure_category = verify_fail_cat;
                     last_verified_patch_sha = if ok && wo.worktree_path.is_some() {
@@ -1692,19 +1734,23 @@ Rules:
                         }
                     }
                 } else {
-                    // M15-04 + M19-03 + M21-01 + M-08: Track executed optional verification at current edit_gen
-                    // WITHOUT overwriting an outstanding official verification failure category!
+                    // M15-04 + M19-03 + M21-01 + M-08 + C2-M06: Track executed optional verification at current
+                    // edit_gen AND retain `had_optional_verify_failure` until a fresh verify actually PASSES!
                     optional_verify_gen = Some(edit_gen);
                     last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     if !ok {
+                        had_optional_verify_failure = true;
                         if last_verify_passed.is_none() {
                             last_verify_failure_category = verify_fail_cat;
                         }
                         last_verified_patch_sha = None;
                         in_place_verify_digest = None;
-                    } else if last_verify_passed.is_none() {
-                        last_verify_failure_category = None;
+                    } else {
+                        had_optional_verify_failure = false;
+                        if last_verify_passed.is_none() {
+                            last_verify_failure_category = None;
+                        }
                     }
                 }
             }
@@ -1737,11 +1783,12 @@ Rules:
                     }));
                     continue;
                 }
-                // Unverified Edits Gate: if the worker edited files after the last official verify run,
-                // ask it to run `run_verify` NOW instead of feeding stale pre-edit failure output!
+                // Unverified Edits Gate (`C2-M06`): if the worker edited files after an official verify
+                // OR after a failing optional verify without re-verifying, require `run_verify` NOW!
                 let edited_since_official = edit_gen > 0 && official_verify_gen != Some(edit_gen);
-                if edited_since_official
-                    && wo.verify_cmd.is_some()
+                let unverified_after_opt_fail =
+                    had_optional_verify_failure && optional_verify_gen != Some(edit_gen);
+                if ((edited_since_official && wo.verify_cmd.is_some()) || unverified_after_opt_fail)
                     && nudged_verify_repair_count < 2
                     && step < wo.max_steps
                     && rem_secs >= 20
@@ -1998,15 +2045,13 @@ Rules:
         }
     }
 
-    // M15-04: Official `last_verify_passed` is authoritative; a failed optional verify blocks clean
-    // success, while a passing optional verify clears the failure without forging `Some(true)`.
-    wo.verify_passed = last_verify_passed.or_else(|| {
-        if last_optional_verify_passed == Some(false) {
-            Some(false)
-        } else {
-            None
-        }
-    });
+    // M15-04 + C2-M06: Official `last_verify_passed` is authoritative; a failed optional verify
+    // (even if followed by an unverified edit!) blocks clean success until a fresh verify passes!
+    wo.verify_passed = resolve_final_verify_passed(
+        last_verify_passed,
+        last_optional_verify_passed,
+        had_optional_verify_failure,
+    );
     wo.verify_output = last_verify_output;
 
     if is_git {
@@ -6617,79 +6662,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[tokio::test]
-    async fn magnitude_cycle2_cold_load_ram_admission_and_optional_verify_self_repair_gate() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // H-03: Primary Ollama daemon online with small fast model, Coder lane set to cold 80B Magnitude MoE ->
-        // `is_model_resident(&coder_cfg)` MUST return `false`, and RAM admission MUST reject insufficient RAM!
-        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ollama_addr = ollama_listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            for _ in 0..4 {
-                if let Ok((mut sock, _)) = ollama_listener.accept().await {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.starts_with("GET /api/ps") {
-                        r#"{"models":[{"name":"granite4:tiny-h"}]}"#
-                    } else {
-                        r#"{"object":"list","data":[{"id":"granite4:tiny-h"}]}"#
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            }
-        });
-
-        let mut cfg = EquinoxConfig::default();
-        cfg.local_engine.mode = "external".into();
-        cfg.local_engine.endpoint = format!("http://{}/v1", ollama_addr);
-        cfg.local_engine.model = "granite4:tiny-h".into();
-        cfg.local_engine.coder_backend = Some("magnitude".into());
-        cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".into());
-        cfg.local_engine.coder_model = Some("qwen3-next-80b-a3b".into());
-
-        let engine = LocalEngineManager::new_for_test(
-            &cfg.local_engine,
-            Some(16_384),
-            Some(format!("http://{}", ollama_addr)),
-        );
-        // Primary Ollama is reachable and `status` would be "ready", yet coder lane is NOT resident!
-        let coder_cfg = cfg.local_engine.for_coder_role();
-        let resident = engine.is_model_resident(&coder_cfg).await;
-        assert!(!resident, "H-03: Cold Magnitude 80B coder MUST NOT be treated as resident!");
-        let admission = evaluate_cold_load_ram_admission(&cfg, resident, 4096, Some(16_384));
-        assert!(
-            admission.is_err(),
-            "H-03: Cold 80B Magnitude load with only 4 GiB free RAM MUST fail admission!"
-        );
-        srv.abort();
-
-        // M-08: Optional `run_verify` failure after edit on `verify_cmd = None` job MUST trigger Self-Repair Gate,
-        // and a subsequent edit MUST invalidate the stale optional failure!
-        assert!(
-            verify_failure_is_fresh(1, None, None, Some(1), Some(false)),
-            "M-08: Fresh optional verify failure at edit_gen=1 MUST trigger Self-Repair Gate!"
-        );
-        assert!(
-            !verify_failure_is_fresh(2, None, None, Some(1), Some(false)),
-            "M-08: Post-failure edit (edit_gen=2) MUST invalidate stale optional failure from edit_gen=1!"
-        );
-        assert!(
-            !verify_failure_is_fresh(2, Some(1), Some(false), None, None),
-            "M-08: Post-failure edit MUST also invalidate stale official failure from edit_gen=1!"
-        );
-        assert!(
-            verify_failure_is_fresh(2, Some(2), Some(false), None, None),
-            "Fresh official verify failure at edit_gen=2 MUST trigger Self-Repair Gate!"
-        );
-    }
 }
 
 /// Strips accidental `read_file` line-number prefixes (`"42: code"`) ONLY when every
@@ -7674,5 +7646,58 @@ mod cycle7_verify_tests {
             verify_failure_is_fresh(2, Some(2), Some(false), None, None),
             "Fresh official verify failure at edit_gen=2 MUST trigger Self-Repair Gate!"
         );
+        // C2-M06: A failed optional verify followed by an unverified edit MUST NOT disappear into `None` (unverified success)!
+        assert_eq!(
+            resolve_final_verify_passed(None, None, true),
+            Some(false),
+            "C2-M06: Outstanding optional verify failure after unverified edit MUST finalize as Some(false)!"
+        );
+        assert_eq!(
+            resolve_final_verify_passed(None, Some(true), false),
+            None,
+            "Fresh passing optional verify clears the failure obligation cleanly without forging Some(true)"
+        );
+
+        // C2-H02: Production worker scope derivation MUST isolate same-basename repositories (`CompanyA/Equinox` vs `CompanyB/Equinox`)!
+        let dir_iso = std::env::temp_dir().join(format!("eq_c3_worker_iso_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir_iso).unwrap();
+        let db_iso = Db::open(&dir_iso.join("iso.db")).unwrap();
+        let scope_a = crate::config::canonical_repo_scope("D:/CompanyA/Equinox");
+        let scope_b = crate::config::canonical_repo_scope("D:/CompanyB/Equinox");
+        assert_ne!(scope_a, scope_b);
+        let _ = db_iso.insert_memory(crate::db::NewMemory {
+            kind: "project".into(),
+            scope: scope_b.clone(),
+            title: "REPO_B_PRIVATE_MEMORY".into(),
+            content: "Secret architecture of CompanyB Equinox".into(),
+            source_provider: "claude".into(),
+            tags: vec![],
+            pinned: false,
+        });
+        let _ = db_iso.insert_memory(crate::db::NewMemory {
+            kind: "project".into(),
+            scope: "Equinox".into(),
+            title: "LEGACY_BARE_EQUINOX_MEMORY".into(),
+            content: "Legacy colliding bare alias memory".into(),
+            source_provider: "claude".into(),
+            tags: vec![],
+            pinned: false,
+        });
+        let digest_a = brain::build_compact_digest_for_repo(
+            &db_iso,
+            Some(&scope_a),
+            Some("D:/CompanyA/Equinox"),
+            "local",
+            4000,
+        )
+        .unwrap();
+        assert!(
+            !digest_a.markdown.contains("REPO_B_PRIVATE_MEMORY")
+                && !digest_a.markdown.contains("LEGACY_BARE_EQUINOX_MEMORY"),
+            "C2-H02: Canonical worker scope MUST isolate CompanyA/Equinox from CompanyB and bare `Equinox` memories!\n{}",
+            digest_a.markdown
+        );
+        drop(db_iso);
+        let _ = std::fs::remove_dir_all(&dir_iso);
     }
 }

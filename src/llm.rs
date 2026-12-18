@@ -56,9 +56,75 @@ enum ActiveGpuLane {
     Other,
 }
 
+#[derive(Debug, Clone)]
+enum OllamaInventoryProbe {
+    Offline,
+    Ready(Vec<String>),
+    Malformed(String),
+    Error(String),
+}
+
 struct ResidencyState {
     active_lane: ActiveGpuLane,
-    owned_ollama_models: std::collections::HashSet<String>,
+    /// C2-H04: Models verified to have been loaded by Equinox, keyed by `(origin_lower, model_lower)`.
+    owned_ollama_models: std::collections::HashSet<(String, String)>,
+    /// C2-H04: Models observed resident BEFORE Equinox used them (belonging to another application!).
+    externally_owned_ollama_models: std::collections::HashSet<(String, String)>,
+    /// C2-H04: Preserves the actual Ollama origin (including non-default loopback ports) across transitions.
+    last_known_ollama_origin: Option<String>,
+    last_reconciled_at: Option<Instant>,
+}
+
+/// C2-H03: Cross-process OS advisory file lock so independent Equinox processes (`equinox serve`,
+/// `equinox mcp`, `equinox review`, `equinox wiki`) serialize GPU lane transitions and never load
+/// conflicting VRAM backends concurrently.
+struct CrossProcessGpuLock {
+    file: std::fs::File,
+}
+
+impl CrossProcessGpuLock {
+    async fn acquire(path: Option<std::path::PathBuf>, exclusive: bool) -> Result<Option<Self>> {
+        let Some(p) = path else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || -> Result<Self> {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&p)
+                .with_context(|| format!("Falha ao abrir lock IPC de GPU em {}", p.display()))?;
+            if exclusive {
+                file.lock()
+                    .with_context(|| format!("Falha ao adquirir lock exclusivo de GPU em {}", p.display()))?;
+            } else {
+                file.lock_shared()
+                    .with_context(|| format!("Falha ao adquirir lock compartilhado de GPU em {}", p.display()))?;
+            }
+            Ok(Self { file })
+        })
+        .await
+        .context("Task de lock IPC de GPU falhou")?
+        .map(Some)
+    }
+}
+
+impl Drop for CrossProcessGpuLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// C2-H03: RAII GPU residency lease held by Arena and external callers so every local GPU warmup
+/// and inference turn participates in the single shared coordinator (in-process + cross-process).
+pub struct ExternalGpuGuard<'a> {
+    _guard: tokio::sync::RwLockReadGuard<'a, ResidencyState>,
+    _ipc: Option<CrossProcessGpuLock>,
+    pub was_preloaded_externally: bool,
 }
 
 #[derive(Clone)]
@@ -68,14 +134,15 @@ pub struct LocalEngineManager {
     loopback_client: Client,
     inner: Arc<RwLock<InnerState>>,
     start_lock: Arc<Mutex<()>>,
-    /// H-04: Unified GPU residency coordinator shared by workers, compression, shadow review, Arena, and AutoResearch.
-    /// Compatible concurrent requests hold READ guards; incompatible backend transitions take a WRITE guard
-    /// (waiting for active requests to finish, verifying eviction, and atomically downgrading to READ).
+    /// H-04 + C2-H03: Unified GPU residency coordinator shared by workers, compression, shadow review,
+    /// managed llama-server lifecycle, Arena, and AutoResearch.
     residency_lock: Arc<RwLock<ResidencyState>>,
     in_flight: Arc<AtomicUsize>,
     /// H-07: Optional injected hardware VRAM total (MiB) and Ollama base URL for isolated deterministic tests.
     vram_override_mb: Option<u64>,
     ollama_base_override: Option<String>,
+    /// C2-H03: Cross-process advisory lock path (`~/.equinox/gpu_residency.lock` in prod; injected in tests).
+    ipc_lock_path: Option<std::path::PathBuf>,
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -85,25 +152,39 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// M-02: Streaming bounded HTTP body reader that rejects excessive declared `Content-Length`
-/// immediately and stops reading as soon as cumulative bytes exceed `max_bytes`.
+/// M-02 + C2-M02: Streaming bounded HTTP body reader that rejects excessive declared `Content-Length`
+/// immediately, aborts on cumulative cap overflow, AND explicitly returns `Err` on transfer/chunk
+/// stream errors (NEVER treating a broken transfer as clean EOF!).
 pub async fn read_response_bytes_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
-            return None;
+            return Err(anyhow!(
+                "Resposta HTTP excedeu o limite seguro ({len} > {max_bytes} bytes)."
+            ));
         }
     }
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(anyhow!(
+                        "Resposta HTTP excedeu o limite seguro durante o streaming (>{max_bytes} bytes)."
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(out),
+            Err(e) => {
+                return Err(anyhow!(
+                    "Transferência HTTP interrompida antes do EOF: {e}"
+                ));
+            }
         }
-        out.extend_from_slice(&chunk);
     }
-    Some(out)
 }
 
 /// Derives `scheme://host:port` base origin from an OpenAI-compatible Ollama endpoint (e.g. `http://127.0.0.1:11434/v1` -> `http://127.0.0.1:11434`).
@@ -120,7 +201,12 @@ pub fn endpoint_origin_base(endpoint: &str) -> Option<String> {
 
 impl LocalEngineManager {
     pub fn new(cfg: &LocalEngineConfig) -> Self {
-        Self::new_with_overrides(cfg, None, None)
+        let ipc_lock = if cfg!(test) {
+            None
+        } else {
+            Some(crate::config::EquinoxConfig::home_dir().join("gpu_residency.lock"))
+        };
+        Self::new_with_overrides(cfg, None, None, ipc_lock)
     }
 
     #[cfg(test)]
@@ -129,13 +215,20 @@ impl LocalEngineManager {
         vram_override_mb: Option<u64>,
         ollama_base_override: Option<String>,
     ) -> Self {
-        Self::new_with_overrides(cfg, vram_override_mb, ollama_base_override)
+        Self::new_with_overrides(cfg, vram_override_mb, ollama_base_override, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ipc_lock_path(mut self, path: std::path::PathBuf) -> Self {
+        self.ipc_lock_path = Some(path);
+        self
     }
 
     fn new_with_overrides(
         cfg: &LocalEngineConfig,
         vram_override_mb: Option<u64>,
         ollama_base_override: Option<String>,
+        ipc_lock_path: Option<std::path::PathBuf>,
     ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(48))
@@ -162,10 +255,18 @@ impl LocalEngineManager {
             residency_lock: Arc::new(RwLock::new(ResidencyState {
                 active_lane: ActiveGpuLane::None,
                 owned_ollama_models: std::collections::HashSet::new(),
+                externally_owned_ollama_models: std::collections::HashSet::new(),
+                last_known_ollama_origin: if LocalEngineConfig::is_ollama_endpoint(&cfg.endpoint) {
+                    endpoint_origin_base(&cfg.endpoint)
+                } else {
+                    None
+                },
+                last_reconciled_at: None,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
             vram_override_mb,
             ollama_base_override,
+            ipc_lock_path,
         }
     }
 
@@ -204,10 +305,14 @@ impl LocalEngineManager {
                 candidates.push(("coder-lane".to_string(), norm_cep));
             }
         }
-        candidates.push(("magnitude".to_string(), "http://127.0.0.1:10100/inference/v1".to_string()));
-        candidates.push(("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()));
-        candidates.push(("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()));
-        candidates.push(("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()));
+        // H-07 Hermetic discovery: in test builds, probe ONLY explicitly configured endpoints so
+        // unit/integration tests NEVER contact local production daemons on default ports!
+        if !cfg!(test) {
+            candidates.push(("magnitude".to_string(), "http://127.0.0.1:10100/inference/v1".to_string()));
+            candidates.push(("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()));
+            candidates.push(("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()));
+            candidates.push(("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()));
+        }
         // Deduplicate by endpoint keeping first label
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|(_, ep)| seen.insert(ep.clone()));
@@ -236,9 +341,10 @@ impl LocalEngineManager {
                 let url = format!("{}/models", ep.trim_end_matches('/'));
                 match c.get(&url).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        // P0 + M-02: Streaming bounded `/models` JSON schema validation (<= 2 MiB, <= 256 models).
+                        // P0 + M-02 + C2-M02: Streaming bounded `/models` JSON schema validation (<= 2 MiB, <= 256 models).
                         let valid_models = read_response_bytes_bounded(resp, 2 * 1024 * 1024)
                             .await
+                            .ok()
                             .and_then(|bytes| parse_openai_models_response(&bytes));
                         if let Some(models) = valid_models {
                             DiscoveredBackend {
@@ -380,7 +486,7 @@ impl LocalEngineManager {
                 .clone()
                 .or_else(|| endpoint_origin_base(&norm_ep));
             if let Some(base) = base {
-                if let Ok(loaded) = self.list_ollama_resident_models(&base).await {
+                if let OllamaInventoryProbe::Ready(loaded) = self.probe_ollama_inventory(&base).await {
                     return loaded.iter().any(|m| ollama_model_matches(m, want_model));
                 }
             }
@@ -508,6 +614,33 @@ impl LocalEngineManager {
             .unwrap_or_else(|_| Stdio::null());
         cmd.stdout(Stdio::null()).stderr(stderr_cfg).kill_on_drop(true);
 
+        // C2-H03: Serialize managed llama-server cold start against active Magnitude/Ollama turns
+        // (both in-process and cross-process via advisory file lock!) and evict owned Ollama models on <=16GB GPUs first.
+        let mut residency_w = self.residency_lock.write().await;
+        let _ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+        let needs_mutual_exclusion = self.effective_vram_mb().map(|v| v <= 17_408).unwrap_or(true);
+        if needs_mutual_exclusion {
+            if let Some(ollama_base) =
+                self.ollama_base_for_eviction(cfg, residency_w.last_known_ollama_origin.as_deref())
+            {
+                let base_key = ollama_base.to_ascii_lowercase();
+                let owned_for_origin: std::collections::HashSet<String> = residency_w
+                    .owned_ollama_models
+                    .iter()
+                    .filter(|(o, _)| o == &base_key)
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                let evicted = self
+                    .evict_ollama_models_at(&ollama_base, &owned_for_origin)
+                    .await?;
+                if evicted > 0 {
+                    residency_w.owned_ollama_models.retain(|(o, _)| o != &base_key);
+                }
+            }
+        }
+        residency_w.active_lane = ActiveGpuLane::ManagedLlama;
+        residency_w.last_reconciled_at = Some(Instant::now());
+
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -527,6 +660,8 @@ impl LocalEngineManager {
             st.active_model = cfg.model.clone();
             st.last_used = Some(Instant::now());
         }
+        drop(_ipc_excl);
+        drop(residency_w);
 
         // Wait up to 120s for llama-server /v1/models readiness (large 18GB+ MoE load) — strictly loopback, no redirects, no proxy
         let models_url = format!("{endpoint}/models");
@@ -561,15 +696,47 @@ impl LocalEngineManager {
         Ok(self.status_scoped(cfg, loopback_only).await)
     }
 
-    pub async fn unload_managed(&self) -> Result<bool> {
+    /// Internal managed unload used when caller ALREADY holds `residency_lock.write()` (`C2-H04`: verifies termination!).
+    async fn unload_managed_unlocked(&self) -> Result<bool> {
         let mut st = self.inner.write().await;
         if let Some(mut m) = st.managed.take() {
-            let _ = m.child.kill().await;
+            if m.child.try_wait().ok().flatten().is_none() {
+                m.child
+                    .kill()
+                    .await
+                    .context("Falha ao encerrar processo gerenciado llama-server")?;
+                match tokio::time::timeout(Duration::from_secs(5), m.child.wait()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        st.managed = Some(m);
+                        return Err(anyhow!(
+                            "Falha ao aguardar encerramento do llama-server gerenciado: {e}"
+                        ));
+                    }
+                    Err(_) => {
+                        st.managed = Some(m);
+                        return Err(anyhow!(
+                            "Timeout aguardando encerramento do processo gerenciado llama-server."
+                        ));
+                    }
+                }
+            }
             st.status = "idle_unloaded".to_string();
             st.last_used = None;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub async fn unload_managed(&self) -> Result<bool> {
+        // C2-H03: Serialize manual/idle managed unload through the shared GPU residency write guard + IPC lock!
+        let mut w = self.residency_lock.write().await;
+        let _ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+        let stopped = self.unload_managed_unlocked().await?;
+        if stopped && w.active_lane == ActiveGpuLane::ManagedLlama {
+            w.active_lane = ActiveGpuLane::None;
+        }
+        Ok(stopped)
     }
 
     pub async fn maybe_unload_if_idle(&self, idle_unload_secs: u64) -> bool {
@@ -670,9 +837,16 @@ impl LocalEngineManager {
             .or_else(|| crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb))
     }
 
-    fn ollama_base_for_eviction(&self, cfg: &LocalEngineConfig) -> Option<String> {
+    fn ollama_base_for_eviction(
+        &self,
+        cfg: &LocalEngineConfig,
+        state_origin: Option<&str>,
+    ) -> Option<String> {
         if let Some(ref ov) = self.ollama_base_override {
             return Some(ov.trim_end_matches('/').to_string());
+        }
+        if let Some(so) = state_origin.filter(|s| !s.trim().is_empty()) {
+            return Some(so.trim_end_matches('/').to_string());
         }
         // H-07: Never silently contact the real production `127.0.0.1:11434` daemon during unit/integration tests!
         if cfg!(test) {
@@ -686,8 +860,10 @@ impl LocalEngineManager {
         Some("http://127.0.0.1:11434".to_string())
     }
 
-    /// M-02: Bounded, no-redirect, no-proxy `/api/ps` reader (max 512 KiB).
-    async fn list_ollama_resident_models(&self, ollama_base: &str) -> Result<Vec<String>> {
+    /// M-02 + C2-M02 + C2-H04: Bounded, no-redirect, no-proxy `/api/ps` probe that explicitly
+    /// distinguishes `Offline` vs `Ready` vs `Malformed` vs `Error` (NEVER converting malformed JSON
+    /// or missing `"models"` into an empty resident list!).
+    async fn probe_ollama_inventory(&self, ollama_base: &str) -> OllamaInventoryProbe {
         let base = ollama_base.trim_end_matches('/');
         let client = Client::builder()
             .timeout(Duration::from_millis(1200))
@@ -695,46 +871,78 @@ impl LocalEngineManager {
             .no_proxy()
             .build()
             .unwrap_or_else(|_| self.loopback_client.clone());
-        let resp = client.get(format!("{base}/api/ps")).send().await?;
+        let resp = match client.get(format!("{base}/api/ps")).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_connect() {
+                    return OllamaInventoryProbe::Offline;
+                }
+                return OllamaInventoryProbe::Error(format!("Ollama /api/ps falhou: {e}"));
+            }
+        };
         if !resp.status().is_success() {
-            return Err(anyhow!("Ollama /api/ps retornou HTTP {}", resp.status()));
+            return OllamaInventoryProbe::Error(format!(
+                "Ollama /api/ps retornou HTTP {}",
+                resp.status()
+            ));
         }
-        let bytes = read_response_bytes_bounded(resp, 512 * 1024)
-            .await
-            .ok_or_else(|| anyhow!("Ollama /api/ps excedeu o limite seguro de 512 KiB"))?;
-        let body: Value = serde_json::from_slice(&bytes)?;
-        let loaded: Vec<String> = body
-            .get("models")
-            .and_then(|m| m.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .take(128)
-                    .filter_map(|item| {
-                        item.get("name")
-                            .or_else(|| item.get("model"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && s.len() <= 256)
-                            .map(str::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(loaded)
+        let bytes = match read_response_bytes_bounded(resp, 512 * 1024).await {
+            Ok(b) => b,
+            Err(e) => return OllamaInventoryProbe::Error(e.to_string()),
+        };
+        let body: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return OllamaInventoryProbe::Malformed(format!("JSON inválido em /api/ps: {e}")),
+        };
+        let Some(arr) = body.as_object().and_then(|o| o.get("models")).and_then(|m| m.as_array()) else {
+            return OllamaInventoryProbe::Malformed(
+                "Resposta /api/ps sem array obrigatório `models`.".to_string(),
+            );
+        };
+        if arr.len() > 128 {
+            return OllamaInventoryProbe::Malformed("Resposta /api/ps excede 128 modelos.".to_string());
+        }
+        let mut loaded = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                return OllamaInventoryProbe::Malformed("Entrada não-objeto em /api/ps.models".to_string());
+            };
+            let Some(name) = obj
+                .get("name")
+                .or_else(|| obj.get("model"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                return OllamaInventoryProbe::Malformed(
+                    "Entrada sem `name`/`model` válido em /api/ps.models".to_string(),
+                );
+            };
+            loaded.push(name.to_string());
+        }
+        OllamaInventoryProbe::Ready(loaded)
     }
 
-    /// P1 + H-04 WDDM Mutual VRAM Exclusion: evicts ONLY Equinox-owned Ollama models (or all when
-    /// `owned_filter` is `None`) at `ollama_base`, verifying via follow-up `/api/ps` that evicted
-    /// models were actually unloaded. Refuses to kill externally-owned Ollama models!
+    /// P1 + H-04 + C2-H04 WDDM Mutual VRAM Exclusion:
+    /// - Fails CLOSED on `/api/ps` errors or malformed payloads (only `Offline` or `Ready([])` counts as empty!).
+    /// - Evicts ONLY models verified as Equinox-owned on `(origin, model)`!
+    /// - Refuses to kill externally-owned Ollama models!
+    /// - Fails CLOSED if the mandatory post-eviction verification probe fails, returns malformed JSON,
+    ///   or shows any model still resident!
     async fn evict_ollama_models_at(
         &self,
         ollama_base: &str,
-        owned_filter: Option<&std::collections::HashSet<String>>,
+        owned_for_origin: &std::collections::HashSet<String>,
     ) -> Result<usize> {
         let base = ollama_base.trim_end_matches('/');
-        let loaded = match self.list_ollama_resident_models(base).await {
-            Ok(v) => v,
-            Err(_) => return Ok(0), // Ollama daemon unreachable / offline -> nothing resident
+        let loaded = match self.probe_ollama_inventory(base).await {
+            OllamaInventoryProbe::Offline => return Ok(0),
+            OllamaInventoryProbe::Ready(v) => v,
+            OllamaInventoryProbe::Malformed(e) | OllamaInventoryProbe::Error(e) => {
+                return Err(anyhow!(
+                    "WDDM VRAM guard (fail-closed): não foi possível verificar modelos residentes em {base}/api/ps ({e})."
+                ));
+            }
         };
         if loaded.is_empty() {
             return Ok(0);
@@ -743,15 +951,21 @@ impl LocalEngineManager {
         let mut to_evict = Vec::new();
         let mut external_models = Vec::new();
         for model_name in loaded {
-            let is_owned = match owned_filter {
-                None => true,
-                Some(set) => set.iter().any(|owned| ollama_model_matches(&model_name, owned)),
-            };
+            let is_owned = owned_for_origin
+                .iter()
+                .any(|owned| ollama_model_matches(&model_name, owned));
             if is_owned {
                 to_evict.push(model_name);
             } else {
                 external_models.push(model_name);
             }
+        }
+
+        if !external_models.is_empty() {
+            return Err(anyhow!(
+                "WDDM VRAM guard bloqueou Magnitude: modelo(s) externo(s) no Ollama [{}] pertencem a outro processo em GPU <=16 GB. Descarregue-o manualmente (`ollama stop`) para evitar PCIe thrashing.",
+                external_models.join(", ")
+            ));
         }
 
         let client = Client::builder()
@@ -783,24 +997,21 @@ impl LocalEngineManager {
             ));
         }
 
-        if !external_models.is_empty() {
-            return Err(anyhow!(
-                "WDDM VRAM guard bloqueou Magnitude: modelo(s) externo(s) no Ollama [{}] pertencem a outro processo em GPU <=16 GB. Descarregue-o manualmente (`ollama stop`) para evitar PCIe thrashing.",
-                external_models.join(", ")
-            ));
-        }
-
-        // Verify eviction via follow-up `/api/ps` (never silently proceed if weights remain resident!)
+        // C2-H04: Mandatory fail-closed post-eviction verification via `/api/ps`!
         if evicted > 0 {
-            if let Ok(still_loaded) = self.list_ollama_resident_models(base).await {
-                let remaining_owned: Vec<String> = still_loaded
-                    .into_iter()
-                    .filter(|m| to_evict.iter().any(|t| ollama_model_matches(m, t)))
-                    .collect();
-                if !remaining_owned.is_empty() {
+            match self.probe_ollama_inventory(base).await {
+                OllamaInventoryProbe::Offline => {}
+                OllamaInventoryProbe::Ready(still_loaded) => {
+                    if !still_loaded.is_empty() {
+                        return Err(anyhow!(
+                            "WDDM VRAM guard: modelo(s) Ollama [{}] permaneceram residentes após keep_alive=0 em {base}.",
+                            still_loaded.join(", ")
+                        ));
+                    }
+                }
+                OllamaInventoryProbe::Malformed(e) | OllamaInventoryProbe::Error(e) => {
                     return Err(anyhow!(
-                        "WDDM VRAM guard: modelo(s) Ollama [{}] permaneceram residentes após keep_alive=0 em {base}.",
-                        remaining_owned.join(", ")
+                        "WDDM VRAM guard (fail-closed): falha ao confirmar despejo de VRAM em {base}/api/ps ({e})."
                     ));
                 }
             }
@@ -808,88 +1019,222 @@ impl LocalEngineManager {
         Ok(evicted)
     }
 
-    /// H-04: Acquires a GPU residency read guard for `target_lane`, serializing incompatible transitions
-    /// under `residency_lock.write().await` so concurrent fast/coder/shootout requests NEVER evict each other
-    /// mid-flight, eviction runs ONCE per lane switch (not on every turn), and reverse transitions wait for
-    /// Magnitude turns to finish before Ollama/llama-server reloads!
+    /// C2-H03: Public entry point for Arena warmup/inference to participate in the exact same GPU
+    /// residency coordinator as workers, compression, shadow reviews, and AutoResearch!
+    pub async fn acquire_external_ollama_guard(
+        &self,
+        ollama_base: &str,
+        model: &str,
+    ) -> Result<ExternalGpuGuard<'_>> {
+        let mut fake_cfg = LocalEngineConfig {
+            mode: "auto".into(),
+            endpoint: format!("{}/v1", ollama_base.trim_end_matches('/')),
+            model: model.to_string(),
+            coder_model: None,
+            coder_endpoint: None,
+            coder_backend: None,
+            api_key: None,
+            coder_api_key: None,
+            idle_unload_secs: 600,
+            llama_server_bin: None,
+            model_path: None,
+            ple_path: None,
+            ctx_size: 8192,
+            gpu_layers: -1,
+            kv_cache_type: "q8_0".into(),
+            spec_mtp: false,
+            lazy_mode: "auto".into(),
+            extra_args: vec![],
+        };
+        fake_cfg.endpoint = crate::config::EquinoxConfig::normalize_local_endpoint(&fake_cfg.endpoint, "auto");
+        let (guard, ipc, preloaded) = self
+            .acquire_gpu_residency_guard(&fake_cfg, &fake_cfg.endpoint, ActiveGpuLane::Ollama, model)
+            .await?;
+        Ok(ExternalGpuGuard {
+            _guard: guard,
+            _ipc: ipc,
+            was_preloaded_externally: preloaded,
+        })
+    }
+
+    /// Records verified Equinox ownership of an Ollama model ONLY AFTER inference succeeds AND
+    /// the model was NOT already preloaded externally before Equinox touched it (`C2-H04`).
+    pub async fn record_ollama_load_succeeded(
+        &self,
+        ollama_base: &str,
+        model: &str,
+        was_preloaded_externally: bool,
+    ) {
+        if was_preloaded_externally || model.trim().is_empty() {
+            return;
+        }
+        let origin_key = ollama_base.trim_end_matches('/').to_ascii_lowercase();
+        let model_key = model.trim().to_ascii_lowercase();
+        let mut w = self.residency_lock.write().await;
+        if !w
+            .externally_owned_ollama_models
+            .contains(&(origin_key.clone(), model_key.clone()))
+        {
+            w.owned_ollama_models.insert((origin_key, model_key));
+        }
+    }
+
+    /// H-04 + C2-H03 + C2-H04: Acquires a GPU residency read guard for `target_lane`, serializing
+    /// incompatible transitions under `residency_lock.write().await`, preserving exact Ollama origins,
+    /// detecting preloaded external models before claiming ownership, reconciling external changes
+    /// without repeated per-turn eviction, and verifying every unload/eviction fail-closed!
     async fn acquire_gpu_residency_guard(
         &self,
         cfg: &LocalEngineConfig,
+        resolved_endpoint: &str,
         target_lane: ActiveGpuLane,
         active_model: &str,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ResidencyState>> {
+    ) -> Result<(
+        tokio::sync::RwLockReadGuard<'_, ResidencyState>,
+        Option<CrossProcessGpuLock>,
+        bool,
+    )> {
         let vram_mb = self.effective_vram_mb();
         let needs_mutual_exclusion = vram_mb.map(|v| v <= 17_408).unwrap_or(true);
+        let ollama_origin_now = if target_lane == ActiveGpuLane::Ollama {
+            endpoint_origin_base(resolved_endpoint)
+                .map(|s| s.to_ascii_lowercase())
+        } else {
+            None
+        };
+        let model_key = active_model.trim().to_ascii_lowercase();
 
-        // Fast read path: lane already matches (and for Ollama, model already tracked as owned).
+        // Fast read path: lane matches, reconciliation is fresh, and (for Ollama) origin/ownership is already known.
         {
             let r = self.residency_lock.read().await;
-            let ollama_tracked = target_lane != ActiveGpuLane::Ollama
-                || r.owned_ollama_models
-                    .iter()
-                    .any(|m| ollama_model_matches(m, active_model));
-            let compatible = if !needs_mutual_exclusion {
-                ollama_tracked
+            let recency_ok = r
+                .last_reconciled_at
+                .map(|t| t.elapsed() < Duration::from_secs(5))
+                .unwrap_or(false);
+            let ollama_state_known = if let Some(ref ok) = ollama_origin_now {
+                r.last_known_ollama_origin.as_deref() == Some(ok.as_str())
+                    && (r.owned_ollama_models.iter().any(|(o, m)| o == ok && ollama_model_matches(m, &model_key))
+                        || r.externally_owned_ollama_models.iter().any(|(o, m)| o == ok && ollama_model_matches(m, &model_key)))
             } else {
-                r.active_lane == target_lane && ollama_tracked
+                true
+            };
+            let mag_fast_ok = target_lane != ActiveGpuLane::Magnitude || recency_ok;
+            let compatible = if !needs_mutual_exclusion {
+                ollama_state_known
+            } else {
+                r.active_lane == target_lane && ollama_state_known && mag_fast_ok
             };
             if compatible {
-                return Ok(r);
+                let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
+                let preloaded = ollama_origin_now
+                    .as_ref()
+                    .map(|ok| {
+                        r.externally_owned_ollama_models
+                            .iter()
+                            .any(|(o, m)| o == ok && ollama_model_matches(m, &model_key))
+                    })
+                    .unwrap_or(false);
+                return Ok((r, ipc_shared, preloaded));
             }
         }
 
-        // Slow transition path: acquire exclusive WRITE lock (waits for ALL active in-flight read guards!).
+        // Slow transition / reconciliation path: acquire exclusive WRITE lock (in-process -> cross-process DAG!).
         let mut w = self.residency_lock.write().await;
+        let ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+        let mut was_preloaded_externally = false;
 
-        if target_lane == ActiveGpuLane::Ollama && !active_model.trim().is_empty() {
-            w.owned_ollama_models.insert(active_model.trim().to_string());
-        }
-
-        if needs_mutual_exclusion && w.active_lane != target_lane {
-            match target_lane {
-                ActiveGpuLane::Magnitude => {
-                    let stopped_llama = self.unload_managed().await.unwrap_or(false);
-                    let mut evicted_ollama = 0usize;
-                    if let Some(ollama_base) = self.ollama_base_for_eviction(cfg) {
-                        // Own both models Equinox has loaded in this process AND configured primary/coder Ollama models.
-                        let mut owned = w.owned_ollama_models.clone();
-                        if LocalEngineConfig::is_ollama_endpoint(&cfg.endpoint) && !cfg.model.trim().is_empty() {
-                            owned.insert(cfg.model.trim().to_string());
-                        }
-                        evicted_ollama = self
-                            .evict_ollama_models_at(&ollama_base, Some(&owned))
-                            .await?;
-                    }
-                    if stopped_llama || evicted_ollama > 0 {
-                        tracing::info!(
-                            stopped_llama,
-                            evicted_ollama,
-                            vram_mb = ?vram_mb,
-                            "WDDM Mutual VRAM Exclusion: verified free GPU before transitioning to Magnitude"
-                        );
+        if let Some(ref ok) = ollama_origin_now {
+            w.last_known_ollama_origin = Some(ok.clone());
+            let already_owned = w
+                .owned_ollama_models
+                .iter()
+                .any(|(o, m)| o == ok && ollama_model_matches(m, &model_key));
+            let already_ext = w
+                .externally_owned_ollama_models
+                .iter()
+                .any(|(o, m)| o == ok && ollama_model_matches(m, &model_key));
+            if already_ext {
+                was_preloaded_externally = true;
+            } else if !already_owned && !model_key.is_empty() {
+                // C2-H04: Check BEFORE first load whether another app ALREADY preloaded this model!
+                if let OllamaInventoryProbe::Ready(resident) = self.probe_ollama_inventory(ok).await {
+                    if resident.iter().any(|rm| ollama_model_matches(rm, &model_key)) {
+                        w.externally_owned_ollama_models
+                            .insert((ok.clone(), model_key.clone()));
+                        was_preloaded_externally = true;
                     }
                 }
-                ActiveGpuLane::Ollama | ActiveGpuLane::ManagedLlama => {
+            }
+        }
+
+        let needs_mag_reconcile = needs_mutual_exclusion
+            && target_lane == ActiveGpuLane::Magnitude
+            && (w.active_lane != ActiveGpuLane::Magnitude
+                || w.last_reconciled_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true));
+
+        if needs_mag_reconcile {
+            let stopped_llama = self.unload_managed_unlocked().await?;
+            let mut evicted_ollama = 0usize;
+            if let Some(ollama_base) =
+                self.ollama_base_for_eviction(cfg, w.last_known_ollama_origin.as_deref())
+            {
+                let base_key = ollama_base.to_ascii_lowercase();
+                let owned_for_origin: std::collections::HashSet<String> = w
+                    .owned_ollama_models
+                    .iter()
+                    .filter(|(o, _)| o == &base_key)
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                evicted_ollama = self
+                    .evict_ollama_models_at(&ollama_base, &owned_for_origin)
+                    .await?;
+                if evicted_ollama > 0 {
+                    w.owned_ollama_models.retain(|(o, _)| o != &base_key);
+                }
+            }
+            if stopped_llama || evicted_ollama > 0 {
+                tracing::info!(
+                    stopped_llama,
+                    evicted_ollama,
+                    vram_mb = ?vram_mb,
+                    "WDDM Mutual VRAM Exclusion: verified free GPU before Magnitude execution"
+                );
+            }
+            w.active_lane = ActiveGpuLane::Magnitude;
+            w.last_reconciled_at = Some(Instant::now());
+        } else if needs_mutual_exclusion && w.active_lane != target_lane {
+            match target_lane {
+                ActiveGpuLane::Ollama => {
                     if w.active_lane == ActiveGpuLane::Magnitude {
                         tracing::info!(
-                            from = ?w.active_lane,
-                            to = ?target_lane,
-                            "GPU Residency Coordinator: Magnitude turns drained; transitioning back to fast lane"
+                            "GPU Residency Coordinator: Magnitude turns drained; transitioning back to Ollama"
                         );
                     }
-                    if target_lane == ActiveGpuLane::Ollama {
-                        let _ = self.unload_managed().await;
+                    self.unload_managed_unlocked().await?;
+                }
+                ActiveGpuLane::ManagedLlama => {
+                    if w.active_lane == ActiveGpuLane::Magnitude {
+                        tracing::info!(
+                            "GPU Residency Coordinator: Magnitude turns drained; transitioning back to managed llama-server"
+                        );
                     }
                 }
-                ActiveGpuLane::Other | ActiveGpuLane::None => {}
+                ActiveGpuLane::Magnitude | ActiveGpuLane::Other | ActiveGpuLane::None => {}
             }
             w.active_lane = target_lane;
+            w.last_reconciled_at = Some(Instant::now());
         } else if w.active_lane == ActiveGpuLane::None {
             w.active_lane = target_lane;
+            w.last_reconciled_at = Some(Instant::now());
         }
 
-        // Atomically downgrade write lock to read guard — zero gap for racing writers!
-        Ok(w.downgrade())
+        // Release exclusive OS lock and immediately acquire shared OS lock while still holding in-process write guard,
+        // then atomically downgrade in-process write lock to read guard — zero gap for racing writers!
+        drop(ipc_excl);
+        let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
+        Ok((w.downgrade(), ipc_shared, was_preloaded_externally))
     }
 
     async fn ensure_ready_scoped(
@@ -1075,10 +1420,10 @@ impl LocalEngineManager {
             ActiveGpuLane::Other
         };
 
-        // H-04: Hold GPU residency guard across the ENTIRE inference turn so no competing backend
+        // H-04 + C2-H04: Hold GPU residency guard across the ENTIRE inference turn so no competing backend
         // can evict weights mid-flight or reload immediately after eviction!
-        let _residency_guard = self
-            .acquire_gpu_residency_guard(cfg, target_lane, &model)
+        let (residency_guard, ipc_guard, mut was_preloaded_ext) = self
+            .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
             .await?;
 
         let primary = self
@@ -1111,37 +1456,89 @@ impl LocalEngineManager {
             }
         };
 
+        let mut final_res = primary;
+        let mut final_model_executed = model.clone();
+
         if needs_fallback {
             let backends = self.probe_backends_filtered(cfg, require_loopback).await;
             let available: Vec<String> = backends
                 .into_iter()
-                .find(|b| b.online && LocalEngineConfig::is_ollama_endpoint(&b.endpoint))
+                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&endpoint))
                 .map(|b| b.models)
                 .unwrap_or_default();
             if let Some(fallback_model) = pick_fast_vram_fallback(&available, &model) {
-                tracing::warn!(
-                    "Primary local model `{model}` stalled or false-refused; auto-failing over turn to VRAM-safe `{fallback_model}`"
+                // C2-H05: Re-check cold-load RAM admission whenever a fallback changes model identity!
+                let mut fb_eq = crate::config::EquinoxConfig::default();
+                fb_eq.local_engine = cfg.clone();
+                fb_eq.local_engine.endpoint = endpoint.clone();
+                fb_eq.local_engine.model = fallback_model.clone();
+                fb_eq.local_engine.coder_model = None;
+                fb_eq.local_engine.coder_endpoint = None;
+                fb_eq.local_engine.coder_backend = None;
+                let fb_preloaded = if let Some(origin_base) = endpoint_origin_base(&endpoint) {
+                    let fb_key = fallback_model.trim().to_ascii_lowercase();
+                    match self.probe_ollama_inventory(&origin_base).await {
+                        OllamaInventoryProbe::Ready(resident) => resident
+                            .iter()
+                            .any(|rm| ollama_model_matches(rm, &fb_key)),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                let hw = crate::config::detect_hardware();
+                let vram_total = self.effective_vram_mb().or_else(|| hw.gpu.as_ref().map(|g| g.vram_total_mb));
+                let ram_check = crate::worker::evaluate_cold_load_ram_admission(
+                    &fb_eq,
+                    fb_preloaded,
+                    hw.ram_available_mb,
+                    vram_total,
                 );
-                if let Ok(fb) = self
-                    .chat_once(
-                        cfg,
-                        &endpoint,
-                        &fallback_model,
-                        true,
-                        messages,
-                        tools,
-                        temperature,
-                        max_tokens,
-                        require_loopback,
-                    )
-                    .await
-                {
-                    return Ok(fb);
+                if let Err((min_ram, spill_mb)) = ram_check {
+                    tracing::warn!(
+                        "Skipping Ollama fallback `{fallback_model}` due to cold-load RAM admission guard (need >= {min_ram} MiB, spill ~{spill_mb} MiB, avail {} MiB)",
+                        hw.ram_available_mb
+                    );
+                } else {
+                    tracing::warn!(
+                        "Primary local model `{model}` stalled or false-refused; auto-failing over turn to VRAM-safe `{fallback_model}`"
+                    );
+                    if let Ok(fb) = self
+                        .chat_once(
+                            cfg,
+                            &endpoint,
+                            &fallback_model,
+                            true,
+                            messages,
+                            tools,
+                            temperature,
+                            max_tokens,
+                            require_loopback,
+                        )
+                        .await
+                    {
+                        final_model_executed = fallback_model;
+                        was_preloaded_ext = fb_preloaded;
+                        final_res = Ok(fb);
+                    }
                 }
             }
         }
 
-        primary
+        // Release read + IPC guards before recording post-success ownership (`C2-H04`)!
+        drop(ipc_guard);
+        drop(residency_guard);
+        if final_res.is_ok() && is_ollama {
+            if let Some(origin_base) = endpoint_origin_base(&endpoint) {
+                self.record_ollama_load_succeeded(
+                    &origin_base,
+                    &final_model_executed,
+                    was_preloaded_ext,
+                )
+                .await;
+            }
+        }
+        final_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1254,8 +1651,14 @@ impl LocalEngineManager {
             &self.client
         };
         let mut req = http_client.post(&url).json(&payload);
+        // C2-H01: Final destination origin check IMMEDIATELY before attaching credentials —
+        // even if auto-discovery or recovery resolved another endpoint, `api_key` NEVER crosses origins!
         if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            req = req.bearer_auth(key);
+            let req_origin = LocalEngineConfig::endpoint_origin(&url);
+            let cfg_origin = LocalEngineConfig::endpoint_origin(&cfg.endpoint);
+            if req_origin.is_some() && req_origin == cfg_origin {
+                req = req.bearer_auth(key);
+            }
         }
 
         let resp = req
@@ -1799,13 +2202,14 @@ mod tests {
             Some(16_384),
             Some(format!("http://{}", ollama_addr)),
         );
-        // Mark `granite4:tiny-h` as Equinox-owned so residency transition evicts & verifies it cleanly!
+        // Mark `(origin, granite4:tiny-h)` as Equinox-owned so residency transition evicts & verifies it cleanly!
+        let mock_ollama_origin = format!("http://{}", ollama_addr).to_ascii_lowercase();
         mag_mgr
             .residency_lock
             .write()
             .await
             .owned_ollama_models
-            .insert("granite4:tiny-h".to_string());
+            .insert((mock_ollama_origin, "granite4:tiny-h".to_string()));
 
         // Verify Magnitude `/inference/v1/models` discovery + `/inference/v1/chat/completions` + verified WDDM eviction!
         let msgs = vec![json!({"role": "user", "content": "ping"})];
@@ -1946,19 +2350,23 @@ mod tests {
             Some(16_384),
             Some(format!("http://{}", ollama_addr)),
         );
+        let mock_ollama_origin = format!("http://{}", ollama_addr).to_ascii_lowercase();
         {
             let mut w = mgr.residency_lock.write().await;
             w.active_lane = ActiveGpuLane::Ollama;
-            w.owned_ollama_models.insert("granite4:tiny-h".to_string());
+            w.last_known_ollama_origin = Some(mock_ollama_origin.clone());
+            w.owned_ollama_models
+                .insert((mock_ollama_origin.clone(), "granite4:tiny-h".to_string()));
         }
 
-        // Hold an Ollama read guard simulating an active compression/shadow request for 120ms,
+        // Hold an Ollama read guard simulating an active Arena/compression/shadow request for 120ms,
         // while a concurrent Magnitude request tries to transition and evict!
         let mgr_read = mgr.clone();
         let tl_read = timeline.clone();
+        let ollama_base_for_arena = format!("http://{}", ollama_addr);
         let h_fast = tokio::spawn(async move {
             let _guard = mgr_read
-                .acquire_gpu_residency_guard(&fast_cfg, ActiveGpuLane::Ollama, "granite4:tiny-h")
+                .acquire_external_ollama_guard(&ollama_base_for_arena, "granite4:tiny-h")
                 .await
                 .unwrap();
             tl_read.lock().unwrap().push("ollama_start");
@@ -2012,9 +2420,213 @@ mod tests {
             "H-04: External Ollama model MUST block Magnitude cleanly instead of being killed! got: {err}"
         );
 
+        // 3) C2-H04: Malformed `/api/ps` payload (missing `models` array) MUST fail CLOSED!
+        let bad_ps_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_ps_addr = bad_ps_listener.local_addr().unwrap();
+        let bad_ps_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_ps_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"unexpected":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let bad_ps_mgr = LocalEngineManager::new_for_test(
+            &mag_cfg,
+            Some(16_384),
+            Some(format!("http://{}", bad_ps_addr)),
+        );
+        let bad_ps_err = bad_ps_mgr
+            .chat_pinned_local(&mag_cfg, &msgs, None, 0.1, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_ps_err.contains("fail-closed") || bad_ps_err.contains("models"),
+            "C2-H04: Malformed /api/ps MUST fail closed! got: {bad_ps_err}"
+        );
+
+        // 4) C2-H04: Failed post-eviction verification probe MUST fail CLOSED!
+        let post_fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let post_fail_addr = post_fail_listener.local_addr().unwrap();
+        let ps_calls = Arc::new(AtomicUsize::new(0));
+        let ps_calls_c = ps_calls.clone();
+        let post_fail_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = post_fail_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /api/ps") {
+                        let c = ps_calls_c.fetch_add(1, Ordering::SeqCst);
+                        if c == 0 {
+                            let body = r#"{"models":[{"name":"granite4:tiny-h"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string()
+                        }
+                    } else {
+                        let body = r#"{"done":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let post_fail_origin = format!("http://{}", post_fail_addr);
+        let post_fail_mgr = LocalEngineManager::new_for_test(
+            &mag_cfg,
+            Some(16_384),
+            Some(post_fail_origin.clone()),
+        );
+        post_fail_mgr
+            .residency_lock
+            .write()
+            .await
+            .owned_ollama_models
+            .insert((post_fail_origin.to_ascii_lowercase(), "granite4:tiny-h".to_string()));
+        let post_err = post_fail_mgr
+            .chat_pinned_local(&mag_cfg, &msgs, None, 0.1, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            post_err.contains("fail-closed") || post_err.contains("500"),
+            "C2-H04: Failed post-eviction verification MUST fail closed! got: {post_err}"
+        );
+
+        // 5) C2-H04: Externally preloaded model X used by Equinox MUST NOT be claimed as Equinox-owned!
+        let preloaded_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let preloaded_addr = preloaded_listener.local_addr().unwrap();
+        let preloaded_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = preloaded_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /api/ps") {
+                        r#"{"models":[{"name":"shared-model:8b"}]}"#
+                    } else {
+                        r#"{"done":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let pre_origin = format!("http://{}", preloaded_addr);
+        let pre_mgr = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(pre_origin.clone()));
+        let g = pre_mgr.acquire_external_ollama_guard(&pre_origin, "shared-model:8b").await.unwrap();
+        assert!(g.was_preloaded_externally, "C2-H04: Already-resident model MUST be flagged externally preloaded!");
+        let was_pre = g.was_preloaded_externally;
+        drop(g);
+        pre_mgr.record_ollama_load_succeeded(&pre_origin, "shared-model:8b", was_pre).await;
+        // Now transitioning to Magnitude MUST refuse to evict `shared-model:8b`!
+        let pre_err = pre_mgr
+            .chat_pinned_local(&mag_cfg, &msgs, None, 0.1, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pre_err.contains("shared-model:8b"),
+            "C2-H04: Externally preloaded model used by Equinox MUST NOT be evicted! got: {pre_err}"
+        );
+
         ollama_srv.abort();
         mag_srv.abort();
         ext_srv.abort();
+        bad_ps_srv.abort();
+        post_fail_srv.abort();
+        preloaded_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn c2_h01_and_c2_m02_cross_origin_bearer_blocked_and_truncated_chunk_rejected() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) C2-M02: Truncated chunked transfer MUST return Err (NOT partial valid JSON prefix)!
+        let trunc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_listener.local_addr().unwrap();
+        let trunc_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trunc_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                // Send valid JSON inside first chunk, then close TCP WITHOUT terminating `0\r\n\r\n` chunk!
+                let body = r#"{"data":[{"id":"spoof"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let c = Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().unwrap();
+        let resp = c.get(format!("http://{}/v1/models", trunc_addr)).send().await.unwrap();
+        assert!(
+            read_response_bytes_bounded(resp, 1024 * 1024).await.is_err(),
+            "C2-M02: Truncated chunked transfer MUST return Err instead of partial Ok bytes!"
+        );
+        trunc_srv.abort();
+
+        // 2) C2-H01: Final `chat_once` origin guard MUST NOT attach `cfg.api_key` when destination origin != cfg.endpoint origin!
+        let recv_headers: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let recv_c = recv_headers.clone();
+        let dest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_listener.local_addr().unwrap();
+        let dest_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = dest_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *recv_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+        cfg.endpoint = "https://other-origin.example/v1".into();
+        cfg.api_key = Some("sk-must-not-leak".into());
+        cfg.mode = "external".into();
+        let mgr = LocalEngineManager::new(&cfg);
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let dest_ep = format!("http://{}/v1", dest_addr);
+        let _ = mgr
+            .chat_once(&cfg, &dest_ep, "local-m", false, &msgs, None, 0.1, 32, false)
+            .await
+            .unwrap();
+        let raw_req = recv_headers.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            !raw_req.contains("sk-must-not-leak") && !raw_req.contains("authorization:"),
+            "C2-H01: Primary api_key MUST NOT be forwarded to a different resolved origin! req={raw_req}"
+        );
+        dest_srv.abort();
     }
 
     #[tokio::test]
@@ -2057,5 +2669,183 @@ mod tests {
             err.contains("loopback") || err.contains("--local-only"),
             "M-05: Local-only managed start MUST reject remote endpoint, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn c2_h03_cross_manager_ipc_lock_serializes_concurrent_transitions() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "equinox_ipc_gpu_lock_test_{}.lock",
+            uuid::Uuid::new_v4()
+        ));
+        let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+        cfg.endpoint = "http://127.0.0.1:19991/v1".into();
+        cfg.model = "qwen3.5:9b".into();
+        // Two completely separate LocalEngineManager instances (simulating two OS processes!) sharing lock_path.
+        let mgr_a = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+            .with_ipc_lock_path(lock_path.clone());
+        let mgr_b = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+            .with_ipc_lock_path(lock_path.clone());
+
+        let guard_a = mgr_a
+            .acquire_external_ollama_guard("http://127.0.0.1:19991", "qwen3.5:9b")
+            .await
+            .unwrap();
+
+        let b_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_done_c = b_done.clone();
+        let b_task = tokio::spawn(async move {
+            // Exclusive unload transition on mgr_b MUST wait until mgr_a releases its shared IPC lock!
+            let _ = mgr_b.unload_managed().await;
+            b_done_c.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !b_done.load(Ordering::SeqCst),
+            "C2-H03: Independent manager transition MUST wait while another manager holds the IPC GPU lock!"
+        );
+        drop(guard_a);
+        tokio::time::timeout(Duration::from_secs(3), b_task)
+            .await
+            .expect("C2-H03: Manager B should unblock after Manager A drops IPC GPU lock")
+            .unwrap();
+        assert!(b_done.load(Ordering::SeqCst));
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    #[tokio::test]
+    async fn c2_h03_concurrent_ollama_and_magnitude_serialize_both_directions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        let mag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mag_addr = mag_listener.local_addr().unwrap();
+
+        let active_overlap = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_overlap = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evicted_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let ov_o = active_overlap.clone();
+        let max_o = max_overlap.clone();
+        let ev_o = evicted_flag.clone();
+        let ollama_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ollama_listener.accept().await else {
+                    break;
+                };
+                let ov = ov_o.clone();
+                let mx = max_o.clone();
+                let ev = ev_o.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"data":[{"id":"qwen3.5:9b"}]}"#.to_string()
+                    } else if req.starts_with("GET /api/ps") {
+                        if ev.load(Ordering::SeqCst) {
+                            r#"{"models":[]}"#.to_string()
+                        } else {
+                            r#"{"models":[{"name":"qwen3.5:9b"}]}"#.to_string()
+                        }
+                    } else if req.starts_with("POST /api/generate") {
+                        ev.store(true, Ordering::SeqCst);
+                        r#"{"done":true}"#.to_string()
+                    } else {
+                        let cur = ov.fetch_add(1, Ordering::SeqCst) + 1;
+                        mx.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        ov.fetch_sub(1, Ordering::SeqCst);
+                        r#"{"message":{"role":"assistant","content":"ollama-ok"},"prompt_eval_count":4,"eval_count":4}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ov_m = active_overlap.clone();
+        let max_m = max_overlap.clone();
+        let mag_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mag_listener.accept().await else {
+                    break;
+                };
+                let ov = ov_m.clone();
+                let mx = max_m.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.starts_with("GET /inference/v1/models") {
+                        r#"{"data":[{"id":"qwen3-coder-30b-a3b"}]}"#
+                    } else {
+                        let cur = ov.fetch_add(1, Ordering::SeqCst) + 1;
+                        mx.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        ov.fetch_sub(1, Ordering::SeqCst);
+                        r#"{"choices":[{"message":{"role":"assistant","content":"mag-ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":4}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg_ollama = crate::config::EquinoxConfig::default().local_engine;
+        cfg_ollama.endpoint = format!("http://{}/v1", ollama_addr);
+        cfg_ollama.model = "qwen3.5:9b".into();
+        cfg_ollama.mode = "auto".into();
+
+        let mut cfg_mag = cfg_ollama.clone();
+        cfg_mag.endpoint = format!("http://{}/inference/v1", mag_addr);
+        cfg_mag.model = "qwen3-coder-30b-a3b".into();
+
+        let mgr = LocalEngineManager::new_for_test(
+            &cfg_ollama,
+            Some(16_384),
+            Some(format!("http://{}", ollama_addr)),
+        );
+        // Seed Equinox ownership of qwen3.5:9b via clean load
+        mgr.record_ollama_load_succeeded(&format!("http://{}", ollama_addr), "qwen3.5:9b", false)
+            .await;
+
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        // Direction 1 & 2 concurrently: Ollama chat + Magnitude chat MUST NEVER overlap on <=16GB GPU!
+        let (r1, r2) = tokio::join!(
+            mgr.chat_pinned_local(&cfg_ollama, &msgs, None, 0.1, 32),
+            mgr.chat_pinned_local(&cfg_mag, &msgs, None, 0.1, 32),
+        );
+        assert!(r1.is_ok(), "Ollama turn failed: {:?}", r1.err());
+        assert!(r2.is_ok(), "Magnitude turn failed: {:?}", r2.err());
+        assert_eq!(
+            max_overlap.load(Ordering::SeqCst),
+            1,
+            "C2-H03: Ollama and Magnitude inference overlapped concurrently on a 16GB GPU!"
+        );
+
+        // Direction 2 (Magnitude -> Ollama) concurrently as well!
+        let (r3, r4) = tokio::join!(
+            mgr.chat_pinned_local(&cfg_mag, &msgs, None, 0.1, 32),
+            mgr.chat_pinned_local(&cfg_ollama, &msgs, None, 0.1, 32),
+        );
+        assert!(r3.is_ok() && r4.is_ok());
+        assert_eq!(
+            max_overlap.load(Ordering::SeqCst),
+            1,
+            "C2-H03: Reverse Magnitude -> Ollama transition overlapped!"
+        );
+
+        ollama_srv.abort();
+        mag_srv.abort();
     }
 }

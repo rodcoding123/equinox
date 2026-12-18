@@ -2284,6 +2284,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
 
 async fn run_single_ollama_prompt(
     client: &reqwest::Client,
+    ollama_base: &str,
     model: &str,
     prompt: &str,
     max_tokens: u32,
@@ -2310,7 +2311,7 @@ async fn run_single_ollama_prompt(
     });
 
     let resp = client
-        .post("http://127.0.0.1:11434/api/chat")
+        .post(format!("{}/api/chat", ollama_base.trim_end_matches('/')))
         .json(&body)
         .send()
         .await?;
@@ -2344,6 +2345,7 @@ async fn run_single_ollama_prompt(
 
 pub async fn start_arena_run(
     db: Db,
+    engine: crate::llm::LocalEngineManager,
     tx: broadcast::Sender<String>,
     req: StartArenaRunReq,
 ) -> Result<ArenaProgressState> {
@@ -2511,8 +2513,16 @@ pub async fn start_arena_run(
             .await
             .unwrap_or_else(|_| capture_system_context(false));
         let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
+        let ollama_base = if crate::config::LocalEngineConfig::is_ollama_endpoint(&run_cfg.local_engine.endpoint) {
+            crate::llm::endpoint_origin_base(&run_cfg.local_engine.endpoint)
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
+        } else {
+            "http://127.0.0.1:11434".to_string()
+        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -2556,7 +2566,17 @@ pub async fn start_arena_run(
                     );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-                let _ = run_single_ollama_prompt(&client, model, "Responda OK.", 8).await;
+                // C2-H03: Participate in the unified GPU residency coordinator during Arena warmup!
+                if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(&ollama_base, model).await {
+                    let was_pre = gpu_guard.was_preloaded_externally;
+                    let warm_ok = run_single_ollama_prompt(&client, &ollama_base, model, "Responda OK.", 8)
+                        .await
+                        .is_ok();
+                    drop(gpu_guard);
+                    if warm_ok {
+                        engine.record_ollama_load_succeeded(&ollama_base, model, was_pre).await;
+                    }
+                }
                 Some(ctx)
             };
 
@@ -2645,7 +2665,20 @@ pub async fn start_arena_run(
                     } else {
                         512
                     };
-                    match run_single_ollama_prompt(&client, model, &task.prompt, max_tok).await {
+                    // C2-H03: Hold shared GPU residency read guard across every Arena local benchmark prompt!
+                    let arena_res = match engine.acquire_external_ollama_guard(&ollama_base, model).await {
+                        Ok(gpu_guard) => {
+                            let was_pre = gpu_guard.was_preloaded_externally;
+                            let r = run_single_ollama_prompt(&client, &ollama_base, model, &task.prompt, max_tok).await;
+                            drop(gpu_guard);
+                            if r.is_ok() {
+                                engine.record_ollama_load_succeeded(&ollama_base, model, was_pre).await;
+                            }
+                            r
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match arena_res {
                         Ok((text, dur_ms, tps, out_tok)) => {
                             total_out_tok += out_tok;
                             if let Ok(mut g) = live_progress().lock() {

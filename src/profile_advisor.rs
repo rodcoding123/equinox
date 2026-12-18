@@ -1066,9 +1066,14 @@ pub fn build_local_duo(
         source_ref: mc.source_ref.clone(),
     });
 
+    let fast_placement_note = if daily_is_pure_vram {
+        "0 spill"
+    } else {
+        daily_pick.placement.label_pt()
+    };
     let rationale_pt = match (&heavy_pick, &max_capacity_pick) {
         (Some(hp), Some(mc)) => format!(
-            "3 faixas p/ {}: {} na faixa rápida (0 spill), {} no equilíbrio VRAM e {} via {} para máxima capacidade local.",
+            "3 faixas p/ {}: {} na faixa rápida ({fast_placement_note}), {} no equilíbrio e {} via {} para máxima capacidade local.",
             profile.effective_role_label_pt,
             daily_pick.name,
             hp.name,

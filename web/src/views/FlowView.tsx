@@ -3425,38 +3425,61 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     </span>
                   </div>
                 </div>
-                {topology.local_gpu.magnitude && (topology.local_gpu.magnitude.online || topology.local_gpu.magnitude.installed || topology.local_gpu.magnitude.coder_lane_active) && (
+                {topology.local_gpu.magnitude && (topology.local_gpu.magnitude.online || topology.local_gpu.magnitude.installed || topology.local_gpu.magnitude.coder_lane_active) && (() => {
+                  const mag = topology.local_gpu.magnitude;
+                  const safeDashUrl = (() => {
+                    const raw = mag.dashboard_url?.trim();
+                    if (raw) {
+                      try {
+                        const u = new URL(raw);
+                        if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+                      } catch {
+                        // fallback below
+                      }
+                    }
+                    return 'http://127.0.0.1:10100';
+                  })();
+                  const originLabel = (() => {
+                    try {
+                      const u = new URL(safeDashUrl);
+                      const isLoop = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+                      return isLoop && u.port ? `:${u.port}` : u.host;
+                    } catch {
+                      return ':10100';
+                    }
+                  })();
+                  return (
                   <div className="st-row">
                     <div style={{ minWidth: 0 }}>
                       <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                        <span className={`eq-dot ${topology.local_gpu.magnitude.online ? 'green' : 'amber'}`} />
-                        <span>Magnitude (:10100)</span>
-                        {topology.local_gpu.magnitude.coder_lane_active && (
+                        <span className={`eq-dot ${mag.online ? 'green' : 'amber'}`} />
+                        <span>Magnitude ({originLabel})</span>
+                        {mag.coder_lane_active && (
                           <span className="eq-pill blue" style={{ fontSize: 10 }}>
                             {t('Faixa Coder ativa', 'Coder lane active')}
                           </span>
                         )}
                       </div>
                       <div className="st-row-sub">
-                        {topology.local_gpu.magnitude.online
+                        {mag.online
                           ? t(
-                              `${topology.local_gpu.magnitude.models_count} modelo(s) · ${topology.local_gpu.magnitude.tier_summary || 'Tiering VRAM → RAM → NVMe'}`,
-                              `${topology.local_gpu.magnitude.models_count} model(s) · ${topology.local_gpu.magnitude.tier_summary || 'VRAM → RAM → NVMe tiering'}`
+                              `${mag.models_count} modelo(s) · ${mag.tier_summary || 'Tiering VRAM → RAM → NVMe'}`,
+                              `${mag.models_count} model(s) · ${mag.tier_summary || 'VRAM → RAM → NVMe tiering'}`
                             )
-                          : topology.local_gpu.magnitude.installed
+                          : mag.installed
                             ? t(
                                 'Instalado mas offline — inicie com `magnitude serve` para ativar MoE tiered.',
                                 'Installed but offline — start with `magnitude serve` for tiered MoE.'
                               )
                             : t(
-                                'Faixa Coder apontada para Magnitude (:10100), mas CLI não detectado — instale em magnitude.dev e rode `magnitude serve`.',
-                                'Coder lane configured for Magnitude (:10100), CLI not detected — install from magnitude.dev and run `magnitude serve`.'
+                                `Faixa Coder apontada para Magnitude (${originLabel}), mas CLI não detectado — instale em magnitude.dev e rode \`magnitude serve\`.`,
+                                `Coder lane configured for Magnitude (${originLabel}), CLI not detected — install from magnitude.dev and run \`magnitude serve\`.`
                               )}
                       </div>
                     </div>
-                    {topology.local_gpu.magnitude.online && (
+                    {mag.online && (
                       <a
-                        href="http://127.0.0.1:10100"
+                        href={safeDashUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="eq-btn soft sm"
@@ -3466,7 +3489,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       </a>
                     )}
                   </div>
-                )}
+                  );
+                })()}
               </div>
 
               {topology.local_gpu.active_economy &&

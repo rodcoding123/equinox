@@ -568,17 +568,23 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
         if hit.stale && warm_cache::try_begin_refresh("overview") {
             let st = state.clone();
             tokio::spawn(async move {
-                let cfg = st.cfg.read().await.clone();
+                let (cfg, start_epoch) = {
+                    let g = st.cfg.read().await;
+                    (g.clone(), warm_cache::current_epoch())
+                };
                 let v = warm_cache::compute_overview_json(&st.db, &cfg, &st.engine).await;
-                warm_cache::put("overview", v, 25);
+                warm_cache::put_if_epoch("overview", v, 25, start_epoch);
             });
         }
         return Json(hit.value);
     }
     warm_cache::record_miss();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), warm_cache::current_epoch())
+    };
     let v = warm_cache::compute_overview_json(&state.db, &cfg, &state.engine).await;
-    warm_cache::put("overview", v.clone(), 25);
+    warm_cache::put_if_epoch("overview", v.clone(), 25, start_epoch);
     Json(v)
 }
 
@@ -1024,10 +1030,13 @@ async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
             if hit.stale && warm_cache::try_begin_refresh("setup:status") {
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let cfg = st.cfg.read().await.clone();
+                    let (cfg, start_epoch) = {
+                        let g = st.cfg.read().await;
+                        (g.clone(), warm_cache::current_epoch())
+                    };
                     let status = setup::get_setup_status(&cfg, &st.engine, &st.install_job).await;
                     if let Ok(v) = serde_json::to_value(&status) {
-                        warm_cache::put("setup:status", v, 25);
+                        warm_cache::put_if_epoch("setup:status", v, 25, start_epoch);
                     } else {
                         warm_cache::end_refresh("setup:status");
                     }
@@ -1037,11 +1046,14 @@ async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
         }
     }
     warm_cache::record_miss();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), warm_cache::current_epoch())
+    };
     let status = setup::get_setup_status(&cfg, &state.engine, &state.install_job).await;
     let val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
     if !installing {
-        warm_cache::put("setup:status", val.clone(), 25);
+        warm_cache::put_if_epoch("setup:status", val.clone(), 25, start_epoch);
     }
     Json(val)
 }
@@ -1064,7 +1076,16 @@ async fn connect_provider_oneclick(
 
 async fn activate_ollama_oneclick(State(state): State<AppState>) -> impl IntoResponse {
     match setup::activate_ollama_quick(&state.cfg, &state.engine, &state.db, &state.tx).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(val) => {
+            EquinoxConfig::invalidate_quota_caches();
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("setup");
+            warm_cache::evict_prefix("topology");
+            warm_cache::evict_prefix("adaptive");
+            warm_cache::evict_prefix("overview");
+            warm_cache::evict_prefix("profile:");
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -1110,10 +1131,13 @@ async fn install_model_oneclick(
     .await
     {
         Ok(job) => {
+            EquinoxConfig::invalidate_quota_caches();
             warm_cache::evict_prefix("models:");
             warm_cache::evict_prefix("setup");
             warm_cache::evict_prefix("topology");
-            warm_cache::mark_stale_prefix("overview");
+            warm_cache::evict_prefix("adaptive");
+            warm_cache::evict_prefix("overview");
+            warm_cache::evict_prefix("profile:");
             (StatusCode::ACCEPTED, Json(job)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1135,10 +1159,13 @@ async fn uninstall_model_oneclick(
     .await
     {
         Ok(res) => {
+            EquinoxConfig::invalidate_quota_caches();
             warm_cache::evict_prefix("models:");
             warm_cache::evict_prefix("setup");
             warm_cache::evict_prefix("topology");
-            warm_cache::mark_stale_prefix("overview");
+            warm_cache::evict_prefix("adaptive");
+            warm_cache::evict_prefix("overview");
+            warm_cache::evict_prefix("profile:");
             (StatusCode::OK, Json(res)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1165,10 +1192,13 @@ async fn recommend_models(
                 let uc_c = uc.clone();
                 let key_c = cache_key.clone();
                 tokio::spawn(async move {
-                    let cfg = st.cfg.read().await.clone();
+                    let (cfg, start_epoch) = {
+                        let g = st.cfg.read().await;
+                        (g.clone(), warm_cache::current_epoch())
+                    };
                     let res = setup::recommend_catalog(&st.db, &cfg, &st.engine, &uc_c, false).await;
                     if let Ok(v) = serde_json::to_value(&res) {
-                        warm_cache::put(&key_c, v, 120);
+                        warm_cache::put_if_epoch(&key_c, v, 120, start_epoch);
                     } else {
                         warm_cache::end_refresh(&key_c);
                     }
@@ -1178,10 +1208,13 @@ async fn recommend_models(
         }
     }
     warm_cache::record_miss();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), warm_cache::current_epoch())
+    };
     let res = setup::recommend_catalog(&state.db, &cfg, &state.engine, &uc, refresh).await;
     let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-    warm_cache::put(&cache_key, val.clone(), 120);
+    warm_cache::put_if_epoch(&cache_key, val.clone(), 120, start_epoch);
     Json(val)
 }
 
@@ -1397,6 +1430,12 @@ async fn update_local_engine_config(
     } else if let Some(ref b) = norm_coder_backend {
         if let Some(def) = LocalEngineConfig::default_endpoint_for_backend(b) {
             new_le.coder_endpoint = Some(def.to_string());
+        } else if b == "custom" {
+            // C2-M04: Match POST /api/setup/dual-lane — `custom` requires an explicit endpoint!
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "Backend `custom` exige informar um `coder_endpoint` explícito.".to_string(),
+            );
         }
     }
 
@@ -1428,6 +1467,7 @@ async fn update_local_engine_config(
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
+    EquinoxConfig::invalidate_quota_caches();
     warm_cache::evict_prefix("setup");
     warm_cache::evict_prefix("topology");
     warm_cache::evict_prefix("adaptive");
@@ -1446,6 +1486,13 @@ async fn configure_dual_lane_api(
 ) -> impl IntoResponse {
     match setup::configure_dual_lane(&state.cfg, &state.engine, &state.tx, req).await {
         Ok(saved_le) => {
+            EquinoxConfig::invalidate_quota_caches();
+            warm_cache::evict_prefix("models:");
+            warm_cache::evict_prefix("setup");
+            warm_cache::evict_prefix("topology");
+            warm_cache::evict_prefix("adaptive");
+            warm_cache::evict_prefix("overview");
+            warm_cache::evict_prefix("profile:");
             let st = state.engine.status(&saved_le).await;
             (
                 StatusCode::OK,
@@ -2163,16 +2210,16 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
             let cfg_lock = state.cfg.clone();
             let engine = state.engine.clone();
             tokio::spawn(async move {
-                let (cfg, start_epoch) = {
+                let (cfg, start_epoch, cache_epoch) = {
                     let g = cfg_lock.read().await;
-                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                    (g.clone(), EquinoxConfig::quota_cache_epoch(), warm_cache::current_epoch())
                 };
                 let snap =
                     orchestrator::build_live_topology_snapshot_with_epoch(&db, &cfg, &engine, start_epoch)
                         .await;
                 if let Ok(v) = serde_json::to_value(&snap) {
                     if EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
-                        warm_cache::put("topology", v, 15);
+                        warm_cache::put_if_epoch("topology", v, 15, cache_epoch);
                     }) {
                         return;
                     }
@@ -2183,9 +2230,9 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
         return (StatusCode::OK, Json(hit.value)).into_response();
     }
     warm_cache::record_miss();
-    let (cfg, start_epoch) = {
+    let (cfg, start_epoch, cache_epoch) = {
         let g = state.cfg.read().await;
-        (g.clone(), EquinoxConfig::quota_cache_epoch())
+        (g.clone(), EquinoxConfig::quota_cache_epoch(), warm_cache::current_epoch())
     };
     let snap = orchestrator::build_live_topology_snapshot_with_epoch(
         &state.db,
@@ -2197,7 +2244,7 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
     if let Ok(v) = serde_json::to_value(&snap) {
         let vc = v.clone();
         EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
-            warm_cache::put("topology", vc, 15);
+            warm_cache::put_if_epoch("topology", vc, 15, cache_epoch);
         });
         return (StatusCode::OK, Json(v)).into_response();
     }
@@ -3068,9 +3115,9 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
             let cfg_lock = state.cfg.clone();
             tokio::spawn(async move {
                 // M17-01: Capture config snapshot AND quota epoch together under the read lock!
-                let (cfg, start_epoch) = {
+                let (cfg, start_epoch, cache_epoch) = {
                     let g = cfg_lock.read().await;
-                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                    (g.clone(), EquinoxConfig::quota_cache_epoch(), warm_cache::current_epoch())
                 };
                 if let Ok(dash) = tokio::task::spawn_blocking(move || {
                     crate::adaptive::build_adaptive_dashboard_with_epoch(&db_c, &cfg, start_epoch)
@@ -3079,7 +3126,7 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
                 {
                     if let Ok(v) = serde_json::to_value(&dash) {
                         EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
-                            warm_cache::put("adaptive", v, 20);
+                            warm_cache::put_if_epoch("adaptive", v, 20, cache_epoch);
                         });
                     }
                 }
@@ -3090,9 +3137,9 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
     }
     warm_cache::record_miss();
     let db = state.db.clone();
-    let (cfg, start_epoch) = {
+    let (cfg, start_epoch, cache_epoch) = {
         let g = state.cfg.read().await;
-        (g.clone(), EquinoxConfig::quota_cache_epoch())
+        (g.clone(), EquinoxConfig::quota_cache_epoch(), warm_cache::current_epoch())
     };
     match tokio::task::spawn_blocking(move || {
         crate::adaptive::build_adaptive_dashboard_with_epoch(&db, &cfg, start_epoch)
@@ -3103,7 +3150,7 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
             if let Ok(v) = serde_json::to_value(&dash) {
                 let v_cache = v.clone();
                 EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
-                    warm_cache::put("adaptive", v_cache, 20);
+                    warm_cache::put_if_epoch("adaptive", v_cache, 20, cache_epoch);
                 });
                 (StatusCode::OK, Json(v)).into_response()
             } else {
@@ -3500,7 +3547,7 @@ async fn start_arena_run_api(
     State(state): State<AppState>,
     Json(req): Json<arena::StartArenaRunReq>,
 ) -> impl IntoResponse {
-    match arena::start_arena_run(state.db.clone(), state.tx.clone(), req).await {
+    match arena::start_arena_run(state.db.clone(), state.engine.clone(), state.tx.clone(), req).await {
         Ok(progress) => (StatusCode::ACCEPTED, Json(progress)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -3517,7 +3564,10 @@ async fn get_profile_advisor_api(State(state): State<AppState>) -> impl IntoResp
         if hit.stale && warm_cache::try_begin_refresh(cache_key) {
             let st = state.clone();
             tokio::spawn(async move {
-                let cfg = st.cfg.read().await.clone();
+                let (cfg, start_epoch) = {
+                    let g = st.cfg.read().await;
+                    (g.clone(), warm_cache::current_epoch())
+                };
                 let cat = setup::recommend_catalog(&st.db, &cfg, &st.engine, "for_you", false).await;
                 let hw = config::detect_hardware();
                 let prof = cat
@@ -3529,7 +3579,7 @@ async fn get_profile_advisor_api(State(state): State<AppState>) -> impl IntoResp
                     cat.usable_vram_gb,
                 );
                 if let Ok(v) = serde_json::to_value(&rep) {
-                    warm_cache::put("profile:advisor", v, 90);
+                    warm_cache::put_if_epoch("profile:advisor", v, 90, start_epoch);
                 } else {
                     warm_cache::end_refresh("profile:advisor");
                 }
@@ -3538,7 +3588,10 @@ async fn get_profile_advisor_api(State(state): State<AppState>) -> impl IntoResp
         return Json(hit.value);
     }
     warm_cache::record_miss();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), warm_cache::current_epoch())
+    };
     let cat = setup::recommend_catalog(&state.db, &cfg, &state.engine, "for_you", false).await;
     let hw = config::detect_hardware();
     let prof = cat
@@ -3550,7 +3603,7 @@ async fn get_profile_advisor_api(State(state): State<AppState>) -> impl IntoResp
         cat.usable_vram_gb,
     );
     let val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
-    warm_cache::put(cache_key, val.clone(), 90);
+    warm_cache::put_if_epoch(cache_key, val.clone(), 90, start_epoch);
     Json(val)
 }
 

@@ -134,7 +134,7 @@ function AxisBar({ label, value }: { label: string; value: number }) {
 }
 
 export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
-  const { t, tn } = useLocale();
+  const { t, tn, locale } = useLocale();
   const [section, setSection] = useState<'catalog' | 'arena'>('catalog');
   const [useCase, setUseCase] = useState<UseCaseTab>('for_you');
   const [onlyFitsGpu, setOnlyFitsGpu] = useState(true);
@@ -187,10 +187,19 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       );
       setCatalog(res);
       if (forceRefresh) {
-        onToast(`Scores e perfil sincronizados: ${res.active_sources.join(' · ')}`);
+        onToast(
+          t(
+            `Scores e perfil sincronizados: ${res.active_sources.join(' · ')}`,
+            `Scores and profile synced: ${res.active_sources.join(' · ')}`
+          )
+        );
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao carregar catálogo local.');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Erro ao carregar catálogo local.', 'Failed to load local catalog.')
+      );
     } finally {
       setLoading(false);
       setRefreshingIntel(false);
@@ -255,9 +264,18 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('agora');
       await loadCatalog(useCase, true);
       onRefresh();
-      onToast('Perfil salvo e sincronizado com o Shared Brain e sugestões de IA!');
+      onToast(
+        t(
+          'Perfil salvo e sincronizado com o Shared Brain e sugestões de IA!',
+          'Profile saved and synced with Shared Brain and AI recommendations!'
+        )
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar perfil.');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Erro ao salvar perfil.', 'Failed to save profile.')
+      );
     } finally {
       setBusy(null);
     }
@@ -275,10 +293,21 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
-      onToast(
-        res.message ||
-          t(`Instalando/ativando ${displayName}…`, `Installing/activating ${displayName}…`)
-      );
+      const isMagBackend = opts?.backend === 'magnitude';
+      const fallbackDoneMsg = isMagBackend
+        ? setup?.magnitude_online
+          ? t(
+              `Configuração da faixa Coder salva (Magnitude · ${displayName}).`,
+              `Coder lane configuration saved (Magnitude · ${displayName}).`
+            )
+          : t(
+              `Configuração da faixa Coder salva (Magnitude · ${displayName} — offline até rodar magnitude serve).`,
+              `Coder lane configuration saved (Magnitude · ${displayName} — offline until you run magnitude serve).`
+            )
+        : res.state === 'done'
+          ? t(`Modelo local ativado: ${displayName}.`, `Local model activated: ${displayName}.`)
+          : t(`Instalando/ativando ${displayName}…`, `Installing/activating ${displayName}…`);
+      onToast(locale === 'en' ? fallbackDoneMsg : res.message || fallbackDoneMsg);
       onRefresh();
       await loadCatalog(useCase, true);
     } catch (err) {
@@ -327,7 +356,17 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     try {
       const r = await api.autoresearchRun();
       setAutoRun(r);
-      onToast(t(`Vencedor na sua GPU: ${r.winner_model || 'concluído'}.`, `Winner on your GPU: ${r.winner_model || 'done'}.`));
+      onToast(
+        r.winner_model
+          ? t(
+              `Vencedor na sua GPU: ${r.winner_model}${r.winner_backend ? ` (${r.winner_backend})` : ''}.`,
+              `Winner on your GPU: ${r.winner_model}${r.winner_backend ? ` (${r.winner_backend})` : ''}.`
+            )
+          : t(
+              'Torneio concluído — nenhum modelo atingiu aprovação mínima.',
+              'Shootout completed — no model passed the minimum threshold.'
+            )
+      );
       await loadCatalog(useCase, false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro no torneio local.', 'Local tournament failed.'));
@@ -341,12 +380,20 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     setBusy('aa_key');
     try {
       const r = await api.modelsIntelConfig(aaKeyInput.trim());
-      onToast(r.message);
+      onToast(
+        locale === 'en'
+          ? 'Artificial Analysis API key updated.'
+          : r.message
+      );
       setAaKeyInput('');
       setAaOpen(false);
       await loadCatalog(useCase, true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao salvar chave API.');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Erro ao salvar chave API.', 'Failed to save API key.')
+      );
     } finally {
       setBusy(null);
     }
@@ -364,7 +411,11 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       const r = await api.modelsHfSearch(q);
       setHfSearchResults(r.gems);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao buscar no Hugging Face.');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Erro ao buscar no Hugging Face.', 'Failed to search Hugging Face.')
+      );
     } finally {
       setSearchingHf(false);
     }
@@ -388,6 +439,32 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   const duo = catalog?.local_duo ?? null;
   const squad = catalog?.ai_squad ?? [];
 
+  // C2-M03 + C2-L03: Shared localized fit formatter that NEVER claims "Fits VRAM" on CPU-only/RAM-only hardware!
+  const localizedFit = (fitLabel: string, placement?: string) => {
+    const lower = fitLabel.toLowerCase();
+    const isCpuOnly =
+      lower.includes('cpu') ||
+      (lower.includes('ram') && !lower.includes('vram')) ||
+      (catalog?.effective_vram_gb ?? 0) <= 0;
+    if (isCpuOnly) return t(fitLabel, 'Fits RAM (CPU)');
+    if (lower.includes('tier') || lower.includes('nvme') || placement === 'vram_ram_nvme') {
+      return t(fitLabel, 'VRAM + RAM/NVMe');
+    }
+    if (lower.includes('híbrido') || lower.includes('ram') || placement === 'vram_ram') {
+      return t(fitLabel, 'VRAM + RAM');
+    }
+    if (lower.includes('excede') || lower.includes('pesado')) {
+      return t(fitLabel, 'Exceeds VRAM');
+    }
+    if (lower.includes('justo') || lower.includes('tight')) {
+      return t(fitLabel, 'Tight fit');
+    }
+    if (lower.includes('ideal') || lower.includes('bom') || placement === 'vram_only') {
+      return t(fitLabel, 'Fits VRAM');
+    }
+    return t(fitLabel, 'Compatible');
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Top 2-Mode Switcher: Catálogo & Perfil <-> Arena (Meu Benchmark Customizado) */}
@@ -398,19 +475,19 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
             onClick={() => setSection('catalog')}
           >
             <Cpu size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
-            Catálogo &amp; Perfil
+            {t('Catálogo & Perfil', 'Catalog & Profile')}
           </button>
           <button
             className={`eq-seg-btn ${section === 'arena' ? 'active' : ''}`}
             onClick={() => setSection('arena')}
           >
             <FlaskConical size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
-            Arena (Meu Benchmark)
+            {t('Arena (Meu Benchmark)', 'Arena (My Benchmark)')}
           </button>
         </div>
         {section === 'catalog' && (
           <button className="eq-btn ghost sm" onClick={() => setSection('arena')}>
-            Testar modelos na minha GPU →
+            {t('Testar modelos na minha GPU →', 'Benchmark models on my GPU →')}
           </button>
         )}
       </div>
@@ -692,13 +769,6 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 ? t('🧠 Capacidade Máxima · Magnitude', '🧠 Max Capacity · Magnitude')
                 : t('🧠 Capacidade Máxima', '🧠 Max Capacity');
             };
-            const localizedFit = (fitLabel: string, placement?: string) => {
-              const lower = fitLabel.toLowerCase();
-              if (lower.includes('ideal') || placement === 'vram_only') return t(fitLabel, 'Fits VRAM');
-              if (lower.includes('tier') || lower.includes('nvme')) return t(fitLabel, 'VRAM + RAM/NVMe');
-              if (lower.includes('híbrido') || lower.includes('ram')) return t(fitLabel, 'VRAM + RAM');
-              return t(fitLabel, 'Compatible');
-            };
             const tierCount = tierPicks.length;
             const enRationale =
               tierCount === 3
@@ -886,7 +956,12 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
           {/* 3A. CURATED + LIVE-ENRICHED + PROFILE-SCORED MODEL LIST */}
           {useCase !== 'hf_radar' ? (
             loading && !catalog ? (
-              <div className="eq-empty">Analisando perfil, VRAM real e sincronizando scores…</div>
+              <div className="eq-empty">
+                {t(
+                  'Analisando perfil, VRAM real e sincronizando scores…',
+                  'Analyzing profile, real VRAM, and syncing scores…'
+                )}
+              </div>
             ) : (
               <div className="st-panel">
                 {filteredModels.map((m) => {
@@ -924,10 +999,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                   className="eq-pill"
                                   style={{
                                     background: 'rgba(109, 40, 217, 0.08)',
-                                    color: '#6d28d9',
+                                    color: 'var(--eq-accent-purple)',
                                   }}
                                 >
-                                  Joia escondida
+                                  {t('Joia escondida', 'Hidden gem')}
                                 </span>
                               )}
                               {m.architecture.includes('Mamba') && (
@@ -936,12 +1011,14 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               {m.arena_perf ? (
                                 <span className="eq-pill green" style={{ fontVariantNumeric: 'tabular-nums' }}>
                                   Arena: {m.arena_perf.best_score.toFixed(0)}/100 · {m.arena_perf.avg_tps.toFixed(0)} t/s
-                                  {m.arena_perf.blind_wins > 0 ? ` · ${m.arena_perf.blind_wins}v cego` : ''}
+                                  {m.arena_perf.blind_wins > 0
+                                    ? t(` · ${m.arena_perf.blind_wins}v cego`, ` · ${m.arena_perf.blind_wins} blind wins`)
+                                    : ''}
                                 </span>
                               ) : (
                                 m.local_perf && (
                                   <span className="eq-pill green">
-                                    Na sua GPU: {Math.round(m.local_perf.avg_quality)}/100 ({m.local_perf.tasks_run})
+                                    {t('Na sua GPU', 'On your GPU')}: {Math.round(m.local_perf.avg_quality)}/100 ({m.local_perf.tasks_run})
                                   </span>
                                 )
                               )}
@@ -965,7 +1042,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               }}
                             >
                               <span className={`eq-pill ${fitTone(m.fit)}`} style={{ fontSize: 10.5, padding: '1px 7px' }}>
-                                {m.fit_label}
+                                {localizedFit(m.fit_label, m.placement)}
                               </span>
                               {m.recommended_backend === 'magnitude' && (
                                 <span className="eq-pill blue" style={{ fontSize: 10.5, padding: '1px 7px' }}>

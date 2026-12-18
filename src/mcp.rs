@@ -886,6 +886,7 @@ async fn dispatch_tool_call(
 
             let progress = crate::arena::start_arena_run(
                 db.clone(),
+                engine.clone(),
                 tx.clone(),
                 crate::arena::StartArenaRunReq {
                     suite: suite.clone(),

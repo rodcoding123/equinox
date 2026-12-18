@@ -715,7 +715,14 @@ async fn run_next_shadow_stage_for_repo(
     let repo_owned = repo_path.to_string();
     let project_owned = project.to_string();
     let provider_lbl = provider_label(provider).to_string();
-    let model_owned = model_name.to_string();
+    // C2-M05: Plan shadow review using the actual fast-lane model (NOT the coder lane model)
+    // and finalize the persistent memory title from `resp.model` after inference completes!
+    let fast_model_hint = if !cfg.local_engine.model.trim().is_empty() {
+        cfg.local_engine.model.trim().to_string()
+    } else {
+        model_name.to_string()
+    };
+    let model_owned = fast_model_hint.clone();
 
     let planned = tokio::task::spawn_blocking(move || {
         plan_shadow_stage(
@@ -788,10 +795,13 @@ async fn run_next_shadow_stage_for_repo(
 
             let actual_shadow_model = if !resp.model.trim().is_empty() {
                 resp.model.trim().to_string()
-            } else if !cfg.local_engine.model.trim().is_empty() {
-                cfg.local_engine.model.trim().to_string()
             } else {
-                model_name.to_string()
+                fast_model_hint.clone()
+            };
+            let resolved_memory_title = if stage.kind == "shadow_review" {
+                format!("Shadow Pre-Review ({actual_shadow_model}): {project}")
+            } else {
+                stage.memory_title.clone()
             };
 
             let item = ShadowReviewItem {
@@ -814,7 +824,7 @@ async fn run_next_shadow_stage_for_repo(
             let _ = db.insert_memory(NewMemory {
                 kind: stage.kind.to_string(),
                 scope: project.to_string(),
-                title: stage.memory_title.clone(),
+                title: resolved_memory_title,
                 content: findings.clone(),
                 source_provider: "local_gpu".into(),
                 tags: vec![

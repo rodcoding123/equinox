@@ -97,31 +97,71 @@ export function StudioSettingsModal({
     setCoderEndpointInput(setup.coder_endpoint ?? '');
   }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model, dualDirty]);
 
+  function defaultEndpointForBackend(b: CoderBackendChoice): string {
+    switch (b) {
+      case 'magnitude':
+        return 'http://127.0.0.1:10100/inference/v1';
+      case 'ollama':
+        return 'http://127.0.0.1:11434/v1';
+      case 'llama-server':
+        return 'http://127.0.0.1:8080/v1';
+      case 'lm-studio':
+        return 'http://127.0.0.1:1234/v1';
+      default:
+        return '';
+    }
+  }
+
+  function deriveOriginFromEndpoint(ep?: string | null, fallback = 'http://127.0.0.1:10100'): { url: string; label: string } {
+    const raw = ep?.trim();
+    if (raw) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+          const label = isLoopback && parsed.port ? `:${parsed.port}` : parsed.host;
+          return { url: parsed.origin, label };
+        }
+      } catch {
+        // fall through to safe loopback fallback
+      }
+    }
+    return { url: fallback, label: ':10100' };
+  }
+
+  const magnitudeOrigin = useMemo(
+    () => deriveOriginFromEndpoint(setup?.magnitude_endpoint),
+    [setup?.magnitude_endpoint]
+  );
+
   function handleSelectCoderBackend(next: CoderBackendChoice) {
+    const changed = next !== coderBackend;
     setCoderBackend(next);
     setDualDirty(true);
     if (next === 'same') {
       return;
+    }
+    // C2-M09: Only reset the endpoint to a preset default when switching to a DIFFERENT backend!
+    // Preserves non-default loopback/HTTPS endpoints loaded from setup until explicitly edited.
+    const defaultEp = defaultEndpointForBackend(next);
+    if (changed) {
+      setCoderEndpointInput(defaultEp);
+    } else if (!coderEndpointInput.trim() && defaultEp) {
+      setCoderEndpointInput(defaultEp);
     }
     const cur = coderModelInput.trim();
     const looksOllamaTag = cur.includes(':');
     const ollamaList = setup?.ollama_models ?? [];
     const magList = setup?.magnitude_models ?? [];
     if (next === 'magnitude') {
-      setCoderEndpointInput('http://127.0.0.1:10100/inference/v1');
       // M-11: Reset incompatible Ollama `:tag` when switching to Magnitude!
       if (!cur || looksOllamaTag) {
         setCoderModelInput(magList[0] || 'qwen3-coder-30b-a3b');
       }
     } else if (next === 'ollama') {
-      setCoderEndpointInput('http://127.0.0.1:11434/v1');
       if (!cur || (cur.startsWith('qwen3-') && !looksOllamaTag && !ollamaList.includes(cur))) {
         setCoderModelInput(ollamaList[0] || '');
       }
-    } else if (next === 'llama-server') {
-      setCoderEndpointInput('http://127.0.0.1:8080/v1');
-    } else if (next === 'lm-studio') {
-      setCoderEndpointInput('http://127.0.0.1:1234/v1');
     }
   }
 
@@ -140,6 +180,17 @@ export function StudioSettingsModal({
 
   async function handleSaveDualLane() {
     if (dualMutating) return;
+    const defaultEp = defaultEndpointForBackend(coderBackend);
+    const chosenEp = coderEndpointInput.trim() || defaultEp;
+    if (coderBackend === 'custom' && !chosenEp) {
+      onToast(
+        t(
+          'Informe um endpoint HTTP/HTTPS válido para o backend Custom.',
+          'Enter a valid HTTP/HTTPS endpoint for the Custom backend.'
+        )
+      );
+      return;
+    }
     setBusy('dual_lane');
     try {
       if (coderBackend === 'same') {
@@ -150,39 +201,39 @@ export function StudioSettingsModal({
           coderModelInput.trim() ||
           setup?.magnitude_models?.[0] ||
           'qwen3-coder-30b-a3b';
+        // C2-M09: Preserve loaded/edited endpoint instead of overwriting with hardcoded default!
         await api.setupDualLane({
           coder_backend: 'magnitude',
-          coder_endpoint: 'http://127.0.0.1:10100/inference/v1',
+          coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
+        // C2-L03: Distinguish saved configuration from live readiness!
         onToast(
-          t(
-            `Faixa Coder conectada ao Magnitude (${chosenModel}) com exclusão mútua de VRAM.`,
-            `Coder lane routed to Magnitude (${chosenModel}) with WDDM VRAM exclusion.`
-          )
+          setup?.magnitude_online
+            ? t(
+                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} · proteção WDDM ativa).`,
+                `Coder lane configuration saved (Magnitude · ${chosenModel} · WDDM protection enabled).`
+              )
+            : t(
+                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} — offline até rodar magnitude serve).`,
+                `Coder lane configuration saved (Magnitude · ${chosenModel} — offline until you run magnitude serve).`
+              )
         );
       } else if (coderBackend === 'ollama') {
         const chosenModel = coderModelInput.trim() || setup?.ollama_models?.[0] || '';
+        // C2-M09: Preserve non-default loopback/HTTPS Ollama endpoint!
         await api.setupDualLane({
           coder_backend: 'ollama',
-          coder_endpoint: 'http://127.0.0.1:11434/v1',
+          coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
         onToast(
           t(
-            `Faixa Coder configurada no Ollama (${chosenModel || 'padrão'}).`,
-            `Coder lane configured on Ollama (${chosenModel || 'default'}).`
+            `Configuração da faixa Coder salva (Ollama · ${chosenModel || 'padrão'}).`,
+            `Coder lane configuration saved (Ollama · ${chosenModel || 'default'}).`
           )
         );
       } else {
-        // Preserve `llama-server` / `lm-studio` / `custom` explicitly without overwriting with Ollama!
-        const defaultEp =
-          coderBackend === 'llama-server'
-            ? 'http://127.0.0.1:8080/v1'
-            : coderBackend === 'lm-studio'
-              ? 'http://127.0.0.1:1234/v1'
-              : '';
-        const chosenEp = coderEndpointInput.trim() || defaultEp;
         await api.setupDualLane({
           coder_backend: coderBackend,
           coder_endpoint: chosenEp || undefined,
@@ -190,8 +241,8 @@ export function StudioSettingsModal({
         });
         onToast(
           t(
-            `Faixa Coder atualizada (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`,
-            `Coder lane updated (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`
+            `Configuração da faixa Coder salva (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`,
+            `Coder lane configuration saved (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`
           )
         );
       }
@@ -565,15 +616,15 @@ equinox filter -- git status`
                       </span>
                       {setup?.magnitude_online ? (
                         <a
-                          href="http://127.0.0.1:10100"
+                          href={magnitudeOrigin.url}
                           target="_blank"
                           rel="noopener noreferrer"
                           style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 3, color: 'var(--eq-blue)', textDecoration: 'none' }}
                         >
-                          :10100 <ExternalLink size={10} />
+                          {magnitudeOrigin.label} <ExternalLink size={10} />
                         </a>
                       ) : (
-                        <span className="eq-pill gray" style={{ fontSize: 10 }}>:10100</span>
+                        <span className="eq-pill gray" style={{ fontSize: 10 }}>{magnitudeOrigin.label}</span>
                       )}
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
@@ -657,15 +708,9 @@ equinox filter -- git status`
                             ['same', t('Mesma', 'Same')],
                             ['ollama', 'Ollama'],
                             ['magnitude', 'Magnitude'],
-                            ...(coderBackend === 'llama-server' || setup?.coder_backend === 'llama-server'
-                              ? ([['llama-server', 'llama-server']] as const)
-                              : []),
-                            ...(coderBackend === 'lm-studio' || setup?.coder_backend === 'lm-studio'
-                              ? ([['lm-studio', 'LM Studio']] as const)
-                              : []),
-                            ...(coderBackend === 'custom' || setup?.coder_backend === 'custom'
-                              ? ([['custom', t('Custom', 'Custom')]] as const)
-                              : []),
+                            ['llama-server', 'llama-server'],
+                            ['lm-studio', 'LM Studio'],
+                            ['custom', t('Custom', 'Custom')],
                           ] as ReadonlyArray<readonly [CoderBackendChoice, string]>
                         ).map(([id, lbl]) => (
                           <button
@@ -710,28 +755,28 @@ equinox filter -- git status`
                             }}
                           />
                         </div>
-                        {(coderBackend === 'custom' || coderBackend === 'llama-server' || coderBackend === 'lm-studio') && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <label
-                              htmlFor="equinox-coder-endpoint-input"
-                              style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-2)' }}
-                            >
-                              {t('Endpoint loopback', 'Loopback endpoint')}
-                            </label>
-                            <input
-                              id="equinox-coder-endpoint-input"
-                              className="eq-input mono"
-                              style={{ width: '100%', fontSize: 12 }}
-                              disabled={dualMutating}
-                              placeholder="http://127.0.0.1:1234/v1"
-                              value={coderEndpointInput}
-                              onChange={(e) => {
-                                setCoderEndpointInput(e.target.value);
-                                setDualDirty(true);
-                              }}
-                            />
-                          </div>
-                        )}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <label
+                            htmlFor="equinox-coder-endpoint-input"
+                            style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-2)' }}
+                          >
+                            {coderBackend === 'custom'
+                              ? t('Endpoint (loopback ou HTTPS)', 'Endpoint (loopback or HTTPS)')
+                              : t('Endpoint da faixa Coder', 'Coder lane endpoint')}
+                          </label>
+                          <input
+                            id="equinox-coder-endpoint-input"
+                            className="eq-input mono"
+                            style={{ width: '100%', fontSize: 12 }}
+                            disabled={dualMutating}
+                            placeholder={defaultEndpointForBackend(coderBackend) || 'https://inference.example/v1'}
+                            value={coderEndpointInput}
+                            onChange={(e) => {
+                              setCoderEndpointInput(e.target.value);
+                              setDualDirty(true);
+                            }}
+                          />
+                        </div>
                         <datalist id="equinox-coder-models">
                           {(coderBackend === 'magnitude'
                             ? [...(setup?.magnitude_models ?? []), 'qwen3-coder-30b-a3b', 'qwen3-next-80b-a3b']
