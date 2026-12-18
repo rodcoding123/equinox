@@ -1530,10 +1530,8 @@ pub async fn install_or_activate_model_with_backend(
             is_default_ollama_origin,
         )
         .await?;
-        if let Some(matched) = existing.iter().find(|im| {
-            im.eq_ignore_ascii_case(trimmed)
-                || im.to_ascii_lowercase().starts_with(&format!("{}:", trimmed.to_ascii_lowercase()))
-        }) {
+        let matched_opt = resolve_installed_ollama_tag_for_activation(&existing, trimmed)?;
+        if let Some(matched) = matched_opt.as_ref() {
             // C11-M01: Verify activation baseline BEFORE unloading managed or mutating config!
             let committed_gen = {
                 let mut cfg = cfg_lock.write().await;
@@ -1636,32 +1634,7 @@ pub async fn install_or_activate_model_with_backend(
         is_default_ollama_origin,
     )
     .await?;
-    let matched_opt = if spec.source_ref.contains(':') {
-        existing
-            .iter()
-            .find(|im| im.eq_ignore_ascii_case(&spec.source_ref))
-            .cloned()
-    } else {
-        match crate::catalog::resolve_catalog_installed_ollama_tag(&existing, &spec.source_ref) {
-            Some(exact) => Some(exact),
-            None => {
-                let pref = format!("{}:", spec.source_ref.to_ascii_lowercase());
-                let amb: Vec<&str> = existing
-                    .iter()
-                    .filter(|im| im.to_ascii_lowercase().starts_with(&pref))
-                    .map(String::as_str)
-                    .collect();
-                if amb.len() > 1 {
-                    return Err(anyhow!(
-                        "Referência ambígua `{}` corresponde a múltiplos modelos Ollama [{}]. Informe a tag exata para ativar.",
-                        spec.source_ref,
-                        amb.join(", ")
-                    ));
-                }
-                None
-            }
-        }
-    };
+    let matched_opt = resolve_installed_ollama_tag_for_activation(&existing, &spec.source_ref)?;
     if let Some(matched) = matched_opt.as_ref() {
         let committed_gen = {
             let mut cfg = cfg_lock.write().await;
@@ -2277,6 +2250,41 @@ fn parse_uninstall_backend_hint(backend_hint: Option<&str>) -> Result<UninstallT
             "Backend `{other}` não suportado para remoção de disco pelo Equinox (permitidos: `ollama`, `llama_server_qwen4`)."
         )),
     }
+}
+
+/// C15-M06: Shared exact-tag Ollama resolver used by BOTH catalog & non-catalog activation paths
+/// (including HF Radar `hf.co/...` references). Rejects ambiguous multi-tag prefixes instead of
+/// activating an inventory-order-dependent variant!
+fn resolve_installed_ollama_tag_for_activation(
+    existing: &[String],
+    want: &str,
+) -> Result<Option<String>> {
+    let trimmed = want.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains(':') {
+        return Ok(existing
+            .iter()
+            .find(|im| im.eq_ignore_ascii_case(trimmed))
+            .cloned());
+    }
+    if let Some(exact) = crate::catalog::resolve_catalog_installed_ollama_tag(existing, trimmed) {
+        return Ok(Some(exact));
+    }
+    let pref = format!("{}:", trimmed.to_ascii_lowercase());
+    let amb: Vec<&str> = existing
+        .iter()
+        .filter(|im| im.to_ascii_lowercase().starts_with(&pref))
+        .map(String::as_str)
+        .collect();
+    if amb.len() > 1 {
+        return Err(anyhow!(
+            "Referência ambígua `{trimmed}` corresponde a múltiplos modelos Ollama [{}]. Informe a tag exata para ativar.",
+            amb.join(", ")
+        ));
+    }
+    Ok(None)
 }
 
 /// C2-H07: Exact unambiguous Ollama model tag resolution before destructive disk removal.
@@ -8035,6 +8043,22 @@ mod tests {
             assert_eq!(
                 resolve_exact_ollama_uninstall_tag(&["rnj-1:latest".into()], "rnj-1:latest", "rnj-1").unwrap(),
                 "rnj-1:latest"
+            );
+
+            // 15) Cycle 16 C15-M06: Non-catalog HF Radar bare ref MUST fail closed on ambiguity & match exact tag!
+            let hf_inv = vec![
+                "hf.co/org/Model-GGUF:a".to_string(),
+                "hf.co/org/Model-GGUF:b".to_string(),
+            ];
+            assert!(
+                resolve_installed_ollama_tag_for_activation(&hf_inv, "hf.co/org/Model-GGUF").is_err(),
+                "C15-M06: Ambiguous non-catalog HF Radar reference MUST be rejected!"
+            );
+            assert_eq!(
+                resolve_installed_ollama_tag_for_activation(&hf_inv, "hf.co/org/Model-GGUF:b")
+                    .unwrap()
+                    .as_deref(),
+                Some("hf.co/org/Model-GGUF:b")
             );
 
             pull_srv.abort();

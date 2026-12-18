@@ -545,11 +545,14 @@ fn score_raw_gem_for_hardware(
     let gem_score = (love_pts + trend_pts + focus_pts + fit_pts).clamp(15.0, 99.0) as u8;
 
     let ollama_pull_ref = format!("hf.co/{}", raw.repo_id);
-    let installed = installed_ollama.iter().any(|m| {
-        m.eq_ignore_ascii_case(&ollama_pull_ref)
-            || m.to_ascii_lowercase()
-                .starts_with(&format!("{}:", ollama_pull_ref.to_ascii_lowercase()))
-    });
+    // C15-M06: Expose exact resolved unambiguous Ollama tag for HF Radar activation!
+    let installed_tag = crate::catalog::resolve_catalog_installed_ollama_tag(installed_ollama, &ollama_pull_ref);
+    let installed = installed_tag.is_some()
+        || installed_ollama.iter().any(|m| {
+            m.eq_ignore_ascii_case(&ollama_pull_ref)
+                || m.to_ascii_lowercase()
+                    .starts_with(&format!("{}:", ollama_pull_ref.to_ascii_lowercase()))
+        });
     // N-M01: Match against ALL backend-qualified active Ollama models (never non-Ollama backends!).
     let active = active_ollama_models.iter().any(|am| {
         am.eq_ignore_ascii_case(&ollama_pull_ref)
@@ -605,6 +608,7 @@ fn score_raw_gem_for_hardware(
         fit_label,
         why_gem_pt,
         already_installed: installed,
+        installed_tag,
         active,
         target_endpoint: None,
     }

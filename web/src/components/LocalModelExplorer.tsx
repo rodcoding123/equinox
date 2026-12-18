@@ -190,13 +190,20 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   const [hfSearchResults, setHfSearchResults] = useState<HfDiscoveredGem[] | null>(null);
   const [searchingHf, setSearchingHf] = useState(false);
 
+  const catalogLoadSeqRef = useRef(0);
+  const activeUseCaseRef = useRef<UseCaseTab>(useCase);
+  activeUseCaseRef.current = useCase;
+
   async function loadCatalog(uc: UseCaseTab, forceRefresh = false) {
+    const reqSeq = ++catalogLoadSeqRef.current;
     const apiUc = uc === 'hf_radar' ? 'for_you' : uc;
     const key = `models:${apiUc}`;
     const cached = getCached<CatalogResponse>(key);
     if (cached && !forceRefresh) {
-      setCatalog(cached);
-      setLoading(false);
+      if (reqSeq === catalogLoadSeqRef.current && activeUseCaseRef.current === uc) {
+        setCatalog(cached);
+        setLoading(false);
+      }
     }
     if (forceRefresh) setRefreshingIntel(true);
     else if (!cached && !catalog) setLoading(true);
@@ -206,6 +213,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
         () => api.modelsRecommend(apiUc, forceRefresh),
         { maxAgeMs: 90_000, force: forceRefresh }
       );
+      // C15-M08: Drop stale/out-of-order responses from previous catalog tabs!
+      if (reqSeq !== catalogLoadSeqRef.current || activeUseCaseRef.current !== uc) return;
       setCatalog(res);
       setConfirmDelete((prev) => reconcilePendingUninstallAfterCatalogRefresh(prev, res.models));
       if (forceRefresh) {
@@ -217,14 +226,17 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
         );
       }
     } catch (err) {
+      if (reqSeq !== catalogLoadSeqRef.current || activeUseCaseRef.current !== uc) return;
       onToast(
         err instanceof Error
           ? err.message
           : t('Erro ao carregar catálogo local.', 'Failed to load local catalog.')
       );
     } finally {
-      setLoading(false);
-      setRefreshingIntel(false);
+      if (reqSeq === catalogLoadSeqRef.current && activeUseCaseRef.current === uc) {
+        setLoading(false);
+        setRefreshingIntel(false);
+      }
     }
   }
 
@@ -269,7 +281,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     const onSetupDone = () => {
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
-      invalidateCachedPrefix('arena');
+      // C15-M05: Do NOT invalidate `arena` here — App.tsx already invalidates BEFORE dispatching
+      // `equinox:setup-done` so ArenaPanel's replacement fetch is never killed by a sibling listener!
       loadCatalog(useCase, true);
       void refreshActiveHfSearch();
     };
@@ -350,6 +363,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
+      // C15-M05: Trigger mounted Arena replacement fetch whenever catalog invalidates Arena cache!
+      window.dispatchEvent(new CustomEvent('equinox:arena-refresh'));
       const feedback = formatInstallJobFeedback(res, locale, displayName, opts?.backend);
       // F-M03: Suppress toast when a superseded activation returns empty feedback!
       if (feedback) onToast(feedback);
@@ -387,6 +402,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
+      // C15-M05: Trigger mounted Arena replacement fetch whenever uninstall invalidates Arena cache!
+      window.dispatchEvent(new CustomEvent('equinox:arena-refresh'));
       onToast(r.message);
       setConfirmDelete(null);
       onRefresh();
@@ -1556,20 +1573,45 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        {!g.active && (
-                          <button
-                            className="eq-btn soft sm"
-                            disabled={busy === `inst_${g.ollama_pull_ref}` || job?.state === 'running'}
-                            onClick={() =>
-                              handleInstall(g.ollama_pull_ref, g.display_name, {
-                                backend: 'ollama',
-                                endpoint: g.target_endpoint || undefined,
-                              })
-                            }
-                          >
-                            <Download size={12} /> {g.already_installed ? t('Usar', 'Use') : t('Baixar', 'Download')}
-                          </button>
-                        )}
+                        {!g.active && (() => {
+                          // C15-M06: For installed HF Radar models, submit exact resolved `installed_tag`
+                          // (or disable on ambiguity — never submit a bare prefix!).
+                          const hfTargetId = g.already_installed
+                            ? (g.installed_tag?.trim() || null)
+                            : g.ollama_pull_ref;
+                          return (
+                            <button
+                              className="eq-btn soft sm"
+                              disabled={
+                                busy === `inst_${g.ollama_pull_ref}` ||
+                                job?.state === 'running' ||
+                                hfTargetId === null
+                              }
+                              title={
+                                hfTargetId === null
+                                  ? t(
+                                      'Múltiplas tags Ollama instaladas — escolha a tag exata antes de ativar.',
+                                      'Multiple Ollama tags installed — select the exact tag before activating.'
+                                    )
+                                  : undefined
+                              }
+                              onClick={() => {
+                                if (!hfTargetId) return;
+                                handleInstall(
+                                  hfTargetId,
+                                  g.display_name,
+                                  {
+                                    backend: 'ollama',
+                                    endpoint: g.target_endpoint || undefined,
+                                  },
+                                  g.ollama_pull_ref
+                                );
+                              }}
+                            >
+                              <Download size={12} /> {g.already_installed ? t('Usar', 'Use') : t('Baixar', 'Download')}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   ))

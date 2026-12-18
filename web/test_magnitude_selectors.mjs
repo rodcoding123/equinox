@@ -89,6 +89,7 @@ const {
   matchesPendingUninstallConfirmation,
   reconcilePendingUninstallAfterCatalogRefresh,
   mergeArenaOverviewRuns,
+  mergeSingleArenaRun,
   reconcileSetupAndWatermark,
   isArenaResultAllErrors,
   createHfSearchState,
@@ -1591,4 +1592,128 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(isArenaResultAllErrors({ tasks: [] }), false);
 }
 
-console.log('CYCLE15_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 15a. C15-M01: Post-invalidation Arena mutation ledger keeps panel, cache, and remount at rev 2!
+{
+  cacheMod.clearArenaRunLedger();
+  cacheMod.invalidateCachedPrefix('arena');
+  const rev0 = { runs: [{ id: 'r1', mutation_revision: 0, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: {}, judge_verdict: null }] };
+  const rev1 = { id: 'r1', mutation_revision: 1, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: { t1: 'local:http://127.0.0.1:11434/v1:a' }, judge_verdict: null };
+  const rev2 = { id: 'r1', mutation_revision: 2, ollama_base: 'http://127.0.0.1:11434', results: [], blind_votes: { t1: 'local:http://127.0.0.1:11434/v1:a' }, judge_verdict: { judge_provider: 'local', summary: 'ok', winner_model: 'a', model_scores: {} } };
+  let resolveOld;
+  const oldOvPromise = cacheMod.fetchCached(
+    'arena',
+    () => new Promise((res) => { resolveOld = res; }),
+    {
+      maxAgeMs: 25_000,
+      force: true,
+      mergeIntoCache: (inc, ex) =>
+        cacheMod.applyArenaRunLedger(mergeArenaOverviewRuns(inc, ex), mergeSingleArenaRun),
+    }
+  );
+  // Cache is EMPTY (invalidated) when vote rev-1 and judge rev-2 arrive!
+  cacheMod.recordArenaRunMutation(rev1, (ex, inc) => mergeSingleArenaRun(inc, ex));
+  cacheMod.patchCachedSilent('arena', (prev) => mergeArenaRunUpdate(prev, rev1));
+  cacheMod.recordArenaRunMutation(rev2, (ex, inc) => mergeSingleArenaRun(inc, ex));
+  cacheMod.patchCachedSilent('arena', (prev) => mergeArenaRunUpdate(prev, rev2));
+  resolveOld(rev0);
+  const resolved = await oldOvPromise;
+  const remount = cacheMod.getCached('arena');
+  assert.equal(resolved.runs[0].mutation_revision, 2, 'C15-M01: Resolved overview MUST preserve rev 2!');
+  assert.equal(remount.runs[0].mutation_revision, 2, 'C15-M01: Shared cache & remount MUST preserve rev 2!');
+  assert.equal(Boolean(remount.runs[0].judge_verdict), true);
+  cacheMod.clearArenaRunLedger();
+}
+
+// 15b. C15-M02: Same-daemon stale HTTP snapshot after terminal SSE is rejected & keeps refetching!
+{
+  const mkJob = (instance_id, revision, state, outcome_code) => ({
+    instance_id,
+    revision,
+    state,
+    percent: state === 'done' ? 100 : 0,
+    step: state,
+    message: state,
+    ...(outcome_code ? { outcome_code } : {}),
+  });
+  let sync = createSetupSyncState({ coder_model: 'old', install_job: mkJob('A', 1, 'idle') });
+  sync = applySetupSnapshot(sync, { coder_model: 'old', install_job: mkJob('A', 1, 'idle') }, false).nextState;
+  const sse = applySetupSseEvent(sync, mkJob('A', 2, 'done', 'ollama_activated'));
+  assert.equal(sse.accepted, true);
+  assert.equal(sse.emitTerminalEffects, true);
+  assert.equal(sse.shouldRefetch, true);
+  assert.ok(sse.nextState.pendingSseJob);
+  const staleSnap = applySetupSnapshot(sse.nextState, { coder_model: 'old', install_job: mkJob('A', 1, 'idle') }, true);
+  assert.equal(staleSnap.accepted, false, 'C15-M02: Stale same-daemon snapshot MUST be rejected!');
+  assert.equal(staleSnap.shouldRefetch, true);
+  const freshSnap = applySetupSnapshot(staleSnap.nextState, { coder_model: 'new', install_job: mkJob('A', 2, 'done', 'ollama_activated') }, false);
+  assert.equal(freshSnap.accepted, true);
+  assert.equal(freshSnap.nextState.setup.coder_model, 'new');
+}
+
+// 15c. C15-M03: Retired daemon A event BEFORE setup catches up to save B MUST be rejected!
+{
+  const mkJob = (instance_id, revision, state) => ({
+    instance_id,
+    revision,
+    state,
+    percent: state === 'done' ? 100 : 0,
+    step: state,
+    message: state,
+  });
+  let setupSync = createSetupSyncState({ install_job: mkJob('A', 1, 'idle') });
+  let watermark = createDualLaneWatermark();
+  const rA = applySetupSnapshot(setupSync, { install_job: mkJob('A', 1, 'idle') }, false, watermark.retiredInstanceIds);
+  ({ setupSync, watermark } = reconcileSetupAndWatermark(rA.nextState, watermark));
+  // Save on B retires A across watermark!
+  const saveB = reconcileDualLaneResponse(watermark, 1, { instance_id: 'B', activation_generation: 1 }, 'magnitude');
+  watermark = saveB.next;
+  assert.equal(watermark.retiredInstanceIds.has('A'), true);
+  // Delayed terminal SSE from A arrives while setupSync.setup still holds A!
+  const sseA = applySetupSseEvent(setupSync, mkJob('A', 2, 'done'), watermark.retiredInstanceIds);
+  assert.equal(sseA.accepted, false, 'C15-M03: Retired baseline daemon A SSE MUST be rejected!');
+  assert.equal(sseA.emitTerminalEffects, false);
+  const snapA = applySetupSnapshot(sseA.nextState, { install_job: mkJob('A', 2, 'done') }, false, watermark.retiredInstanceIds);
+  assert.equal(snapA.accepted, false, 'C15-M03: Retired daemon A HTTP snapshot MUST be rejected!');
+}
+
+// 15d. C15-M04: `{"t":""," t ":"winner"}` suppresses alias & `legacy_tasks_omitted` preserves legacy votes!
+{
+  const m = { model: 'w:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', legacy_tasks_omitted: true, tasks: [] };
+  const k = arenaModelHistoryKey(m, null);
+  const tEmptyExact = computeArenaBlindTally({
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [m],
+    blind_votes: { t: '', ' t ': k },
+  });
+  assert.equal(tEmptyExact.totalVotes, 0, 'C15-M04: Exact empty winner MUST suppress whitespace alias!');
+  const tLegacy = computeArenaBlindTally({
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [m],
+    blind_votes: { t_legacy: k },
+  });
+  assert.equal(tLegacy.totalVotes, 1, 'C15-M04: legacy_tasks_omitted preserves legacy vote!');
+  const tExplicitEmpty = computeArenaBlindTally({
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [{ ...m, legacy_tasks_omitted: false }],
+    blind_votes: { t_legacy: k },
+  });
+  assert.equal(tExplicitEmpty.totalVotes, 0, 'C15-M04: Explicit tasks: [] MUST reject vote!');
+}
+
+// 15e. C15-M07: Duplicate competitors with unequal task sets `[t]` vs `[]` are order-independent!
+{
+  const withT = { model: 'dup:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
+  const noT = { model: 'dup:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [] };
+  const k = arenaModelHistoryKey(withT, null);
+  const tally1 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [withT, noT], blind_votes: { t: k } });
+  const tally2 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [noT, withT], blind_votes: { t: k } });
+  assert.equal(tally1.totalVotes, 1);
+  assert.equal(tally2.totalVotes, 1, 'C15-M07: Row order MUST NOT change duplicate task-union tally!');
+}
+
+// 15f. C15-L02: Whitespace-padded `" error "` verifier matches Rust!
+{
+  assert.equal(isArenaResultAllErrors({ tasks: [{ verified_by: ' error ', error: null }] }), true);
+}
+
+console.log('CYCLE16_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

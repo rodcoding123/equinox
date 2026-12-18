@@ -1246,6 +1246,10 @@ export function reconcileSseInstallJob(
   accepted: boolean;
   retiredInstanceId: string | null;
 } {
+  const inInst = (incomingJob.instance_id || '').trim();
+  if (inInst && retiredInstanceIds?.has(inInst) && prevJob) {
+    return { merged: prevJob, accepted: false, retiredInstanceId: null };
+  }
   const merged = mergeInstallJobState(prevJob, incomingJob, {
     staleSnapshot: false,
     retiredInstanceIds,
@@ -1321,6 +1325,42 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
   const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
   const baseInst = (baselineJob?.instance_id || '').trim();
   const inInst = (incoming.install_job?.instance_id || '').trim();
+
+  // C15-M03: Reject an already-retired incoming daemon BEFORE same-instance comparison (even when
+  // the retired daemon still sits as the current setup baseline after a dual-lane save moved to B)!
+  if (inInst && effectiveRetired.has(inInst)) {
+    return {
+      nextState: {
+        ...state,
+        retiredInstanceIds: effectiveRetired,
+        inFlightRefreshInstanceId: baseInst && !effectiveRetired.has(baseInst) ? baseInst : state.inFlightRefreshInstanceId,
+      },
+      accepted: false,
+      shouldRefetch: true,
+    };
+  }
+
+  // C15-M02: Same-daemon stale full snapshot arriving after a terminal SSE (or behind baseline revision)
+  // MUST NOT be merged into `active_local_model: old` + `revision: 2` — reject & keep refetching!
+  // (Cross-instance adoption `setupInst !== inInst` still adopts daemon B's coherent settings!)
+  const setupInst = (state.setup?.install_job?.instance_id || '').trim();
+  if (setupInst && baseInst && inInst && setupInst === inInst && baseInst === inInst) {
+    const baseHasRev = typeof baselineJob?.revision === 'number' && Number.isFinite(baselineJob.revision);
+    const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
+    const behindRev = baseHasRev && inHasRev && (incoming.install_job.revision as number) < (baselineJob!.revision as number);
+    if (behindRev || (staleSnapshot && state.pendingSseJob !== null)) {
+      return {
+        nextState: {
+          ...state,
+          retiredInstanceIds: effectiveRetired,
+          inFlightRefreshInstanceId: baseInst,
+        },
+        accepted: false,
+        shouldRefetch: true,
+      };
+    }
+  }
+
   const mergedJob = mergeInstallJobState(baselineJob, incoming.install_job, {
     staleSnapshot,
     retiredInstanceIds: effectiveRetired,
@@ -1383,6 +1423,20 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
       const t = id.trim();
       if (t) effectiveRetired.add(t);
     }
+  }
+  const inInst = (incomingJob.instance_id || '').trim();
+  // C15-M03: Reject an already-retired SSE daemon BEFORE same-instance comparison (even when it is
+  // still the current `setup` baseline before HTTP catches up to the newer daemon observed by a save)!
+  if (inInst && effectiveRetired.has(inInst)) {
+    return {
+      nextState:
+        effectiveRetired.size === state.retiredInstanceIds.size
+          ? state
+          : { ...state, retiredInstanceIds: effectiveRetired },
+      accepted: false,
+      emitTerminalEffects: false,
+      shouldRefetch: false,
+    };
   }
   const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
   const rec = reconcileSseInstallJob(baselineJob, incomingJob, effectiveRetired);
@@ -1463,17 +1517,20 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
     };
   }
 
+  // C15-M02: On a same-daemon terminal SSE event, buffer `pendingSseJob` so any stale same-daemon
+  // HTTP snapshot arriving afterwards is rejected & retried until a matching revision commits!
+  const isTerminal = Boolean(tKey);
   return {
     nextState: {
       setup: { ...curSetup, install_job: rec.merged },
-      pendingSseJob: null,
-      inFlightRefreshInstanceId: null,
+      pendingSseJob: isTerminal ? rec.merged : null,
+      inFlightRefreshInstanceId: isTerminal ? (nextInst || setupInst || null) : null,
       retiredInstanceIds: retired,
       handledTerminalKeys: handled,
     },
     accepted: true,
-    emitTerminalEffects: Boolean(tKey),
-    shouldRefetch: Boolean(tKey),
+    emitTerminalEffects: isTerminal,
+    shouldRefetch: isTerminal,
   };
 }
 
@@ -1986,6 +2043,7 @@ type ArenaTargetLike = {
   provider_kind?: string | null;
   endpoint_base?: string | null;
   origin_inferred_legacy?: boolean;
+  legacy_tasks_omitted?: boolean;
   tasks?: Array<{ task_id: string }> | null;
 };
 
@@ -2064,9 +2122,28 @@ export function isArenaResultAllErrors(r: {
 }
 
 /**
- * C13-M03: Pure Arena run-update merger that rejects older `mutation_revision` responses and
- * preserves newer accepted blind votes & judge verdicts when revisions tie (legacy runs).
+ * C13-M03 + C15-M01: Single monotonic Arena run merger shared across mutation handlers, overview
+ * merges, and the durable post-invalidation mutation ledger!
  */
+export function mergeSingleArenaRun<
+  R extends ArenaRunLike & { id: string; mutation_revision?: number; judge_verdict?: unknown },
+>(incoming: R, existing: R | null | undefined): R {
+  if (!existing) return incoming;
+  const exRev = existing.mutation_revision ?? 0;
+  const inRev = incoming.mutation_revision ?? 0;
+  if (inRev < exRev) return existing;
+  if (inRev > exRev) return incoming;
+  return {
+    ...existing,
+    ...incoming,
+    blind_votes: {
+      ...(existing.blind_votes || {}),
+      ...(incoming.blind_votes || {}),
+    },
+    judge_verdict: incoming.judge_verdict ?? existing.judge_verdict,
+  };
+}
+
 export function mergeArenaRunUpdate<
   R extends ArenaRunLike & { id: string; mutation_revision?: number; judge_verdict?: unknown },
   T extends { runs: R[] },
@@ -2074,21 +2151,8 @@ export function mergeArenaRunUpdate<
   if (!prev) return prev;
   const existing = prev.runs.find((r) => r.id === updated.id);
   if (!existing) return prev;
-  const exRev = existing.mutation_revision ?? 0;
-  const inRev = updated.mutation_revision ?? 0;
-  if (inRev < exRev) return prev;
-  const nextRun: R =
-    inRev > exRev
-      ? updated
-      : {
-          ...existing,
-          ...updated,
-          blind_votes: {
-            ...(existing.blind_votes || {}),
-            ...(updated.blind_votes || {}),
-          },
-          judge_verdict: updated.judge_verdict ?? existing.judge_verdict,
-        };
+  const nextRun = mergeSingleArenaRun(updated, existing);
+  if (nextRun === existing) return prev;
   return {
     ...prev,
     runs: prev.runs.map((r) => (r.id === updated.id ? nextRun : r)),
@@ -2109,23 +2173,7 @@ export function mergeArenaOverviewRuns<
   for (const r of current.runs) {
     curById.set(r.id, r);
   }
-  const mergedRuns = incoming.runs.map((inRun) => {
-    const ex = curById.get(inRun.id);
-    if (!ex) return inRun;
-    const exRev = ex.mutation_revision ?? 0;
-    const inRev = inRun.mutation_revision ?? 0;
-    if (inRev < exRev) return ex;
-    if (inRev > exRev) return inRun;
-    return {
-      ...ex,
-      ...inRun,
-      blind_votes: {
-        ...(ex.blind_votes || {}),
-        ...(inRun.blind_votes || {}),
-      },
-      judge_verdict: inRun.judge_verdict ?? ex.judge_verdict,
-    };
-  });
+  const mergedRuns = incoming.runs.map((inRun) => mergeSingleArenaRun(inRun, curById.get(inRun.id)));
   return {
     ...incoming,
     runs: mergedRuns,
@@ -2212,13 +2260,15 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
 } {
   if (!run) return { totalVotes: 0, counts: {}, ties: 0 };
   const votes = run.blind_votes || {};
-  const hasTaskMetadata = run.results.some((r) => Array.isArray(r.tasks));
+  // C15-M04: Preserve absent legacy `tasks` metadata when backend marks `legacy_tasks_omitted: true`!
+  const hasTaskMetadata = run.results.some((r) => Array.isArray(r.tasks) && !r.legacy_tasks_omitted);
   const validTaskIds = new Set<string>();
   const taskIdsByTarget = new Map<string, Set<string>>();
   if (hasTaskMetadata) {
     for (const r of run.results) {
       const k = arenaModelHistoryKey(r, run.ollama_base);
-      const tset = new Set<string>();
+      // C15-M07: UNION task IDs per canonical competitor so unequal duplicate rows are order-independent!
+      const tset = taskIdsByTarget.get(k) ?? new Set<string>();
       for (const t of r.tasks || []) {
         const tid = (t.task_id || '').trim();
         if (tid) {
@@ -2229,17 +2279,22 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
       taskIdsByTarget.set(k, tset);
     }
   }
-  // C13-M07: Deduplicate whitespace-alias historical keys (`"t"` vs `" t "`) before tallying!
-  const normalizedVotes = new Map<string, string>();
+  // C13-M07 + C15-M04: Record exact trimmed-key precedence BEFORE filtering empty winners so
+  // `{"t": "", " t ": "validWinner"}` does NOT promote the whitespace-padded alias!
+  const canonicalVotes = new Map<string, string>();
   const exactTaskKeys = new Set<string>();
   for (const [rawTid, rawWinner] of Object.entries(votes)) {
     const tid = rawTid.trim();
-    if (!tid || !rawWinner || !rawWinner.trim()) continue;
+    if (!tid) continue;
     const isExact = rawTid === tid;
     if (isExact || !exactTaskKeys.has(tid)) {
       if (isExact) exactTaskKeys.add(tid);
-      normalizedVotes.set(tid, rawWinner);
+      canonicalVotes.set(tid, typeof rawWinner === 'string' ? rawWinner.trim() : '');
     }
+  }
+  const normalizedVotes = new Map<string, string>();
+  for (const [tid, winner] of canonicalVotes.entries()) {
+    if (winner) normalizedVotes.set(tid, winner);
   }
   const counts: Record<string, number> = {};
   let ties = 0;

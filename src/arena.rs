@@ -179,6 +179,28 @@ pub struct ArenaModelResult {
     /// ensures winner activation still prompts for explicit server confirmation!
     #[serde(default, skip_serializing_if = "is_false")]
     pub origin_inferred_legacy: bool,
+    /// C15-M04: True when legacy persisted JSON omitted the `tasks` key entirely (distinct from
+    /// explicit `"tasks": []`), preserved across re-serialization & wire transport!
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_tasks_omitted: bool,
+}
+
+/// C15-M04: Deserializes an Arena run JSON payload while preserving whether any competitor
+/// genuinely omitted the `tasks` field (so re-judging or wire transport never silently converts
+/// absent legacy metadata into explicit `"tasks": []`).
+pub fn deserialize_arena_run(payload: &str) -> Result<ArenaRunResult> {
+    let raw: Value = serde_json::from_str(payload)?;
+    let mut run: ArenaRunResult = serde_json::from_value(raw.clone())?;
+    if let Some(arr) = raw.get("results").and_then(|v| v.as_array()) {
+        for (i, mr) in run.results.iter_mut().enumerate() {
+            if let Some(obj) = arr.get(i).and_then(|v| v.as_object()) {
+                if !obj.contains_key("tasks") {
+                    mr.legacy_tasks_omitted = true;
+                }
+            }
+        }
+    }
+    Ok(run)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -311,7 +333,7 @@ pub fn is_arena_result_all_errors(mr: &ArenaModelResult) -> bool {
         && mr
             .tasks
             .iter()
-            .all(|t| t.error.is_some() || t.verified_by.eq_ignore_ascii_case("error"))
+            .all(|t| t.error.is_some() || t.verified_by.trim().eq_ignore_ascii_case("error"))
 }
 
 /// C12-M08: Compares two canonical typed Arena target keys while preserving case-sensitive URL
@@ -612,6 +634,9 @@ pub struct CoDesignReq {
     /// "claude" | "codex" | "gemini" | "local"
     pub architect: String,
     pub repo_path: Option<String>,
+    /// C15-H01: True when the user deliberately cleared the repository field (disables any fallback scan!).
+    #[serde(default)]
+    pub omit_repo: bool,
     pub focus_note: Option<String>,
     #[serde(default = "default_lang")]
     pub language: String,
@@ -1711,6 +1736,57 @@ pub fn curate_tasks_from_frontier(
 /// 1-Click Frontier Co-Design: Equinox talks to the user's Claude / Codex / Gemini (or local GPU)
 /// passing real Repo DNA + sanitized Prompt Replay + Shared Brain + past local failures, and receives
 /// a bespoke JSON benchmark suite crafted specifically for THIS user!
+/// C15-H01: Resolves the Co-Design target repo strictly honoring explicit omission and preventing
+/// implicit repo fallback for external cloud architects (`claude`/`codex`/`gemini`).
+fn resolve_codesign_repo(
+    architect: &str,
+    requested_repo: Option<&str>,
+    omit_repo: bool,
+    discovered: &[DetectedRepo],
+) -> Option<String> {
+    let explicit = requested_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if explicit.is_some() {
+        return explicit;
+    }
+    if omit_repo || architect != "local" {
+        return None;
+    }
+    discovered.first().map(|r| r.path.clone())
+}
+
+fn normalize_repo_cmp(p: &str) -> String {
+    p.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// C15-H02: Scopes failed local work-order summaries strictly to `chosen_repo` (empty when no repo
+/// is selected) and redacts any credentials/secrets in both title and error diagnostic!
+fn collect_scoped_past_failures(db: &Db, chosen_repo: Option<&str>) -> Vec<String> {
+    let Some(repo) = chosen_repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let target_norm = normalize_repo_cmp(repo);
+    db.list_work_orders(30)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| {
+            w.assigned_engine == "local"
+                && w.status == "failed"
+                && !w.repo_path.trim().is_empty()
+                && normalize_repo_cmp(&w.repo_path) == target_norm
+        })
+        .take(4)
+        .map(|w| {
+            let safe_title = redact_secrets(&w.title);
+            let err_snip: String = w.error.as_deref().unwrap_or("falhou").chars().take(80).collect();
+            let safe_err = redact_secrets(&err_snip);
+            format!("- {safe_title} ({safe_err})")
+        })
+        .collect()
+}
+
 pub async fn co_design_suite_with_ai(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -1724,27 +1800,29 @@ pub async fn co_design_suite_with_ai(
     }
 
     let repos = discover_active_repos(db);
-    let chosen_repo = req
-        .repo_path
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from)
-        .or_else(|| repos.first().map(|r| r.path.clone()));
+    let chosen_repo = resolve_codesign_repo(
+        &architect,
+        req.repo_path.as_deref(),
+        req.omit_repo,
+        &repos,
+    );
     let dna = chosen_repo.as_deref().and_then(scan_repo_dna);
-    let replays = extract_recent_user_prompts(5);
-    let digest = brain::build_compact_digest(db, dna.as_ref().map(|d| d.repo_name.as_str()), &architect, 1400)
-        .map(|d| d.markdown)
-        .unwrap_or_default();
+    // C15-H02: Never leak unscoped global prompt history or cross-project shared memory to cloud architects!
+    let replays = if architect == "local" {
+        extract_recent_user_prompts(5)
+    } else {
+        Vec::new()
+    };
+    let digest = if let Some(ref d) = dna {
+        brain::build_compact_digest(db, Some(d.repo_name.as_str()), &architect, 1400)
+            .map(|x| x.markdown)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    // Real past local failures so the benchmark tests the user's actual pain points!
-    let past_failures: Vec<String> = db
-        .list_work_orders(30)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|w| w.assigned_engine == "local" && w.status == "failed")
-        .take(4)
-        .map(|w| format!("- {} ({})", w.title, w.error.as_deref().unwrap_or("falhou").chars().take(80).collect::<String>()))
-        .collect();
+    // Real past local failures SCOPED strictly to `chosen_repo` and secret-redacted!
+    let past_failures = collect_scoped_past_failures(db, chosen_repo.as_deref());
 
     let mut dossier = String::new();
     if let Some(ref d) = dna {
@@ -1782,6 +1860,8 @@ pub async fn co_design_suite_with_ai(
         let short_d: String = digest.chars().take(700).collect();
         dossier.push_str(&format!("\nMEMÓRIA COMPARTILHADA:\n{short_d}\n"));
     }
+    // C15-H02: Final secret-redaction pass over the complete outbound dossier!
+    let dossier = redact_secrets(&dossier);
 
     let lang_instr = if req.language.eq_ignore_ascii_case("en") {
         "Write titles and prompts in English."
@@ -1913,7 +1993,7 @@ pub async fn judge_arena_run(
     let raw = db
         .get_arena_run(run_id)?
         .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
-    let run_snapshot: ArenaRunResult = serde_json::from_str(&raw)?;
+    let run_snapshot: ArenaRunResult = deserialize_arena_run(&raw)?;
     if run_snapshot.results.is_empty() {
         return Err(anyhow!("Execução sem respostas para avaliar."));
     }
@@ -1955,7 +2035,7 @@ pub async fn judge_arena_run(
     // C12-M10: Merge ONLY `judge_verdict` onto the latest persisted run inside a BEGIN IMMEDIATE
     // transaction so any concurrent blind votes persisted during inference are 100% preserved!
     db.update_arena_run_payload_txn(run_id, |latest_raw| {
-        let mut latest_run: ArenaRunResult = serde_json::from_str(latest_raw)?;
+        let mut latest_run: ArenaRunResult = deserialize_arena_run(latest_raw)?;
         latest_run.judge_verdict = Some(verdict.clone());
         latest_run.mutation_revision = latest_run.mutation_revision.saturating_add(1);
         let updated_json = serde_json::to_string(&latest_run)?;
@@ -2019,7 +2099,7 @@ pub fn record_blind_vote(
     }
     let trimmed_winner = winner_model.trim();
     db.update_arena_run_payload_txn(run_id, |raw| {
-        let mut run: ArenaRunResult = serde_json::from_str(raw)?;
+        let mut run: ArenaRunResult = deserialize_arena_run(raw)?;
         let task_exists_in_run = run
             .results
             .iter()
@@ -2475,8 +2555,8 @@ pub fn find_reusable_model_results_typed(
             if mr.tasks.len() != expected_ids.len() {
                 continue;
             }
-            // Never reuse a run where every single task failed with an infrastructure/CLI error!
-            if mr.tasks.iter().all(|t| t.error.is_some()) {
+            // C15-L02: Reuse the unified `is_arena_result_all_errors` predicate!
+            if is_arena_result_all_errors(mr) {
                 continue;
             }
             let is_cloud = !mr.provider_kind.eq_ignore_ascii_case("local");
@@ -2616,7 +2696,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let mut runs = Vec::new();
     if let Ok(raws) = db.list_arena_runs(25) {
         for r in raws {
-            if let Ok(parsed) = serde_json::from_str::<ArenaRunResult>(&r) {
+            if let Ok(parsed) = deserialize_arena_run(&r) {
                 runs.push(parsed);
             }
         }
@@ -2679,8 +2759,13 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         if r.suite_label_en.is_empty() {
             r.suite_label_en = suite_label_en(&r.suite).to_string();
         }
-        if r.summary_en.is_empty() {
-            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, r.cancelled);
+        // C15-L03: Historical cancelled runs MUST clear winner & override stale winner summaries!
+        if r.cancelled {
+            r.winner_model = None;
+            r.summary_pt = "Execução cancelada — resultados parciais mantidos apenas para diagnóstico (sem vencedor).".to_string();
+            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, true);
+        } else if r.summary_en.is_empty() {
+            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, false);
         }
         if let Some(ctx) = r.system_context.as_mut() {
             if ctx.label_en.is_empty() {
@@ -3626,6 +3711,7 @@ pub async fn start_arena_run_with_config(
                     est_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
                     endpoint_base: model_endpoint_base,
                     origin_inferred_legacy: false,
+                    legacy_tasks_omitted: false,
                 });
             }
         }
@@ -3953,6 +4039,7 @@ mod tests {
                 est_cost_usd: 0.0,
                 endpoint_base: Some("http://127.0.0.1:11434".into()),
                 origin_inferred_legacy: false,
+                legacy_tasks_omitted: false,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
@@ -4156,6 +4243,7 @@ mod tests {
                 est_cost_usd: 0.01,
                 endpoint_base: None,
                 origin_inferred_legacy: false,
+                legacy_tasks_omitted: false,
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
@@ -4355,6 +4443,7 @@ mod tests {
                 CoDesignReq {
                     architect: "local".into(),
                     repo_path: None,
+                    omit_repo: false,
                     focus_note: Some("private secret test".into()),
                     language: "en".into(),
                 },
@@ -4432,6 +4521,7 @@ mod tests {
                     est_cost_usd: 0.0,
                     endpoint_base: None,
                     origin_inferred_legacy: false,
+                    legacy_tasks_omitted: false,
                 }],
                 blind_votes: HashMap::new(),
                 judge_verdict: None,
@@ -4667,6 +4757,7 @@ mod tests {
                 est_cost_usd: 0.0,
                 endpoint_base: ep,
                 origin_inferred_legacy: inferred,
+                legacy_tasks_omitted: false,
             };
             let local_mr = mk_mr("local", Some("http://127.0.0.1:11434".into()), false);
             let cloud_mr = mk_mr("codex", None, false);
@@ -5088,6 +5179,49 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(dedup_res.len(), 1, "C14-M08: Duplicate canonical targets MUST be deduplicated!");
+
+                // C15-H01: Explicit `omit_repo` OR cloud empty `repo_path` MUST NOT fall back to `repos[0]`!
+                let fake_repos = vec![DetectedRepo {
+                    name: "SecretRepoA".into(),
+                    path: "D:/Dev/SecretRepoA".into(),
+                }];
+                assert_eq!(resolve_codesign_repo("codex", None, false, &fake_repos), None);
+                assert_eq!(resolve_codesign_repo("codex", Some(""), true, &fake_repos), None);
+                assert_eq!(resolve_codesign_repo("local", Some(""), true, &fake_repos), None);
+                assert_eq!(
+                    resolve_codesign_repo("local", None, false, &fake_repos).as_deref(),
+                    Some("D:/Dev/SecretRepoA")
+                );
+                // C15-H02: Scoped past failures exclude other repos & empty selection, and redact secrets!
+                assert!(collect_scoped_past_failures(&db, None).is_empty());
+
+                // C15-L02: Whitespace-padded `" error "` is treated identically as an error!
+                let mut err_pad = emb_run.results[0].clone();
+                err_pad.tasks[0].error = None;
+                err_pad.tasks[0].verified_by = " error ".into();
+                assert!(is_arena_result_all_errors(&err_pad));
+
+                // C15-L03: Historical cancelled run clears winner & overrides stale winner summary!
+                let mut hist_cancel = emb_run.clone();
+                hist_cancel.id = "arn_c16_hist_cancel".into();
+                hist_cancel.cancelled = true;
+                hist_cancel.winner_model = Some("stale-win".into());
+                hist_cancel.summary_pt = "Stale winner summary".into();
+                hist_cancel.summary_en = "Stale winner summary".into();
+                db.insert_arena_run(
+                    &hist_cancel.id,
+                    &hist_cancel.suite,
+                    hist_cancel.winner_model.as_deref(),
+                    &hist_cancel.summary_pt,
+                    &serde_json::to_string(&hist_cancel).unwrap(),
+                    &now,
+                )
+                .unwrap();
+                let ov_c16 = get_arena_overview(&db, &EquinoxConfig::default()).await;
+                let loaded_cancel = ov_c16.runs.iter().find(|r| r.id == "arn_c16_hist_cancel").unwrap();
+                assert!(loaded_cancel.winner_model.is_none());
+                assert!(loaded_cancel.summary_pt.contains("cancelada"));
+                assert!(loaded_cancel.summary_en.contains("cancelled"));
             }
 
             drop(db);

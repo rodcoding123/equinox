@@ -74,6 +74,9 @@ pub struct HfDiscoveredGem {
     pub fit_label: String,
     pub why_gem_pt: String,
     pub already_installed: bool,
+    /// C15-M06: Exact resolved installed Ollama tag (when unambiguous) so HF Radar Use submits the exact tag!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_tag: Option<String>,
     pub active: bool,
     /// F-H02: Canonical loopback Ollama endpoint whose inventory & install/uninstall target this gem belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

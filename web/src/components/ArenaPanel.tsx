@@ -33,12 +33,13 @@ import {
   fmtTime,
 } from '../api';
 import {
+  applyArenaRunLedger,
   fetchCached,
   getCached,
   invalidateCachedPrefix,
   isStaleError,
   patchCachedSilent,
-  setCached,
+  recordArenaRunMutation,
 } from '../cache';
 import {
   addArenaCloudSelection,
@@ -53,6 +54,7 @@ import {
   isArenaResultCloud,
   mergeArenaOverviewRuns,
   mergeArenaRunUpdate,
+  mergeSingleArenaRun,
   reconcileArenaOverviewSelection,
   resolveArenaBlindVoteMatchesTarget,
   resolveArenaJudgeEntry,
@@ -275,11 +277,19 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       const ov = await fetchCached('arena', () => api.arenaOverview(), {
         maxAgeMs: 25_000,
         force,
-        // C14-M01: Preserve newer accepted blind votes & AI Judge verdicts inside the shared cache!
-        mergeIntoCache: mergeArenaOverviewRuns,
+        // C14-M01 + C15-M01: Apply durable mutation ledger + existing cache so delayed rev-0
+        // overviews AFTER cache invalidation STILL preserve accepted votes & judge verdicts!
+        mergeIntoCache: (incoming, existing) =>
+          applyArenaRunLedger(
+            mergeArenaOverviewRuns(incoming, existing),
+            (inRun: ArenaRunResult, exRun: ArenaRunResult) => mergeSingleArenaRun(inRun, exRun)
+          ),
       });
       if (reqSeq !== arenaLoadSeqRef.current) return;
-      setData((prev) => mergeArenaOverviewRuns(ov, prev));
+      const withLedger = applyArenaRunLedger(ov, (inRun: ArenaRunResult, exRun: ArenaRunResult) =>
+        mergeSingleArenaRun(inRun, exRun)
+      );
+      setData((prev) => mergeArenaOverviewRuns(withLedger, prev));
       setProgress(ov.progress);
       setArenaSel((prev) => reconcileArenaOverviewSelection(prev, ov));
       // C13-L02: Functional updater preserves an intentionally selected historical run across SSE refreshes!
@@ -340,15 +350,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         loadArena(true);
       }
     };
-    // C13-M12: Keep mounted Arena synchronized when setup changes active model or gateway!
+    // C13-M12 + C15-M05: Keep mounted Arena synchronized when setup or catalog changes active model or gateway!
     const onSetupDone = () => {
       void loadArena(true);
     };
     window.addEventListener('equinox:arena', onArenaEvent);
     window.addEventListener('equinox:setup-done', onSetupDone);
+    window.addEventListener('equinox:arena-refresh', onSetupDone);
     return () => {
       window.removeEventListener('equinox:arena', onArenaEvent);
       window.removeEventListener('equinox:setup-done', onSetupDone);
+      window.removeEventListener('equinox:arena-refresh', onSetupDone);
     };
   }, []);
 
@@ -439,6 +451,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       const r = await api.arenaCoDesign({
         architect: coArchitect,
         repo_path: coRepoPath.trim() ? coRepoPath.trim() : null,
+        omit_repo: coRepoTouchedRef.current && !coRepoPath.trim(),
         focus_note: coFocusNote.trim() ? coFocusNote.trim() : null,
         language: coLang,
       });
@@ -484,8 +497,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     try {
       const updated = await api.arenaJudgeRun(activeRun.id, provider);
       setJudgePickerOpen(false);
-      // C13-M02 + C13-M03 + C14-M01: Pure monotonic run merger updating BOTH React state AND
-      // shared cache silently (NO epoch bump, so in-flight overview fetches never die!).
+      // C13-M02 + C13-M03 + C14-M01 + C15-M01: Record in durable mutation ledger (survives cache
+      // invalidation!), update React state, AND silently patch cache without bumping epochs!
+      recordArenaRunMutation(updated, (ex, inc) => mergeSingleArenaRun(inc, ex));
       setData((prev) => mergeArenaRunUpdate(prev, updated));
       patchCachedSilent<ArenaOverview>('arena', (prev) => mergeArenaRunUpdate(prev, updated));
       onToast(
@@ -506,8 +520,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBusy(`vote_${taskId}`);
     try {
       const updated = await api.arenaBlindVote(activeRun.id, taskId, winnerModel);
-      // C13-M02 + C13-M03 + C14-M01: Pure monotonic run merger updating BOTH React state AND
-      // shared cache silently!
+      // C13-M02 + C13-M03 + C14-M01 + C15-M01: Record in durable mutation ledger + update state & cache!
+      recordArenaRunMutation(updated, (ex, inc) => mergeSingleArenaRun(inc, ex));
       setData((prev) => mergeArenaRunUpdate(prev, updated));
       patchCachedSilent<ArenaOverview>('arena', (prev) => mergeArenaRunUpdate(prev, updated));
     } catch (err) {
@@ -599,14 +613,24 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         enabled: !task.enabled,
         curated_by: task.curated_by,
       });
-      if (data) {
-        const next = {
-          ...data,
-          tasks: data.tasks.map((x) => (x.id === task.id ? updated : x)),
-        };
-        setData(next);
-        setCached('arena', next);
-      }
+      // C15-M01: Functional updater + silent cache patch so a pending task toggle NEVER reverts
+      // concurrent blind votes or judge verdicts from a stale closure snapshot!
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              tasks: prev.tasks.map((x) => (x.id === task.id ? updated : x)),
+            }
+          : prev
+      );
+      patchCachedSilent<ArenaOverview>('arena', (prev) =>
+        prev
+          ? {
+              ...prev,
+              tasks: prev.tasks.map((x) => (x.id === task.id ? updated : x)),
+            }
+          : prev
+      );
       invalidateCachedPrefix('arena');
       await loadArena(true);
     } catch (err) {
@@ -1385,7 +1409,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     key={arch}
                     type="button"
                     className="eq-btn soft sm"
-                    disabled={busy !== null || !coArchitect || !architects.includes(coArchitect)}
+                    disabled={busy !== null}
                     onClick={() => handleJudgeRun(arch)}
                   >
                     <Scale size={11} />{' '}

@@ -1189,6 +1189,7 @@ export interface HfDiscoveredGem {
   fit_label: string;
   why_gem_pt: string;
   already_installed: boolean;
+  installed_tag?: string;
   active: boolean;
   /** F-H02: Canonical loopback Ollama endpoint bound to this gem. */
   target_endpoint?: string;
@@ -1251,6 +1252,7 @@ export interface LocalDuoPick {
   profile_match: number;
   why_pt: string;
   already_installed: boolean;
+  installed_tag?: string;
   active: boolean;
   backend?: string;
   placement?: ModelPlacement;
@@ -2182,6 +2184,7 @@ export interface ArenaModelResult {
   est_cost_usd?: number;
   endpoint_base?: string;
   origin_inferred_legacy?: boolean;
+  legacy_tasks_omitted?: boolean;
 }
 
 export interface ArenaJudgeVerdict {
@@ -3072,6 +3075,7 @@ export const api = {
   arenaCoDesign: (body: {
     architect: string;
     repo_path?: string | null;
+    omit_repo?: boolean;
     focus_note?: string | null;
     language?: string;
   }) =>

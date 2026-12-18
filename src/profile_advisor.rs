@@ -1,4 +1,3 @@
-use crate::arena::ArenaRunResult;
 use crate::catalog::{HfDiscoveredGem, ModelRecommendation};
 use crate::config::{self, EquinoxConfig, HardwareProfile, UserProfileConfig};
 use crate::db::{Db, NewMemory};
@@ -108,6 +107,12 @@ pub struct ProfileAdvisorReport {
     pub squad: Vec<AiSquadScenario>,
     pub headline_pt: String,
     pub next_tip_pt: String,
+}
+
+/// C15-M07: Lossless canonical competitor key (preserves punctuation like `-`, `:`, `/` so
+/// `model-a:7b` and `modela:7b` NEVER collide in Arena evidence!).
+fn evidence_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
 }
 
 fn norm_key(raw: &str) -> String {
@@ -262,36 +267,30 @@ pub fn collect_arena_evidence_for_origin(
         crate::config::LocalEngineConfig::canonicalize_native_ollama_base(target_ollama_base)
             .unwrap_or_else(|| target_ollama_base.trim().trim_end_matches('/').to_string());
     for payload in rows {
-        let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&payload) else {
-            continue;
-        };
-        let Ok(run) = serde_json::from_value::<ArenaRunResult>(raw_val.clone()) else {
+        let Ok(run) = crate::arena::deserialize_arena_run(&payload) else {
             continue;
         };
         // C14-M07: Exclude cancelled partial runs from authoritative model recommendations!
         if run.cancelled {
             continue;
         }
-        // C14-M04: Match TS `Array.isArray(r.tasks)` — distinguish absent legacy `tasks` from explicit `[]`!
-        let has_task_metadata = raw_val
-            .get("results")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().any(|r| r.get("tasks").and_then(|t| t.as_array()).is_some()))
-            .unwrap_or(false);
+        // C15-M04: `legacy_tasks_omitted` survives re-serialization & wire transport, distinguishing
+        // genuinely absent legacy `tasks` from explicit `"tasks": []`!
+        let has_task_metadata = run.results.iter().any(|r| !r.legacy_tasks_omitted);
         let mut model_name_counts: HashMap<String, usize> = HashMap::new();
         for r in &run.results {
-            *model_name_counts.entry(norm_key(&r.model)).or_insert(0) += 1;
+            *model_name_counts.entry(evidence_key(&r.model)).or_insert(0) += 1;
         }
-        // C13-M07 + C14-M04: Select the canonical entry per trimmed `task_id` FIRST (exact trimmed key
-        // strictly beats whitespace-padded alias) BEFORE checking `winner == "tie"` or dropping non-winners!
+        // C13-M07 + C14-M04 + C15-M04: Record exact trimmed-key precedence BEFORE filtering empty
+        // winners or `"tie"`, so `{"t": "", " t ": "validWinner"}` does NOT promote the alias!
         let mut canonical_votes: HashMap<String, String> = HashMap::new();
         let mut exact_task_keys: HashSet<String> = HashSet::new();
         for (raw_tid, raw_winner) in &run.blind_votes {
             let tid = raw_tid.trim();
-            let winner = raw_winner.trim();
-            if tid.is_empty() || winner.is_empty() {
+            if tid.is_empty() {
                 continue;
             }
+            let winner = raw_winner.trim();
             let is_exact = raw_tid == tid;
             if is_exact || !exact_task_keys.contains(tid) {
                 if is_exact {
@@ -302,9 +301,9 @@ pub fn collect_arena_evidence_for_origin(
         }
         let normalized_votes: HashMap<String, String> = canonical_votes
             .into_iter()
-            .filter(|(_, winner)| !winner.eq_ignore_ascii_case("tie"))
+            .filter(|(_, winner)| !winner.is_empty() && !winner.eq_ignore_ascii_case("tie"))
             .collect();
-        // C14-M08: Deduplicate historical evidence per `(run, competitor)` and `(run, competitor, task_id)`!
+        // C14-M08 + C15-M07: Deduplicate historical evidence per lossless `(run, evidence_key)`!
         let mut seen_run_competitors: HashSet<String> = HashSet::new();
         let mut seen_run_competitor_tasks: HashSet<(String, String)> = HashSet::new();
         for mr in &run.results {
@@ -340,7 +339,7 @@ pub fn collect_arena_evidence_for_origin(
                     }
                 }
             }
-            let k = norm_key(&mr.model);
+            let k = evidence_key(&mr.model);
             if k.is_empty() {
                 continue;
             }
@@ -367,7 +366,7 @@ pub fn collect_arena_evidence_for_origin(
                                 let tl = t.to_ascii_lowercase();
                                 !tl.starts_with("local:")
                                     && !tl.starts_with("cloud:")
-                                    && norm_key(t) == k
+                                    && evidence_key(t) == k
                             })
                             .map(|(_, v)| *v)
                     })
@@ -394,7 +393,7 @@ pub fn collect_arena_evidence_for_origin(
                         run.ollama_base.as_deref(),
                     )
                 } else {
-                    is_unambiguous_bare && norm_key(winner) == k
+                    is_unambiguous_bare && evidence_key(winner) == k
                 };
                 if matches_mr && seen_run_competitor_tasks.insert((k.clone(), tid.clone())) {
                     bwins += 1;
@@ -442,19 +441,37 @@ fn find_arena_evidence(
     map: &HashMap<String, ArenaModelEvidence>,
     candidates: &[String],
 ) -> Option<ArenaModelEvidence> {
+    // C15-M07: Exact lossless key match first (including `:latest` for bare names); fall back
+    // to fuzzy `norm_key` ONLY when no exact match exists AND there is a single unambiguous match!
+    for c in candidates {
+        let ek = evidence_key(c);
+        if ek.is_empty() {
+            continue;
+        }
+        if let Some(ev) = map.get(&ek) {
+            return Some(ev.clone());
+        }
+        if !ek.contains(':') {
+            if let Some(ev) = map.get(&format!("{ek}:latest")) {
+                return Some(ev.clone());
+            }
+        }
+    }
     for c in candidates {
         let k = norm_key(c);
         if k.len() < 4 {
             continue;
         }
-        if let Some(ev) = map.get(&k) {
-            return Some(ev.clone());
-        }
-        if let Some((_, ev)) = map
+        let fuzzy: Vec<&ArenaModelEvidence> = map
             .iter()
-            .find(|(mk, _)| mk.contains(&k) || (mk.len() >= 6 && k.contains(mk.as_str())))
-        {
-            return Some(ev.clone());
+            .filter(|(mk, _)| {
+                let nmk = norm_key(mk);
+                nmk == k || nmk.contains(&k) || (nmk.len() >= 6 && k.contains(nmk.as_str()))
+            })
+            .map(|(_, ev)| ev)
+            .collect();
+        if fuzzy.len() == 1 {
+            return Some(fuzzy[0].clone());
         }
     }
     None
@@ -1784,6 +1801,7 @@ mod tests {
                 est_cost_usd: 0.0,
                 endpoint_base: None,
                 origin_inferred_legacy: false,
+                legacy_tasks_omitted: false,
             }],
             blind_votes,
             judge_verdict: None,
@@ -1915,6 +1933,7 @@ mod tests {
             est_cost_usd: 0.0,
             endpoint_base: ep,
             origin_inferred_legacy: false,
+            legacy_tasks_omitted: false,
         };
         let run = ArenaRunResult {
             id: "arn_pa_m08".into(),
@@ -1961,7 +1980,7 @@ mod tests {
 
         let evidence = collect_arena_evidence(&db);
         let ev = evidence
-            .get(&norm_key("codex/gpt-5:high"))
+            .get(&evidence_key("codex/gpt-5:high"))
             .expect("local evidence should be collected");
         assert_eq!(ev.runs_count, 1, "C11-M08: Cloud target MUST NOT inflate local runs_count!");
         assert!((ev.best_score - 80.0).abs() < 0.1, "C11-M08: Cloud score (99) MUST NOT bleed into local best_score (80)! got {}", ev.best_score);
@@ -2046,13 +2065,13 @@ mod tests {
         .unwrap();
 
         let ev_upper = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Team");
-        let q_up = ev_upper.get(&norm_key("qwen3.5:9b")).expect("Team evidence exists");
+        let q_up = ev_upper.get(&evidence_key("qwen3.5:9b")).expect("Team evidence exists");
         assert_eq!(q_up.blind_wins, 1, "C12-M09: Nonexistent task votes MUST be filtered out!");
         assert_eq!(q_up.judge_score, Some(91.0), "C12-M08: Case-sensitive `/Team` judge score MUST NOT match `/team`!");
 
         let ev_lower = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/team");
         assert!(
-            ev_lower.get(&norm_key("qwen3.5:9b")).is_none(),
+            ev_lower.get(&evidence_key("qwen3.5:9b")).is_none(),
             "C12-M08: Evidence from `/Team` MUST NOT bleed into `/team`!"
         );
 
@@ -2114,9 +2133,9 @@ mod tests {
         )
         .unwrap();
         let ev_iso = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Iso");
-        assert_eq!(ev_iso.get(&norm_key("iso-a:7b")).unwrap().blind_wins, 1);
-        assert_eq!(ev_iso.get(&norm_key("iso-b:7b")).unwrap().blind_wins, 0, "C13-M07: Competitor lacking task t_only_a MUST NOT receive credit!");
-        assert!(ev_iso.get(&norm_key("iso-err:7b")).is_none(), "C13-M11: All-error target MUST be excluded from recommendation evidence!");
+        assert_eq!(ev_iso.get(&evidence_key("iso-a:7b")).unwrap().blind_wins, 1);
+        assert_eq!(ev_iso.get(&evidence_key("iso-b:7b")).unwrap().blind_wins, 0, "C13-M07: Competitor lacking task t_only_a MUST NOT receive credit!");
+        assert!(ev_iso.get(&evidence_key("iso-err:7b")).is_none(), "C13-M11: All-error target MUST be excluded from recommendation evidence!");
 
         // C14-M04: Exact `"t"` = `"tie"` MUST beat whitespace alias `" t "` = `"tie-a:7b"`!
         let mut mr_tie_a = mk("local", 80.0, Some("http://127.0.0.1:18080/Tie".into()));
@@ -2168,7 +2187,7 @@ mod tests {
         )
         .unwrap();
         let ev_tie = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Tie");
-        let tie_entry = ev_tie.get(&norm_key("tie-a:7b")).unwrap();
+        let tie_entry = ev_tie.get(&evidence_key("tie-a:7b")).unwrap();
         assert_eq!(tie_entry.blind_wins, 1, "C14-M04 + C14-M08: Exact tie suppresses alias AND duplicate row MUST count t_win only ONCE!");
         assert_eq!(tie_entry.runs_count, 1, "C14-M08: Duplicate competitor rows in same run MUST increment runs_count only ONCE!");
 
@@ -2232,7 +2251,7 @@ mod tests {
         )
         .unwrap();
         let ev_empty = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/EmptyTasks");
-        assert_eq!(ev_empty.get(&norm_key("empty-a:7b")).unwrap().blind_wins, 0);
+        assert_eq!(ev_empty.get(&evidence_key("empty-a:7b")).unwrap().blind_wins, 0);
 
         let absent_tasks_json = serde_json::json!({
             "id": "arn_c15_absent_tasks",
@@ -2273,7 +2292,111 @@ mod tests {
         )
         .unwrap();
         let ev_absent = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/AbsentTasks");
-        assert_eq!(ev_absent.get(&norm_key("legacy-a:7b")).unwrap().blind_wins, 1);
+        assert_eq!(ev_absent.get(&evidence_key("legacy-a:7b")).unwrap().blind_wins, 1);
+
+        // C15-M04: `deserialize_arena_run` preserves `legacy_tasks_omitted: true` across re-serialization!
+        let roundtrip = crate::arena::deserialize_arena_run(&serde_json::to_string(&absent_tasks_json).unwrap()).unwrap();
+        assert!(roundtrip.results[0].legacy_tasks_omitted);
+        let reserialized = serde_json::to_string(&roundtrip).unwrap();
+        let roundtrip2 = crate::arena::deserialize_arena_run(&reserialized).unwrap();
+        assert!(roundtrip2.results[0].legacy_tasks_omitted);
+        db.insert_arena_run(
+            "arn_c16_absent_rt",
+            "codigo_tools",
+            Some("legacy-a:7b"),
+            "ok",
+            &reserialized,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let ev_rt = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/AbsentTasks");
+        assert_eq!(ev_rt.get(&evidence_key("legacy-a:7b")).unwrap().blind_wins, 2);
+
+        // C15-M04: Exact empty winner `""` MUST suppress whitespace-padded alias `" t "` = `"validWinner"`!
+        let empty_exact_json = serde_json::json!({
+            "id": "arn_c16_empty_exact",
+            "suite": "codigo_tools",
+            "suite_label_pt": "Código",
+            "suite_label_en": "Code",
+            "models_tested": ["empty-w:7b"],
+            "tasks_count": 1,
+            "winner_model": "empty-w:7b",
+            "summary_pt": "ok",
+            "summary_en": "ok",
+            "duration_secs": 1.0,
+            "cancelled": false,
+            "results": [{
+                "model": "empty-w:7b",
+                "rank": 1,
+                "overall_score": 80.0,
+                "quality_avg": 80.0,
+                "speed_avg_tps": 50.0,
+                "avg_latency_secs": 1.0,
+                "checks_passed": 1,
+                "checks_total": 1,
+                "pass_rate_pct": 100.0,
+                "provider_kind": "local",
+                "endpoint_base": "http://127.0.0.1:18080/EmptyExact"
+            }],
+            "blind_votes": { "t": "", " t ": "empty-w:7b" },
+            "ollama_base": "http://127.0.0.1:18080/EmptyExact",
+            "created_at": chrono::Utc::now().to_rfc3339()
+        });
+        db.insert_arena_run(
+            "arn_c16_empty_exact",
+            "codigo_tools",
+            Some("empty-w:7b"),
+            "ok",
+            &serde_json::to_string(&empty_exact_json).unwrap(),
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let ev_ee = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/EmptyExact");
+        assert_eq!(ev_ee.get(&evidence_key("empty-w:7b")).unwrap().blind_wins, 0);
+
+        // C15-M07: `model-a:7b` and `modela:7b` MUST remain distinct in lossless evidence keys!
+        let mut mr_ma = mk("local", 91.0, Some("http://127.0.0.1:18080/Lossless".into()));
+        mr_ma.model = "model-a:7b".into();
+        let mut mr_mb = mk("local", 72.0, Some("http://127.0.0.1:18080/Lossless".into()));
+        mr_mb.model = "modela:7b".into();
+        let run_ll = ArenaRunResult {
+            id: "arn_c16_lossless".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código".into(),
+            suite_label_en: "Code".into(),
+            models_tested: vec!["model-a:7b".into(), "modela:7b".into()],
+            tasks_count: 2,
+            winner_model: Some("model-a:7b".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 1.0,
+            cancelled: false,
+            results: vec![mr_ma, mr_mb],
+            blind_votes: HashMap::new(),
+            judge_verdict: None,
+            tasks_fingerprint: "fp_ll".into(),
+            ollama_base: Some("http://127.0.0.1:18080/Lossless".into()),
+            system_context: None,
+            fresh_models_count: 2,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            mutation_revision: 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run_ll.id,
+            &run_ll.suite,
+            run_ll.winner_model.as_deref(),
+            &run_ll.summary_pt,
+            &serde_json::to_string(&run_ll).unwrap(),
+            &run_ll.created_at,
+        )
+        .unwrap();
+        let ev_ll = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Lossless");
+        assert_eq!(ev_ll.get(&evidence_key("model-a:7b")).unwrap().best_score, 91.0);
+        assert_eq!(ev_ll.get(&evidence_key("modela:7b")).unwrap().best_score, 72.0);
+        assert_eq!(ev_ll.get(&evidence_key("model-a:7b")).unwrap().runs_count, 1);
+        assert_eq!(ev_ll.get(&evidence_key("modela:7b")).unwrap().runs_count, 1);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

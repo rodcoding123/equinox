@@ -20,6 +20,38 @@ const store = new Map<string, Entry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
 const inflightForced = new Map<string, Promise<unknown>>();
 const epochs = new Map<string, number>();
+// C15-M01: Durable per-run Arena mutation ledger that survives `invalidateCachedPrefix('arena')`
+// so a delayed rev-0 overview resolving after cache invalidation + rev-1/2 mutations ALWAYS merges
+// to the latest accepted revision across panel, cache, and remount!
+const arenaRunMutations = new Map<string, { id: string; mutation_revision?: number }>();
+
+export function recordArenaRunMutation<R extends { id: string; mutation_revision?: number }>(
+  run: R,
+  merger: (existing: R | null, incoming: R) => R
+): void {
+  const existing = (arenaRunMutations.get(run.id) as R | undefined) ?? null;
+  arenaRunMutations.set(run.id, merger(existing, run));
+}
+
+export function applyArenaRunLedger<
+  R extends { id: string; mutation_revision?: number },
+  T extends { runs: R[] },
+>(overview: T, merger: (incoming: R, existing: R) => R): T {
+  if (arenaRunMutations.size === 0 || !overview.runs?.length) return overview;
+  let changed = false;
+  const mergedRuns = overview.runs.map((inRun) => {
+    const ledgerEntry = arenaRunMutations.get(inRun.id) as R | undefined;
+    if (!ledgerEntry) return inRun;
+    const next = merger(inRun, ledgerEntry);
+    if (next !== inRun) changed = true;
+    return next;
+  });
+  return changed ? { ...overview, runs: mergedRuns } : overview;
+}
+
+export function clearArenaRunLedger(): void {
+  arenaRunMutations.clear();
+}
 
 export function getCached<T>(key: string): T | null {
   const hit = store.get(key);
