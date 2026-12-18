@@ -225,7 +225,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [lProvider, setLProvider] = useState('claude');
   const [lPreviewPaths, setLPreviewPaths] = useState<string[]>([]);
 
-  // L14-01 + L15-01: Preserve full collision context (including filesPreview!) when arriving from Now > "Coordinate in Flow"
+  // L14-01 + L15-01 + M16-07: Preserve structured `filesPreview: string[]` from backend (ZERO prose parsing!)
   useEffect(() => {
     if (!coordIntent) return;
     setSub('map');
@@ -233,10 +233,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     if (coordIntent.provider && ['claude', 'codex', 'gemini'].includes(coordIntent.provider)) {
       setLProvider(coordIntent.provider);
     }
-    const previewTokens = (coordIntent.filesPreview || '')
-      .split(/[,\n·•]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !/\s{2,}/.test(s) && /[./\\]/.test(s) && s.length <= 160);
+    const previewTokens = Array.isArray(coordIntent.filesPreview)
+      ? coordIntent.filesPreview
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0 && s.length <= 200)
+      : [];
     setLPreviewPaths(previewTokens);
     setLFiles(previewTokens.join(', '));
     setLeaseModal(true);
@@ -2663,7 +2664,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               className="eq-input mono"
               placeholder={t('Pasta do repo', 'Repo path')}
               value={lRepo}
-              onChange={(e) => setLRepo(e.target.value)}
+              onChange={(e) => {
+                setLRepo(e.target.value);
+                setLPreviewPaths([]);
+              }}
               required
             />
             <select
@@ -2678,31 +2682,34 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               <option value="local">{t('GPU Local', 'Local GPU')}</option>
             </select>
           </div>
-          {lPreviewPaths.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                {t('Arquivos detectados:', 'Detected files:')}
-              </span>
-              {lPreviewPaths.map((fp) => {
-                const curList = lFiles.split(',').map((s) => s.trim()).filter(Boolean);
-                const selected = curList.includes(fp);
-                return (
-                  <button
-                    key={fp}
-                    type="button"
-                    className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
-                    style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
-                    onClick={() => {
-                      const next = selected ? curList.filter((x) => x !== fp) : [...curList, fp];
-                      setLFiles(next.join(', '));
-                    }}
-                  >
-                    {fp}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {lPreviewPaths.length > 0 && (() => {
+            const curList = lFiles.split(',').map((s) => s.trim()).filter(Boolean);
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} role="group" aria-label={t('Arquivos detectados', 'Detected files')}>
+                <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                  {t('Arquivos detectados:', 'Detected files:')}
+                </span>
+                {lPreviewPaths.map((fp) => {
+                  const selected = curList.includes(fp);
+                  return (
+                    <button
+                      key={fp}
+                      type="button"
+                      aria-pressed={selected}
+                      className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
+                      style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
+                      onClick={() => {
+                        const next = selected ? curList.filter((x) => x !== fp) : [...curList, fp];
+                        setLFiles(next.join(', '));
+                      }}
+                    >
+                      {fp}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
           <input
             className="eq-input mono"
             placeholder={t(

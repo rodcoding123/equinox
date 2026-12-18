@@ -1910,20 +1910,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     let mut agents = Vec::new();
     let mut by_repo: HashMap<String, Vec<&telemetry::LiveSession>> = HashMap::new();
 
-    fn norm_repo_key(raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        let resolved = std::fs::canonicalize(trimmed)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| trimmed.to_string());
-        let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-        stripped
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    }
+    let norm_repo_key = crate::config::canonical_repo_key;
 
     fn lease_pattern_covers_file(pattern: &str, file: &str) -> bool {
         let p = pattern.trim().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
@@ -2142,22 +2129,25 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             provs.dedup();
             let first = group[0];
             let has_active_mission = mission_coordinated_keys.contains(&repo_key);
-            // H15-05: Leases only mark a checkout coordinated when BOTH/all active providers hold leases
-            // OR active leases actually cover the colliding dirty files (not an unrelated single-file lease!).
+            // H16-04: Require COMPLETE dirty-file coverage by active participant leases (using full
+            // `dirty_files_all`, not just the 8-item preview!). Two providers holding unrelated leases
+            // MUST NOT suppress a genuine dirty-file collision!
             let leases_cover_collision = lease_entries_by_repo
                 .get(&repo_key)
                 .map(|entries| {
-                    let holders: std::collections::HashSet<&str> =
-                        entries.iter().map(|(h, _)| h.as_str()).collect();
-                    let all_provs_leased =
-                        provs.len() >= 2 && provs.iter().all(|p| holders.contains(p.to_ascii_lowercase().as_str()));
-                    let dirty_covered = !first.dirty_files_preview.is_empty()
-                        && first.dirty_files_preview.iter().all(|f| {
-                            entries
-                                .iter()
-                                .any(|(h, pat)| provs.iter().any(|p| p.eq_ignore_ascii_case(h)) && lease_pattern_covers_file(pat, f))
-                        });
-                    all_provs_leased || dirty_covered
+                    let all_dirty = if !first.dirty_files_all.is_empty() {
+                        &first.dirty_files_all
+                    } else {
+                        &first.dirty_files_preview
+                    };
+                    !all_dirty.is_empty()
+                        && all_dirty.len() >= first.dirty_files_count
+                        && all_dirty.iter().all(|f| {
+                            entries.iter().any(|(h, pat)| {
+                                provs.iter().any(|p| p.eq_ignore_ascii_case(h))
+                                    && lease_pattern_covers_file(pat, f)
+                            })
+                        })
                 })
                 .unwrap_or(false);
             let msg_covers_participants = coordinated_msg_keys
@@ -2192,8 +2182,8 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             }
         }
     }
-    // Surface repos with active leases or active missions as coordinated
-    for k in mission_coordinated_keys.into_iter().chain(lease_entries_by_repo.into_keys()) {
+    // H16-04: Only surface active missions (not arbitrary unrelated single-file leases!) unconditionally as coordinated
+    for k in mission_coordinated_keys {
         if !coordinated_repos.contains(&k) {
             coordinated_repos.push(k);
         }

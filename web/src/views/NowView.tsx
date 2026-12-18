@@ -853,7 +853,7 @@ export function NowView({
           repoPath,
           project: card.kicker,
           provider: firstProv,
-          filesPreview: card.detailPaths,
+          filesPreview: card.filesPreview ?? [],
         });
       } else {
         onNavigate('flow');
@@ -1205,25 +1205,22 @@ export function NowView({
             <div className="eq-matrix-head">
               <span>{t('Projeto', 'Project')}</span>
               {headerProviders.map((hp) => {
-                // M15-09: Resolve percentage, reset, and provenance from ONE authoritative snapshot
-                // (weekly_coordinator preferred, topology node fallback) — never mix two snapshots!
+                // M15-09 + M16-05 + C16-CL-M01: Single snapshot, explicit provenance allowlist, null-safe pct!
                 const coordProv = adaptive?.weekly_coordinator?.providers.find((x) => x.provider === hp.id);
-                const pct = coordProv
-                  ? Math.round(coordProv.weekly_used_pct)
-                  : hp.node?.weekly_used_pct != null
-                    ? Math.round(hp.node.weekly_used_pct)
-                    : null;
+                const rawPct = coordProv ? coordProv.weekly_used_pct : hp.node?.weekly_used_pct;
+                const pct = rawPct != null && Number.isFinite(rawPct) ? Math.round(rawPct) : null;
                 const reset = coordProv
                   ? coordProv.reset_countdown_pt || coordProv.reset_day_label_pt
                   : hp.node?.reset_countdown_pt || hp.node?.reset_day_label_pt;
-                const src = coordProv ? coordProv.data_source : (hp.node?.weekly_data_source ?? 'estimated_api');
-                const srcWord =
-                  src === 'live_telemetry'
-                    ? t('medido', 'measured')
-                    : src === 'user_calibrated' || src === 'mcp_report'
-                      ? t('calibrado', 'synced')
-                      : t('estimativa', 'estimate');
-                const isEstimated = src === 'estimated_api';
+                const rawSrc = coordProv ? coordProv.data_source : hp.node?.weekly_data_source;
+                const isLive = rawSrc === 'live_telemetry';
+                const isSynced = rawSrc === 'user_calibrated' || rawSrc === 'mcp_report';
+                const isEstimated = !isLive && !isSynced;
+                const srcWord = isLive
+                  ? t('medido', 'measured')
+                  : isSynced
+                    ? t('calibrado', 'synced')
+                    : t('estimativa', 'estimate');
                 const tip = !hp.connected
                   ? t(`${hp.name} desconectado — clique para conectar`, `${hp.name} not connected — click to connect`)
                   : pct != null

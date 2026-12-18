@@ -1474,6 +1474,7 @@ export interface AgoraBlocker {
   action_label: string;
   repo_path: string | null;
   ref_id: string | null;
+  files_preview?: string[];
 }
 
 export interface ProviderLanePulse {

@@ -55,7 +55,7 @@ export interface CoordinateIntent {
   repoPath: string;
   project: string;
   provider?: string;
-  filesPreview?: string;
+  filesPreview?: string[];
 }
 
 class ViewErrorBoundary extends Component<

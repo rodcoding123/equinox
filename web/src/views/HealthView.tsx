@@ -164,7 +164,7 @@ function parseResetInput(
     const now = new Date();
     const curWd = (now.getDay() + 6) % 7;
     const target = new Date(now);
-    let deltaDays = (wd - curWd + 7) % 7;
+    const deltaDays = (wd - curWd + 7) % 7;
     target.setDate(now.getDate() + deltaDays);
     target.setHours(hour, min, 0, 0);
     if (target.getTime() <= now.getTime()) {
@@ -1209,6 +1209,7 @@ export function HealthView({
                           className={`eq-btn ${isEst ? 'soft' : 'ghost'} sm`}
                           style={{ padding: '3px 9px', fontSize: 11.5 }}
                           onClick={() => {
+                            syncSaveGenRef.current += 1;
                             if (isSyncingThis) {
                               setSyncProv(null);
                               setSyncResetDirty(false);
@@ -1260,11 +1261,13 @@ export function HealthView({
                         <div className="eq-seg" role="group" aria-label={t('Modo de percentual', 'Percentage mode')}>
                           <button
                             type="button"
+                            disabled={savingSync}
                             aria-pressed={syncMode === 'left'}
                             className={`eq-seg-btn ${syncMode === 'left' ? 'active' : ''}`}
                             style={{ padding: '4px 8px', fontSize: 11.5 }}
                             onClick={() => {
                               if (syncMode !== 'left') {
+                                syncSaveGenRef.current += 1;
                                 const v = parseFloat(syncPct.replace(',', '.'));
                                 if (Number.isFinite(v) && v >= 0 && v <= 100) {
                                   setSyncPct(String(Number((100 - v).toFixed(1))));
@@ -1277,11 +1280,13 @@ export function HealthView({
                           </button>
                           <button
                             type="button"
+                            disabled={savingSync}
                             aria-pressed={syncMode === 'used'}
                             className={`eq-seg-btn ${syncMode === 'used' ? 'active' : ''}`}
                             style={{ padding: '4px 8px', fontSize: 11.5 }}
                             onClick={() => {
                               if (syncMode !== 'used') {
+                                syncSaveGenRef.current += 1;
                                 const v = parseFloat(syncPct.replace(',', '.'));
                                 if (Number.isFinite(v) && v >= 0 && v <= 100) {
                                   setSyncPct(String(Number((100 - v).toFixed(1))));
@@ -1300,18 +1305,24 @@ export function HealthView({
                           max={100}
                           step="any"
                           required
+                          disabled={savingSync}
                           style={{ width: 78, padding: '5px 8px', fontSize: 12.5 }}
                           placeholder={syncMode === 'left' ? '73' : '66'}
                           value={syncPct}
-                          onChange={(e) => setSyncPct(e.target.value)}
+                          onChange={(e) => {
+                            syncSaveGenRef.current += 1;
+                            setSyncPct(e.target.value);
+                          }}
                           aria-label={syncMode === 'left' ? t('Percentual livre', 'Percent remaining') : t('Percentual usado', 'Percent used')}
                         />
                         <input
                           className="eq-input"
+                          disabled={savingSync}
                           style={{ width: 170, padding: '5px 8px', fontSize: 12.5 }}
                           placeholder={t('Renova (ex: 5d 12h ou Sex)', 'Resets (e.g. 5d 12h or Fri)')}
                           value={syncReset}
                           onChange={(e) => {
+                            syncSaveGenRef.current += 1;
                             setSyncReset(e.target.value);
                             setSyncResetDirty(true);
                           }}

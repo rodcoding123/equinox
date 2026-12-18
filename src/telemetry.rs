@@ -59,6 +59,9 @@ pub struct LiveSession {
     pub git_head: Option<String>,
     pub dirty_files_count: usize,
     pub dirty_files_preview: Vec<String>,
+    /// H16-04: Complete dirty-file list (up to 512) for collision lease coverage; omitted from JSON!
+    #[serde(skip_serializing, default)]
+    pub dirty_files_all: Vec<String>,
     pub title: String,
     pub recent_user_goal: String,
     pub last_summary: String,
@@ -148,6 +151,15 @@ pub fn estimate_provider_api_usd(
         + (output as f64 / 1_000_000.0) * out_p
 }
 
+/// H15-06 + H16-05: Parses a strictly valid non-future RFC3339 timestamp (`<= upper_bound`).
+/// Returns `None` for missing, malformed, or future timestamps so invalid events NEVER update state!
+fn parse_bounded_timestamp(ts_str: Option<&str>, upper_bound: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    ts_str
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|u| *u <= upper_bound)
+}
+
 /// H15-06: Strict bounded RFC3339 timestamp predicate shared across ALL usage & granular parsers.
 /// Rejects missing, malformed, pre-cutoff, AND future (`> upper_bound`) timestamps!
 fn ts_strictly_in_window(
@@ -155,23 +167,21 @@ fn ts_strictly_in_window(
     cutoff: DateTime<Utc>,
     upper_bound: DateTime<Utc>,
 ) -> bool {
-    ts_str
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| {
-            let u = dt.with_timezone(&Utc);
-            u >= cutoff && u <= upper_bound
-        })
+    parse_bounded_timestamp(ts_str, upper_bound)
+        .map(|u| u >= cutoff)
         .unwrap_or(false)
 }
 
-/// H14-06 + H15-06: Exact event-timestamp-filtered billable tokens & API-equivalent USD strictly
-/// inside `[since_utc, now + 60s]`, keyed by EXACT reset timestamp (zero coarse-bucket bleed!).
+/// H14-06 + H15-06 + H16-05: Exact event-timestamp-filtered billable tokens & API-equivalent USD strictly
+/// inside `[since_utc, now + 60s]`, keyed by full sub-second reset nanosecond precision!
 pub fn compute_provider_window_api_usd(provider: &str, since_utc: DateTime<Utc>) -> (u64, f64) {
     if cfg!(test) {
         return (0, 0.0);
     }
     let prov = crate::adaptive::normalize_provider(provider).to_string();
-    let exact_key = since_utc.timestamp();
+    let exact_key = since_utc
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| since_utc.timestamp().saturating_mul(1_000_000_000));
     let cache = WINDOW_USD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some((at, val)) = g.get(&(prov.clone(), exact_key)) {
@@ -552,12 +562,11 @@ fn parse_codex_file_usage(
         let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
         let fresh_in = raw_in.saturating_sub(cr);
 
-        let ts_in_window = ts_strictly_in_window(
-            v.get("timestamp").and_then(|x| x.as_str()),
-            cutoff,
-            upper_bound,
-        );
-        if ts_in_window {
+        // H16-05: Reject missing, malformed, or future timestamps BEFORE touching `prev_counters`!
+        let Some(ts) = parse_bounded_timestamp(v.get("timestamp").and_then(|x| x.as_str()), upper_bound) else {
+            continue;
+        };
+        if ts >= cutoff {
             let (di, dcw, dcr, dout) = match prev_counters {
                 Some((pi, pcw, pcr, po)) => {
                     let reset = fresh_in < pi || out < po;
@@ -899,6 +908,10 @@ fn inspect_claude_session(
             .as_ref()
             .map(|g| g.dirty_files.iter().take(8).cloned().collect())
             .unwrap_or_default(),
+        dirty_files_all: git
+            .as_ref()
+            .map(|g| g.dirty_files.iter().take(512).cloned().collect())
+            .unwrap_or_default(),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
         last_summary,
@@ -1043,6 +1056,10 @@ fn inspect_codex_session(
             .as_ref()
             .map(|g| g.dirty_files.iter().take(8).cloned().collect())
             .unwrap_or_default(),
+        dirty_files_all: git
+            .as_ref()
+            .map(|g| g.dirty_files.iter().take(512).cloned().collect())
+            .unwrap_or_default(),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
         last_summary,
@@ -1161,6 +1178,10 @@ fn inspect_gemini_session(
         dirty_files_preview: git
             .as_ref()
             .map(|g| g.dirty_files.iter().take(8).cloned().collect())
+            .unwrap_or_default(),
+        dirty_files_all: git
+            .as_ref()
+            .map(|g| g.dirty_files.iter().take(512).cloned().collect())
             .unwrap_or_default(),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
@@ -2805,14 +2826,18 @@ fn parse_codex_file_granular(
                 }
             }
         } else if ptype == "token_count" {
+            // H16-05: Only valid non-future timestamps may update `prev_counters` baseline!
+            let Some(ev_ts) = parse_bounded_timestamp(v.get("timestamp").and_then(|x| x.as_str()), upper_bound) else {
+                continue;
+            };
             if let Some(tot) = v.pointer("/payload/info/total_token_usage") {
                 let raw_in = tot.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let cr = tot.get("cached_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let cw = tot.get("cache_write_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let fresh_in = raw_in.saturating_sub(cr);
-                // M14-12 + M14-14: Per-event positive deltas handle counter resets cleanly & attribute to active model!
-                if ts_in_window {
+                // M14-12 + M14-14 + H16-05: Per-event positive deltas handle counter resets cleanly without invalid-event contamination!
+                if ev_ts >= cutoff {
                     let (di, dcw, dcr, dout) = match prev_counters {
                         Some((pi, pcw, pcr, po)) => {
                             let reset = fresh_in < pi || out < po;
@@ -2853,9 +2878,9 @@ fn parse_antigravity_file_granular(
     let mut line_buf = Vec::with_capacity(8192);
     let mut per_model: HashMap<String, (u64, u64, u64)> = HashMap::new();
     let mut first_user = String::new();
-    let mut pending_tools: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut last_planner_step: Option<i64> = None;
-    let mut pending_batch_len: i64 = 0;
+    // M16-03: Map exact expected result `step_index -> tool_name` so missing, duplicated, or
+    // reordered Antigravity GENERIC steps never misattribute to the wrong tool!
+    let mut pending_by_step: HashMap<i64, String> = HashMap::new();
 
     while read_bounded_jsonl_line(&mut reader, &mut line_buf, MAX_GRANULAR_LINE_BYTES)? {
         if line_buf.is_empty() {
@@ -2900,10 +2925,10 @@ fn parse_antigravity_file_granular(
             e.1 = e.1.saturating_add(cr);
             e.2 = e.2.saturating_add(out);
 
-            pending_tools.clear();
-            last_planner_step = v.get("step_index").and_then(|x| x.as_i64());
+            pending_by_step.clear();
+            let planner_step = v.get("step_index").and_then(|x| x.as_i64());
             if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
-                for tc in tcs {
+                for (idx, tc) in tcs.iter().enumerate() {
                     let raw = tc.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
                     if raw.is_empty() {
                         continue;
@@ -2929,26 +2954,20 @@ fn parse_antigravity_file_granular(
                     };
                     let tok = tc.get("args").map(json_payload_tokens).unwrap_or(20);
                     builder.record_tool("gemini", &normalized, tok, false, true);
-                    pending_tools.push_back(normalized);
+                    if let Some(ps) = planner_step {
+                        pending_by_step.insert(ps + 1 + idx as i64, normalized);
+                    }
                 }
             }
-            pending_batch_len = pending_tools.len() as i64;
         } else if stype == "GENERIC" {
-            // M15-07: Strictly require BOTH planner & generic `step_index` (reject missing indexes!)
-            // and require `source == "MODEL"` within the exact contiguous tool-call batch!
-            let is_model_tool_step = v.get("source").and_then(|x| x.as_str()) == Some("MODEL");
-            let step_ok = is_model_tool_step
-                && match (last_planner_step, v.get("step_index").and_then(|x| x.as_i64())) {
-                    (Some(ps), Some(gs)) if pending_batch_len > 0 => {
-                        gs > ps && gs <= ps + pending_batch_len
+            // M16-03: Match each MODEL result strictly by its exact expected `step_index` and retire it once!
+            if v.get("source").and_then(|x| x.as_str()) == Some("MODEL") {
+                if let Some(gs) = v.get("step_index").and_then(|x| x.as_i64()) {
+                    if let Some(tool_name) = pending_by_step.remove(&gs) {
+                        let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
+                        let is_err = v.get("status").and_then(|x| x.as_str()) == Some("ERROR");
+                        builder.record_tool("gemini", &tool_name, tok, is_err, false);
                     }
-                    _ => false,
-                };
-            if step_ok {
-                if let Some(tool_name) = pending_tools.pop_front() {
-                    let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
-                    let is_err = v.get("status").and_then(|x| x.as_str()) == Some("ERROR");
-                    builder.record_tool("gemini", &tool_name, tok, is_err, false);
                 }
             }
         }

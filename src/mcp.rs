@@ -1155,25 +1155,37 @@ async fn dispatch_tool_call(
                 source: Some("mcp_report".to_string()),
                 note: args.get("note").and_then(|v| v.as_str()).map(String::from),
             };
-            // M15-03 + M15-06: Validate off-lock, scan transcripts off-lock, persist atomically with distinct error codes!
+            // M15-03 + M15-06 + H16-03 + M16-01: Validate off-lock, scan off-lock (propagate JoinError!), commit with revision guard!
             let validated = crate::portfolio::validate_quota_report(&req).map_err(|e| match e {
                 crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
+                crate::portfolio::QuotaReportError::Conflict(m) => (-32001, m),
                 crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
             })?;
             let cfg_snap = cfg_lock.read().await.clone();
+            let expected_prev_rev = cfg_snap
+                .weekly_quota
+                .reported
+                .get(&validated.provider)
+                .map(|s| s.reported_at.clone());
             let v_scan = validated.clone();
             let api_usd_week = tokio::task::spawn_blocking(move || {
                 crate::portfolio::measure_validated_quota_api_usd(&cfg_snap, &v_scan)
             })
             .await
-            .unwrap_or(0.0);
+            .map_err(|e| (-32000, format!("Quota usage scan task failed: {e}")))?;
             let snap = {
                 let mut w = cfg_lock.write().await;
-                crate::portfolio::apply_validated_quota_report(&mut w, validated, api_usd_week)
-                    .map_err(|e| match e {
-                        crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
-                        crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
-                    })?
+                crate::portfolio::apply_validated_quota_report(
+                    &mut w,
+                    validated,
+                    api_usd_week,
+                    expected_prev_rev.as_deref(),
+                )
+                .map_err(|e| match e {
+                    crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
+                    crate::portfolio::QuotaReportError::Conflict(m) => (-32001, m),
+                    crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
+                })?
             };
             let _ = tx.send(json!({"type": "adaptive_updated", "action": "mcp_quota_report"}).to_string());
             Ok(tool_text_ok(&format!(

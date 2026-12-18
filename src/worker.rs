@@ -1054,6 +1054,7 @@ Rules:
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
     let mut nudged_empty_turn_count: u8 = 0;
+    let mut nudged_repeat_loop_count: u8 = 0;
     let mut nudged_completeness_count: u8 = 0;
     let mut nudged_verify_repair_count: u8 = 0;
     let mut tool_errors_count: i64 = 0;
@@ -1191,14 +1192,20 @@ Rules:
             let unverified_edits = edited_since_verify && wo.verify_cmd.is_some();
             let rem_secs_turn = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
 
-            // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop OR prose-only turn while verification is failing!
-            let needs_tool_recovery = touched_files.is_empty() || is_repeat_loop || verify_currently_failing;
-            if needs_tool_recovery
-                && nudged_empty_turn_count < 2
+            // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop (own budget — L16-01!) OR prose-only turn while verification is failing!
+            let can_nudge_repeat = is_repeat_loop && nudged_repeat_loop_count < 2;
+            let can_nudge_other = !is_repeat_loop
+                && (touched_files.is_empty() || verify_currently_failing)
+                && nudged_empty_turn_count < 2;
+            if (can_nudge_repeat || can_nudge_other)
                 && step < wo.max_steps
                 && rem_secs_turn >= 18
             {
-                nudged_empty_turn_count += 1;
+                if is_repeat_loop {
+                    nudged_repeat_loop_count += 1;
+                } else {
+                    nudged_empty_turn_count += 1;
+                }
                 let nudge_msg = if is_repeat_loop {
                     let err_tail = last_verify_output
                         .as_deref()
@@ -1388,15 +1395,15 @@ Rules:
                     } else {
                         None
                     };
-                    let rem_exec = hard_deadline.saturating_duration_since(Instant::now());
                     let ws = workspace_dir.clone();
                     let rr = effective_repo_root.clone();
                     let tname = tc.name.clone();
                     let targs = tc.arguments.clone();
                     let vcmd = wo.verify_cmd.clone();
-                    // H15-01: Propagate exact remaining SLA deadline into the verification subprocess!
+                    let dl = hard_deadline;
+                    // H16-01: Pass the single absolute `hard_deadline: Instant` directly into the blocking verify task!
                     let (mut v_ok, mut v_out) = tokio::task::spawn_blocking(move || {
-                        execute_worker_tool_with_deadline(&ws, &rr, &tname, &targs, vcmd.as_deref(), rem_exec)
+                        execute_worker_tool_with_deadline(&ws, &rr, &tname, &targs, vcmd.as_deref(), dl)
                     })
                     .await
                     .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")));
@@ -1681,12 +1688,12 @@ Rules:
                         None
                     };
                     let vt0 = Instant::now();
-                    let rem_exec = hard_deadline.saturating_duration_since(Instant::now());
                     let ws_f = workspace_dir.clone();
                     let rr_f = effective_repo_root.clone();
                     let vcmd_owned = vcmd.to_string();
+                    let dl_f = hard_deadline;
                     let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
-                        run_shell_in_dir_with_deadline(&ws_f, Some(&rr_f), &vcmd_owned, rem_exec)
+                        run_shell_in_dir_with_deadline(&ws_f, Some(&rr_f), &vcmd_owned, dl_f)
                     })
                     .await
                     .unwrap_or_else(|e| (false, format!("final verify join error: {e}")));
@@ -2127,6 +2134,23 @@ async fn execute_peer_work_order(
                 t0.elapsed().as_millis() as i64,
             );
             let mut peer_verified_patch_sha: Option<String> = None;
+            let mut peer_in_place_digest: Option<String> = None;
+            // H16-02: Establish deterministic in-place file scope for peer certification (hints or dirty git paths).
+            let peer_in_place_scope: HashSet<String> = if wo.worktree_path.is_none() {
+                if !wo.files_hint.is_empty() {
+                    wo.files_hint
+                        .iter()
+                        .map(|s| s.trim().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                } else if is_git {
+                    collect_git_dirty_rel_paths(&workspace_dir)
+                } else {
+                    HashSet::new()
+                }
+            } else {
+                HashSet::new()
+            };
             if let Some(vcmd) = wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let _vguard = verify_gate().lock().await;
                 let pre_sha = if let Some(ref wt_str) = wo.worktree_path {
@@ -2137,12 +2161,18 @@ async fn execute_peer_work_order(
                 } else {
                     None
                 };
+                let pre_in_place = if wo.worktree_path.is_none() {
+                    compute_touched_files_digest(&workspace_dir, &peer_in_place_scope)
+                } else {
+                    None
+                };
                 let ws = workspace_dir.clone();
                 let rr = effective_repo_root.clone();
                 let vc = vcmd.to_string();
                 let vt0 = Instant::now();
+                let peer_dl = Instant::now() + Duration::from_secs(90);
                 let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
-                    run_shell_in_dir_with_repo(&ws, Some(&rr), &vc)
+                    run_shell_in_dir_with_deadline(&ws, Some(&rr), &vc, peer_dl)
                 })
                 .await
                 .unwrap_or_else(|e| (false, format!("verify thread error: {e}")));
@@ -2174,6 +2204,17 @@ async fn execute_peer_work_order(
                                 out = format!("Certificado ausente para worktree do peer.\n{out}");
                             }
                         }
+                    } else {
+                        // H16-02: Fail closed when in-place scope cannot be established or mutates during verify!
+                        let post_in_place = compute_touched_files_digest(&workspace_dir, &peer_in_place_scope);
+                        if pre_in_place.is_none() || post_in_place != pre_in_place {
+                            ok = false;
+                            out = format!(
+                                "TOCTOU/escopo rejeitado: não foi possível certificar snapshot in-place estável do peer (pre != post ou escopo vazio).\n{out}"
+                            );
+                        } else {
+                            peer_in_place_digest = post_in_place;
+                        }
                     }
                 }
                 wo.verify_passed = Some(ok);
@@ -2191,13 +2232,10 @@ async fn execute_peer_work_order(
             if is_git {
                 let cap_res = if let Some(ref wt_str) = wo.worktree_path {
                     capture_git_diff(Path::new(wt_str))
+                } else if peer_in_place_scope.is_empty() {
+                    capture_git_diff(&workspace_dir)
                 } else {
-                    let touched: HashSet<String> = wo.files_hint.iter().cloned().collect();
-                    if touched.is_empty() {
-                        capture_git_diff(&workspace_dir)
-                    } else {
-                        capture_scoped_in_place_diff(&workspace_dir, &touched)
-                    }
+                    capture_scoped_in_place_diff(&workspace_dir, &peer_in_place_scope)
                 };
                 match cap_res {
                     Ok(d) => wo.git_diff = Some(d),
@@ -2213,7 +2251,7 @@ async fn execute_peer_work_order(
             wo.diff_lines_removed = removed;
             wo.duration_ms = t0.elapsed().as_millis() as i64;
             let mut passed = wo.error.is_none() && wo.verify_passed.unwrap_or(true);
-            // H10-01: Confirm final live worktree snapshot matches exact pre/post-verified SHA-256!
+            // H10-01 + H16-02: Confirm final live snapshot matches exact pre==post SHA-256 for BOTH worktree AND in-place peer runs!
             if passed && wo.verify_passed == Some(true) {
                 if let Some(ref wt_str) = wo.worktree_path {
                     match (peer_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
@@ -2237,6 +2275,25 @@ async fn execute_peer_work_order(
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
                             wo.error = Some("Peer Work Order sem certificado SHA-256 de verificação — re-verifique antes de aplicar.".to_string());
+                        }
+                    }
+                } else if wo.verify_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    let live_digest = compute_touched_files_digest(&workspace_dir, &peer_in_place_scope);
+                    match (peer_in_place_digest.as_deref(), live_digest.as_deref()) {
+                        (Some(certified), Some(live)) if certified == live => {
+                            wo.verified_patch_sha256 = Some(certified.to_string());
+                        }
+                        (Some(_), _) => {
+                            passed = false;
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            wo.error = Some("TOCTOU bloqueado: arquivos in-place do peer mudaram após a verificação.".to_string());
+                        }
+                        (None, _) => {
+                            passed = false;
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            wo.error = Some("Peer Work Order in-place sem certificado de verificação — re-verifique antes de concluir.".to_string());
                         }
                     }
                 }
@@ -3129,7 +3186,7 @@ fn execute_worker_tool(
         name,
         args,
         default_verify_cmd,
-        Duration::from_secs(90),
+        Instant::now() + Duration::from_secs(90),
     )
 }
 
@@ -3139,7 +3196,7 @@ fn execute_worker_tool_with_deadline(
     name: &str,
     args: &Value,
     default_verify_cmd: Option<&str>,
-    max_verify_timeout: Duration,
+    verify_deadline: Instant,
 ) -> (bool, String) {
     match name {
         "list_files" => {
@@ -3205,13 +3262,16 @@ fn execute_worker_tool_with_deadline(
                 if entry.metadata().map(|m| m.len() > 512_000).unwrap_or(true) {
                     continue;
                 }
-                if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                    let rel_file = entry
-                        .path()
-                        .strip_prefix(&canon_ws)
-                        .unwrap_or(entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                let rel_file = entry
+                    .path()
+                    .strip_prefix(&canon_ws)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // H16-06: Route search_text strictly through opened-handle containment checks!
+                if let Ok(Some(content)) =
+                    read_file_contained_bounded(workspace, Some(repo_root), &rel_file, 512_000)
+                {
                     for (idx, line) in content.lines().enumerate() {
                         if re.is_match(line) {
                             hits.push(format!("{}:{}: {}", rel_file, idx + 1, truncate(line.trim(), 160)));
@@ -3233,12 +3293,10 @@ fn execute_worker_tool_with_deadline(
             if rel.is_empty() {
                 return (false, "Missing required argument `path`".to_string());
             }
-            let path = match resolve_safe_path_with_repo(workspace, Some(repo_root), rel, false) {
-                Ok(p) => p,
-                Err(e) => return (false, e.to_string()),
-            };
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
+            // H16-06: Enforce opened-handle identity, link-count & containment on every read_file!
+            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(Some(c)) => c,
+                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             let lines: Vec<&str> = content.lines().collect();
@@ -3278,8 +3336,10 @@ fn execute_worker_tool_with_deadline(
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
+            // H16-06: Read through opened-handle containment before computing line replacements!
+            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(Some(c)) => c,
+                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             let uses_crlf = content.contains("\r\n");
@@ -3363,8 +3423,10 @@ fn execute_worker_tool_with_deadline(
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
+            // H16-06: Read through opened-handle containment before patching!
+            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(Some(c)) => c,
+                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             match apply_resilient_patch(&content, old_text, new_text, rel) {
@@ -3413,10 +3475,10 @@ fn execute_worker_tool_with_deadline(
                     ),
                 ),
                 (Some(expected), _) => {
-                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), expected, max_verify_timeout)
+                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), expected, verify_deadline)
                 }
                 (None, Some(ov)) => {
-                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), ov, max_verify_timeout)
+                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), ov, verify_deadline)
                 }
                 (None, None) => (false, "No verification command configured".to_string()),
             }
@@ -3441,25 +3503,28 @@ pub fn run_shell_in_dir_with_repo(
     repo_root: Option<&Path>,
     command: &str,
 ) -> (bool, String) {
-    run_shell_in_dir_with_deadline(dir, repo_root, command, Duration::from_secs(90))
+    run_shell_in_dir_with_deadline(
+        dir,
+        repo_root,
+        command,
+        Instant::now() + Duration::from_secs(90),
+    )
 }
 
-/// H15-01: Executes a verification shell command strictly bounded by `max_timeout` (never exceeding
-/// the outer 150s worker SLA), with full process-tree termination and bounded pipe drain!
+/// H16-01: Executes a verification shell command strictly bounded by an absolute `deadline: Instant`
+/// (recomputed before EVERY wait, pipe drain, and process-tree cleanup — never restarting the clock!).
 pub fn run_shell_in_dir_with_deadline(
     dir: &Path,
     repo_root: Option<&Path>,
     command: &str,
-    max_timeout: Duration,
+    deadline: Instant,
 ) -> (bool, String) {
-    let timeout = max_timeout.min(Duration::from_secs(90));
-    if timeout.is_zero() {
+    let now = Instant::now();
+    let effective_deadline = deadline.min(now + Duration::from_secs(90));
+    if now >= effective_deadline {
         return (false, "SLA local atingido antes da execução da verificação.".to_string());
     }
     let mut cmd = if cfg!(windows) {
-        // Windows PowerShell 5.1 rejects `&&` command chaining, which LLMs emit constantly
-        // in verify_cmd (e.g. `node --check a.js && node --check b.js`). Prefer PowerShell 7
-        // (`pwsh`) when installed, otherwise fall back to `cmd /C` (both support `&&` natively).
         if let Some(pwsh) = crate::config::which_binary("pwsh") {
             let mut c = Command::new(pwsh);
             c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -3475,7 +3540,6 @@ pub fn run_shell_in_dir_with_deadline(
         c
     };
     cmd.current_dir(dir);
-    // Cap JS/Node test runner worker pools so parallel verify commands never spawn 15+ forks and OOM the host PC
     cmd.env("VITEST_MAX_WORKERS", "2");
     cmd.env("VITEST_MIN_WORKERS", "1");
     cmd.env("JEST_WORKERS", "2");
@@ -3483,7 +3547,6 @@ pub fn run_shell_in_dir_with_deadline(
     if std::env::var_os("NODE_OPTIONS").is_none() {
         cmd.env("NODE_OPTIONS", "--max-old-space-size=2048");
     }
-    // Share main repo's Cargo target cache automatically when verifying inside a Rust git worktree
     if let Some(root) = repo_root {
         if root != dir && root.join("Cargo.toml").is_file() && std::env::var_os("CARGO_TARGET_DIR").is_none() {
             cmd.env("CARGO_TARGET_DIR", root.join("target"));
@@ -3499,8 +3562,6 @@ pub fn run_shell_in_dir_with_deadline(
     };
     let pid = child.id();
 
-    // Drain stdout and stderr concurrently via bounded channels so orphaned grandchildren holding
-    // inherited pipe handles can NEVER hang `.join()` past the SLA deadline (H15-01)!
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -3522,36 +3583,44 @@ pub fn run_shell_in_dir_with_deadline(
         let _ = err_tx.send(buf);
     });
 
-    // Poll cleanly with deadline-derived timeout + full process-tree kill!
+    // Poll strictly against the absolute `effective_deadline`!
     let mut timed_out = false;
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                if started.elapsed() >= timeout {
+                let rem = effective_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
                     timed_out = true;
-                    kill_process_tree(pid, &mut child);
+                    kill_process_tree(pid, &mut child, Duration::from_millis(350));
                     break Err(format!(
-                        "verify_cmd timed out after {}s and its process tree was terminated to protect host RAM.",
-                        timeout.as_secs().max(1)
+                        "verify_cmd timed out after {:.1}s (absolute SLA deadline) and its process tree was terminated to protect host RAM.",
+                        started.elapsed().as_secs_f32()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(rem.min(Duration::from_millis(60)));
             }
             Err(e) => {
-                kill_process_tree(pid, &mut child);
+                let rem = effective_deadline.saturating_duration_since(Instant::now());
+                kill_process_tree(pid, &mut child, rem.min(Duration::from_millis(350)));
                 break Err(format!("Command wait error: {e}"));
             }
         }
     };
 
-    let pipe_wait = if timed_out {
-        Duration::from_millis(350)
+    // H16-01: Recompute exact remaining deadline budget BEFORE EACH pipe drain (zero sequential overshoot!)
+    let rem_out = effective_deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = if rem_out.is_zero() {
+        out_rx.try_recv().unwrap_or_default()
     } else {
-        Duration::from_secs(2)
+        out_rx.recv_timeout(rem_out.min(Duration::from_millis(400))).unwrap_or_default()
     };
-    let stdout_bytes = out_rx.recv_timeout(pipe_wait).unwrap_or_default();
-    let stderr_bytes = err_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let rem_err = effective_deadline.saturating_duration_since(Instant::now());
+    let stderr_bytes = if rem_err.is_zero() {
+        err_rx.try_recv().unwrap_or_default()
+    } else {
+        err_rx.recv_timeout(rem_err.min(Duration::from_millis(400))).unwrap_or_default()
+    };
     if timed_out {
         return (false, exit_status.unwrap_err());
     }
@@ -3576,17 +3645,65 @@ pub fn run_shell_in_dir_with_deadline(
     }
 }
 
-fn kill_process_tree(pid: u32, child: &mut std::process::Child) {
+/// H16-01: Bounded process-tree termination (never blocks indefinitely on `taskkill` or `child.wait()`).
+fn kill_process_tree(pid: u32, child: &mut std::process::Child, max_wait: Duration) {
+    let cleanup_deadline = Instant::now() + max_wait.min(Duration::from_millis(400));
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        if let Ok(mut tk) = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+        {
+            while Instant::now() < cleanup_deadline {
+                match tk.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            let _ = tk.kill();
+        }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    while Instant::now() < cleanup_deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// H16-02: Collects currently dirty/untracked repo-relative paths for peer in-place certification
+/// when `files_hint` was omitted.
+fn collect_git_dirty_rel_paths(workspace: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(res) = Command::new("git")
+        .args(["-C", &workspace.to_string_lossy(), "status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return out;
+    };
+    if !res.status.success() {
+        return out;
+    }
+    for line in String::from_utf8_lossy(&res.stdout).lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let mut raw = line[3..].trim();
+        if let Some((_, dst)) = raw.rsplit_once(" -> ") {
+            raw = dst.trim();
+        }
+        let clean = raw.trim_matches('"').replace('\\', "/");
+        if !clean.is_empty() {
+            out.insert(clean);
+        }
+        if out.len() >= 128 {
+            break;
+        }
+    }
+    out
 }
 
 /// Resolves a file path strictly inside `workspace`. If the local LLM passes an absolute path
@@ -3727,23 +3844,35 @@ fn files_hint_is_incomplete(
         || (files_hint.len() > 3 && missing_all.len() * 2 > files_hint.len())
 }
 
-/// Cycle 16 empirical fix: Detects local-model repetition degeneration (e.g. `THOUGHT:` sentence
-/// repeated 3+ times until token budget exhaustion) so the worker breaks the loop instead of aborting!
+/// Cycle 16 + L16-01: Detects BOTH multi-paragraph THOUGHT spam AND short single-paragraph
+/// sentence/line repetition loops (>= 3 repeated clauses/lines of >= 24 chars)!
 fn is_degenerate_repetition(text: &str) -> bool {
-    if text.len() < 240 {
+    if text.len() < 90 {
         return false;
     }
-    let thought_hits = text.matches("THOUGHT:").count();
-    if thought_hits >= 3 {
+    if text.matches("THOUGHT:").count() >= 3 {
         return true;
     }
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for para in text.split("\n\n").map(str::trim).filter(|p| p.len() >= 48) {
+    let mut para_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for para in text.split("\n\n").map(str::trim).filter(|p| p.len() >= 40) {
         let key = &para[..para.floor_char_boundary(96)];
-        let c = counts.entry(key).or_insert(0);
+        let c = para_counts.entry(key).or_insert(0);
         *c += 1;
         if *c >= 3 {
             return true;
+        }
+    }
+    // Single-paragraph / short-sentence loop check (e.g. "I will patch math.mjs now. " repeated 3+ times)
+    let mut sent_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for seg in text.split(['\n', '.', '!', '?']) {
+        let norm: String = seg.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if norm.len() >= 24 {
+            let key = norm[..norm.floor_char_boundary(72)].to_string();
+            let c = sent_counts.entry(key).or_insert(0);
+            *c += 1;
+            if *c >= 3 {
+                return true;
+            }
         }
     }
     false
@@ -3963,7 +4092,7 @@ fn read_file_contained_bounded(
     }
 }
 
-/// M14-02: Digest of touched files for verifying in-place edits did not drift after verification.
+/// M14-02 + H16-06: Containment-safe digest of touched files for verifying in-place edits did not drift.
 fn compute_touched_files_digest(workspace: &Path, touched: &HashSet<String>) -> Option<String> {
     if touched.is_empty() {
         return None;
@@ -3972,11 +4101,10 @@ fn compute_touched_files_digest(workspace: &Path, touched: &HashSet<String>) -> 
     sorted.sort();
     let mut acc = Vec::new();
     for rel in sorted {
-        let p = resolve_safe_path_with_repo(workspace, None, rel, false).ok()?;
-        let bytes = std::fs::read(&p).ok()?;
+        let text = read_file_contained_bounded(workspace, None, rel, 4 * 1024 * 1024).ok()??;
         acc.extend_from_slice(rel.as_bytes());
         acc.push(0);
-        acc.extend_from_slice(&bytes);
+        acc.extend_from_slice(text.as_bytes());
         acc.push(0);
     }
     Some(sha256_bytes(&acc))

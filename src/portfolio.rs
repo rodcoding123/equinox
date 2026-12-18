@@ -386,22 +386,56 @@ pub fn normalize_weekly_reset_anchor(
     (last_utc, next_utc)
 }
 
-/// C15-CL-L03 + M15-06: Structured error enum so HTTP & MCP handlers never rely on fragile string prefixes.
+/// C15-CL-L03 + M15-06 + H16-03: Structured error enum so HTTP & MCP handlers never rely on string prefixes.
 #[derive(Debug, Clone)]
 pub enum QuotaReportError {
     Validation(String),
+    Conflict(String),
     Persist(String),
 }
 
 impl std::fmt::Display for QuotaReportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            QuotaReportError::Validation(s) | QuotaReportError::Persist(s) => write!(f, "{s}"),
+            QuotaReportError::Validation(s)
+            | QuotaReportError::Conflict(s)
+            | QuotaReportError::Persist(s) => write!(f, "{s}"),
         }
     }
 }
 
 impl std::error::Error for QuotaReportError {}
+
+/// M16-01: Single shared freshness predicate across BOTH dashboard (`adaptive.rs`) and sync (`portfolio.rs`).
+/// Protects BOTH `user_calibrated` AND `mcp_report` (any authoritative non-telemetry report) when newer!
+pub fn reported_is_newer_than_codex_live(
+    reported: Option<&ReportedQuotaSnapshot>,
+    live: &CodexLiveTelemetry,
+) -> bool {
+    let Some(rep) = reported else {
+        return false;
+    };
+    if rep.source == "codex_telemetry" {
+        return false;
+    }
+    let Some(rep_dt) = DateTime::parse_from_rfc3339(&rep.reported_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return false;
+    };
+    let Some(obs_dt) = DateTime::parse_from_rfc3339(&live.observed_at_iso)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return false;
+    };
+    rep_dt > obs_dt
+}
+
+fn usd_cents(v: f64) -> i64 {
+    (v * 100.0).round() as i64
+}
 
 /// Validated, lock-free quota report payload produced before acquiring the config write lock (M15-03).
 #[derive(Debug, Clone)]
@@ -587,15 +621,27 @@ pub fn measure_validated_quota_api_usd(
     measure_provider_weekly_api_usd(&temp_cfg, &validated.provider, reset_iso.as_deref())
 }
 
-/// H15-03: Applies a validated report onto a candidate clone, saves atomically to disk FIRST,
-/// and only commits `*cfg = candidate` after persistence succeeds (zero partial state on failure).
+/// H15-03 + H16-03: Applies a validated report onto a candidate clone, checks optimistic provider
+/// revision (so concurrent off-lock scans never overwrite a newer report!), saves atomically to disk
+/// FIRST, and only commits `*cfg = candidate` after persistence succeeds.
 pub fn apply_validated_quota_report(
     cfg: &mut EquinoxConfig,
     validated: ValidatedQuotaReport,
     api_usd_week: f64,
+    expected_prev_reported_at: Option<&str>,
 ) -> Result<ReportedQuotaSnapshot, QuotaReportError> {
-    let mut candidate = cfg.clone();
     let prov = &validated.provider;
+    let current_reported_at = cfg
+        .weekly_quota
+        .reported
+        .get(prov)
+        .map(|p| p.reported_at.as_str());
+    if current_reported_at != expected_prev_reported_at {
+        return Err(QuotaReportError::Conflict(format!(
+            "Concurrent quota update detected for `{prov}` while scanning usage — retry sync."
+        )));
+    }
+    let mut candidate = cfg.clone();
     let prev_snap = candidate.weekly_quota.reported.get(prov).cloned();
     let prev_tier = match prov.as_str() {
         "claude" => candidate.weekly_quota.claude_tier.clone(),
@@ -643,7 +689,8 @@ pub fn apply_validated_quota_report(
         "codex" => candidate.economics.codex_monthly_usd,
         _ => candidate.economics.gemini_monthly_usd,
     };
-    let plan_changed = prev_tier != new_tier || (prev_monthly - new_monthly).abs() > 0.5;
+    // M16-02: Compare monthly prices in exact integer cents!
+    let plan_changed = prev_tier != new_tier || usd_cents(prev_monthly) != usd_cents(new_monthly);
     let calibrated = if validated.used_pct >= 4.0 && api_usd_week >= 2.0 {
         Some(((api_usd_week / (validated.used_pct as f64 / 100.0)) * 100.0).round() / 100.0)
     } else if !plan_changed {
@@ -672,15 +719,21 @@ pub fn apply_validated_quota_report(
     Ok(snap)
 }
 
-/// Synchronous convenience wrapper composing validate -> measure -> atomic apply+save.
+/// Synchronous convenience wrapper composing validate -> measure -> atomic apply+save (test helper).
+#[cfg(test)]
 pub fn report_provider_quota(
     _db: &Db,
     cfg: &mut EquinoxConfig,
     req: ReportQuotaReq,
 ) -> Result<ReportedQuotaSnapshot, QuotaReportError> {
     let validated = validate_quota_report(&req)?;
+    let expected_prev = cfg
+        .weekly_quota
+        .reported
+        .get(&validated.provider)
+        .map(|s| s.reported_at.clone());
     let api_usd_week = measure_validated_quota_api_usd(cfg, &validated);
-    apply_validated_quota_report(cfg, validated, api_usd_week)
+    apply_validated_quota_report(cfg, validated, api_usd_week, expected_prev.as_deref())
 }
 
 fn set_provider_reset_wd(cfg: &mut EquinoxConfig, prov: &str, wd: u8) {
@@ -744,28 +797,20 @@ pub fn apply_ask_providers_for_quota(
     tx: &broadcast::Sender<String>,
     live: Option<CodexLiveTelemetry>,
     precomputed_api_usd: Option<f64>,
+    expected_codex_reported_at: Option<&str>,
 ) -> Result<Value, QuotaReportError> {
     let mut codex_synced: Option<CodexLiveTelemetry> = None;
     let mut skipped_older_live = false;
     if let Some(cx) = live {
-        // M15-01: Do NOT overwrite a newer manual/MCP calibration with older live telemetry!
-        let existing_newer = cfg
-            .weekly_quota
-            .reported
-            .get("codex")
-            .filter(|s| s.source != "codex_telemetry")
-            .and_then(|s| DateTime::parse_from_rfc3339(&s.reported_at).ok())
-            .zip(DateTime::parse_from_rfc3339(&cx.observed_at_iso).ok())
-            .map(|(rep_dt, obs_dt)| rep_dt.with_timezone(&Utc) > obs_dt.with_timezone(&Utc))
-            .unwrap_or(false);
-        if existing_newer {
+        // M15-01 + M16-01: Shared freshness predicate protects BOTH user_calibrated & mcp_report!
+        if reported_is_newer_than_codex_live(cfg.weekly_quota.reported.get("codex"), &cx) {
             skipped_older_live = true;
         } else {
             let req = build_codex_live_req(&cx);
             let validated = validate_quota_report(&req)?;
             let api_usd = precomputed_api_usd
                 .unwrap_or_else(|| measure_validated_quota_api_usd(cfg, &validated));
-            apply_validated_quota_report(cfg, validated, api_usd)?;
+            apply_validated_quota_report(cfg, validated, api_usd, expected_codex_reported_at)?;
             codex_synced = Some(cx);
         }
     }

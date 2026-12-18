@@ -761,20 +761,42 @@ fn max_hint_file_lines(repo_path: &str, files_hint: &[String]) -> usize {
 
 /// Records a completed local Work Order into the real-world trajectory log AND updates
 /// the `(provider, local_model)` AIMD Auto-Dialer state machine.
-/// Cycle 16 empirical fix: Infrastructure/connectivity failures and pre-flight scope-gate
-/// rejections (0 steps taken) must NEVER penalize a local model's AIMD complexity level!
-fn is_infra_or_scope_gate_failure(wo: &WorkOrder) -> bool {
-    if wo.status != "failed" || wo.steps_taken > 0 {
-        return false;
-    }
+/// M16-08: Explicit typed failure classification independent of step count so infrastructure,
+/// local-daemon transport, HTTP 5xx, RAM/VRAM envelope, and pre-flight scope-gate failures NEVER
+/// falsely demote a local model's AIMD complexity level (even if they occur after step 1)!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkOrderFailureCategory {
+    ScopeGate,
+    Infrastructure,
+    ModelQuality,
+}
+
+fn classify_work_order_failure(wo: &WorkOrder) -> WorkOrderFailureCategory {
     let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
-    err.contains("offline")
-        || err.contains("gate de escopo")
+    if err.contains("gate de escopo") {
+        return WorkOrderFailureCategory::ScopeGate;
+    }
+    if err.contains("offline")
         || err.contains("failed calling local llm")
+        || err.contains("local llm error http 5")
+        || err.contains("local llm error http 404")
+        || err.contains("local llm error http 503")
         || err.contains("error sending request")
         || err.contains("connection refused")
+        || err.contains("connection reset")
+        || err.contains("broken pipe")
+        || err.contains("failed to spawn")
+        || err.contains("exited early")
         || err.contains("ram livre")
         || err.contains("vram")
+        || err.contains("envelope de recursos")
+        || err.contains("bloqueou inferência")
+        || err.contains("bloqueou destino")
+        || err.contains("bloqueou redirecionamento")
+    {
+        return WorkOrderFailureCategory::Infrastructure;
+    }
+    WorkOrderFailureCategory::ModelQuality
 }
 
 pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
@@ -784,7 +806,7 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     if !matches!(wo.status.as_str(), "succeeded" | "applied" | "failed") {
         return;
     }
-    if is_infra_or_scope_gate_failure(wo) {
+    if wo.status == "failed" && classify_work_order_failure(wo) != WorkOrderFailureCategory::ModelQuality {
         return;
     }
 
@@ -1403,9 +1425,12 @@ pub fn compute_weekly_coordinator(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordin
 /// Fast non-blocking weekly coordinator for hooks / MCP Turn-1 directives (<1ms, zero 400MB disk scan):
 /// reads warm RAM cache first, then tiny `~/.equinox/weekly_cache.json` written by `equinox serve`.
 pub fn compute_weekly_coordinator_fast(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordinatorSummary {
+    // M16-02: Only serve warm RAM cache when fresh (`!hit.stale`) so invalidated/expired entries are never returned indefinitely!
     if let Some(hit) = crate::warm_cache::get("weekly_coordinator") {
-        if let Ok(parsed) = serde_json::from_value::<WeeklyCoordinatorSummary>(hit.value) {
-            return parsed;
+        if !hit.stale {
+            if let Ok(parsed) = serde_json::from_value::<WeeklyCoordinatorSummary>(hit.value) {
+                return parsed;
+            }
         }
     }
     if !cfg!(test) {
@@ -1433,6 +1458,7 @@ fn compute_weekly_coordinator_inner(
     cfg: &EquinoxConfig,
     allow_disk_scan: bool,
 ) -> WeeklyCoordinatorSummary {
+    let start_epoch = EquinoxConfig::quota_cache_epoch();
     let now_local = Local::now();
     let now_utc = Utc::now();
     let facets = if allow_disk_scan {
@@ -1487,29 +1513,17 @@ fn compute_weekly_coordinator_inner(
             let tier_spec = crate::portfolio::tier_by_id_or_price(prov, tier_id_raw, *monthly_usd);
             let reported = wq.reported.get(*prov);
 
-            // H14-05 + M14-07: Unified priority across ALL providers (including Codex!):
-            // 1. Fresh live telemetry (weekly, non-expired, and newer than manual report)
-            // 2. Reported exact `reset_at_iso` normalized via O(1) `normalize_weekly_reset_anchor`
-            // 3. Configured weekday fallback
-            let reported_at_dt = reported
-                .and_then(|r| chrono::DateTime::parse_from_rfc3339(&r.reported_at).ok())
-                .map(|dt| dt.with_timezone(&Utc));
+            // H14-05 + M16-01: Unified priority across ALL providers using the shared freshness predicate
+            // (protects BOTH `user_calibrated` AND `mcp_report` whenever newer than Codex telemetry!).
             let live_for_prov = if *prov == "codex" {
                 codex_live.as_ref().filter(|live| {
                     let next_ok = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0)
                         .map(|dt| dt > now_utc)
                         .unwrap_or(false);
-                    if !next_ok || live.window_minutes < 1440 {
+                    if !next_ok || live.window_minutes < 4320 {
                         return false;
                     }
-                    let obs_dt = chrono::DateTime::parse_from_rfc3339(&live.observed_at_iso)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&Utc));
-                    // Prefer a newer manual user calibration if live telemetry observation is older
-                    match (obs_dt, reported_at_dt, reported.map(|r| r.source.as_str())) {
-                        (Some(obs), Some(rep_dt), Some("user_calibrated")) if rep_dt > obs => false,
-                        _ => true,
-                    }
+                    !crate::portfolio::reported_is_newer_than_codex_live(reported, live)
                 })
             } else {
                 None
@@ -1845,12 +1859,16 @@ fn compute_weekly_coordinator_inner(
         coordinator_headline_pt,
         trio_economics_note_pt,
     };
-    if allow_disk_scan {
+    // M16-02: Only publish RAM + atomic disk cache if no quota/price invalidation happened during our scan!
+    if allow_disk_scan && EquinoxConfig::quota_cache_epoch() == start_epoch {
         if let Ok(v) = serde_json::to_value(&summary) {
             crate::warm_cache::put("weekly_coordinator", v, 35);
         }
         if let Ok(json_txt) = serde_json::to_string(&summary) {
-            let _ = std::fs::write(EquinoxConfig::home_dir().join("weekly_cache.json"), json_txt);
+            let _ = crate::config::atomic_write_file(
+                &EquinoxConfig::home_dir().join("weekly_cache.json"),
+                json_txt.as_bytes(),
+            );
         }
     }
     summary
@@ -1911,10 +1929,10 @@ pub fn update_weekly_quota_config(
         candidate.weekly_quota.gemini_weekly_cap = c.clamp(100_000, 200_000_000);
         custom_caps = true;
     }
-    // M15-02 + M14-06: Price-only edits invalidate stale empirical weekly API-$ calibration!
+    // M15-02 + M16-02: Price-only edits compared in exact integer cents invalidate stale weekly calibration!
     if let Some(m) = req.claude_monthly_usd {
         let next = m.max(0.0);
-        if (next - candidate.economics.claude_monthly_usd).abs() > 0.5 {
+        if (next * 100.0).round() as i64 != (candidate.economics.claude_monthly_usd * 100.0).round() as i64 {
             candidate.weekly_quota.clear_reported_calibration("claude");
         }
         candidate.economics.claude_monthly_usd = next;
@@ -1922,7 +1940,7 @@ pub fn update_weekly_quota_config(
     }
     if let Some(m) = req.codex_monthly_usd {
         let next = m.max(0.0);
-        if (next - candidate.economics.codex_monthly_usd).abs() > 0.5 {
+        if (next * 100.0).round() as i64 != (candidate.economics.codex_monthly_usd * 100.0).round() as i64 {
             candidate.weekly_quota.clear_reported_calibration("codex");
         }
         candidate.economics.codex_monthly_usd = next;
@@ -1930,7 +1948,7 @@ pub fn update_weekly_quota_config(
     }
     if let Some(m) = req.gemini_monthly_usd {
         let next = m.max(0.0);
-        if (next - candidate.economics.gemini_monthly_usd).abs() > 0.5 {
+        if (next * 100.0).round() as i64 != (candidate.economics.gemini_monthly_usd * 100.0).round() as i64 {
             candidate.weekly_quota.clear_reported_calibration("gemini");
         }
         candidate.economics.gemini_monthly_usd = next;

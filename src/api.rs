@@ -2726,10 +2726,10 @@ async fn update_economics_config(
                 candidate.economics.usd_to_brl = fx;
             }
         }
-        // M15-02 + M14-06: Price-only updates clear stale empirical weekly calibration!
+        // M15-02 + M16-02: Price-only updates compared in exact integer cents clear stale empirical calibration!
         if let Some(v) = req.claude_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v - candidate.economics.claude_monthly_usd).abs() > 0.5 {
+                if (v * 100.0).round() as i64 != (candidate.economics.claude_monthly_usd * 100.0).round() as i64 {
                     candidate.weekly_quota.clear_reported_calibration("claude");
                 }
                 candidate.economics.claude_monthly_usd = v;
@@ -2737,7 +2737,7 @@ async fn update_economics_config(
         }
         if let Some(v) = req.codex_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v - candidate.economics.codex_monthly_usd).abs() > 0.5 {
+                if (v * 100.0).round() as i64 != (candidate.economics.codex_monthly_usd * 100.0).round() as i64 {
                     candidate.weekly_quota.clear_reported_calibration("codex");
                 }
                 candidate.economics.codex_monthly_usd = v;
@@ -2745,7 +2745,7 @@ async fn update_economics_config(
         }
         if let Some(v) = req.gemini_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v - candidate.economics.gemini_monthly_usd).abs() > 0.5 {
+                if (v * 100.0).round() as i64 != (candidate.economics.gemini_monthly_usd * 100.0).round() as i64 {
                     candidate.weekly_quota.clear_reported_calibration("gemini");
                 }
                 candidate.economics.gemini_monthly_usd = v;
@@ -2850,9 +2850,14 @@ async fn update_adaptive_weekly_api(
 }
 
 async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResponse {
-    // M15-03: Probe telemetry & scan transcripts strictly OUTSIDE the global config write lock!
+    // M15-03 + M16-01 + H16-03: Probe off-lock, propagate scan JoinError, and check revision under write lock!
     let cfg_snapshot = state.cfg.read().await.clone();
-    let (live, pre_api_usd) = tokio::task::spawn_blocking(move || {
+    let expected_codex_rev = cfg_snapshot
+        .weekly_quota
+        .reported
+        .get("codex")
+        .map(|s| s.reported_at.clone());
+    let (live, pre_api_usd) = match tokio::task::spawn_blocking(move || {
         let live = crate::portfolio::read_codex_live_rate_limits();
         let pre_usd = live.as_ref().and_then(|cx| {
             let req = crate::portfolio::build_codex_live_req(cx);
@@ -2862,15 +2867,28 @@ async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResp
         (live, pre_usd)
     })
     .await
-    .unwrap_or((None, None));
+    {
+        Ok(pair) => pair,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Quota telemetry task failed: {e}")),
+    };
     let res = {
         let mut cfg = state.cfg.write().await;
-        crate::portfolio::apply_ask_providers_for_quota(&state.db, &mut cfg, &state.tx, live, pre_api_usd)
+        crate::portfolio::apply_ask_providers_for_quota(
+            &state.db,
+            &mut cfg,
+            &state.tx,
+            live,
+            pre_api_usd,
+            expected_codex_rev.as_deref(),
+        )
     };
     match res {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
             err_json(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(crate::portfolio::QuotaReportError::Conflict(msg)) => {
+            err_json(StatusCode::CONFLICT, msg)
         }
         Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
             err_json(StatusCode::INTERNAL_SERVER_ERROR, msg)
@@ -2882,26 +2900,42 @@ async fn report_provider_quota_api(
     State(state): State<AppState>,
     Json(req): Json<crate::portfolio::ReportQuotaReq>,
 ) -> impl IntoResponse {
-    // H15-03 + M15-03 + C15-CL-L03: Validate pure -> measure transcripts off-lock -> commit atomically!
+    // H15-03 + H16-03 + M16-01: Validate pure -> scan off-lock (propagate JoinError!) -> commit with revision guard!
     let validated = match crate::portfolio::validate_quota_report(&req) {
         Ok(v) => v,
         Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
             return err_json(StatusCode::BAD_REQUEST, msg);
+        }
+        Err(crate::portfolio::QuotaReportError::Conflict(msg)) => {
+            return err_json(StatusCode::CONFLICT, msg);
         }
         Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
         }
     };
     let cfg_snapshot = state.cfg.read().await.clone();
+    let expected_prev_rev = cfg_snapshot
+        .weekly_quota
+        .reported
+        .get(&validated.provider)
+        .map(|s| s.reported_at.clone());
     let v_for_scan = validated.clone();
-    let api_usd_week = tokio::task::spawn_blocking(move || {
+    let api_usd_week = match tokio::task::spawn_blocking(move || {
         crate::portfolio::measure_validated_quota_api_usd(&cfg_snapshot, &v_for_scan)
     })
     .await
-    .unwrap_or(0.0);
+    {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Quota usage scan task failed: {e}")),
+    };
     let res = {
         let mut cfg = state.cfg.write().await;
-        crate::portfolio::apply_validated_quota_report(&mut cfg, validated, api_usd_week)
+        crate::portfolio::apply_validated_quota_report(
+            &mut cfg,
+            validated,
+            api_usd_week,
+            expected_prev_rev.as_deref(),
+        )
     };
     match res {
         Ok(snap) => {
@@ -2912,6 +2946,9 @@ async fn report_provider_quota_api(
         }
         Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
             err_json(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(crate::portfolio::QuotaReportError::Conflict(msg)) => {
+            err_json(StatusCode::CONFLICT, msg)
         }
         Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
             err_json(StatusCode::INTERNAL_SERVER_ERROR, msg)

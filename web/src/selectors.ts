@@ -335,6 +335,7 @@ export interface NeedCard {
   targetProvider?: 'claude' | 'codex' | 'gemini';
   sourceProvider?: 'claude' | 'codex' | 'gemini';
   detailPaths?: string;
+  filesPreview?: string[];
 }
 
 /**
@@ -419,6 +420,7 @@ export function buildNeeds(
           project: p,
           blocker: b,
           detailPaths: locale === 'en' ? b.detail_en || b.detail_pt : b.detail_pt,
+          filesPreview: Array.isArray(b.files_preview) ? b.files_preview : [],
         });
       } else {
         const lone = activeAis[0];
@@ -471,15 +473,18 @@ export function buildNeeds(
   }
 
   // Rank 4: Weekly use >= 90% on an AI currently working (ONLY when measured or user-synced — NEVER on uncalibrated estimates!)
-  // M15-09: Resolve percentage, provenance, and reset atomically from ONE record (coordinator preferred, topology fallback)
-  // so a stale topology estimate % can NEVER be paired with a fresh coordinator `synced` badge!
+  // M15-09 + M16-05 + C16-CL-M01: Explicit provenance allowlist (unknown/missing defaults to estimated) + null-guard on pct!
   if (!nextRec.unavailable) {
     for (const pn of topology?.providers ?? []) {
       if (pn.provider !== 'claude' && pn.provider !== 'codex' && pn.provider !== 'gemini') continue;
       const coordProv = adaptive?.weekly_coordinator?.providers.find((x) => x.provider === pn.provider);
-      const src = coordProv ? coordProv.data_source : (pn.weekly_data_source ?? 'estimated_api');
-      if (src === 'estimated_api') continue;
-      const pct = Math.round(coordProv ? coordProv.weekly_used_pct : (pn.weekly_used_pct ?? 0));
+      const rawSrc = coordProv ? coordProv.data_source : pn.weekly_data_source;
+      const isTrusted =
+        rawSrc === 'live_telemetry' || rawSrc === 'user_calibrated' || rawSrc === 'mcp_report';
+      if (!isTrusted) continue;
+      const rawPct = coordProv ? coordProv.weekly_used_pct : pn.weekly_used_pct;
+      if (rawPct == null || !Number.isFinite(rawPct)) continue;
+      const pct = Math.round(rawPct);
       if (pct >= 90 && pn.active_count > 0 && pn.provider !== nextRec.provider) {
         const aiLabel = providerName(pn.provider, locale);
         const id = `quota:${pn.provider}`;
@@ -489,7 +494,7 @@ export function buildNeeds(
           (coordProv ? coordProv.reset_countdown_pt || coordProv.reset_day_label_pt : pn.reset_countdown_pt || pn.reset_day_label_pt) ||
           t('esta semana', 'this week');
         const srcWord =
-          src === 'live_telemetry'
+          rawSrc === 'live_telemetry'
             ? t('medido', 'measured')
             : t('calibrado', 'synced');
         const matchedProj = pn.current_project ? byName.get(pn.current_project.toLowerCase()) : undefined;
@@ -663,7 +668,8 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
     }
     cur += ch;
   }
-  if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+  // M16-04: Preserve trailing operators (e.g. `pytest &`!) so backgrounding never escapes classification
+  if (cur.trim() || opBefore) out.push({ seg: cur.trim(), opBefore });
   return out;
 }
 
@@ -684,9 +690,9 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
   if (!s) return 'none';
   if (/^(?:echo|printf|true|false|:|exit|return|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
   // Preserve case for `-V` (version) so verbose `pytest -v` still counts as `'tests'`;
-  // M15-08: reject collection-only / dry-run flags (`--co`, `--collect-only`, `--listTests`, `--list-tests`)!
+  // M15-08 + M16-04: reject collection-only / dry-run flags including `=value` assignments (`--listTests=true`, `--co=1`)!
   if (
-    /(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--listTests|--list-tests|--collect-only|--co)(?:\s|$)/.test(
+    /(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--listTests|--list-tests|--collect-only|--co)(?:=\S+)?(?:\s|$)/.test(
       trimmed
     )
   ) {

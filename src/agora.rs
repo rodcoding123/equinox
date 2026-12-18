@@ -26,6 +26,9 @@ pub struct AgoraBlocker {
     pub action_label: String,
     pub repo_path: Option<String>,
     pub ref_id: Option<String>,
+    /// M16-07: Structured dirty-file paths for collision blockers so FlowView never parses localized prose!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_preview: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,10 +158,11 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
 
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    // H16-04: Share the exact same `canonical_repo_key` checkout identity used by collision radar!
     fn canonical_bucket_key(raw_name: &str, repo: Option<&str>) -> (String, String) {
         let clean = normalize_project_name(raw_name, repo);
         let key = repo
-            .map(|r| r.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+            .map(crate::config::canonical_repo_key)
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| clean.to_ascii_lowercase());
         (key, clean)
@@ -259,9 +263,9 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         if key == "sessões gerais" && b.sessions.iter().all(|s| s.state == "ready") && b.handoff.is_none() {
             continue;
         }
-        if coordinated_set.contains(&key) {
+        // H16-04: Never suppress an active collision already emitted by `radar.collisions`!
+        if coordinated_set.contains(&key) && !b.has_collision {
             b.coordinated_by_equinox = true;
-            b.has_collision = false;
         }
 
         let mut providers: Vec<String> = Vec::new();
@@ -617,6 +621,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             action_label: "Proteger arquivos".to_string(),
             repo_path: Some(col.repo_path.clone()),
             ref_id: None,
+            files_preview: col.dirty_files_preview.clone(),
         });
     }
     for p in &projects {
@@ -642,6 +647,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 action_label: "Inspecionar".to_string(),
                 repo_path: p.repo_path.clone(),
                 ref_id: Some(s.id.clone()),
+                files_preview: Vec::new(),
             });
         }
         if let Some(ref rv) = p.latest_review {
@@ -674,6 +680,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     action_label: "Revisar em 10s".to_string(),
                     repo_path: p.repo_path.clone(),
                     ref_id: Some(rv.id.clone()),
+                    files_preview: Vec::new(),
                 });
             }
         }

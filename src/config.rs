@@ -767,7 +767,7 @@ impl EquinoxConfig {
             std::fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)
+        atomic_write_file(path, content.as_bytes())
             .with_context(|| format!("Failed to write config {}", path.display()))?;
         Ok(())
     }
@@ -797,9 +797,16 @@ impl EquinoxConfig {
         trimmed.to_string()
     }
 
-    /// M15-02: Central cache invalidation for quota, weekly reset, tier, and monthly price changes
-    /// across warm RAM caches and the fast-path `weekly_cache.json` disk snapshot.
+    /// M16-02: Monotonic generation counter incremented on every quota/price/reset invalidation
+    /// so in-flight background refreshes cannot republish pre-invalidation snapshots!
+    pub fn quota_cache_epoch() -> u64 {
+        QUOTA_CACHE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// M15-02 + M16-02: Central cache invalidation for quota, weekly reset, tier, and monthly price
+    /// changes across warm RAM caches, generation epoch, and `weekly_cache.json`.
     pub fn invalidate_quota_caches() {
+        QUOTA_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         crate::warm_cache::evict_prefix("adaptive");
         crate::warm_cache::evict_prefix("weekly_coordinator");
         crate::warm_cache::evict_prefix("economics:");
@@ -1047,4 +1054,101 @@ pub fn sample_cpu_load_pct(force_fresh: bool) -> u8 {
         guard.1 = Instant::now();
     }
     guard.2
+}
+
+static QUOTA_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// H16-04: Single canonical checkout identity shared across collision radar (`insights.rs`) and Agora (`agora.rs`).
+pub fn canonical_repo_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string());
+    let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
+    stripped
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// H16-03: Crash-safe same-directory atomic file replacement (`temp` + `sync_all` + atomic replace),
+/// guaranteeing operational config / cache files are NEVER left truncated on write failure!
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(anyhow::anyhow!(
+                "Atomic replace {} -> {} failed: {err}",
+                tmp_path.display(),
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }
