@@ -36,6 +36,8 @@ pub struct ArenaProgressState {
     pub total_steps: usize,
     pub percent: u8,
     pub status_pt: String,
+    #[serde(default)]
+    pub status_en: String,
     pub last_tps: Option<f32>,
 }
 
@@ -114,6 +116,8 @@ pub struct ArenaSystemContext {
     /// "calm" | "moderate" | "heavy"
     pub load_level: String,
     pub label_pt: String,
+    #[serde(default)]
+    pub label_en: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,10 +182,14 @@ pub struct ArenaRunResult {
     pub id: String,
     pub suite: String,
     pub suite_label_pt: String,
+    #[serde(default)]
+    pub suite_label_en: String,
     pub models_tested: Vec<String>,
     pub tasks_count: usize,
     pub winner_model: Option<String>,
     pub summary_pt: String,
+    #[serde(default)]
+    pub summary_en: String,
     pub duration_secs: f32,
     pub cancelled: bool,
     pub results: Vec<ArenaModelResult>,
@@ -206,7 +214,11 @@ pub struct ArenaRunResult {
 pub struct ArenaSuiteInfo {
     pub id: String,
     pub label_pt: String,
+    #[serde(default)]
+    pub label_en: String,
     pub description_pt: String,
+    #[serde(default)]
+    pub description_en: String,
     pub task_count: usize,
 }
 
@@ -1856,6 +1868,81 @@ fn suite_label(suite: &str) -> &'static str {
     }
 }
 
+fn suite_label_en(suite: &str) -> &'static str {
+    match suite {
+        "harness_pro" => "Harness² Pro (Live Exec)",
+        "personal" => "My Real Stack",
+        "codigo_tools" => "Code & Tool Calling",
+        "raciocinio" => "Reasoning & Debug",
+        "velocidade_resumo" => "Speed & Summary",
+        "custom" => "My Custom Tasks",
+        "all" => "Full Suite",
+        _ => "Custom Benchmark",
+    }
+}
+
+fn build_run_summary_en(
+    results: &[ArenaModelResult],
+    fresh_count: usize,
+    reused_count: usize,
+) -> String {
+    if let Some(top) = results.first() {
+        let incr_suffix = if reused_count > 0 {
+            format!(" ({fresh_count} new + {reused_count} reused)")
+        } else {
+            String::new()
+        };
+        if let Some(second) = results.get(1) {
+            format!(
+                "{} won with {:.1}/100 (pass@1: {}/{} · correctness {:.0}% · {:.0} tok/s), ahead of {} ({:.1}/100 · pass@1 {}/{}){incr_suffix}.",
+                top.model,
+                top.overall_score,
+                top.strict_pass_count,
+                top.tasks.len(),
+                top.correctness_avg,
+                top.speed_avg_tps,
+                second.model,
+                second.overall_score,
+                second.strict_pass_count,
+                second.tasks.len()
+            )
+        } else {
+            format!(
+                "{} scored {:.1}/100 (pass@1: {}/{} · correctness {:.0}% · {:.0} tok/s){incr_suffix}.",
+                top.model,
+                top.overall_score,
+                top.strict_pass_count,
+                top.tasks.len(),
+                top.correctness_avg,
+                top.speed_avg_tps
+            )
+        }
+    } else {
+        "Run cancelled before finishing the first model.".to_string()
+    }
+}
+
+fn build_sys_ctx_label_en(ctx: &ArenaSystemContext) -> String {
+    let load_en = match ctx.load_level.as_str() {
+        "heavy" => "Heavy load",
+        "moderate" => "Moderate load",
+        _ => "PC idle",
+    };
+    let mut parts = vec![load_en.to_string()];
+    if let Some(gu) = ctx.gpu_util_pct {
+        parts.push(format!("GPU {gu}%"));
+    }
+    parts.push(format!("RAM {}%", ctx.ram_used_pct));
+    if ctx.cpu_load_pct > 0 {
+        parts.push(format!("CPU {}%", ctx.cpu_load_pct));
+    }
+    if ctx.active_ai_sessions > 0 {
+        let noun = if ctx.active_ai_sessions == 1 { "AI" } else { "AIs" };
+        parts.push(format!("{} {noun}", ctx.active_ai_sessions));
+    }
+    parts.join(" · ")
+}
+
 /// Deterministic FNV-1a fingerprint of the exact task list + rubric version so incremental runs
 /// never mix legacy saturated v1 scores with v2 execution-based 4-pillar scores.
 pub fn compute_tasks_fingerprint(tasks: &[ArenaTaskRow]) -> String {
@@ -1918,24 +2005,31 @@ pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
         .unwrap_or(0);
 
     let gpu_u = gpu_util_pct.unwrap_or(0);
-    let (load_level, load_word) = if gpu_u >= 55 || ram_used_pct >= 85 || cpu_load_pct >= 72 {
-        ("heavy", "Carga alta")
+    let (load_level, load_word, load_word_en) = if gpu_u >= 55 || ram_used_pct >= 85 || cpu_load_pct >= 72 {
+        ("heavy", "Carga alta", "Heavy load")
     } else if gpu_u >= 20 || ram_used_pct >= 70 || cpu_load_pct >= 40 || active_ai_sessions >= 2 {
-        ("moderate", "Carga média")
+        ("moderate", "Carga média", "Moderate load")
     } else {
-        ("calm", "PC livre")
+        ("calm", "PC livre", "PC idle")
     };
 
     let mut parts = vec![load_word.to_string()];
+    let mut parts_en = vec![load_word_en.to_string()];
     if let Some(gu) = gpu_util_pct {
         parts.push(format!("GPU {gu}%"));
+        parts_en.push(format!("GPU {gu}%"));
     }
     parts.push(format!("RAM {ram_used_pct}%"));
+    parts_en.push(format!("RAM {ram_used_pct}%"));
     if cpu_load_pct > 0 {
         parts.push(format!("CPU {cpu_load_pct}%"));
+        parts_en.push(format!("CPU {cpu_load_pct}%"));
     }
     if active_ai_sessions > 0 {
-        parts.push(format!("{active_ai_sessions} IA(s)"));
+        let pt_ai = if active_ai_sessions == 1 { "IA" } else { "IAs" };
+        let en_ai = if active_ai_sessions == 1 { "AI" } else { "AIs" };
+        parts.push(format!("{active_ai_sessions} {pt_ai}"));
+        parts_en.push(format!("{active_ai_sessions} {en_ai}"));
     }
 
     ArenaSystemContext {
@@ -1950,6 +2044,7 @@ pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
         active_ai_sessions,
         load_level: load_level.to_string(),
         label_pt: parts.join(" · "),
+        label_en: parts_en.join(" · "),
     }
 }
 
@@ -2095,41 +2190,76 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
 
     let current_system_context = Some(capture_system_context(false));
 
+    // Backfill EN fields on legacy saved runs so historical runs render cleanly in English too!
+    let mut runs = runs;
+    for r in runs.iter_mut() {
+        if r.suite_label_en.is_empty() {
+            r.suite_label_en = suite_label_en(&r.suite).to_string();
+        }
+        if r.summary_en.is_empty() {
+            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count);
+        }
+        if let Some(ctx) = r.system_context.as_mut() {
+            if ctx.label_en.is_empty() {
+                ctx.label_en = build_sys_ctx_label_en(ctx);
+            }
+        }
+        for mr in r.results.iter_mut() {
+            if let Some(ctx) = mr.system_context.as_mut() {
+                if ctx.label_en.is_empty() {
+                    ctx.label_en = build_sys_ctx_label_en(ctx);
+                }
+            }
+        }
+    }
+
     let suites = vec![
         ArenaSuiteInfo {
             id: "harness_pro".into(),
             label_pt: "Harness² Pro (Execução Real)".into(),
+            label_en: "Harness² Pro (Live Exec)".into(),
             description_pt: "Aider SEARCH/REPLACE, EvalPlus (10 testes), BFCL armadilha SQL, LiveCodeBench LRU+TTL, Mutação (4 bugs) e IFEval — ~25-40s/modelo.".into(),
+            description_en: "Aider SEARCH/REPLACE, EvalPlus (10 tests), BFCL SQL trap, LiveCodeBench LRU+TTL, Mutation (4 bugs), and IFEval — ~25-40s/model.".into(),
             task_count: count_suite("harness_pro"),
         },
         ArenaSuiteInfo {
             id: "personal".into(),
             label_pt: "Meu Stack Real".into(),
+            label_en: "My Real Stack".into(),
             description_pt: "Co-criado com suas IAs, DNA do seu repo e prompts reais.".into(),
+            description_en: "Co-designed with your AIs from your repo DNA and real prompts.".into(),
             task_count: count_suite("personal"),
         },
         ArenaSuiteInfo {
             id: "codigo_tools".into(),
             label_pt: "Código & Tools".into(),
+            label_en: "Code & Tools".into(),
             description_pt: "JSON estrito, código TS/SQL, teste Vitest e resumo direto em PT-BR.".into(),
+            description_en: "Strict JSON, TS/SQL code, Vitest test, and concise summary.".into(),
             task_count: count_suite("codigo_tools"),
         },
         ArenaSuiteInfo {
             id: "raciocinio".into(),
             label_pt: "Raciocínio & Debug".into(),
+            label_en: "Reasoning & Debug".into(),
             description_pt: "Race conditions async, edge-cases BRL e revisão de risco de segurança.".into(),
+            description_en: "Async race conditions, currency edge cases, and security risk review.".into(),
             task_count: count_suite("raciocinio"),
         },
         ArenaSuiteInfo {
             id: "velocidade_resumo".into(),
             label_pt: "Velocidade & Resumo".into(),
+            label_en: "Speed & Summary".into(),
             description_pt: "Classificação JSON, compressão de log e commit semântico ultra-rápidos.".into(),
+            description_en: "Fast JSON classification, log compression, and semantic commit generation.".into(),
             task_count: count_suite("velocidade_resumo"),
         },
         ArenaSuiteInfo {
             id: "custom".into(),
             label_pt: "Minhas Tarefas".into(),
+            label_en: "My Custom Tasks".into(),
             description_pt: "Prompts e checagens personalizados criados por você.".into(),
+            description_en: "Custom prompts and checks authored by you.".into(),
             task_count: count_suite("custom"),
         },
     ];
@@ -2323,10 +2453,20 @@ pub async fn start_arena_run(
     let reused_count = reused_results.len();
     let total_steps = models_to_run.len() * selected_tasks.len();
     let reuse_note = if reused_count > 0 {
-        format!(" (+{reused_count} já testado(s) reaproveitado(s))")
+        let pt_reuse = if reused_count == 1 { "reaproveitado" } else { "reaproveitados" };
+        format!(" (+{reused_count} {pt_reuse})")
     } else {
         String::new()
     };
+    let reuse_note_en = if reused_count > 0 {
+        format!(" (+{reused_count} reused)")
+    } else {
+        String::new()
+    };
+    let pt_new = if models_to_run.len() == 1 { "modelo" } else { "modelos" };
+    let pt_task = if selected_tasks.len() == 1 { "tarefa" } else { "tarefas" };
+    let en_new = if models_to_run.len() == 1 { "model" } else { "models" };
+    let en_task = if selected_tasks.len() == 1 { "task" } else { "tasks" };
     let initial = ArenaProgressState {
         running: true,
         run_id: Some(run_id.clone()),
@@ -2337,7 +2477,12 @@ pub async fn start_arena_run(
         total_steps,
         percent: 2,
         status_pt: format!(
-            "Iniciando Arena: {} novo(s) × {} tarefa(s){reuse_note}…",
+            "Iniciando Arena: {} {pt_new} × {} {pt_task}{reuse_note}…",
+            models_to_run.len(),
+            selected_tasks.len()
+        ),
+        status_en: format!(
+            "Starting Arena: {} {en_new} × {} {en_task}{reuse_note_en}…",
             models_to_run.len(),
             selected_tasks.len()
         ),
@@ -2403,6 +2548,12 @@ pub async fn start_arena_run(
                         models_to_run.len(),
                         ctx.label_pt
                     );
+                    g.status_en = format!(
+                        "Loading {model} onto GPU ({}/{}) · {}…",
+                        mi + 1,
+                        models_to_run.len(),
+                        ctx.label_en
+                    );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
                 let _ = run_single_ollama_prompt(&client, model, "Responda OK.", 8).await;
@@ -2427,8 +2578,17 @@ pub async fn start_arena_run(
                     g.completed_steps = completed_steps;
                     g.percent = (((completed_steps as f32 / total_steps.max(1) as f32) * 96.0).max(4.0)) as u8;
                     let prefix = if is_cloud { "Testando nuvem" } else { "Testando" };
+                    let prefix_en = if is_cloud { "Testing cloud" } else { "Testing" };
                     g.status_pt = format!(
                         "{prefix} {model} ({}/{}) · tarefa {}/{}: {}",
+                        mi + 1,
+                        models_to_run.len(),
+                        ti + 1,
+                        selected_tasks.len(),
+                        task.title
+                    );
+                    g.status_en = format!(
+                        "{prefix_en} {model} ({}/{}) · task {}/{}: {}",
                         mi + 1,
                         models_to_run.len(),
                         ti + 1,
@@ -2663,15 +2823,18 @@ pub async fn start_arena_run(
             "Execução cancelada antes de concluir o primeiro modelo.".to_string()
         };
 
+        let summary_en = build_run_summary_en(&model_results, fresh_count, reused_count);
         let created_at = Utc::now().to_rfc3339();
         let final_run = ArenaRunResult {
             id: run_id.clone(),
             suite: suite.clone(),
             suite_label_pt: suite_label(&suite).to_string(),
+            suite_label_en: suite_label_en(&suite).to_string(),
             models_tested: models,
             tasks_count: selected_tasks.len(),
             winner_model: winner_model.clone(),
             summary_pt: summary_pt.clone(),
+            summary_en: summary_en.clone(),
             duration_secs: (run_t0.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             cancelled,
             results: model_results,
@@ -2705,6 +2868,7 @@ pub async fn start_arena_run(
             g.completed_steps = completed_steps;
             g.percent = 100;
             g.status_pt = summary_pt;
+            g.status_en = summary_en;
         }
         let _ = tx.send(json!({"type": "arena_finished", "data": final_run}).to_string());
     });
@@ -2848,10 +3012,12 @@ mod tests {
             id: "arn_prev".into(),
             suite: "codigo_tools".into(),
             suite_label_pt: "Código".into(),
+            suite_label_en: "Code".into(),
             models_tested: vec!["qwen3.5:9b".into()],
             tasks_count: 1,
             winner_model: Some("qwen3.5:9b".into()),
             summary_pt: "ok".into(),
+            summary_en: "ok".into(),
             duration_secs: 4.2,
             cancelled: false,
             results: vec![ArenaModelResult {

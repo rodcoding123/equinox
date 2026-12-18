@@ -126,44 +126,34 @@ fn is_path_within(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
-fn glob_matches_path(pattern: &str, path: &str) -> bool {
-    if is_repo_wide_wildcard(pattern) {
-        return true;
-    }
-    if !pattern.contains('*') && !pattern.contains('?') {
-        return is_path_within(path, pattern);
-    }
-    // Simple backtracking wildcard matcher where `**` crosses `/` and single `*` matches any chars within a path segment
-    // (or across segments when pattern ends in `/**` or `/*`).
-    let p_bytes = pattern.as_bytes();
-    let s_bytes = path.as_bytes();
+fn glob_matches_chars(p: &[char], s: &[char]) -> bool {
     let (mut pi, mut si) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_si: usize = 0;
     let mut star_cross_slash = false;
-    while si < s_bytes.len() {
-        if pi < p_bytes.len() && p_bytes[pi] == b'*' {
-            let is_double = pi + 1 < p_bytes.len() && p_bytes[pi + 1] == b'*';
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
             star_cross_slash = is_double;
-            while pi < p_bytes.len() && p_bytes[pi] == b'*' {
+            while pi < p.len() && p[pi] == '*' {
                 pi += 1;
             }
-            if is_double && pi < p_bytes.len() && p_bytes[pi] == b'/' {
+            if is_double && pi < p.len() && p[pi] == '/' {
                 // `**/` can match zero directory segments
                 star_pi = Some(pi);
                 star_si = si;
-                if glob_matches_path(&pattern[pi + 1..], &path[si..]) {
+                if glob_matches_chars(&p[pi + 1..], &s[si..]) {
                     return true;
                 }
             } else {
                 star_pi = Some(pi);
                 star_si = si;
             }
-        } else if pi < p_bytes.len() && (p_bytes[pi] == b'?' && s_bytes[si] != b'/' || p_bytes[pi] == s_bytes[si]) {
+        } else if pi < p.len() && ((p[pi] == '?' && s[si] != '/') || p[pi] == s[si]) {
             pi += 1;
             si += 1;
         } else if let Some(sp) = star_pi {
-            if !star_cross_slash && s_bytes[star_si] == b'/' {
+            if !star_cross_slash && s[star_si] == '/' {
                 return false;
             }
             star_si += 1;
@@ -173,10 +163,23 @@ fn glob_matches_path(pattern: &str, path: &str) -> bool {
             return false;
         }
     }
-    while pi < p_bytes.len() && p_bytes[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
-    pi == p_bytes.len()
+    pi == p.len()
+}
+
+fn glob_matches_path(pattern: &str, path: &str) -> bool {
+    if is_repo_wide_wildcard(pattern) {
+        return true;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return is_path_within(path, pattern);
+    }
+    // L12-07: Match Unicode scalar values (`char`) so `?` matches 1 full Unicode character (e.g. `é`), not 1 UTF-8 byte!
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let s_chars: Vec<char> = path.chars().collect();
+    glob_matches_chars(&p_chars, &s_chars)
 }
 
 fn patterns_overlap(a: &str, b: &str) -> bool {

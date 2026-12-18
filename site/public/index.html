@@ -6,9 +6,9 @@
     <title>Equinox — One local hub for Claude Code, Codex, Gemini &amp; your GPU</title>
     <meta
       name="description"
-      content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, no telemetry."
+      content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, no daemon telemetry."
     />
-    <script src="/mode.js?v=5.16.0"></script>
+    <script src="/mode.js?v=5.16.1"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,7 +16,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=Instrument+Sans:wdth,wght@75..100,400..700&family=M+PLUS+1+Code:wght@400..700&display=swap"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.16.0" />
+    <link rel="stylesheet" href="/styles.css?v=5.16.1" />
   </head>
   <body>
     <header class="topbar">
@@ -380,7 +380,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
               <div>
                 <h3>Small-slice local GPU offload</h3>
                 <p>
-                  Unit tests, mocks, i18n JSON, and small helpers (1–2 files, ≤450 lines) run on Ollama, LM Studio, or llama-server inside a separate git worktree; nothing applies until your check passes and the diff hash matches.
+                  Unit tests, mocks, i18n JSON, and small helpers (default 1–2 files, ≤450 lines, adjusted adaptively per provider) run on Ollama, LM Studio, or llama-server inside an isolated git worktree by default for main-repository runs; nothing applies until your check passes and the diff hash matches.
                 </p>
                 <code class="prim-cmd">equinox offload --verify "npm test" --wait</code>
               </div>
@@ -497,6 +497,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
             <h2 class="d1">See which local models hold up on a GPU like yours.</h2>
             <div class="kpis">
               <div class="kpi"><span id="kpi-runs">—</span><small>Runs</small></div>
+              <div class="kpi"><span id="kpi-gpus">—</span><small>GPUs</small></div>
               <div class="kpi"><span id="kpi-models">—</span><small>Models</small></div>
             </div>
             <p class="lb-lede">
@@ -615,7 +616,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                 <li>Claude Code, Codex, and Gemini MCP + CLI hub</li>
                 <li>Shared SQLite brain, file leases, and zero-GPU filter</li>
                 <li>Ollama, LM Studio, and llama-server local offload</li>
-                <li>No account. No telemetry.</li>
+                <li>No account. No daemon telemetry.</li>
               </ul>
               <a class="btn btn-line btn-full" href="#quickstart">Build from source</a>
             </article>
@@ -774,7 +775,7 @@ equinox license status</code></pre>
               <details class="faq-item" open>
                 <summary>Does my code pass through your servers?<i class="faq-plus" aria-hidden="true"></i></summary>
                 <p>
-                  There are no Equinox servers for your code to pass through. Equinox binds to <code>127.0.0.1:7420</code> and stores memory in SQLite at <code>~/.equinox/equinox.db</code>. No account, no telemetry, no online license check. Three opt-in features touch the network on your terms: peer review sends a diff to the CLIs you already pay for (redaction is best-effort; <code>--local-only</code> keeps it on your GPU), the model catalog fetches public leaderboards, and phone remote access stays off until you enable it.
+                  There are no Equinox servers for your code to pass through. Equinox binds to <code>127.0.0.1:7420</code> and stores memory in SQLite at <code>~/.equinox/equinox.db</code>. No account, no daemon telemetry, no online license check (this marketing site is served via Cloudflare). Three opt-in features touch the network on your terms: peer review sends a diff to the CLIs you already pay for (redaction is best-effort; <code>--local-only</code> keeps it on your GPU), the model catalog fetches public leaderboards, and phone remote access stays off until you enable it.
                 </p>
               </details>
 
@@ -795,7 +796,7 @@ equinox license status</code></pre>
               <details class="faq-item">
                 <summary>Can a local model really write code I'd merge?<i class="faq-plus" aria-hidden="true"></i></summary>
                 <p>
-                  Small code, yes. Large code, no. In our ledger <code>qwen3.5:9b</code> passed first time on 84.7% of small L1 jobs (59 runs) and on 0 of 6 architecture-tier tasks. Equinox routes strictly by size: 1–2 files, ≤450 lines, with a verify command inside a separate git worktree. Everything else stays on your frontier model. Plan on 8 GB VRAM for one role, or 16 GB to keep a compressor and coder resident together.
+                  Small code, yes. Large code, no. In our ledger <code>qwen3.5:9b</code> passed first time on 84.7% of small L1 jobs (59 runs) and on 0 of 6 architecture-tier tasks. Equinox defaults to narrow slices (1–2 files, ≤450 lines, tuned adaptively per provider and model) with a verify command inside an isolated git worktree for main-repository dispatches. Everything else stays on your frontier model. Plan on 8 GB VRAM for one role, or 16 GB to keep a compressor and coder resident together.
                 </p>
               </details>
 
@@ -893,7 +894,7 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.16.0" defer></script>
-    <script src="/transit.js?v=5.16.0" defer></script>
+    <script src="/app.js?v=5.16.1" defer></script>
+    <script src="/transit.js?v=5.16.1" defer></script>
   </body>
 </html>

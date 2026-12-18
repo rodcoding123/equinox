@@ -113,8 +113,10 @@ export default function App() {
   useEffect(() => {
     if (!menuOpen) return;
     const unregister = registerNonModalOverlay();
-    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
-    firstItem?.focus();
+    const firstVisibleItem = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
+    ).find((el) => el.offsetParent !== null && !el.disabled);
+    firstVisibleItem?.focus();
 
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
@@ -162,6 +164,8 @@ export default function App() {
   }, [menuOpen]);
 
   const openQrPopover = useCallback(async () => {
+    // M12-02: Clear stale pairing status immediately before fetching so disabled state never flashes old PIN/QR!
+    setQrStatus(null);
     setQrOpen(true);
     setQrLoading(true);
     try {
@@ -172,6 +176,11 @@ export default function App() {
     } finally {
       setQrLoading(false);
     }
+  }, []);
+
+  const closeQrPopover = useCallback(() => {
+    setQrOpen(false);
+    setQrStatus(null);
   }, []);
 
   // Mobile Remote PIN Pairing Gate
@@ -709,7 +718,7 @@ export default function App() {
       {/* Phone Pairing Modal (<Overlay> portal, safe <img> QR, paused state hides QR & PIN!) */}
       <Overlay
         open={qrOpen}
-        onClose={() => setQrOpen(false)}
+        onClose={closeQrPopover}
         variant="modal"
         ariaLabel={t('Usar no celular', 'Use on your phone')}
         style={{ maxWidth: 420 }}
@@ -719,12 +728,12 @@ export default function App() {
             <Smartphone size={15} />
             <h3 className="st-drawer-title">{t('Usar no celular', 'Use on your phone')}</h3>
           </div>
-          <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setQrOpen(false)}>
+          <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={closeQrPopover}>
             <X size={14} />
           </button>
         </div>
         <div style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {qrLoading && !qrStatus ? (
+          {qrLoading ? (
             <div className="eq-skeleton" style={{ height: 152, width: '100%' }} />
           ) : qrStatus ? (
             qrStatus.enabled ? (

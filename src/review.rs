@@ -375,50 +375,123 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
     joined
 }
 
-/// C11-01: Forward lexical state reconstruction from line 1 up to each unified-diff hunk boundary
-/// (for BOTH new-side and old-side snapshots). Handles multi-line `/* ... */` block comments with
-/// unprefixed interiors, standalone `*/` terminators, file truncation (fail-closed `context_unverified = true`),
-/// and unrecognized/quoted Git filename headers.
-fn scan_pending_decl_forward(lines: &[String], stop_exclusive: usize, re: &RedactRegexes) -> (Option<String>, bool) {
+/// C11-01 / H12-02: Quote- and escape-aware forward lexical state reconstruction from line 1
+/// up to each unified-diff hunk boundary (evaluated INDEPENDENTLY for new-side and old-side).
+/// Tracks `'...'`, `"..."`, `` `...` `` with backslash escapes + `//` + `/* ... */` block comments.
+/// Returns `(pending_decl, in_block_comment, ambiguous_lex)`.
+fn scan_pending_decl_forward(
+    lines: &[String],
+    stop_exclusive: usize,
+    re: &RedactRegexes,
+) -> (Option<String>, bool, bool) {
     let limit = stop_exclusive.min(lines.len());
     let mut in_block_comment = false;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut ambiguous_lex = false;
     let mut pending_decl: Option<String> = None;
 
     for raw_line in &lines[..limit] {
-        let mut slice = raw_line.as_str();
-        let mut code_parts = String::new();
-        while !slice.is_empty() {
+        let bytes = raw_line.as_bytes();
+        let mut code_parts = String::with_capacity(raw_line.len());
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            let b = bytes[i];
             if in_block_comment {
-                if let Some(end_idx) = slice.find("*/") {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                     in_block_comment = false;
-                    slice = &slice[end_idx + 2..];
+                    i += 2;
+                    code_parts.push(' ');
                 } else {
-                    slice = "";
+                    i += 1;
                 }
-            } else {
-                let block_pos = slice.find("/*");
-                let line_pos = slice.find("//");
-                match (block_pos, line_pos) {
-                    (Some(b), Some(l)) if l < b => {
-                        code_parts.push_str(&slice[..l]);
-                        slice = "";
-                    }
-                    (None, Some(l)) => {
-                        code_parts.push_str(&slice[..l]);
-                        slice = "";
-                    }
-                    (Some(b), _) => {
-                        code_parts.push_str(&slice[..b]);
-                        in_block_comment = true;
-                        slice = &slice[b + 2..];
-                    }
-                    (None, None) => {
-                        code_parts.push_str(slice);
-                        slice = "";
-                    }
-                }
+                continue;
             }
+            if in_sq {
+                code_parts.push(b as char);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    code_parts.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_dq {
+                code_parts.push(b as char);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    code_parts.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_bt {
+                code_parts.push(b as char);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    code_parts.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    in_bt = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                // Unmatched closing block comment implies ambiguous/nested lexical state -> fail closed!
+                ambiguous_lex = true;
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_sq = true;
+                code_parts.push('\'');
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = true;
+                code_parts.push('"');
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                in_bt = true;
+                code_parts.push('`');
+                i += 1;
+                continue;
+            }
+            code_parts.push(b as char);
+            i += 1;
         }
+
+        // Single/double quotes should not cross line boundaries unescaped in standard code; reset & flag ambiguity if unclosed
+        if in_sq || in_dq {
+            ambiguous_lex = true;
+            in_sq = false;
+            in_dq = false;
+        }
+
         let code_trimmed = code_parts.trim();
         if code_trimmed.is_empty() {
             continue;
@@ -429,7 +502,10 @@ fn scan_pending_decl_forward(lines: &[String], stop_exclusive: usize, re: &Redac
             pending_decl = None;
         }
     }
-    (pending_decl, in_block_comment)
+    if in_bt {
+        ambiguous_lex = true;
+    }
+    (pending_decl, in_block_comment, ambiguous_lex)
 }
 
 fn enrich_diff_with_out_of_hunk_secret_decls(
@@ -478,7 +554,9 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
                     }
                 }
                 Err(_) => match run_git_checked_str(repo_root, &["show", &format!("HEAD:{rel}")]) {
-                    Ok(s) if !s.as_bytes().contains(&0) => (Some(s), false),
+                    // H12-03: Falling back from an unreadable working file to HEAD uses a different snapshot,
+                    // so we may still redact best-effort from HEAD, but MUST mark `truncated_or_missing = true`!
+                    Ok(s) if !s.as_bytes().contains(&0) => (Some(s), true),
                     _ => (None, true),
                 },
             }
@@ -527,10 +605,12 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
         }
         if line.starts_with("@@ ") {
             out.push(line.to_string());
-            let mut injected_decl: Option<String> = None;
-            let mut injected_block_open = false;
+            let mut new_decl: Option<String> = None;
+            let mut new_in_blk = false;
+            let mut old_decl: Option<String> = None;
+            let mut old_in_blk = false;
 
-            // Parse `@@ -old_start,... +new_start,... @@`
+            // H12-02: Evaluate BOTH new-side AND old-side snapshots INDEPENDENTLY (never skip old-side!)
             if let Some(rel) = current_new_file.as_deref() {
                 if let Some(plus_part) = line.split('+').nth(1) {
                     let start_str = plus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
@@ -541,46 +621,75 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
                                 if new_start - 1 > lines.len() {
                                     context_unverified = true;
                                 } else {
-                                    let (decl, in_blk) = scan_pending_decl_forward(&lines, new_start - 1, re);
-                                    if decl.is_some() {
-                                        injected_decl = decl;
-                                        injected_block_open = in_blk;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Also check old side independently so removed secret values whose declaration sits above the hunk are caught!
-            if injected_decl.is_none() {
-                if let Some(rel) = current_old_file.as_deref() {
-                    if let Some(minus_part) = line.split('-').nth(1) {
-                        let start_str = minus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-                        if let Ok(old_start) = start_str.parse::<usize>() {
-                            if old_start > 1 {
-                                let key = format!("old:{rel}");
-                                if let Some(lines) = load_file_lines(&key, rel, true, &mut file_lines_cache, &mut context_unverified) {
-                                    if old_start - 1 > lines.len() {
+                                    let (decl, in_blk, ambig) = scan_pending_decl_forward(&lines, new_start - 1, re);
+                                    if ambig {
                                         context_unverified = true;
-                                    } else {
-                                        let (decl, in_blk) = scan_pending_decl_forward(&lines, old_start - 1, re);
-                                        if decl.is_some() {
-                                            injected_decl = decl;
-                                            injected_block_open = in_blk;
-                                        }
                                     }
+                                    new_decl = decl;
+                                    new_in_blk = in_blk;
                                 }
                             }
                         }
                     }
                 }
             }
-            if let Some(decl) = injected_decl {
-                out.push(format!(" {decl}"));
-                if injected_block_open {
-                    out.push(" /*".to_string());
+            if let Some(rel) = current_old_file.as_deref() {
+                if let Some(minus_part) = line.split('-').nth(1) {
+                    let start_str = minus_part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                    if let Ok(old_start) = start_str.parse::<usize>() {
+                        if old_start > 1 {
+                            let key = format!("old:{rel}");
+                            if let Some(lines) = load_file_lines(&key, rel, true, &mut file_lines_cache, &mut context_unverified) {
+                                if old_start - 1 > lines.len() {
+                                    context_unverified = true;
+                                } else {
+                                    let (decl, in_blk, ambig) = scan_pending_decl_forward(&lines, old_start - 1, re);
+                                    if ambig {
+                                        context_unverified = true;
+                                    }
+                                    old_decl = decl;
+                                    old_in_blk = in_blk;
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+
+            match (&old_decl, &new_decl) {
+                (Some(od), Some(nd)) if od == nd && old_in_blk == new_in_blk => {
+                    out.push(format!(" {nd}"));
+                    if new_in_blk {
+                        out.push(" /*".to_string());
+                    }
+                }
+                (Some(od), Some(nd)) => {
+                    // Diverging old/new declarations above hunk — inject both side-prefixed lines AND mark unverified!
+                    out.push(format!("-{od}"));
+                    if old_in_blk {
+                        out.push("-/*".to_string());
+                    }
+                    out.push(format!(" {nd}"));
+                    if new_in_blk {
+                        out.push(" /*".to_string());
+                    }
+                    context_unverified = true;
+                }
+                (None, Some(nd)) => {
+                    out.push(format!(" {nd}"));
+                    if new_in_blk {
+                        out.push(" /*".to_string());
+                    }
+                }
+                (Some(od), None) => {
+                    // Old-only declaration: prefix with `-` so Guard's `+`-only scan doesn't false-positive on deletions,
+                    // while `redact_hunk_multiline_credentials` and old-side reconstruction both catch the removed value!
+                    out.push(format!("-{od}"));
+                    if old_in_blk {
+                        out.push("-/*".to_string());
+                    }
+                }
+                (None, None) => {}
             }
             continue;
         }
@@ -593,10 +702,31 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
     (joined, context_unverified)
 }
 
-/// C11-02: Single shared outbound-review security preparation helper used by ordinary reviews,
-/// council reviews, AND work-order diff audits (`worker::audit_work_order_diff`).
-/// Reconstructs out-of-hunk context, redacts diff + all extra prompt fields BEFORE clipping,
-/// and returns `must_stay_local = true` if PEM keys, unresolved secret markers, or unverified context exist.
+/// C11-02 / H12-03: Shared outbound-review security preparation helper for ALREADY-enriched diffs
+/// (used by ordinary reviews, council reviews, AND `prepare_outbound_review_text` / work-order audits).
+fn prepare_enriched_outbound_review(
+    enriched_diff: &str,
+    context_unverified: bool,
+    extra_fields: &[&str],
+) -> (String, Vec<String>, bool) {
+    let raw_had_pem = contains_pem_private_key(enriched_diff)
+        || extra_fields.iter().any(|s| contains_pem_private_key(s));
+    let redacted_diff = redact_secrets_in_diff(enriched_diff);
+    let redacted_extras: Vec<String> = extra_fields
+        .iter()
+        .map(|s| redact_secrets_in_diff(s))
+        .collect();
+    let must_stay_local = raw_had_pem
+        || context_unverified
+        || has_unresolved_secret_marker(&redacted_diff)
+        || redacted_extras.iter().any(|s| has_unresolved_secret_marker(s));
+    (redacted_diff, redacted_extras, must_stay_local)
+}
+
+/// C11-02 / H12-03: Single shared outbound-review security preparation helper used by work-order diff audits
+/// (`worker::audit_work_order_diff`) and any raw diff caller.
+/// Reconstructs out-of-hunk context from the validated snapshot root, redacts diff + extra fields BEFORE clipping,
+/// and returns `must_stay_local = true` if PEM keys, unresolved markers, or unverified/mismatched context exist.
 pub fn prepare_outbound_review_text(
     repo_root: &str,
     diff: &str,
@@ -607,18 +737,7 @@ pub fn prepare_outbound_review_text(
     } else {
         (diff.to_string(), true)
     };
-    let raw_had_pem = contains_pem_private_key(&enriched_diff)
-        || extra_fields.iter().any(|s| contains_pem_private_key(s));
-    let redacted_diff = redact_secrets_in_diff(&enriched_diff);
-    let redacted_extras: Vec<String> = extra_fields
-        .iter()
-        .map(|s| redact_secrets_in_diff(s))
-        .collect();
-    let must_stay_local = raw_had_pem
-        || context_unverified
-        || has_unresolved_secret_marker(&redacted_diff)
-        || redacted_extras.iter().any(|s| has_unresolved_secret_marker(s));
-    (redacted_diff, redacted_extras, must_stay_local)
+    prepare_enriched_outbound_review(&enriched_diff, context_unverified, extra_fields)
 }
 
 /// Reconstructs either the old side (` ` + `-`) or new side (` ` + `+`) of a unified diff
@@ -1432,14 +1551,13 @@ pub async fn generate_review_card(
         .unwrap_or_else(|| "local".to_string());
 
     let mut static_risks = static_risk_scan(&extracted.diff_text);
-    let raw_had_pem = contains_pem_private_key(&extracted.diff_text);
-    let redacted_diff = redact_secrets_in_diff(&extracted.diff_text);
-    let redacted_stat = redact_secrets_in_diff(&extracted.stat_text);
-    let safe_project = redact_secrets_in_diff(&project);
-    let sensitive_block = raw_had_pem
-        || extracted.context_unverified
-        || has_unresolved_secret_marker(&redacted_diff)
-        || has_unresolved_secret_marker(&redacted_stat);
+    let (redacted_diff, redacted_extras, sensitive_block) = prepare_enriched_outbound_review(
+        &extracted.diff_text,
+        extracted.context_unverified,
+        &[&extracted.stat_text, &project],
+    );
+    let redacted_stat = redacted_extras.first().cloned().unwrap_or_default();
+    let safe_project = redacted_extras.get(1).cloned().unwrap_or_else(|| project.clone());
     let require_loopback = req.local_only || sensitive_block;
     if sensitive_block {
         reviewer = "local".to_string();
@@ -1590,16 +1708,13 @@ pub async fn generate_adversarial_council_review(
     let extracted = extract_diff(db, &req.repo_path, req.work_order_id.as_deref())?;
     let project = resolve_project_name(req.project.as_deref(), &extracted.canonical_repo);
     let mut static_risks = static_risk_scan(&extracted.diff_text);
-
-    let raw_had_pem = contains_pem_private_key(&extracted.diff_text);
-    let redacted_diff = redact_secrets_in_diff(&extracted.diff_text);
-    let redacted_stat = redact_secrets_in_diff(&extracted.stat_text);
-    let safe_project = redact_secrets_in_diff(&project);
-
-    let sensitive_block = raw_had_pem
-        || extracted.context_unverified
-        || has_unresolved_secret_marker(&redacted_diff)
-        || has_unresolved_secret_marker(&redacted_stat);
+    let (redacted_diff, redacted_extras, sensitive_block) = prepare_enriched_outbound_review(
+        &extracted.diff_text,
+        extracted.context_unverified,
+        &[&extracted.stat_text, &project],
+    );
+    let redacted_stat = redacted_extras.first().cloned().unwrap_or_default();
+    let safe_project = redacted_extras.get(1).cloned().unwrap_or_else(|| project.clone());
     let force_local_only = req.local_only || sensitive_block;
     if sensitive_block {
         static_risks.push(
@@ -2166,7 +2281,12 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
         risks.push("Segredo/credencial detectado em linha adicionada — remova antes de commitar.".into());
     }
 
+    if guard_ctx_unverified {
+        risks.push("Cobertura incompleta: contexto de segredos não pôde ser verificado para um ou mais hunks — bloqueado por segurança.".into());
+    }
+
     let has_blocking = has_secrets
+        || guard_ctx_unverified
         || unexplained_gap
         || risks.iter().any(|r| {
             r.contains("SQL destrutiva")
@@ -2175,6 +2295,7 @@ pub fn run_guard_scan(repo_path: &str, staged_only: bool) -> Result<GuardReport>
                 || r.contains("XSS")
                 || r.contains("segredo")
                 || r.contains("Lacuna de cobertura")
+                || r.contains("Cobertura incompleta: contexto de segredos")
         });
     Ok(GuardReport {
         passed: !has_blocking,
@@ -2803,63 +2924,74 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     let mut has_agent_cheating = false;
     let mut has_secret_hint = false;
 
-    let flush_sql = |buf: &mut String, unsafe_flag: &mut bool| {
+    // H12-08: Reconstruct COMPLETE new-side SQL statements from BOTH unchanged context (` `) and added (`+`) lines,
+    // tracking `sql_stmt_touched` per statement so removing a WHERE from statement A can NEVER be masked by an
+    // unrelated WHERE in statement B, while untouched context statements never false-positive!
+    let flush_sql = |buf: &mut String, touched: &mut bool, unsafe_flag: &mut bool| {
         if buf.is_empty() {
+            *touched = false;
             return;
         }
-        // Buffer was already sanitized line-by-line by the stateful `SqlLexState` lexer!
-        let is_delete = re.sql_from.is_match(buf);
-        let is_update = buf.to_ascii_lowercase().contains("update ") && re.sql_set.is_match(buf);
-        let has_where = re.sql_where.is_match(buf);
-        if (is_delete || is_update) && !has_where {
-            *unsafe_flag = true;
+        if *touched {
+            let is_delete = re.sql_from.is_match(buf);
+            let is_update = buf.to_ascii_lowercase().contains("update ") && re.sql_set.is_match(buf);
+            let has_where = re.sql_where.is_match(buf);
+            if (is_delete || is_update) && !has_where {
+                *unsafe_flag = true;
+            }
         }
         buf.clear();
+        *touched = false;
     };
 
     let mut sql_buf = String::new();
+    let mut sql_stmt_touched = false;
     let mut sql_lex_new = SqlLexState::default();
     let mut sql_lex_old = SqlLexState::default();
-    let mut hunk_has_sql_dml = false;
-    let mut hunk_removed_where = false;
-    let mut hunk_added_where = false;
-
-    let flush_hunk = |hunk_dml: &mut bool, rem_w: &mut bool, add_w: &mut bool, unsafe_flag: &mut bool| {
-        if *hunk_dml && *rem_w && !*add_w {
-            *unsafe_flag = true;
-        }
-        *hunk_dml = false;
-        *rem_w = false;
-        *add_w = false;
-    };
 
     for line in diff.lines() {
         if line.starts_with("diff --git ") || line.starts_with("@@") {
-            flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+            flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
             sql_lex_new.reset();
             sql_lex_old.reset();
-            flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
             continue;
         }
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
-        // H11-02: Feed removed lines (`-`) through dedicated `sql_lex_old` so old-side quotes/comments
-        // stay lexically exact when tracking removed `WHERE` clauses!
+        // H11-02 / H12-08: Feed removed lines (`-`) through dedicated `sql_lex_old`.
+        // If a removed line removes part of the active SQL statement (e.g. `-WHERE id = 1`),
+        // mark THIS exact statement as touched so flushing checks its surviving new-side predicate!
         if let Some(removed) = line.strip_prefix('-') {
             let sql_rem = sql_lex_old.lex_line(removed);
-            if re.sql_where.is_match(&sql_rem) {
-                hunk_removed_where = true;
+            if !sql_buf.is_empty() || re.sql_where.is_match(&sql_rem) {
+                sql_stmt_touched = true;
             }
             continue;
         }
-        // H11-02: Feed unchanged context lines (` `) through BOTH `sql_lex_old` and `sql_lex_new`
-        // so strings, dollar quotes, and block comments opened in surviving context stay synchronized!
+        // H11-02 / H12-08: Feed unchanged context lines (` `) through BOTH `sql_lex_old` and `sql_lex_new`
+        // AND into the new-side SQL statement buffer (without marking untouched statements as touched!).
         if let Some(ctx) = line.strip_prefix(' ') {
             let _ = sql_lex_old.lex_line(ctx);
             let sql_ctx = sql_lex_new.lex_line(ctx);
-            if re.sql_start.is_match(&sql_ctx) {
-                hunk_has_sql_dml = true;
+            for seg in split_sql_statements_outside_quotes(&sql_ctx) {
+                let seg_trimmed = seg.trim();
+                if seg_trimmed.is_empty() {
+                    continue;
+                }
+                let ends_stmt = seg_trimmed.ends_with(';');
+                if !sql_buf.is_empty() {
+                    sql_buf.push(' ');
+                    sql_buf.push_str(seg_trimmed);
+                    if ends_stmt {
+                        flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
+                    }
+                } else if re.sql_start.is_match(seg_trimmed) {
+                    sql_buf.push_str(seg_trimmed);
+                    if ends_stmt {
+                        flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
+                    }
+                }
             }
             continue;
         }
@@ -2874,7 +3006,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_agent_cheating = true;
         }
 
-        // H11-02: ALWAYS feed added lines through the unified stateful SQL lexer FIRST — BEFORE any
+        // H11-02 / H12-08: ALWAYS feed added lines through the unified stateful SQL lexer FIRST — BEFORE any
         // `is_comment_only_line()` gate — so `/* note */ DROP TABLE users;` or `*/ DELETE FROM t;` is NEVER skipped!
         let sql_code = sql_lex_new.lex_line(added);
         if re.sql_drop.is_match(&sql_code) {
@@ -2885,21 +3017,19 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             if seg_trimmed.is_empty() {
                 continue;
             }
-            if re.sql_where.is_match(seg_trimmed) {
-                hunk_added_where = true;
-            }
             let ends_stmt = seg_trimmed.ends_with(';');
             if !sql_buf.is_empty() {
+                sql_stmt_touched = true;
                 sql_buf.push(' ');
                 sql_buf.push_str(seg_trimmed);
                 if ends_stmt {
-                    flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+                    flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
                 }
             } else if re.sql_start.is_match(seg_trimmed) {
-                hunk_has_sql_dml = true;
+                sql_stmt_touched = true;
                 sql_buf.push_str(seg_trimmed);
                 if ends_stmt {
-                    flush_sql(&mut sql_buf, &mut has_unsafe_sql);
+                    flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
                 }
             }
         }
@@ -2941,8 +3071,7 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
             has_secret_hint = true;
         }
     }
-    flush_sql(&mut sql_buf, &mut has_unsafe_sql);
-    flush_hunk(&mut hunk_has_sql_dml, &mut hunk_removed_where, &mut hunk_added_where, &mut has_unsafe_sql);
+    flush_sql(&mut sql_buf, &mut sql_stmt_touched, &mut has_unsafe_sql);
 
     if has_unsafe_sql {
         risks.push("Detectada operação SQL destrutiva (`DELETE`/`UPDATE` sem `WHERE`, `DROP TABLE` ou `TRUNCATE`) em linha adicionada.".into());
@@ -3409,17 +3538,31 @@ mod tests {
         let added = extract_added_diff_lines(hunk);
         assert_ne!(redact_secrets_in_diff(&added), added, "Guard must detect secret across multiline block comment");
 
-        // C10-01: Out-of-hunk reduced-context declaration reconstructed from full file
+        // C10-01 / H12-02: Out-of-hunk reduced-context declaration reconstructed from full file (both HEAD & working tree)
         let tmp = std::env::temp_dir().join(format!("eq_c1001_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
+        let old_content = "const api_secret =\n// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n  \"old_far_secret_8888\";\n";
         let file_content = "const api_secret =\n// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n  \"new_far_secret_9999\";\n";
         std::fs::write(tmp.join("cfg.ts"), file_content).unwrap();
         let reduced_hunk = "diff --git a/cfg.ts b/cfg.ts\n--- a/cfg.ts\n+++ b/cfg.ts\n@@ -6,2 +6,2 @@\n // line 5\n-  \"old_far_secret_8888\";\n+  \"new_far_secret_9999\";\n";
+        // Without git HEAD, modifying an existing file (`--- a/cfg.ts`) MUST fail closed (`unverified == true`)!
+        let (_, missing_head_unverified) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), reduced_hunk, false);
+        assert!(missing_head_unverified, "Missing HEAD snapshot for modified file must fail closed");
+
+        // Now initialize a real git repo committing old_content, then overwrite with file_content -> BOTH sides verify!
+        let _ = std::process::Command::new("git").args(["-C", tmp.to_str().unwrap(), "init"]).output();
+        let _ = std::process::Command::new("git").args(["-C", tmp.to_str().unwrap(), "config", "user.email", "test@equinox.local"]).output();
+        let _ = std::process::Command::new("git").args(["-C", tmp.to_str().unwrap(), "config", "user.name", "Equinox Test"]).output();
+        std::fs::write(tmp.join("cfg.ts"), old_content).unwrap();
+        let _ = std::process::Command::new("git").args(["-C", tmp.to_str().unwrap(), "add", "cfg.ts"]).output();
+        let _ = std::process::Command::new("git").args(["-C", tmp.to_str().unwrap(), "commit", "-m", "init"]).output();
+        std::fs::write(tmp.join("cfg.ts"), file_content).unwrap();
         let (enriched, unverified) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), reduced_hunk, false);
         let _ = std::fs::remove_dir_all(&tmp);
-        assert!(!unverified);
+        assert!(!unverified, "Verified HEAD + working-tree snapshots must pass verification");
         let red_far = redact_secrets_in_diff(&enriched);
-        assert!(!red_far.contains("new_far_secret_9999"), "Out-of-hunk declaration failed to redact:\n{red_far}");
+        assert!(!red_far.contains("new_far_secret_9999"), "Out-of-hunk new declaration failed to redact:\n{red_far}");
+        assert!(!red_far.contains("old_far_secret_8888"), "Out-of-hunk old declaration failed to redact:\n{red_far}");
 
         // H10-03: Multiline ordinary single-quoted SQL string containing WHERE must NOT satisfy WHERE check,
         // and `-- $$` inside a comment must NOT open a dollar-quoted block that suppresses the next DELETE!
@@ -3448,11 +3591,33 @@ mod tests {
         }
         src.push_str("*/\n  \"super_secret_value_7777\";\n");
         std::fs::write(tmp.join("deep.ts"), &src).unwrap();
-        let hunk = "diff --git a/deep.ts b/deep.ts\n--- a/deep.ts\n+++ b/deep.ts\n@@ -76,3 +76,3 @@\n unprefixed comment line 74\n */\n-  \"old_secret_value_6666\";\n+  \"super_secret_value_7777\";\n";
+        let hunk = "diff --git a/deep.ts b/deep.ts\n--- /dev/null\n+++ b/deep.ts\n@@ -0,0 +76,3 @@\n unprefixed comment line 74\n */\n+  \"super_secret_value_7777\";\n";
         let (enriched, unverified) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), hunk, false);
-        assert!(!unverified, "Valid file should verify");
+        assert!(!unverified, "Valid new file should verify");
         let red = redact_secrets_in_diff(&enriched);
         assert!(!red.contains("super_secret_value_7777"), "Forward lexical scan failed to redact >65-line secret:\n{red}");
+
+        // H12-02: String literal `"/* fake"` MUST NOT corrupt block comment state in forward secret scanner!
+        let quote_src = "const banner = \"/* not a real comment\";\nconst api_secret =\n  \"leaked_after_fake_comment_9999\";\n";
+        std::fs::write(tmp.join("quoted.ts"), quote_src).unwrap();
+        let quote_hunk = "diff --git a/quoted.ts b/quoted.ts\n--- /dev/null\n+++ b/quoted.ts\n@@ -0,0 +3,1 @@\n+  \"leaked_after_fake_comment_9999\";\n";
+        let (q_enr, q_unv) = enrich_diff_with_out_of_hunk_secret_decls(tmp.to_str().unwrap(), quote_hunk, false);
+        assert!(!q_unv, "Quote-aware forward scan should verify clean file");
+        let q_red = redact_secrets_in_diff(&q_enr);
+        assert!(!q_red.contains("leaked_after_fake_comment_9999"), "Quote literal poisoned block-comment state:\n{q_red}");
+
+        // H12-08: Unrelated statement's WHERE MUST NOT mask a prior statement whose WHERE was removed!
+        let sql_mask_diff = "+++ b/m.sql\n@@ -1,4 +1,5 @@\n DELETE FROM users\n-WHERE id = 1;\n+;\n+UPDATE logs SET ok = 1 WHERE id = 2;\n";
+        assert!(
+            static_risk_scan(sql_mask_diff).iter().any(|r| r.contains("SQL destrutiva")),
+            "Unrelated statement WHERE must not mask DELETE FROM users missing WHERE"
+        );
+        // H12-08: Untouched context DML with WHERE must NOT false-positive when another line changes!
+        let sql_safe_diff = "+++ b/m.sql\n@@ -1,4 +1,5 @@\n DELETE FROM users\n WHERE id = 1;\n+SELECT 1;\n";
+        assert!(
+            !static_risk_scan(sql_safe_diff).iter().any(|r| r.contains("SQL destrutiva")),
+            "Untouched context DELETE with WHERE must not false-positive"
+        );
 
         // C11-01: Unrecognized/quoted Git filename header MUST fail closed (`context_unverified = true`)
         let quoted = "diff --git \"a/s p.ts\" \"b/s p.ts\"\n--- \"a/s p.ts\"\n+++ \"b/s p.ts\"\n@@ -1,1 +1,1 @@\n+x\n";

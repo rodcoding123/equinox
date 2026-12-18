@@ -62,9 +62,12 @@
   }
 }
 
-/* Fallback for browsers without CSS light-dark() */
+/* Fallback for browsers without CSS light-dark() — complete Day / Night / Mobile parity (M12-11) */
 @supports not (color: light-dark(#000, #fff)) {
-  :root {
+  :root,
+  [data-tone="day"],
+  html[data-mode="day"] [data-tone]:not([data-tone-lock]),
+  html[data-mode="night"] .inverse {
     --ground: var(--daylight);
     --raise: var(--daylight-hi);
     --sink: var(--daylight-lo);
@@ -91,7 +94,9 @@
   }
   [data-tone="night"],
   .inverse,
-  html[data-mode="night"] {
+  html[data-mode="night"],
+  html[data-mode="night"] [data-tone]:not([data-tone-lock]),
+  html[data-mode="day"] .inverse {
     --ground: var(--obsidian);
     --raise: var(--obsidian-hi);
     --sink: var(--obsidian-lo);
@@ -116,17 +121,111 @@
     --shade-2: rgb(0 0 0 / .90);
     --spec: rgb(255 255 255 / .09);
   }
-  html[data-mode="night"] .inverse {
+  html[data-mode="day"] [data-tone="night"]:not([data-tone-lock]) {
     --ground: var(--daylight);
     --raise: var(--daylight-hi);
     --sink: var(--daylight-lo);
+    --plate: var(--plate-day);
     --ink: var(--obsidian);
     --ink-2: #3F4347;
     --ink-3: #5E6368;
+    --ink-4: #9DA1A5;
     --line: rgb(10 11 12 / .14);
     --line-2: rgb(10 11 12 / .30);
     --line-ui: rgb(10 11 12 / .46);
     --lume-ink: #3F6600;
+    --lume-fill: #DDF2A0;
+    --lume-glow: rgb(200 245 90 / 0);
+    --clay: #A84A22;
+    --graphite: #2A2D31;
+    --cobalt: #1D4ED8;
+    --warn: #8A5A00;
+    --fail: #C1272D;
+    --focus: var(--obsidian);
+    --shade-1: rgb(10 11 12 / .10);
+    --shade-2: rgb(10 11 12 / .24);
+    --spec: rgb(255 255 255 / .95);
+  }
+  html[data-mode="night"] .inverse {
+    --ground: var(--daylight);
+    --raise: var(--daylight-hi);
+    --sink: var(--daylight-lo);
+    --plate: var(--plate-day);
+    --ink: var(--obsidian);
+    --ink-2: #3F4347;
+    --ink-3: #5E6368;
+    --ink-4: #9DA1A5;
+    --line: rgb(10 11 12 / .14);
+    --line-2: rgb(10 11 12 / .30);
+    --line-ui: rgb(10 11 12 / .46);
+    --lume-ink: #3F6600;
+    --lume-fill: #DDF2A0;
+    --lume-glow: rgb(200 245 90 / 0);
+    --clay: #A84A22;
+    --graphite: #2A2D31;
+    --cobalt: #1D4ED8;
+    --warn: #8A5A00;
+    --fail: #C1272D;
+    --focus: var(--obsidian);
+    --shade-1: rgb(10 11 12 / .10);
+    --shade-2: rgb(10 11 12 / .24);
+    --spec: rgb(255 255 255 / .95);
+  }
+  @media (max-width: 860px) {
+    .install-bar,
+    [data-tone-m="night"],
+    html[data-mode="night"] [data-tone-m]:not([data-tone-lock]) {
+      --ground: var(--obsidian);
+      --raise: var(--obsidian-hi);
+      --sink: var(--obsidian-lo);
+      --plate: var(--plate-night);
+      --ink: var(--daylight);
+      --ink-2: #B8BBBE;
+      --ink-3: #8D9195;
+      --ink-4: #565A5E;
+      --line: rgb(245 246 244 / .14);
+      --line-2: rgb(245 246 244 / .30);
+      --line-ui: rgb(245 246 244 / .42);
+      --lume-ink: var(--lume);
+      --lume-fill: var(--lume);
+      --lume-glow: rgb(200 245 90 / .30);
+      --clay: #EE8A5F;
+      --graphite: #D7D9DB;
+      --cobalt: #86A8FF;
+      --warn: #E8B84A;
+      --fail: #FF6B5E;
+      --focus: var(--lume);
+      --shade-1: rgb(0 0 0 / .55);
+      --shade-2: rgb(0 0 0 / .90);
+      --spec: rgb(255 255 255 / .09);
+    }
+    html[data-mode="day"] .install-bar,
+    [data-tone-m="day"],
+    html[data-mode="day"] [data-tone-m]:not([data-tone-lock]) {
+      --ground: var(--daylight);
+      --raise: var(--daylight-hi);
+      --sink: var(--daylight-lo);
+      --plate: var(--plate-day);
+      --ink: var(--obsidian);
+      --ink-2: #3F4347;
+      --ink-3: #5E6368;
+      --ink-4: #9DA1A5;
+      --line: rgb(10 11 12 / .14);
+      --line-2: rgb(10 11 12 / .30);
+      --line-ui: rgb(10 11 12 / .46);
+      --lume-ink: #3F6600;
+      --lume-fill: #DDF2A0;
+      --lume-glow: rgb(200 245 90 / 0);
+      --clay: #A84A22;
+      --graphite: #2A2D31;
+      --cobalt: #1D4ED8;
+      --warn: #8A5A00;
+      --fail: #C1272D;
+      --focus: var(--obsidian);
+      --shade-1: rgb(10 11 12 / .10);
+      --shade-2: rgb(10 11 12 / .24);
+      --spec: rgb(255 255 255 / .95);
+    }
   }
 }
 
@@ -1924,7 +2023,8 @@ html.afterglow .tx-ro-v.is-lume { animation: afterglow 2.6s cubic-bezier(.1, .7,
 [data-rise]:nth-child(3) { animation-delay: 140ms; }
 [data-rise]:nth-child(4) { animation-delay: 210ms; }
 
-[data-reveal]:not(.in) { opacity: 0; transform: translateY(16px); }
+/* M12-14: Progressive enhancement — content stays visible by default if JS fails or is disabled */
+html.js-reveal [data-reveal]:not(.in) { opacity: 0; transform: translateY(16px); }
 [data-reveal] { transition: opacity .6s var(--ease-out), transform .6s var(--ease-out); }
 [data-reveal]:nth-child(2) { transition-delay: 60ms; }
 [data-reveal]:nth-child(3) { transition-delay: 120ms; }
@@ -1939,7 +2039,7 @@ html.afterglow .tx-ro-v.is-lume { animation: afterglow 2.6s cubic-bezier(.1, .7,
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
   }
-  [data-reveal]:not(.in) { opacity: 1; transform: none; }
+  html.js-reveal [data-reveal]:not(.in) { opacity: 1; transform: none; }
 }
 
 /* ── Mobile (≤860 px): Meridian becomes Horizon ───────────────────── */

@@ -66,7 +66,7 @@ function verdictLabel(verdict: string, en: boolean): string {
 }
 
 export function AdaptivePanel({ refreshTick, onToast }: Props) {
-  const { t, locale } = useLocale();
+  const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
   const trAdaptive = (raw: string | null | undefined): string => {
     if (!raw) return '';
@@ -351,7 +351,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              RAM {env.ram_free_gb.toFixed(1)} GB {t('livre', 'free')} · CPU {env.cpu_load_pct}% · {env.active_ai_sessions} {t('IA(s)', 'AI(s)')}
+              RAM {env.ram_free_gb.toFixed(1)} GB {t('livre', 'free')} · CPU {env.cpu_load_pct}% ·{' '}
+              {tn(env.active_ai_sessions, ['IA', 'IAs'], ['AI', 'AIs'])}
             </span>
           </div>
         </div>
@@ -1130,7 +1131,9 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               className="eq-btn ghost sm"
               onClick={() => setShowHistoricalModels((v) => !v)}
             >
-              {showHistoricalModels ? t('Só modelo ativo', 'Active model only') : t(`+${historicalCount} modelo(s) anteriores`, `+${historicalCount} previous model(s)`)}
+              {showHistoricalModels
+                ? t('Só modelo ativo', 'Active model only')
+                : `+${tn(historicalCount, ['modelo anterior', 'modelos anteriores'], ['previous model', 'previous models'])}`}
             </button>
           )}
         </div>
@@ -1187,8 +1190,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         type="button"
                         disabled={isBusy}
                         title={t(
-                          `${lv.code} (${lv.name_pt}): até ${lv.max_files} arq, <=${lv.max_file_lines} linhas — clique para travar`,
-                          `${lv.code} (${trAdaptive(lv.name_pt)}): up to ${lv.max_files} file(s), <=${lv.max_file_lines} lines — click to pin`
+                          `${lv.code} (${lv.name_pt}): até ${tn(lv.max_files, ['arquivo', 'arquivos'], ['file', 'files'])}, <=${lv.max_file_lines} linhas — clique para travar`,
+                          `${lv.code} (${trAdaptive(lv.name_pt)}): up to ${tn(lv.max_files, ['arquivo', 'arquivos'], ['file', 'files'])}, <=${lv.max_file_lines} lines — click to pin`
                         )}
                         onClick={() => applyProfileAction(prof, 'set_level', lv.level)}
                         style={{
@@ -1223,8 +1226,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
                   <strong>{prof.level_spec.code} · {trAdaptive(prof.level_spec.name_pt)}</strong>:{' '}
                   {t(
-                    `até ${prof.level_spec.max_files} arq, ≤${prof.level_spec.max_file_lines} linhas (${prof.level_spec.examples_pt}).`,
-                    `up to ${prof.level_spec.max_files} file(s), ≤${prof.level_spec.max_file_lines} lines.`
+                    `até ${tn(prof.level_spec.max_files, ['arquivo', 'arquivos'], ['file', 'files'])}, ≤${prof.level_spec.max_file_lines} linhas (${prof.level_spec.examples_pt}).`,
+                    `up to ${tn(prof.level_spec.max_files, ['arquivo', 'arquivos'], ['file', 'files'])}, ≤${prof.level_spec.max_file_lines} lines.`
                   )}
                 </div>
 
@@ -1393,7 +1396,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                               fontSize="9.5"
                               fill="var(--eq-ink-3)"
                             >
-                              {c.runs} job(s) · {c.okPct}% ok
+                              {tn(c.runs, ['job', 'jobs'], ['job', 'jobs'])} · {c.okPct}% ok
                             </text>
                           </g>
                         );

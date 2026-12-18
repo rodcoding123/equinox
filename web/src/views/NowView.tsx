@@ -61,12 +61,6 @@ interface Props {
   onToast: ShowToastFn;
 }
 
-interface OwnedOp {
-  id: number;
-  kind: string;
-  projectKey: string;
-}
-
 function PhaseDisc({
   pct,
   connected,
@@ -122,8 +116,8 @@ export function NowView({
   const [codeMap, setCodeMap] = useState<CodeMapSummary | null>(null);
   const [symQuery, setSymQuery] = useState('');
   const [symHits, setSymHits] = useState<CodeSymbol[]>([]);
-  const [drawerOp, setDrawerOp] = useState<OwnedOp | null>(null);
-  const [guardOp, setGuardOp] = useState<OwnedOp | null>(null);
+  // M12-09: Per-(projectKey:kind) concurrent operation map so Review, Notes, CodeMap & Guard never clobber each other!
+  const [drawerOps, setDrawerOps] = useState<Record<string, number>>({});
   const nextOpIdRef = useRef(0);
 
   const [liveReview, setLiveReview] = useState<ReviewCard | null>(null);
@@ -222,26 +216,26 @@ export function NowView({
   const selectedProject: ProjectPulse | null =
     agora?.projects.find((p) => projKey(p) === selectedProjKey) ?? null;
 
-  // Owned-operation helpers (Codex M11-03)
+  // Per-(projectKey:kind) owned-operation helpers (Codex M11-03 + M12-09)
+  const opSlot = (projectKey: string, kind: string) => `${projectKey}::${kind}`;
   const beginDrawerOp = (kind: string, projectKey: string): number => {
     const id = ++nextOpIdRef.current;
-    setDrawerOp({ id, kind, projectKey });
+    const slot = opSlot(projectKey, kind);
+    setDrawerOps((cur) => ({ ...cur, [slot]: id }));
     return id;
   };
-  const endDrawerOp = (id: number) => {
-    setDrawerOp((cur) => (cur && cur.id === id ? null : cur));
+  const endDrawerOp = (kind: string, projectKey: string, id: number) => {
+    const slot = opSlot(projectKey, kind);
+    setDrawerOps((cur) => {
+      if (cur[slot] !== id) return cur;
+      const next = { ...cur };
+      delete next[slot];
+      return next;
+    });
   };
-  const beginGuardOp = (projectKey: string): number => {
-    const id = ++nextOpIdRef.current;
-    setGuardOp({ id, kind: 'guard', projectKey });
-    return id;
-  };
-  const endGuardOp = (id: number) => {
-    setGuardOp((cur) => (cur && cur.id === id ? null : cur));
-  };
-  const busyKindForSelected =
-    selectedProjKey && drawerOp?.projectKey === selectedProjKey ? drawerOp.kind : null;
-  const guardBusyForSelected = Boolean(selectedProjKey && guardOp?.projectKey === selectedProjKey);
+  const isOpBusyForSelected = (kind: string) =>
+    Boolean(selectedProjKey && drawerOps[opSlot(selectedProjKey, kind)] !== undefined);
+  const guardBusyForSelected = isOpBusyForSelected('guard');
 
   function closeProjectDrawer() {
     wikiReqGenRef.current += 1;
@@ -249,8 +243,6 @@ export function NowView({
     guardScanGenRef.current += 1;
     activeProjKeyRef.current = null;
     setSelectedProjKey(null);
-    setDrawerOp(null);
-    setGuardOp(null);
   }
 
   function fetchGuardStatusForRepo(reqKey: string, repoPath: string) {
@@ -280,8 +272,6 @@ export function NowView({
     activeProjKeyRef.current = reqKey;
     setSelectedProjKey(reqKey);
     setDrawerTab(initialTab);
-    setDrawerOp(null);
-    setGuardOp(null);
     setLiveReview(proj.latest_review);
     setCouncilResult(null);
     setCodeMap(null);
@@ -314,7 +304,7 @@ export function NowView({
     if (!selectedProject?.repo_path || guardBusyForSelected || guardStatusState !== 'ready' || !guardStatus) return;
     const reqKey = projKey(selectedProject);
     const sGen = ++guardStatusGenRef.current;
-    const opId = beginGuardOp(reqKey);
+    const opId = beginDrawerOp('guard', reqKey);
     try {
       const installing = !(guardStatus.installed && guardStatus.reachable);
       const res = installing
@@ -349,7 +339,7 @@ export function NowView({
           : t('Falha ao atualizar Pre-commit Guard.', 'Failed to update Pre-commit Guard.')
       );
     } finally {
-      endGuardOp(opId);
+      endDrawerOp('guard', reqKey, opId);
     }
   }
 
@@ -357,7 +347,7 @@ export function NowView({
     if (!selectedProject?.repo_path || guardBusyForSelected) return;
     const reqKey = projKey(selectedProject);
     const scanGen = ++guardScanGenRef.current;
-    const opId = beginGuardOp(reqKey);
+    const opId = beginDrawerOp('guard', reqKey);
     try {
       const rep = await api.guardScan(selectedProject.repo_path, false);
       if (guardScanGenRef.current !== scanGen || activeProjKeyRef.current !== reqKey) return;
@@ -380,7 +370,7 @@ export function NowView({
       if (guardScanGenRef.current !== scanGen || activeProjKeyRef.current !== reqKey) return;
       onToast(err instanceof Error ? err.message : t('Falha ao rodar scan do Guard.', 'Failed to run Guard scan.'));
     } finally {
-      endGuardOp(opId);
+      endDrawerOp('guard', reqKey, opId);
     }
   }
 
@@ -471,7 +461,8 @@ export function NowView({
   async function handleGenerateReview(engine: 'local' | 'codex' | 'claude') {
     if (!selectedProject?.repo_path) return;
     const reqKey = projKey(selectedProject);
-    const opId = beginDrawerOp(`rev_${engine}`, reqKey);
+    const opKind = `rev_${engine}`;
+    const opId = beginDrawerOp(opKind, reqKey);
     try {
       const card = await api.reviewGenerate({
         repo_path: selectedProject.repo_path,
@@ -492,7 +483,7 @@ export function NowView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao revisar diff.', 'Could not run review.'));
     } finally {
-      endDrawerOp(opId);
+      endDrawerOp(opKind, reqKey, opId);
     }
   }
 
@@ -513,33 +504,40 @@ export function NowView({
           primaryAuthor && ['claude', 'codex', 'gemini'].includes(primaryAuthor) ? primaryAuthor : undefined,
         notify_author: true,
       });
-      if (openDrawerAfter) {
-        if (activeProjKeyRef.current !== key) {
-          openProjectDrawer(proj, 'review');
-        } else {
-          setDrawerTab('review');
-        }
-        setLiveReview(res.card);
-        setCouncilResult(res);
-      } else if (activeProjKeyRef.current === key) {
+      // M12-09: Only update the drawer in place if the user still has THIS project open — NEVER auto-reopen
+      // a closed drawer or hijack another project! Instead provide a clickable "View review" action on the toast.
+      const isViewingThisProject = activeProjKeyRef.current === key;
+      if (isViewingThisProject) {
+        if (openDrawerAfter) setDrawerTab('review');
         setLiveReview(res.card);
         setCouncilResult(res);
       }
-      onToast(
-        res.deduplicated
+      const msg = res.deduplicated
+        ? t(
+            `Revisão recente reutilizada (${res.coverage_pct ?? 100}% coberto).`,
+            `Reused recent review (${res.coverage_pct ?? 100}% covered).`
+          )
+        : res.consensus === 'unanimous_pass'
           ? t(
-              `Revisão recente reutilizada (${res.coverage_pct ?? 100}% coberto).`,
-              `Reused recent review (${res.coverage_pct ?? 100}% covered).`
+              `Duas IAs aprovaram ${proj.project} (${res.coverage_pct ?? 100}% do diff).`,
+              `Two AIs approved ${proj.project} (${res.coverage_pct ?? 100}% of diff).`
             )
-          : res.consensus === 'unanimous_pass'
-            ? t(
-                `Duas IAs aprovaram ${proj.project} (${res.coverage_pct ?? 100}% do diff).`,
-                `Two AIs approved ${proj.project} (${res.coverage_pct ?? 100}% of diff).`
-              )
-            : t(
-                `Segunda opinião apontou riscos em ${proj.project}.`,
-                `Second opinion flagged watchpoints in ${proj.project}.`
-              )
+          : t(
+              `Segunda opinião apontou riscos em ${proj.project}.`,
+              `Second opinion flagged watchpoints in ${proj.project}.`
+            );
+      onToast(
+        msg,
+        !isViewingThisProject
+          ? {
+              label: t('Ver revisão', 'View review'),
+              onClick: () => {
+                openProjectDrawer(proj, 'review');
+                setLiveReview(res.card);
+                setCouncilResult(res);
+              },
+            }
+          : undefined
       );
       onRefresh();
     } catch (err) {
@@ -548,7 +546,7 @@ export function NowView({
       );
     } finally {
       setCouncilBusyProject((cur) => (cur === key ? null : cur));
-      endDrawerOp(opId);
+      endDrawerOp('rev_council', key, opId);
     }
   }
 
@@ -585,7 +583,7 @@ export function NowView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao enviar pedido.', 'Failed to send fix request.'));
     } finally {
-      endDrawerOp(opId);
+      endDrawerOp('req_fix', reqKey, opId);
     }
   }
 
@@ -608,7 +606,7 @@ export function NowView({
       if (wikiReqGenRef.current !== wGen || activeProjKeyRef.current !== reqKey) return;
       onToast(err instanceof Error ? err.message : t('Erro ao compilar notas.', 'Failed to compile notes.'));
     } finally {
-      endDrawerOp(opId);
+      endDrawerOp('wiki', reqKey, opId);
     }
   }
 
@@ -630,7 +628,7 @@ export function NowView({
       if (activeProjKeyRef.current !== reqKey) return;
       onToast(err instanceof Error ? err.message : t('Erro ao mapear código.', 'Failed to build code map.'));
     } finally {
-      endDrawerOp(opId);
+      endDrawerOp('map', reqKey, opId);
     }
   }
 
@@ -645,7 +643,7 @@ export function NowView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao buscar símbolo.', 'Symbol search failed.'));
     } finally {
-      endDrawerOp(opId);
+      endDrawerOp('sym', reqKey, opId);
     }
   }
 
@@ -836,10 +834,10 @@ export function NowView({
   const connectedCount = [setup.claude_connected, setup.codex_connected, setup.gemini_connected].filter(Boolean).length;
   const showQuickstart = !quickstartDismissed && (connectedCount === 0 || !localReady);
 
-  // Reconciled Savings (exact cent agreement between card, drawer, Costs, and Limits!)
+  // Reconciled Savings (exact cent agreement between card, drawer, Costs, and Limits — M12-03 + M12-04!)
   const currency = econ?.currency ?? 'USD';
   const usdToBrl = econ?.usd_to_brl ?? 5.5;
-  const savings = useMemo(() => savedUsd(econ, adaptive), [econ, adaptive]);
+  const savings = useMemo(() => savedUsd(econ, adaptive, 30), [econ, adaptive]);
   const topOpportunity = econ?.opportunities?.[0] ?? null;
   const potentialMoreUsd = econ?.potential_monthly_savings_usd ?? topOpportunity?.est_monthly_usd ?? 0;
 
@@ -876,16 +874,7 @@ export function NowView({
             )
           : t('Tudo calmo.', 'All quiet.');
 
-  const heroSub =
-    nextRec.source === 'weekly'
-      ? t(
-          `${nextRec.name} é quem tem mais folga nesta semana (${nextRec.sourceWordPt}). Use em seguida.`,
-          `${nextRec.name} has the most room this week (${nextRec.sourceWordEn}). Use it next.`
-        )
-      : t(
-          `${nextRec.name} está mais livre agora (${nextRec.sourceWordPt}). Use em seguida.`,
-          `${nextRec.name} is the least busy right now (${nextRec.sourceWordEn}). Use it next.`
-        );
+  const heroSub = t(nextRec.headlinePt, nextRec.headlineEn);
 
   const urgentProjectKeys = useMemo(
     () => new Set(needs.all.filter((c) => c.urgent && c.projectKey).map((c) => c.projectKey!)),
@@ -995,17 +984,28 @@ export function NowView({
             {t('Economizado nos últimos 30 dias', 'Saved in the last 30 days')}
           </span>
           <span className="eq-save-tag">{t('estimativa', 'estimate')}</span>
-          <span className={`eq-save-num ${savings.totalSavedUsd > 0 ? 'is-saved' : ''}`}>
+          <span
+            className={`eq-save-num ${savings.totalSavedUsd > 0 ? 'is-saved' : ''}`}
+            style={savings.totalSavedUsd < 0 ? { color: 'var(--eq-fail)' } : undefined}
+          >
             {econStatus === 'loading'
               ? '…'
               : econStatus === 'error'
                 ? '—'
-                : fmtMoney(savings.totalSavedUsd, currency, usdToBrl)}
+                : fmtMoney(savings.totalSavedUsd, currency, usdToBrl, { decimals: 2 })}
           </span>
           <ArrowRight size={14} color="var(--eq-ink-4)" aria-hidden="true" />
-          {econStatus === 'ready' && savings.totalSavedUsd <= 0 && (
+          {econStatus === 'ready' && savings.totalSavedUsd === 0 && (
             <span className="eq-save-note">
               {t('Ative sua GPU local para começar a economizar.', 'Turn on your local GPU to start saving.')}
+            </span>
+          )}
+          {econStatus === 'ready' && savings.totalSavedUsd < 0 && (
+            <span className="eq-save-note" style={{ color: 'var(--eq-fail)' }}>
+              {t(
+                'Retrabalho e energia superaram a economia local neste período.',
+                'Rework and energy exceeded local savings in this period.'
+              )}
             </span>
           )}
         </button>
@@ -1340,8 +1340,20 @@ export function NowView({
         </div>
         <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="st-panel-pad">
-            <div style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.03em', color: savings.totalSavedUsd > 0 ? 'var(--eq-ok)' : 'var(--eq-ink-1)' }}>
-              {fmtMoney(savings.totalSavedUsd, currency, usdToBrl)}
+            <div
+              style={{
+                fontSize: 28,
+                fontWeight: 600,
+                letterSpacing: '-0.03em',
+                color:
+                  savings.totalSavedUsd > 0
+                    ? 'var(--eq-ok)'
+                    : savings.totalSavedUsd < 0
+                      ? 'var(--eq-fail)'
+                      : 'var(--eq-ink-1)',
+              }}
+            >
+              {fmtMoney(savings.totalSavedUsd, currency, usdToBrl, { decimals: 2 })}
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--eq-ink-3)', marginTop: 2 }}>
               {t('Economia líquida atribuída ao Equinox (estimativa)', 'Net savings attributed to Equinox (estimate)')}
@@ -1349,21 +1361,21 @@ export function NowView({
             <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Pequenas tarefas feitas na sua GPU', 'Small jobs done on your own GPU')}</span>
-                <strong className="mono">{fmtMoney(savings.localGrossUsd, currency, usdToBrl)}</strong>
+                <strong className="mono">{fmtMoney(savings.localGrossUsd, currency, usdToBrl, { decimals: 2 })}</strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}</span>
-                <strong className="mono">{fmtMoney(savings.cliFilterUsd, currency, usdToBrl)}</strong>
+                <strong className="mono">{fmtMoney(savings.cliFilterUsd, currency, usdToBrl, { decimals: 2 })}</strong>
               </div>
               {savings.reviewReworkUsd > 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: 'var(--eq-ink-2)' }}>{t('Revisão e retrabalho descontados', 'Review and rework deducted')}</span>
-                  <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.reviewReworkUsd, currency, usdToBrl)}</strong>
+                  <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.reviewReworkUsd, currency, usdToBrl, { decimals: 2 })}</strong>
                 </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Energia que sua GPU gastou', 'Electricity your GPU used')}</span>
-                <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.powerUsd, currency, usdToBrl)}</strong>
+                <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.powerUsd, currency, usdToBrl, { decimals: 2 })}</strong>
               </div>
             </div>
           </div>
@@ -1502,16 +1514,19 @@ export function NowView({
                     className="eq-btn soft sm"
                     onClick={() => openHandoffForm(selectedProject)}
                   >
-                    <Send size={12} /> {t(`Passar para ${nextRec.name}…`, `Hand off to ${nextRec.name}…`)}
+                    <Send size={12} />{' '}
+                    {nextRec.unavailable
+                      ? t('Passar o bastão…', 'Hand off…')
+                      : t(`Passar para ${nextRec.name}…`, `Hand off to ${nextRec.name}…`)}
                   </button>
                   <button
                     type="button"
                     className="eq-btn soft sm"
-                    disabled={busyKindForSelected === 'rev_council'}
+                    disabled={isOpBusyForSelected('rev_council')}
                     onClick={() => handleRunCouncil(selectedProject, false)}
                   >
                     <ShieldCheck size={12} />{' '}
-                    {busyKindForSelected === 'rev_council'
+                    {isOpBusyForSelected('rev_council')
                       ? t('Consultando 2 IAs…', 'Asking 2 AIs…')
                       : t('Segunda opinião', 'Second opinion')}
                   </button>
@@ -1751,27 +1766,27 @@ export function NowView({
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         className="eq-btn primary sm"
-                        disabled={busyKindForSelected === 'rev_council'}
+                        disabled={isOpBusyForSelected('rev_council')}
                         onClick={() => handleRunCouncil(selectedProject, false)}
                       >
                         <ShieldCheck size={13} />{' '}
-                        {busyKindForSelected === 'rev_council'
+                        {isOpBusyForSelected('rev_council')
                           ? t('Consultando 2 IAs…', 'Asking 2 AIs…')
                           : t('Segunda opinião (2 IAs)', 'Second opinion (2 AIs)')}
                       </button>
                       <button
                         className="eq-btn soft sm"
-                        disabled={busyKindForSelected === 'rev_local'}
+                        disabled={isOpBusyForSelected('rev_local')}
                         onClick={() => handleGenerateReview('local')}
                       >
-                        {busyKindForSelected === 'rev_local' ? t('Revisando…', 'Reviewing…') : t('GPU local', 'Local GPU')}
+                        {isOpBusyForSelected('rev_local') ? t('Revisando…', 'Reviewing…') : t('GPU local', 'Local GPU')}
                       </button>
                       <button
                         className="eq-btn soft sm"
-                        disabled={busyKindForSelected === 'rev_codex'}
+                        disabled={isOpBusyForSelected('rev_codex')}
                         onClick={() => handleGenerateReview('codex')}
                       >
-                        {busyKindForSelected === 'rev_codex' ? t('Rodando…', 'Running…') : t('Só Codex', 'Codex only')}
+                        {isOpBusyForSelected('rev_codex') ? t('Rodando…', 'Running…') : t('Só Codex', 'Codex only')}
                       </button>
                     </div>
                   ) : (
@@ -1853,11 +1868,11 @@ export function NowView({
                         {!liveReview.approved && liveReview.verdict !== 'safe' && (
                           <button
                             className="eq-btn soft sm"
-                            disabled={busyKindForSelected === 'req_fix'}
+                            disabled={isOpBusyForSelected('req_fix')}
                             onClick={() => handleRequestFix(liveReview.id)}
                           >
                             <Send size={12} />{' '}
-                            {busyKindForSelected === 'req_fix'
+                            {isOpBusyForSelected('req_fix')
                               ? t('Enviando…', 'Sending…')
                               : t('Pedir correção ao autor', 'Ask author to fix')}
                           </button>
@@ -1893,10 +1908,10 @@ export function NowView({
                     {selectedProject.repo_path && (
                       <button
                         className="eq-btn primary sm"
-                        disabled={busyKindForSelected === 'wiki'}
+                        disabled={isOpBusyForSelected('wiki')}
                         onClick={handleCompileWiki}
                       >
-                        <BookOpen size={12} /> {busyKindForSelected === 'wiki' ? t('Atualizando…', 'Updating…') : t('Atualizar notas', 'Update notes')}
+                        <BookOpen size={12} /> {isOpBusyForSelected('wiki') ? t('Atualizando…', 'Updating…') : t('Atualizar notas', 'Update notes')}
                       </button>
                     )}
                   </div>
@@ -1941,12 +1956,12 @@ export function NowView({
                             value={symQuery}
                             onChange={(e) => setSymQuery(e.target.value)}
                           />
-                          <button className="eq-btn primary sm" type="submit" disabled={busyKindForSelected === 'sym'}>
+                          <button className="eq-btn primary sm" type="submit" disabled={isOpBusyForSelected('sym')}>
                             <Search size={12} /> {t('Buscar', 'Search')}
                           </button>
                         </form>
-                        <button className="eq-btn soft sm" onClick={handleBuildCodeMap} disabled={busyKindForSelected === 'map'}>
-                          <Code2 size={12} /> {busyKindForSelected === 'map' ? '…' : t('Gerar mapa', 'Build map')}
+                        <button className="eq-btn soft sm" onClick={handleBuildCodeMap} disabled={isOpBusyForSelected('map')}>
+                          <Code2 size={12} /> {isOpBusyForSelected('map') ? '…' : t('Gerar mapa', 'Build map')}
                         </button>
                       </div>
                       {symHits.length > 0 && (

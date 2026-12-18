@@ -390,8 +390,8 @@ export function HealthView({
   const totalSaved = bench ? bench.summary.total_tokens_saved : 0;
   const obeseCount = diet?.obese_sessions.length ?? 0;
 
-  // Reconciled savings & shared next-AI selector (100% consistent with Now & Savings drawer!)
-  const reconciled = useMemo(() => savedUsd(economics, adaptive), [economics, adaptive]);
+  // Reconciled savings & shared next-AI selector (100% consistent with Now & Savings drawer — M12-03 + M12-04 + M12-10!)
+  const reconciled = useMemo(() => savedUsd(economics, adaptive, days), [economics, adaptive, days]);
   const nextRec = useMemo(() => nextAi(topology, setup, agora, adaptive), [topology, setup, agora, adaptive]);
   const cur = (economics?.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
   const fx = economics?.usd_to_brl ?? 5.8;
@@ -418,12 +418,6 @@ export function HealthView({
         sourceWord: isEn ? 'estimate' : 'estimativa',
       }));
   }, [adaptive, topology, locale, isEn]);
-
-  const nextSourceWord = useMemo(() => {
-    const match = adaptive?.weekly_coordinator?.providers.find((p) => p.provider === nextRec.provider);
-    if (match) return mapDataSourceWord(match.data_source, isEn);
-    return isEn ? 'estimate' : 'estimativa';
-  }, [adaptive, nextRec.provider, isEn]);
 
   return (
     <div>
@@ -849,10 +843,15 @@ export function HealthView({
                   style={{
                     fontSize: 28,
                     marginTop: 4,
-                    color: reconciled.totalSavedUsd > 0 ? 'var(--eq-ok)' : 'var(--eq-ink-1)',
+                    color:
+                      reconciled.totalSavedUsd > 0
+                        ? 'var(--eq-ok)'
+                        : reconciled.totalSavedUsd < 0
+                          ? 'var(--eq-fail)'
+                          : 'var(--eq-ink-1)',
                   }}
                 >
-                  {fmtMoney(reconciled.totalSavedUsd, cur, fx)}
+                  {fmtMoney(reconciled.totalSavedUsd, cur, fx, { decimals: 2 })}
                 </div>
               </div>
               <span style={{ fontSize: 11, color: 'var(--eq-ink-4)' }}>{t('estimativa', 'estimate')}</span>
@@ -862,7 +861,7 @@ export function HealthView({
                 {t('Pequenas tarefas feitas na sua GPU', 'Small jobs done on your own GPU')}
               </span>
               <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                {fmtMoney(reconciled.localGrossUsd, cur, fx)}
+                {fmtMoney(reconciled.localGrossUsd, cur, fx, { decimals: 2 })}
               </span>
             </div>
             <div className="st-row">
@@ -870,7 +869,7 @@ export function HealthView({
                 {t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}
               </span>
               <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                {fmtMoney(reconciled.cliFilterUsd, cur, fx)}
+                {fmtMoney(reconciled.cliFilterUsd, cur, fx, { decimals: 2 })}
               </span>
             </div>
             {reconciled.reviewReworkUsd > 0 && (
@@ -879,7 +878,7 @@ export function HealthView({
                   {t('Revisão e retrabalho descontados', 'Review and rework deducted')}
                 </span>
                 <span className="mono" style={{ fontSize: 13, color: 'var(--eq-ink-3)' }}>
-                  −{fmtMoney(reconciled.reviewReworkUsd, cur, fx)}
+                  −{fmtMoney(reconciled.reviewReworkUsd, cur, fx, { decimals: 2 })}
                 </span>
               </div>
             )}
@@ -888,7 +887,7 @@ export function HealthView({
                 {t('Energia que sua GPU gastou', 'Electricity your GPU used')}
               </span>
               <span className="mono" style={{ fontSize: 13, color: 'var(--eq-ink-3)' }}>
-                −{fmtMoney(reconciled.powerUsd, cur, fx)}
+                −{fmtMoney(reconciled.powerUsd, cur, fx, { decimals: 2 })}
               </span>
             </div>
             {economics && (
@@ -934,10 +933,7 @@ export function HealthView({
       {healthMode === 'limits' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <p style={{ margin: 0, fontSize: 15, fontWeight: 500, color: 'var(--eq-ink-1)', lineHeight: 1.45 }}>
-            {t(
-              `Use ${nextRec.name} agora. É quem tem mais folga nesta semana (${nextSourceWord}).`,
-              `Use ${nextRec.name} next. It has the most room this week (${nextSourceWord}).`
-            )}
+            {t(nextRec.headlinePt, nextRec.headlineEn)}
           </p>
 
           <div className="st-panel">

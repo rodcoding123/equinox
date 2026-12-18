@@ -99,6 +99,7 @@ pub fn build_router(state: AppState) -> Router {
         // Work Orders (Harness²) & Local Queue Guard
         .route("/api/work-orders", get(list_work_orders).post(dispatch_work_order))
         .route("/api/work-orders/{id}", get(get_work_order))
+        .route("/api/work-orders/{id}/diff", get(get_work_order_full_diff))
         .route("/api/work-orders/{id}/apply", post(apply_work_order))
         .route("/api/work-orders/{id}/escalate", post(escalate_work_order))
         .route("/api/work-orders/{id}/audit", post(audit_work_order_diff))
@@ -809,10 +810,47 @@ async fn preview_digest(
     }
 }
 
-async fn list_work_orders(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.list_work_orders(50) {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+#[derive(Debug, Deserialize)]
+struct WorkOrdersPageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_work_orders(
+    State(state): State<AppState>,
+    Query(q): Query<WorkOrdersPageQuery>,
+) -> impl IntoResponse {
+    // L12-05: Server-side offset pagination with explicit `total` and `has_more` (unbounded history!).
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0);
+    let total = state.db.count_work_orders().unwrap_or(0);
+    match state.db.list_work_orders_paged(limit, offset) {
+        Ok(items) => {
+            let has_more = offset.saturating_add(items.len()) < total;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": has_more,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// M12-08: Full read-only untruncated diff bound to verified worktree hash when live.
+async fn get_work_order_full_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match worker::read_full_work_order_diff(&state.db, &id) {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => err_json(StatusCode::NOT_FOUND, e.to_string()),
     }
 }
 

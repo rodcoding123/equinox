@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Overlay } from './Overlay';
 import {
   Check,
@@ -148,6 +148,12 @@ function isFlippedPair(runId: string, taskId: string): boolean {
 export function ArenaPanel({ onRefresh, onToast }: Props) {
   const { t: tr, tn, locale } = useLocale();
   const isEn = locale === 'en';
+  const isEnRef = useRef(isEn);
+  useEffect(() => {
+    isEnRef.current = isEn;
+  }, [isEn]);
+  const pickEn = (pt: string | null | undefined, en: string | null | undefined, useEn = isEn) =>
+    useEn && en && en.trim().length > 0 ? en : pt || '';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   const [selectedModels, setSelectedModels] = useState<string[]>(() => {
@@ -260,12 +266,20 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         setProgress(detail.data as ArenaProgressState);
       } else if (detail.type === 'arena_finished' && detail.data) {
         const finished = detail.data as ArenaRunResult;
-        setProgress((p) => ({ ...p, running: false, percent: 100, status_pt: finished.summary_pt }));
+        const finishedSummary =
+          isEnRef.current && finished.summary_en ? finished.summary_en : finished.summary_pt;
+        setProgress((p) => ({
+          ...p,
+          running: false,
+          percent: 100,
+          status_pt: finished.summary_pt,
+          status_en: finished.summary_en ?? finished.summary_pt,
+        }));
         setActiveRunId(finished.id);
         setInspectedCell(null);
         invalidateCachedPrefix('arena');
         loadArena(true);
-        onToast(finished.summary_pt);
+        onToast(finishedSummary);
       } else if (detail.type === 'arena_updated') {
         invalidateCachedPrefix('arena');
         loadArena(true);
@@ -610,7 +624,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           score: mr.overall_score,
           tps: mr.speed_avg_tps,
           latency: mr.avg_latency_secs,
-          loadLabel: ctx?.label_pt || tr('Sem telemetria de carga', 'No load telemetry'),
+          loadLabel:
+            pickEn(ctx?.label_pt, ctx?.label_en) ||
+            tr('Sem telemetria de carga', 'No load telemetry'),
           loadLevel: ctx?.load_level || 'calm',
         };
         const arr = (map[mr.model] = map[mr.model] || []);
@@ -660,7 +676,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   style={{ fontSize: 11, fontWeight: 500 }}
                   title={tr('Carga real do seu sistema agora (gravada em cada modelo testado)', 'Current system load (recorded with each tested model)')}
                 >
-                  {data.current_system_context.label_pt}
+                  {pickEn(
+                    data.current_system_context.label_pt,
+                    data.current_system_context.label_en
+                  )}
                 </span>
               )}
             </div>
@@ -973,7 +992,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 className={`eq-seg-btn ${selectedSuite === s.id ? 'active' : ''}`}
                 onClick={() => setSelectedSuite(s.id)}
               >
-                {s.label_pt}{' '}
+                {pickEn(s.label_pt, s.label_en)}{' '}
                 <span style={{ opacity: 0.65, fontSize: 11 }}>({s.task_count})</span>
               </button>
             ))}
@@ -1013,7 +1032,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         {progress.running && (
           <div style={{ padding: '12px 16px', borderTop: '1px solid var(--eq-line)', background: 'rgba(0, 102, 255, 0.04)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              <span>{progress.status_pt}</span>
+              <span>{pickEn(progress.status_pt, progress.status_en)}</span>
               <span className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 {progress.last_tps != null && (
                   <span style={{ color: 'var(--eq-green)' }}>
@@ -1044,11 +1063,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             <div style={{ minWidth: 200, flex: 1 }}>
               <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                 <Trophy size={14} color="var(--eq-green)" />
-                <span>{activeRun.suite_label_pt}</span>
+                <span>{pickEn(activeRun.suite_label_pt, activeRun.suite_label_en)}</span>
                 <span className="eq-pill green">{activeRun.duration_secs}s</span>
                 {activeRun.system_context && (
                   <span className={`eq-pill ${loadTone(activeRun.system_context.load_level)}`} style={{ fontSize: 10.5 }}>
-                    {activeRun.system_context.label_pt}
+                    {pickEn(activeRun.system_context.label_pt, activeRun.system_context.label_en)}
                   </span>
                 )}
                 {(activeRun.reused_models_count ?? 0) > 0 && (
@@ -1063,7 +1082,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               <div className="st-row-sub" style={{ marginTop: 2, color: 'var(--eq-ink-1)' }}>
                 {blindMode && !blindReveal
                   ? tr('Modo Cego ativo — nomes ocultos até você votar ou revelar.', 'Blind mode active — names stay hidden until you vote or reveal.')
-                  : activeRun.summary_pt}
+                  : pickEn(activeRun.summary_pt, activeRun.summary_en)}
               </div>
             </div>
 
@@ -1112,8 +1131,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 >
                   {runs.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.suite_label_pt} · {fmtTime(r.created_at)}
-                      {r.system_context ? ` · ${r.system_context.label_pt.split(' · ')[0]}` : ''} ({r.winner_model || '—'})
+                      {pickEn(r.suite_label_pt, r.suite_label_en)} · {fmtTime(r.created_at)}
+                      {r.system_context
+                        ? ` · ${pickEn(r.system_context.label_pt, r.system_context.label_en).split(' · ')[0]}`
+                        : ''}{' '}
+                      ({r.winner_model || '—'})
                     </option>
                   ))}
                 </select>
@@ -1489,7 +1511,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           {mCtx && (
                             <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <span className={`eq-pill ${loadTone(mCtx.load_level)}`} style={{ fontSize: 11, padding: '0px 6px' }}>
-                                {mCtx.label_pt}
+                                {pickEn(mCtx.label_pt, mCtx.label_en)}
                               </span>
                               {mCtx.vram_used_gb != null && mCtx.vram_total_gb != null && (
                                 <span className="mono" style={{ fontSize: 11 }}>
@@ -1536,7 +1558,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 6 }}>
                           {tr(
                             `Histórico de ${mr.model} em "${activeRun.suite_label_pt}" sob diferentes cargas`,
-                            `History for ${mr.model} on "${activeRun.suite_label_pt}" under different loads`
+                            `History for ${mr.model} on "${pickEn(activeRun.suite_label_pt, activeRun.suite_label_en, true)}" under different loads`
                           )}
                         </div>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

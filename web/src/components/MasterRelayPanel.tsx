@@ -43,7 +43,7 @@ function sessLabel(st: string, en: boolean): string {
 }
 
 export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) {
-  const { t, locale } = useLocale();
+  const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
   const modalRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<MasterRelayStatus | null>(null);
@@ -220,7 +220,11 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
               )}
               {(status?.expiring_soon_leases ?? 0) > 0 && (
                 <span className="eq-pill amber" style={{ fontSize: 10.5 }}>
-                  {status?.expiring_soon_leases} {t('trava(s) expirando <20m', 'lease(s) expiring <20m')}
+                  {tn(
+                    status?.expiring_soon_leases ?? 0,
+                    ['trava expirando <20m', 'travas expirando <20m'],
+                    ['lease expiring <20m', 'leases expiring <20m']
+                  )}
                 </span>
               )}
             </div>
@@ -315,7 +319,12 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
               Antigravity: {ch.agy_cli ? t('agy CLI pronto', 'agy CLI ready') : ch.antigravity_relay_online ? 'Relay online' : t('Fila App (ative Relay ou agy CLI)', 'App Queue (enable Relay or agy CLI)')}
             </span>
             <span style={{ color: 'var(--eq-ink-3)' }}>
-              · {status?.auto_wakes_triggered ?? 0} auto-wake(s) · {status?.expired_leases_cleaned ?? 0} {t('trava(s) limpa(s)', 'expired lease(s) cleared')}
+              · {tn(status?.auto_wakes_triggered ?? 0, ['auto-wake', 'auto-wakes'], ['auto-wake', 'auto-wakes'])} ·{' '}
+              {tn(
+                status?.expired_leases_cleaned ?? 0,
+                ['trava limpa', 'travas limpas'],
+                ['expired lease cleared', 'expired leases cleared']
+              )}
             </span>
           </div>
           {!ch.agy_cli && (

@@ -56,31 +56,71 @@
     range.addEventListener('input', syncBal);
   }
 
-  /* ── Hero & Closing "Install with one prompt" scroll + status ─────── */
+  /* ── Hero & Closing "Install with one prompt" scroll + honest clipboard status (L12-02) ── */
   const copyStatus = document.getElementById('hero-copy-status');
   const onboardEl = document.getElementById('onboard');
   let statusTimer = 0;
+  function setCopyStatus(msg) {
+    if (!copyStatus) return;
+    copyStatus.textContent = msg;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => {
+      copyStatus.textContent = '';
+    }, 6500);
+  }
   document.querySelectorAll('[data-copy-target="prompt-static"]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (copyStatus) {
-        copyStatus.textContent = 'Prompt copied. Paste it into Claude Code, Codex, or Antigravity.';
-        clearTimeout(statusTimer);
-        statusTimer = setTimeout(() => {
-          copyStatus.textContent = '';
-        }, 6500);
-      }
       if (onboardEl) {
         onboardEl.scrollIntoView({ behavior: RM.matches ? 'auto' : 'smooth', block: 'center' });
       }
+      if (!copyStatus) return;
+      // Wait for frozen app.js's async clipboard handler to resolve and update button text before confirming!
+      let settled = false;
+      const reportOutcome = () => {
+        if (settled) return;
+        const txt = (btn.textContent || '').trim();
+        if (txt === 'Copied!') {
+          settled = true;
+          mo.disconnect();
+          setCopyStatus('Prompt copied. Paste it into Claude Code, Codex, or Antigravity.');
+        } else if (txt === 'Select & copy') {
+          settled = true;
+          mo.disconnect();
+          setCopyStatus('Clipboard blocked — select and copy the prompt below.');
+          const cmdEl = document.getElementById('hero-cmd');
+          if (cmdEl && window.getSelection) {
+            const range = document.createRange();
+            range.selectNodeContents(cmdEl);
+            const sel = window.getSelection();
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          }
+        }
+      };
+      const mo = new MutationObserver(reportOutcome);
+      mo.observe(btn, { childList: true, characterData: true, subtree: true });
+      setTimeout(() => {
+        reportOutcome();
+        if (!settled) {
+          mo.disconnect();
+        }
+      }, 1200);
     });
   });
 
-  /* ── Scroll reveals (zero inline styles; stagger via :nth-child) ──── */
+  /* ── Scroll reveals (M12-14: opt-in html.js-reveal so blocked JS never hides content) ── */
   const reveals = [...document.querySelectorAll('[data-reveal]')];
   if (reveals.length > 0) {
     if (RM.matches || !('IntersectionObserver' in window)) {
       reveals.forEach((el) => el.classList.add('in'));
     } else {
+      reveals.forEach((el) => {
+        const rect = el.getBoundingClientRect();
+        if (rect.top < window.innerHeight * 0.96) el.classList.add('in');
+      });
+      html.classList.add('js-reveal');
       const io = new IntersectionObserver(
         (entries) => {
           entries.forEach((entry) => {
@@ -89,9 +129,11 @@
             io.unobserve(entry.target);
           });
         },
-        { threshold: 0.12 }
+        { threshold: 0.08 }
       );
-      reveals.forEach((el) => io.observe(el));
+      reveals.forEach((el) => {
+        if (!el.classList.contains('in')) io.observe(el);
+      });
     }
   }
 

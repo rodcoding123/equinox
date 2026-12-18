@@ -45,14 +45,21 @@ pub fn detect_tailscale_ip() -> Option<String> {
 
 pub fn render_qr_svg(data: &str) -> String {
     match QrCode::new(data.as_bytes()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(180, 180)
-            .max_dimensions(220, 220)
-            .quiet_zone(true)
-            .dark_color(svg::Color("#111111"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
+        Ok(code) => {
+            let raw = code
+                .render::<svg::Color>()
+                .min_dimensions(180, 180)
+                .max_dimensions(220, 220)
+                .quiet_zone(true)
+                .dark_color(svg::Color("#111111"))
+                .light_color(svg::Color("#ffffff"))
+                .build();
+            if let Some(idx) = raw.find("<svg") {
+                raw[idx..].to_string()
+            } else {
+                String::new()
+            }
+        }
         Err(_) => String::new(),
     }
 }
@@ -66,8 +73,13 @@ pub fn build_remote_status(cfg: &EquinoxConfig) -> RemoteStatus {
         .or_else(|| lan_ip.clone())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let preferred_url = format!("http://{host_for_mobile}:{port}");
-    let pair_url = format!("{preferred_url}/?remote=1&pin={}", cfg.remote.pin);
-    let qr_svg = render_qr_svg(&pair_url);
+    let (pin, pair_url, qr_svg) = if cfg.remote.enabled {
+        let p_url = format!("{preferred_url}/?remote=1&pin={}", cfg.remote.pin);
+        let svg = render_qr_svg(&p_url);
+        (cfg.remote.pin.clone(), p_url, svg)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
     let listening_all = cfg.server.host == "0.0.0.0" || cfg.server.host == "::";
     let hint_pt = if !cfg.remote.enabled {
         "Ative o Acesso Remoto para parear seu iPhone ou Android por QR Code na mesma rede Wi-Fi ou via Tailscale.".to_string()
@@ -83,7 +95,7 @@ pub fn build_remote_status(cfg: &EquinoxConfig) -> RemoteStatus {
         enabled: cfg.remote.enabled,
         listening_all_interfaces: listening_all,
         port,
-        pin: cfg.remote.pin.clone(),
+        pin,
         lan_ip,
         tailscale_ip,
         preferred_url,

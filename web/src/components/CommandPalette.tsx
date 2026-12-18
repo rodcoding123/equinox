@@ -190,6 +190,12 @@ export function CommandPalette({
   const clampedIdx = filtered.length > 0 ? Math.min(activeIdx, filtered.length - 1) : 0;
   const activeOptionId = filtered[clampedIdx] ? `eq-cmd-opt-${filtered[clampedIdx].id}` : undefined;
 
+  // L12-04: Keep keyboard-selected option scrolled inside the 340px listbox viewport
+  useEffect(() => {
+    if (!open || !activeOptionId) return;
+    document.getElementById(activeOptionId)?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeOptionId]);
+
   return (
     <Overlay
       open={open}

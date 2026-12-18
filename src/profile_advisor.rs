@@ -1450,10 +1450,12 @@ mod tests {
             id: "arn_test1".into(),
             suite: "personal".into(),
             suite_label_pt: "Meu Stack Real".into(),
+            suite_label_en: "My Real Stack".into(),
             models_tested: vec!["qwen3.5:9b".into()],
             tasks_count: 2,
             winner_model: Some("qwen3.5:9b".into()),
             summary_pt: "qwen3.5:9b venceu.".into(),
+            summary_en: "qwen3.5:9b won.".into(),
             duration_secs: 12.0,
             cancelled: false,
             results: vec![ArenaModelResult {

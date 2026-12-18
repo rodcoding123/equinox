@@ -244,6 +244,9 @@ pub struct AdaptiveDashboard {
     pub telemetry_history: Vec<ResourceTelemetrySample>,
     pub insights_pt: Vec<String>,
     pub summary_totals: AdaptiveSummaryTotals,
+    /// M12-03: Exact time-windowed adaptive totals matching `/api/economics?days=7` and `?days=30`!
+    pub summary_totals_7d: AdaptiveSummaryTotals,
+    pub summary_totals_30d: AdaptiveSummaryTotals,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,6 +1011,10 @@ fn normalize_trajectory_rows(
             let verified_ok =
                 matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
             let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+            // M12-05: Use the EXACT persisted rework line count from `t.rework_reason` (e.g. "(35 linhas)")
+            // instead of substituting the original work-order diff size during reconstruction!
+            let observed_rework_lines = extract_rework_lines_from_reason(t.rework_reason.as_deref())
+                .unwrap_or(diff_lines as usize);
             let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
                 &t.provider,
                 realized_tok,
@@ -1016,7 +1023,7 @@ fn normalize_trajectory_rows(
                 t.duration_ms,
                 verified_ok,
                 t.rework_detected,
-                diff_lines as usize,
+                observed_rework_lines,
                 cfg.economics.electricity_kwh_usd,
             );
             t.verify_passed = wo.verify_passed;
@@ -2288,31 +2295,10 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
             .then_with(|| a.level.cmp(&b.level))
     });
 
-    let total_trajectories = all_traj.len();
-    let total_gross_usd = round4(all_traj.iter().map(|t| t.gross_saved_usd).sum());
-    let total_review_rework_usd = round4(
-        all_traj
-            .iter()
-            .map(|t| t.spec_review_cost_usd + t.rework_cost_usd)
-            .sum(),
-    );
-    let total_energy_usd = round4(all_traj.iter().map(|t| t.energy_cost_usd).sum());
-    let total_net_roi_usd = round4(all_traj.iter().map(|t| t.net_roi_usd).sum());
-    let rework_events_caught = all_traj.iter().filter(|t| t.rework_detected).count();
-    let overall_first_pass_pct = if total_trajectories == 0 {
-        100
-    } else {
-        (((all_traj.iter().filter(|t| t.first_pass_ok).count() as f64
-            / total_trajectories as f64)
-            * 100.0)
-            .round() as u8)
-            .min(100)
-    };
-    let overall_rework_pct = if total_trajectories == 0 {
-        0
-    } else {
-        (((rework_events_caught as f64 / total_trajectories as f64) * 100.0).round() as u8).min(100)
-    };
+    let summary_totals = compute_summary_totals(&all_traj, None);
+    let summary_totals_7d = compute_summary_totals(&all_traj, Some(7));
+    let summary_totals_30d = compute_summary_totals(&all_traj, Some(30));
+    let rework_events_caught = summary_totals.rework_events_caught;
 
     let weekly_coordinator = compute_weekly_coordinator(db, cfg);
     let portfolio_optimizer = crate::portfolio::compute_plan_portfolio_optimizer(db, cfg, !cfg!(test));
@@ -2335,16 +2321,68 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
         trajectory: all_traj.into_iter().take(45).collect(),
         telemetry_history: telemetry_history(),
         insights_pt,
-        summary_totals: AdaptiveSummaryTotals {
-            total_trajectories,
-            total_gross_usd,
-            total_review_rework_usd,
-            total_energy_usd,
-            total_net_roi_usd,
-            overall_first_pass_pct,
-            overall_rework_pct,
-            rework_events_caught,
-        },
+        summary_totals,
+        summary_totals_7d,
+        summary_totals_30d,
+    }
+}
+
+/// M12-05: Extracts observed rework line count from `rework_reason` (`"({N} linhas)"`).
+fn extract_rework_lines_from_reason(reason: Option<&str>) -> Option<usize> {
+    let text = reason?;
+    let idx = text.find(" linhas)")?;
+    let prefix = &text[..idx];
+    let open = prefix.rfind('(')?;
+    prefix[open + 1..].trim().parse::<usize>().ok().filter(|n| *n > 0)
+}
+
+/// M12-03: Computes canonical u4-exact summary totals over all trajectories or a trailing N-day window.
+fn compute_summary_totals(
+    all_traj: &[AdaptiveTrajectoryRow],
+    window_days: Option<i64>,
+) -> AdaptiveSummaryTotals {
+    let cutoff = window_days.map(|d| Utc::now() - chrono::Duration::days(d));
+    let rows: Vec<&AdaptiveTrajectoryRow> = all_traj
+        .iter()
+        .filter(|t| match cutoff {
+            None => true,
+            Some(c) => chrono::DateTime::parse_from_rfc3339(&t.created_at)
+                .map(|dt| dt.with_timezone(&Utc) >= c)
+                .unwrap_or(false),
+        })
+        .collect();
+    let total_trajectories = rows.len();
+    let gross_u4: i64 = rows.iter().map(|t| to_u4(t.gross_saved_usd)).sum();
+    let review_u4: i64 = rows
+        .iter()
+        .map(|t| to_u4(t.spec_review_cost_usd) + to_u4(t.rework_cost_usd))
+        .sum();
+    let energy_u4: i64 = rows.iter().map(|t| to_u4(t.energy_cost_usd)).sum();
+    let net_u4: i64 = rows.iter().map(|t| to_u4(t.net_roi_usd)).sum();
+    let rework_events_caught = rows.iter().filter(|t| t.rework_detected).count();
+    let overall_first_pass_pct = if total_trajectories == 0 {
+        100
+    } else {
+        (((rows.iter().filter(|t| t.first_pass_ok).count() as f64 / total_trajectories as f64)
+            * 100.0)
+            .round() as u8)
+            .min(100)
+    };
+    let overall_rework_pct = if total_trajectories == 0 {
+        0
+    } else {
+        (((rework_events_caught as f64 / total_trajectories as f64) * 100.0).round() as u8)
+            .min(100)
+    };
+    AdaptiveSummaryTotals {
+        total_trajectories,
+        total_gross_usd: from_u4(gross_u4),
+        total_review_rework_usd: from_u4(review_u4),
+        total_energy_usd: from_u4(energy_u4),
+        total_net_roi_usd: from_u4(net_u4),
+        overall_first_pass_pct,
+        overall_rework_pct,
+        rework_events_caught,
     }
 }
 

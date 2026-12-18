@@ -1791,6 +1791,8 @@ export interface AdaptiveDashboard {
   trajectory: AdaptiveTrajectoryRow[];
   insights_pt: string[];
   summary_totals: AdaptiveSummaryTotals;
+  summary_totals_7d?: AdaptiveSummaryTotals;
+  summary_totals_30d?: AdaptiveSummaryTotals;
 }
 
 export interface ProjectEconomics {
@@ -1969,6 +1971,7 @@ export interface ArenaSystemContext {
   active_ai_sessions: number;
   load_level: 'calm' | 'moderate' | 'heavy' | string;
   label_pt: string;
+  label_en?: string;
 }
 
 export interface CloudBenchmarkTarget {
@@ -2021,10 +2024,12 @@ export interface ArenaRunResult {
   id: string;
   suite: string;
   suite_label_pt: string;
+  suite_label_en?: string;
   models_tested: string[];
   tasks_count: number;
   winner_model: string | null;
   summary_pt: string;
+  summary_en?: string;
   duration_secs: number;
   cancelled: boolean;
   results: ArenaModelResult[];
@@ -2041,7 +2046,9 @@ export interface ArenaRunResult {
 export interface ArenaSuiteInfo {
   id: string;
   label_pt: string;
+  label_en?: string;
   description_pt: string;
+  description_en?: string;
   task_count: number;
 }
 
@@ -2069,6 +2076,7 @@ export interface ArenaProgressState {
   total_steps: number;
   percent: number;
   status_pt: string;
+  status_en?: string;
   last_tps: number | null;
 }
 
@@ -2190,7 +2198,21 @@ export const api = {
       body: JSON.stringify(body),
     }),
   chatClear: () => req<{ ok: boolean }>('/api/chat', { method: 'DELETE' }),
-  workOrdersList: () => req<{ items: WorkOrder[] }>('/api/work-orders'),
+  workOrdersList: (limit = 50, offset = 0) =>
+    req<{ items: WorkOrder[]; total?: number; limit?: number; offset?: number; has_more?: boolean }>(
+      `/api/work-orders?limit=${limit}&offset=${offset}`
+    ),
+  workOrderFullDiff: (id: string) =>
+    req<{
+      work_order_id: string;
+      source: 'worktree' | 'stored' | string;
+      full_diff: string;
+      total_bytes: number;
+      truncated_preview: boolean;
+      complete: boolean;
+      live_sha256: string | null;
+      hash_matches: boolean | null;
+    }>(`/api/work-orders/${id}/diff`),
   workOrderGet: (id: string) =>
     req<{ work_order: WorkOrder; steps: WorkOrderStep[] }>(`/api/work-orders/${id}`),
   workOrderDispatch: (body: {

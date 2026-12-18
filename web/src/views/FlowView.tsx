@@ -155,23 +155,52 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>(
     () => getCached<{ items: WorkOrder[] }>('work_orders')?.items ?? []
   );
-  const [runsLimit, setRunsLimit] = useState(30);
+  const [runsTotal, setRunsTotal] = useState<number | null>(
+    () => getCached<{ items: WorkOrder[]; total?: number }>('work_orders')?.total ?? null
+  );
+  const [runsHasMore, setRunsHasMore] = useState<boolean>(() => {
+    const cached = getCached<{ items: WorkOrder[]; total?: number; has_more?: boolean }>('work_orders');
+    if (!cached) return false;
+    return Boolean(cached.has_more ?? ((cached.total ?? 0) > cached.items.length));
+  });
+  const [runsLoadingMore, setRunsLoadingMore] = useState(false);
   const [topology, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
   const [activeMissionId, setActiveMissionId] = useState<string | null>(null);
   const [inspectedProvider, setInspectedProvider] = useState<string | null>(null);
   const [hubDrawerOpen, setHubDrawerOpen] = useState(false);
   const [gpuInspectorOpen, setGpuInspectorOpen] = useState(false);
-  const [selectedWo, setSelectedWo] = useState<WorkOrder | null>(null);
+  const [selectedWoId, setSelectedWoId] = useState<string | null>(null);
   const [showAllDiff, setShowAllDiff] = useState(false);
+  const [fullDiffByWoId, setFullDiffByWoId] = useState<
+    Record<
+      string,
+      {
+        full_diff: string;
+        complete: boolean;
+        total_bytes: number;
+        hash_matches: boolean | null;
+        source: string;
+      }
+    >
+  >({});
+  const [fullDiffLoadingId, setFullDiffLoadingId] = useState<string | null>(null);
 
-  // Per-work-order joint lock + monotonic op ID (Codex H11-04 & Critic §2.2)
-  const [woPending, setWoPending] = useState<{ woId: string; kind: 'apply' | 'send' } | null>(null);
+  // M12-07: Live-derived WorkOrder + per-work-order pending map (switching A -> B -> A never loses A's lock!)
+  const selectedWo: WorkOrder | null = useMemo(
+    () => (selectedWoId ? workOrders.find((w) => w.id === selectedWoId) ?? null : null),
+    [workOrders, selectedWoId]
+  );
+  const [woPendingById, setWoPendingById] = useState<Record<string, 'apply' | 'send'>>({});
   const woOpRef = useRef(0);
   const selectedWoIdRef = useRef<string | null>(null);
+  const subRef = useRef(sub);
   useEffect(() => {
-    selectedWoIdRef.current = selectedWo?.id ?? null;
+    subRef.current = sub;
+  }, [sub]);
+  useEffect(() => {
+    selectedWoIdRef.current = selectedWoId;
     setShowAllDiff(false);
-  }, [selectedWo?.id]);
+  }, [selectedWoId]);
 
   const flowDebounceRef = useRef<number | null>(null);
   const lastRefreshTickRef = useRef(refreshTick);
@@ -219,6 +248,73 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
     }
   }
 
+  async function refreshWorkOrders(force = false, limit = 30) {
+    const wos = await fetchCached('work_orders', () => api.workOrdersList(limit, 0), {
+      maxAgeMs: 20_000,
+      force,
+    }).catch(() => null);
+    if (!wos) return;
+    setWorkOrders((prev) => {
+      if (prev.length <= wos.items.length || limit > 30) return wos.items;
+      const freshById = new Map(wos.items.map((w) => [w.id, w]));
+      const tail = prev.filter((w) => !freshById.has(w.id));
+      return [...wos.items, ...tail];
+    });
+    const total = wos.total ?? wos.items.length;
+    setRunsTotal(total);
+    setRunsHasMore((prevHasMore) => {
+      const serverMore = Boolean(wos.has_more ?? total > wos.items.length);
+      return serverMore || prevHasMore;
+    });
+  }
+
+  async function handleLoadMoreRuns() {
+    if (runsLoadingMore || !runsHasMore) return;
+    setRunsLoadingMore(true);
+    try {
+      const next = await api.workOrdersList(30, workOrders.length);
+      setWorkOrders((prev) => {
+        const seen = new Set(prev.map((w) => w.id));
+        const merged = [...prev, ...next.items.filter((w) => !seen.has(w.id))];
+        const total = next.total ?? merged.length;
+        setRunsTotal(total);
+        setRunsHasMore(Boolean(next.has_more ?? merged.length < total));
+        return merged;
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao carregar mais execuções.', 'Failed to load more runs.'));
+    } finally {
+      setRunsLoadingMore(false);
+    }
+  }
+
+  async function handleLoadFullDiff(woId: string) {
+    if (fullDiffLoadingId === woId) return;
+    setFullDiffLoadingId(woId);
+    try {
+      const res = await api.workOrderFullDiff(woId);
+      setFullDiffByWoId((prev) => ({
+        ...prev,
+        [woId]: {
+          full_diff: res.full_diff,
+          complete: res.complete,
+          total_bytes: res.total_bytes,
+          hash_matches: res.hash_matches,
+          source: res.source,
+        },
+      }));
+      setShowAllDiff(true);
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Falha ao carregar patch completo.', 'Failed to load full patch.')
+      );
+    } finally {
+      setFullDiffLoadingId((cur) => (cur === woId ? null : cur));
+    }
+  }
+
   async function loadAll(force = false) {
     // Keep default Map view strictly <= 2 requests; load runs & routines lazily when opened.
     const [o, topo] = await Promise.all([
@@ -232,8 +328,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       const tsk = await fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => null);
       if (tsk) setTasks(tsk.tasks);
     } else if (sub === 'runs') {
-      const wos = await fetchCached('work_orders', () => api.workOrdersList(), { maxAgeMs: 20_000, force }).catch(() => null);
-      if (wos) setWorkOrders(wos.items);
+      await refreshWorkOrders(force, Math.max(30, workOrders.length || 30));
     }
   }
 
@@ -252,12 +347,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshTick, sub]);
 
-  // Real-time SSE push updates for live topology & local GPU FIFO queue (zero polling)
+  // Real-time SSE push updates for live topology, local GPU FIFO queue & active Runs drawer (M12-07)
   useEffect(() => {
     const onFlow = () => {
       if (flowDebounceRef.current) window.clearTimeout(flowDebounceRef.current);
       flowDebounceRef.current = window.setTimeout(() => {
         loadTopology(true);
+        if (subRef.current === 'runs' || selectedWoIdRef.current) {
+          refreshWorkOrders(true, 30);
+        }
       }, 350);
     };
     window.addEventListener('equinox:flow', onFlow);
@@ -459,49 +557,56 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   }
 
   async function handleApplyWorkOrder(wo: WorkOrder) {
-    if (woPending?.woId === wo.id) return;
-    const opId = ++woOpRef.current;
+    if (woPendingById[wo.id]) return;
+    const _opId = ++woOpRef.current;
+    void _opId;
     const targetId = wo.id;
-    setWoPending({ woId: targetId, kind: 'apply' });
+    setWoPendingById((prev) => ({ ...prev, [targetId]: 'apply' }));
     try {
       const updated = await api.workOrderApply(targetId);
       setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-      if (woOpRef.current === opId && selectedWoIdRef.current === targetId) {
-        setSelectedWo(updated);
-      }
+      // H12-07: Never recommend destructive `git checkout -- .` which discards unrelated dirty work!
       onToast(
         t(
-          'Mudanças aplicadas ao seu projeto. Para desfazer, rode git checkout -- .',
-          'Changes applied to your project. To undo, run git checkout -- .'
+          'Mudanças aplicadas ao seu projeto. Revise com git diff ou reverta apenas este patch.',
+          'Changes applied to your project. Review with git diff or reverse only this patch.'
         )
       );
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao aplicar mudanças.', 'Failed to apply changes.'));
     } finally {
-      setWoPending((prev) => (prev?.woId === targetId ? null : prev));
+      setWoPendingById((prev) => {
+        if (!prev[targetId]) return prev;
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
     }
   }
 
   async function handleSendWorkOrder(wo: WorkOrder) {
-    if (woPending?.woId === wo.id) return;
-    const opId = ++woOpRef.current;
+    if (woPendingById[wo.id]) return;
+    const _opId = ++woOpRef.current;
+    void _opId;
     const targetId = wo.id;
     const target = wo.escalate_to || wo.requested_by || 'codex';
     const targetLabel = providerName(target, locale);
-    setWoPending({ woId: targetId, kind: 'send' });
+    setWoPendingById((prev) => ({ ...prev, [targetId]: 'send' }));
     try {
       const updated = await api.workOrderEscalate(targetId, target);
       setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-      if (woOpRef.current === opId && selectedWoIdRef.current === targetId) {
-        setSelectedWo(updated);
-      }
       onToast(t(`Enviado para ${targetLabel}.`, `Sent to ${targetLabel}.`));
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao enviar execução.', 'Failed to send run.'));
     } finally {
-      setWoPending((prev) => (prev?.woId === targetId ? null : prev));
+      setWoPendingById((prev) => {
+        if (!prev[targetId]) return prev;
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
     }
   }
 
@@ -1520,14 +1625,14 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
         </div>
       )}
 
-      {/* SUB 2: RUNS LIST (Shared runVerdict + Pagination per Codex L11-01) */}
+      {/* SUB 2: RUNS LIST (Shared runVerdict + Server-Backed Pagination L12-05) */}
       {sub === 'runs' && (
         <div className="st-panel">
           {workOrders.length === 0 ? (
             <div className="eq-empty">{t('Nenhuma execução registrada ainda.', 'No runs recorded yet.')}</div>
           ) : (
             <>
-              {workOrders.slice(0, runsLimit).map((wo) => {
+              {workOrders.map((wo) => {
                 const verdict = runVerdict(wo, locale);
                 return (
                   <div
@@ -1535,11 +1640,11 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     className="st-row clickable"
                     role="button"
                     tabIndex={0}
-                    onClick={() => setSelectedWo(wo)}
+                    onClick={() => setSelectedWoId(wo.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setSelectedWo(wo);
+                        setSelectedWoId(wo.id);
                       }
                     }}
                   >
@@ -1566,7 +1671,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 );
               })}
 
-              {workOrders.length > runsLimit && (
+              {(runsHasMore || (runsTotal !== null && runsTotal > workOrders.length)) && (
                 <div
                   className="st-row"
                   style={{
@@ -1576,16 +1681,17 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                 >
                   <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                     {t(
-                      `Mostrando ${Math.min(runsLimit, workOrders.length)} de ${workOrders.length}`,
-                      `Showing ${Math.min(runsLimit, workOrders.length)} of ${workOrders.length}`
+                      `Mostrando ${workOrders.length} de ${runsTotal ?? workOrders.length}`,
+                      `Showing ${workOrders.length} of ${runsTotal ?? workOrders.length}`
                     )}
                   </span>
                   <button
                     type="button"
                     className="eq-btn soft sm"
-                    onClick={() => setRunsLimit((n) => n + 30)}
+                    disabled={runsLoadingMore}
+                    onClick={handleLoadMoreRuns}
                   >
-                    {t('Carregar mais', 'Load more')}
+                    {runsLoadingMore ? t('Carregando…', 'Loading…') : t('Carregar mais', 'Load more')}
                   </button>
                 </div>
               )}
@@ -1856,7 +1962,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
       {/* DRAWER: PROOF-FIRST RUN INSPECTOR (Verdict -> Proof -> Full Diff -> Disclosures -> Sticky Footer) */}
       <Overlay
         open={Boolean(selectedWo)}
-        onClose={() => setSelectedWo(null)}
+        onClose={() => setSelectedWoId(null)}
         variant="drawer"
         style={{ width: 'min(760px, 100vw)' }}
         ariaLabel={selectedWo ? `${t('Execução', 'Run')}: ${selectedWo.title}` : t('Detalhes da execução', 'Run details')}
@@ -1864,13 +1970,16 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
         {selectedWo &&
           (() => {
             const verdict = runVerdict(selectedWo, locale);
-            const isPendingThis = woPending?.woId === selectedWo.id;
+            const pendingKind = woPendingById[selectedWo.id] ?? null;
+            const isPendingThis = pendingKind !== null;
             const isApplied = selectedWo.status === 'applied';
             const canSend =
               !isApplied && selectedWo.status !== 'running' && selectedWo.status !== 'queued';
-            const diffSections = selectedWo.git_diff?.trim()
-              ? parseUnifiedDiff(selectedWo.git_diff)
-              : [];
+            const loadedFull = fullDiffByWoId[selectedWo.id] ?? null;
+            const isStoredTruncated = Boolean(selectedWo.git_diff?.endsWith('\n…[truncated]'));
+            const activeDiffRaw = loadedFull ? loadedFull.full_diff : (selectedWo.git_diff ?? '');
+            const diffIsStillTruncated = loadedFull ? !loadedFull.complete : isStoredTruncated;
+            const diffSections = activeDiffRaw.trim() ? parseUnifiedDiff(activeDiffRaw) : [];
             const totalDiffLines = diffSections.reduce((acc, s) => acc + s.lines.length, 0);
             const diffLineCap = showAllDiff ? Infinity : 600;
             let renderedLines = 0;
@@ -1922,7 +2031,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     type="button"
                     className="st-icon-btn"
                     aria-label={t('Fechar', 'Close')}
-                    onClick={() => setSelectedWo(null)}
+                    onClick={() => setSelectedWoId(null)}
                   >
                     <X size={14} aria-hidden="true" />
                   </button>
@@ -1983,11 +2092,87 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                     </div>
                   </dl>
 
-                  {/* 4. What changed: full-height per-file diff, NO inner scroll box */}
+                  {/* 4. What changed: full-height per-file diff + M12-08 explicit truncation disclosure & full-patch fetch */}
                   <div>
                     <div className="st-section-label" style={{ marginBottom: 8 }}>
                       {t('O que mudou', 'What changed')}
                     </div>
+
+                    {diffIsStillTruncated && (
+                      <div
+                        className="st-panel-pad"
+                        style={{
+                          marginBottom: 10,
+                          padding: '10px 12px',
+                          background: 'var(--eq-amber-bg)',
+                          borderColor: 'var(--eq-amber)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ fontSize: 12.5, color: 'var(--eq-ink-1)', lineHeight: 1.4 }}>
+                          {loadedFull
+                            ? t(
+                                'Prévia truncada em 32k caracteres — o worktree isolado não está mais disponível para leitura completa.',
+                                'Stored preview truncated at 32k chars — the isolated worktree is no longer available to load the full patch.'
+                              )
+                            : t(
+                                'Prévia truncada em 32k caracteres — pode não mostrar o patch completo.',
+                                'Stored preview truncated at 32k chars — may not show the full patch.'
+                              )}
+                        </span>
+                        {!loadedFull && (
+                          <button
+                            type="button"
+                            className="eq-btn soft sm"
+                            disabled={fullDiffLoadingId === selectedWo.id}
+                            onClick={() => handleLoadFullDiff(selectedWo.id)}
+                          >
+                            {fullDiffLoadingId === selectedWo.id
+                              ? t('Carregando patch…', 'Loading full patch…')
+                              : t('Carregar patch completo verificado', 'Load full verified patch')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {loadedFull && loadedFull.complete && (
+                      <div
+                        className="st-panel-pad"
+                        style={{
+                          marginBottom: 10,
+                          padding: '8px 12px',
+                          background:
+                            loadedFull.hash_matches === false ? 'var(--eq-red-bg, var(--eq-amber-bg))' : 'var(--eq-canvas)',
+                          fontSize: 12,
+                          color:
+                            loadedFull.hash_matches === false
+                              ? 'var(--eq-red)'
+                              : loadedFull.hash_matches === true
+                                ? 'var(--eq-green)'
+                                : 'var(--eq-ink-2)',
+                        }}
+                      >
+                        {loadedFull.hash_matches === true
+                          ? t(
+                              `Patch completo carregado (${Math.ceil(loadedFull.total_bytes / 1024)} KB) · SHA-256 verificado.`,
+                              `Full patch loaded (${Math.ceil(loadedFull.total_bytes / 1024)} KB) · SHA-256 verified.`
+                            )
+                          : loadedFull.hash_matches === false
+                            ? t(
+                                'Atenção: o patch atual no worktree diverge do SHA-256 verificado.',
+                                'Warning: current worktree patch differs from the verified SHA-256.'
+                              )
+                            : t(
+                                `Patch completo carregado (${Math.ceil(loadedFull.total_bytes / 1024)} KB).`,
+                                `Full patch loaded (${Math.ceil(loadedFull.total_bytes / 1024)} KB).`
+                              )}
+                      </div>
+                    )}
+
                     {diffSections.length > 0 ? (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                         {diffSections.map((sec, sIdx) => {
@@ -2023,7 +2208,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             style={{ alignSelf: 'flex-start' }}
                             onClick={() => setShowAllDiff(true)}
                           >
-                            {t(`Mostrar todas as ${totalDiffLines} linhas`, `Show all ${totalDiffLines} lines`)}
+                            {diffIsStillTruncated
+                              ? t(
+                                  `Mostrar todas as ${totalDiffLines} linhas da prévia`,
+                                  `Show all ${totalDiffLines} preview lines`
+                                )
+                              : t(
+                                  `Mostrar todas as ${totalDiffLines} linhas`,
+                                  `Show all ${totalDiffLines} lines`
+                                )}
                           </button>
                         )}
                       </div>
@@ -2113,7 +2306,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                   <div className="eq-drawer-footer">
                     <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                       {isPendingThis
-                        ? woPending?.kind === 'apply'
+                        ? pendingKind === 'apply'
                           ? t('Aplicando mudanças…', 'Applying changes…')
                           : t(`Enviando para ${verdict.actionTarget}…`, `Sending to ${verdict.actionTarget}…`)
                         : verdict.listLabel}
@@ -2127,7 +2320,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           onClick={() => handleSendWorkOrder(selectedWo)}
                         >
                           <Sparkles size={12} aria-hidden="true" />
-                          {isPendingThis && woPending?.kind === 'send'
+                          {isPendingThis && pendingKind === 'send'
                             ? t('Enviando…', 'Sending…')
                             : t(`Enviar para ${verdict.actionTarget}`, `Send to ${verdict.actionTarget}`)}
                         </button>
@@ -2140,7 +2333,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           onClick={() => handleApplyWorkOrder(selectedWo)}
                         >
                           <Check size={12} aria-hidden="true" />
-                          {isPendingThis && woPending?.kind === 'apply'
+                          {isPendingThis && pendingKind === 'apply'
                             ? t('Aplicando…', 'Applying…')
                             : t('Aplicar mudanças (⌘↵)', 'Apply changes (⌘↵)')}
                         </button>

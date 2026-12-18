@@ -238,8 +238,12 @@ equinox filter -- git status`
                         key={m}
                         className={`eq-seg-btn ${setup?.offload_mode === m ? 'active' : ''}`}
                         onClick={async () => {
-                          const r = await api.setupOffloadMode(m);
-                          onToast(r.message);
+                          await api.setupOffloadMode(m);
+                          onToast(
+                            m === 'balanced'
+                              ? t('Modo Equilibrado ativado.', 'Balanced GPU mode enabled.')
+                              : t('Modo Máximo ativado.', 'Maximum GPU mode enabled.')
+                          );
                           onRefresh();
                         }}
                       >
@@ -292,8 +296,13 @@ equinox filter -- git status`
                     className={`eq-switch ${setup?.autostart_enabled ? 'on' : ''}`}
                     aria-label={t('Iniciar com o sistema', 'Start at login')}
                     onClick={async () => {
-                      const r = await api.setupAutostart(!(setup?.autostart_enabled ?? false));
-                      onToast(r.message);
+                      const next = !(setup?.autostart_enabled ?? false);
+                      await api.setupAutostart(next);
+                      onToast(
+                        next
+                          ? t('Início automático ativado.', 'Start at login enabled.')
+                          : t('Início automático desativado.', 'Start at login disabled.')
+                      );
                       onRefresh();
                     }}
                   />
@@ -460,7 +469,12 @@ equinox filter -- git status`
                   className="eq-btn soft sm"
                   onClick={async () => {
                     const r = await api.rulesSync();
-                    onToast(r.message || t('Regras sincronizadas.', 'Rules synced.'));
+                    onToast(
+                      t(
+                        r.message || 'Regras sincronizadas.',
+                        `Synced ${r.active_rules_count} active ${r.active_rules_count === 1 ? 'rule' : 'rules'} to ${r.synced_files.length} ${r.synced_files.length === 1 ? 'file' : 'files'}.`
+                      )
+                    );
                   }}
                 >
                   {t('Sincronizar agora', 'Sync now')}

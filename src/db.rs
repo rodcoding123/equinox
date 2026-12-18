@@ -1338,6 +1338,55 @@ impl Db {
         Ok(())
     }
 
+    /// H12-05: Narrow atomic update for audit_report ONLY, conditioned on unchanged status & diff
+    /// so a late audit can NEVER resurrect an invalidated verification certificate or overwrite Apply/Escalate!
+    pub fn update_work_order_audit_report(
+        &self,
+        id: &str,
+        audit_report: &str,
+        expected_status: &str,
+        expected_diff: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders
+                SET audit_report = ?2
+              WHERE id = ?1
+                AND status = ?3
+                AND COALESCE(git_diff, '') = COALESCE(?4, '')",
+            params![id, audit_report, expected_status, expected_diff],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// L12-05: Total count of work orders so server-side pagination reports exact `total` & `has_more`.
+    pub fn count_work_orders(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM work_orders", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// L12-05: Offset-paginated list of work orders (newest first).
+    pub fn list_work_orders_paged(&self, limit: usize, offset: usize) -> Result<Vec<WorkOrder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
+                    worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
+                    status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
+                    frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
+                    local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
+                    tool_errors, quality_score, audit_report,
+                    created_at, started_at, finished_at, verified_patch_sha256
+             FROM work_orders ORDER BY created_at DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit as i64, offset as i64], map_work_order_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn get_work_order(&self, id: &str) -> Result<Option<WorkOrder>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

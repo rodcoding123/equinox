@@ -134,7 +134,7 @@ function AxisBar({ label, value }: { label: string; value: number }) {
 }
 
 export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
-  const { t } = useLocale();
+  const { t, tn } = useLocale();
   const [section, setSection] = useState<'catalog' | 'arena'>('catalog');
   const [useCase, setUseCase] = useState<UseCaseTab>('for_you');
   const [onlyFitsGpu, setOnlyFitsGpu] = useState(true);
@@ -983,10 +983,13 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             <div>
                               {m.local_perf ? (
                                 <span style={{ color: 'var(--eq-green)', fontWeight: 600 }}>
-                                  Telemetria real neste PC: {m.local_perf.tasks_run} tarefa(s) · nota {m.local_perf.avg_quality}/100 · {m.local_perf.success_rate_pct.toFixed(0)}% sucesso · {m.local_perf.avg_duration_secs.toFixed(0)}s médios
+                                  {t(
+                                    `Telemetria real neste PC: ${tn(m.local_perf.tasks_run, ['tarefa', 'tarefas'], ['task', 'tasks'])} · nota ${m.local_perf.avg_quality}/100 · ${m.local_perf.success_rate_pct.toFixed(0)}% sucesso · ${m.local_perf.avg_duration_secs.toFixed(0)}s médios`,
+                                    `Live telemetry on this PC: ${tn(m.local_perf.tasks_run, ['tarefa', 'tarefas'], ['task', 'tasks'])} · score ${m.local_perf.avg_quality}/100 · ${m.local_perf.success_rate_pct.toFixed(0)}% pass · ${m.local_perf.avg_duration_secs.toFixed(0)}s avg`
+                                  )}
                                 </span>
                               ) : (
-                                <span>Tag Ollama: <code className="mono">{m.source_ref}</code></span>
+                                <span>{t('Tag Ollama:', 'Ollama tag:')} <code className="mono">{m.source_ref}</code></span>
                               )}
                             </div>
                             {m.hf_repo && (
@@ -1051,8 +1054,14 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
 
               <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                 {hfSearchResults
-                  ? `${hfSearchResults.length} modelo(s) GGUF encontrados no Hugging Face (filtrados de spam/NSFW e avaliados para sua GPU).`
-                  : 'Radar ao vivo do Hugging Face: ajustado ao seu perfil e ranqueado por Gem Score (aprovação real ÷ hype + contexto longo + encaixe na sua VRAM). Qualquer item instala em 1 clique via Ollama (`hf.co/...`).'}
+                  ? t(
+                      `${tn(hfSearchResults.length, ['modelo GGUF encontrado', 'modelos GGUF encontrados'], ['GGUF model found', 'GGUF models found'])} no Hugging Face (filtrados de spam/NSFW e avaliados para sua GPU).`,
+                      `${tn(hfSearchResults.length, ['modelo GGUF encontrado', 'modelos GGUF encontrados'], ['GGUF model found', 'GGUF models found'])} on Hugging Face (filtered and scored for your GPU).`
+                    )
+                  : t(
+                      'Radar ao vivo do Hugging Face: ajustado ao seu perfil e ranqueado por Gem Score (aprovação real ÷ hype + contexto longo + encaixe na sua VRAM). Qualquer item instala em 1 clique via Ollama (`hf.co/...`).',
+                      'Live Hugging Face radar: tailored to your profile and ranked by Gem Score (real approval vs hype + long context + VRAM fit). Every pick installs in 1 click via Ollama (`hf.co/...`).'
+                    )}
               </div>
 
               <div className="st-panel">

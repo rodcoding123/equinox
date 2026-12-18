@@ -2221,7 +2221,19 @@ pub async fn escalate_work_order(
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "escalated"}));
             Ok(wo)
         }
-        Err(e) => Err(anyhow!("Escalation to {target_provider} failed: {e}")),
+        Err(e) => {
+            // H12-06: Always persist terminal `failed` state on escalation error so work orders
+            // are NEVER stranded permanently in `running`, while keeping verification invalidated!
+            let err_msg = format!("Escalation to {target_provider} failed: {e}");
+            wo.status = "failed".to_string();
+            wo.error = Some(truncate(&err_msg, 1200));
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            wo.verified_patch_sha256 = None;
+            wo.verify_passed = None;
+            let _ = db.update_work_order(&wo);
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            Err(anyhow!("{err_msg}"))
+        }
     }
 }
 
@@ -2521,7 +2533,7 @@ pub async fn audit_work_order_diff(
     wo_id: &str,
     reviewer: &str,
 ) -> Result<Value> {
-    let mut wo = db
+    let wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} não encontrado"))?;
     let diff = wo
@@ -2535,11 +2547,29 @@ pub async fn audit_work_order_diff(
         _ => "local".to_string(),
     };
 
-    // C11-02: Route work-order diff audit through the EXACT SAME shared outbound redaction &
-    // unresolved-secret gate as review.rs — redact ALL prompt fields BEFORE clipping and force
-    // loopback-only local execution whenever sensitive material or unverified context is present!
-    let (redacted_diff, redacted_extras, must_stay_local) =
-        crate::review::prepare_outbound_review_text(&wo.repo_path, diff, &[&wo.title, &wo.spec]);
+    // C11-02 / H12-03: Bind outbound diff preparation to the VALIDATED worktree directory (when isolated)
+    // instead of the main repository, and force loopback-only if worktree snapshot identity cannot be
+    // verified OR if the stored diff preview was truncated!
+    let diff_was_truncated = diff.ends_with("\n…[truncated]");
+    let context_root = if wo.use_worktree {
+        match wo.worktree_path.as_deref() {
+            Some(wt) => match validate_registered_git_worktree(
+                Path::new(&wo.repo_path),
+                Path::new(wt),
+                wo.branch_name.as_deref(),
+            ) {
+                Ok(canon) => canon.to_string_lossy().to_string(),
+                Err(_) => String::new(),
+            },
+            None => String::new(),
+        }
+    } else {
+        wo.repo_path.clone()
+    };
+
+    let (redacted_diff, redacted_extras, prep_must_stay_local) =
+        crate::review::prepare_outbound_review_text(&context_root, diff, &[&wo.title, &wo.spec]);
+    let must_stay_local = prep_must_stay_local || diff_was_truncated || context_root.is_empty();
     let safe_title = redacted_extras.first().map(String::as_str).unwrap_or(&wo.title);
     let safe_spec = redacted_extras.get(1).map(String::as_str).unwrap_or(&wo.spec);
     if must_stay_local {
@@ -2601,8 +2631,21 @@ Unified Diff:
         "findings": parsed.get("findings").cloned().unwrap_or_else(|| json!([]))
     });
 
-    wo.audit_report = Some(serde_json::to_string(&report)?);
-    db.update_work_order(&wo)?;
+    // H12-05: Narrow audit-only DB write conditioned on unchanged status & diff so a late audit
+    // can NEVER resurrect an invalidated verification certificate or overwrite concurrent Apply/Escalate!
+    let report_json = serde_json::to_string(&report)?;
+    let persisted = db.update_work_order_audit_report(
+        &wo.id,
+        &report_json,
+        &wo.status,
+        wo.git_diff.as_deref(),
+    )?;
+    if !persisted {
+        return Err(anyhow!(
+            "Auditoria descartada: o Work Order `{}` mudou de estado ou diff durante a análise.",
+            wo.id
+        ));
+    }
     let _ = db.log_event(
         "audit",
         &reviewer_clean,
@@ -2998,7 +3041,7 @@ fn execute_worker_tool(
                             format!("NO-OP EDIT: `patch_file` produced identical content in {rel}. Supply different `new_text`."),
                         );
                     }
-                    match std::fs::write(&path, updated) {
+                    match write_file_contained(workspace, &path, &updated) {
                         Ok(_) => (true, format!("Patched {rel} successfully ({mode_note})")),
                         Err(e) => (false, format!("Failed to write {rel}: {e}")),
                     }
@@ -3016,10 +3059,7 @@ fn execute_worker_tool(
                 Ok(p) => p,
                 Err(e) => return (false, e.to_string()),
             };
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&path, content) {
+            match write_file_contained(workspace, &path, content) {
                 Ok(_) => (true, format!("Wrote {} bytes to {rel}", content.len())),
                 Err(e) => (false, format!("Failed to write {rel}: {e}")),
             }
@@ -3216,36 +3256,182 @@ fn resolve_safe_path_with_repo(
             return Err(anyhow!("Parent traversal (..) forbidden inside worker sandbox"));
         }
     }
-    let joined = canon_root.join(rel_path);
-    // H11-01: ALWAYS validate canonical containment even when `allow_new=true`!
-    // If `joined` already exists, canonicalize it; otherwise canonicalize its nearest existing ancestor
-    // so writing a new file through a symlink or dependency junction (e.g. `node_modules/...`) into
-    // the main repository is strictly blocked!
-    if joined.exists() {
-        let canon = std::fs::canonicalize(&joined)?;
+    // H11-01 / H12-04: Walk EVERY path component from `canon_root` forward using `symlink_metadata()`
+    // so symlinks, Windows NTFS junctions/reparse points, AND dangling links (where `.exists()` is false!)
+    // are strictly rejected BEFORE any file read or write!
+    let mut cur = canon_root.clone();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(anyhow!(
+                                "Symlink/reparse point `{}` is forbidden inside worker sandbox",
+                                cur.display()
+                            ));
+                        }
+                        let canon = std::fs::canonicalize(&cur)?;
+                        if !canon.starts_with(&canon_root) {
+                            return Err(anyhow!("Resolved path escapes workspace sandbox"));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Missing segment — allowed when creating new paths, and because every prior
+                        // component was verified non-symlink & inside `canon_root`, containment holds.
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(anyhow!("Cannot inspect path `{}`: {e}", cur.display()));
+                    }
+                }
+            }
+            _ => {
+                return Err(anyhow!("Unsupported path component inside worker sandbox"));
+            }
+        }
+    }
+    if cur.exists() {
+        let canon = std::fs::canonicalize(&cur)?;
         if !canon.starts_with(&canon_root) {
             return Err(anyhow!("Resolved path escapes workspace sandbox"));
         }
         return Ok(canon);
     }
-    let mut anc = joined.parent();
-    while let Some(dir) = anc {
-        if dir.exists() {
-            let canon_anc = std::fs::canonicalize(dir)?;
-            if !canon_anc.starts_with(&canon_root) {
-                return Err(anyhow!(
-                    "Target ancestor `{}` resolves outside isolated workspace sandbox (symlink/junction write blocked)",
-                    dir.display()
-                ));
-            }
-            break;
-        }
-        anc = dir.parent();
-    }
     if !allow_new {
-        return Ok(joined);
+        return Ok(cur);
     }
-    Ok(joined)
+    Ok(cur)
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// H12-04: Containment-preserving write that creates missing directories component-by-component,
+/// rejects symlinks/reparse points (including dangling links) immediately prior to opening,
+/// verifies canonical parent containment, and uses `O_NOFOLLOW` on Unix.
+fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Result<()> {
+    let canon_root = std::fs::canonicalize(workspace)?;
+    let rel = target
+        .strip_prefix(&canon_root)
+        .map_err(|_| anyhow!("Target path is outside canonical workspace root"))?;
+    let mut cur = canon_root.clone();
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Err(anyhow!("Refusing to overwrite workspace root directory"));
+    }
+    for comp in &comps[..comps.len() - 1] {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(anyhow!("Invalid directory component in target path"));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(anyhow!("Blocked symlink or non-directory ancestor `{}`", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(anyhow!("Failed checking ancestor `{}`: {e}", cur.display())),
+        }
+        let canon_dir = std::fs::canonicalize(&cur)?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(anyhow!("Directory `{}` escaped workspace sandbox", cur.display()));
+        }
+    }
+    let std::path::Component::Normal(file_seg) = comps[comps.len() - 1] else {
+        return Err(anyhow!("Invalid filename component"));
+    };
+    cur.push(file_seg);
+    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(anyhow!("Refusing to write through symlink/reparse point `{}`", cur.display()));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&cur)?;
+    // Final post-open canonical containment check on path metadata
+    let post_meta = std::fs::symlink_metadata(&cur)?;
+    if is_symlink_or_reparse(&post_meta) {
+        return Err(anyhow!("Detected symlink race on `{}`", cur.display()));
+    }
+    let canon_file = std::fs::canonicalize(&cur)?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(anyhow!("Opened file `{}` escaped workspace sandbox", cur.display()));
+    }
+    use std::io::Write;
+    file.write_all(content.as_bytes())?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// M12-08: Read full untruncated diff for a Work Order (bound to its verified SHA-256 when worktree is live).
+pub fn read_full_work_order_diff(db: &Db, wo_id: &str) -> Result<Value> {
+    let wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    let stored = wo.git_diff.clone().unwrap_or_default();
+    let stored_truncated = stored.ends_with("\n…[truncated]");
+    if wo.use_worktree {
+        if let Some(wt) = wo.worktree_path.as_deref() {
+            if let Ok(canon_wt) = validate_registered_git_worktree(
+                Path::new(&wo.repo_path),
+                Path::new(wt),
+                wo.branch_name.as_deref(),
+            ) {
+                if let Ok(bytes) = capture_full_worktree_diff_bytes(&canon_wt) {
+                    let live_sha = sha256_bytes(&bytes);
+                    let hash_matches = wo
+                        .verified_patch_sha256
+                        .as_deref()
+                        .map(|expected| expected == live_sha);
+                    let full_text = String::from_utf8_lossy(&bytes).into_owned();
+                    return Ok(json!({
+                        "work_order_id": wo.id,
+                        "source": "worktree",
+                        "full_diff": full_text,
+                        "total_bytes": bytes.len(),
+                        "truncated_preview": stored_truncated,
+                        "complete": true,
+                        "live_sha256": live_sha,
+                        "hash_matches": hash_matches,
+                    }));
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "work_order_id": wo.id,
+        "source": "stored",
+        "full_diff": stored,
+        "total_bytes": stored.len(),
+        "truncated_preview": stored_truncated,
+        "complete": !stored_truncated,
+        "live_sha256": null,
+        "hash_matches": null,
+    }))
 }
 
 fn strip_allowed_abs_prefix(

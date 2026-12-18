@@ -34,26 +34,39 @@ export function normalizeProviderId(id: string | null | undefined): ProviderId {
   return 'claude';
 }
 
-/** Safe data-URI conversion for QR SVGs (eliminates dangerouslySetInnerHTML XSS vector). */
+/**
+ * M12-01: Safe data-URI conversion for QR SVGs (eliminates dangerouslySetInnerHTML XSS vector).
+ * Accepts optional leading `<?xml ...?>` declaration emitted by QR encoders before validating `<svg ... </svg>`.
+ */
 export function qrSvgToDataUri(svg: string | null | undefined): string | null {
-  if (!svg || !svg.trim().startsWith('<svg')) return null;
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.trim())}`;
+  if (!svg) return null;
+  let s = svg.trim();
+  if (s.startsWith('<?xml')) {
+    const closeIdx = s.indexOf('?>');
+    if (closeIdx === -1) return null;
+    s = s.slice(closeIdx + 2).trim();
+  }
+  if (!s.startsWith('<svg') || !s.endsWith('</svg>')) return null;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}`;
 }
 
 export interface NextAiRecommendation {
   provider: 'claude' | 'codex' | 'gemini';
   name: string;
+  unavailable: boolean;
   weeklyUsedPct: number | null;
   resetLabel: string | null;
-  source: 'weekly' | 'fallback';
+  source: 'weekly' | 'fallback' | 'none';
   isEstimate: boolean;
   sourceWordPt: string;
   sourceWordEn: string;
+  headlinePt: string;
+  headlineEn: string;
 }
 
 /**
- * Single source of truth for "Which AI to use next?" shared across Now, Health > Limits, and Handoff.
- * Reads weekly quota headroom from the topology snapshot and provenance (`measured`/`reported`/`estimate`) from adaptive.
+ * M12-10: Single source of truth for "Which AI to use next?" shared across Now, Health > Limits, and Handoff.
+ * Never recommends a disconnected AI; returns explicit `unavailable: true` when no provider is connected.
  */
 export function nextAi(
   topology: LiveTopologySnapshot | null | undefined,
@@ -61,11 +74,27 @@ export function nextAi(
   agora: AgoraSnapshot | null | undefined,
   adaptive?: AdaptiveDashboard | null
 ): NextAiRecommendation {
-  const connected: Record<string, boolean> = {
-    claude: setup?.claude_connected ?? true,
-    codex: setup?.codex_connected ?? true,
-    gemini: setup?.gemini_connected ?? true,
+  const connected: Record<'claude' | 'codex' | 'gemini', boolean> = {
+    claude: setup ? setup.claude_connected : true,
+    codex: setup ? setup.codex_connected : true,
+    gemini: setup ? setup.gemini_connected : true,
   };
+  const anyConnected = connected.claude || connected.codex || connected.gemini;
+  if (!anyConnected) {
+    return {
+      provider: 'claude',
+      name: '',
+      unavailable: true,
+      weeklyUsedPct: null,
+      resetLabel: null,
+      source: 'none',
+      isEstimate: false,
+      sourceWordPt: '',
+      sourceWordEn: '',
+      headlinePt: 'Conecte pelo menos uma IA em Ajustes para receber recomendações de rodízio.',
+      headlineEn: 'Connect at least one AI in Settings to get weekly rotation recommendations.',
+    };
+  }
   const provenanceFor = (prov: 'claude' | 'codex' | 'gemini') => {
     const src = adaptive?.weekly_coordinator?.providers.find((p) => p.provider === prov)?.data_source;
     if (src === 'live_telemetry') {
@@ -79,7 +108,7 @@ export function nextAi(
   const weekly = (topology?.providers ?? []).filter(
     (p) =>
       (p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini') &&
-      connected[p.provider] !== false &&
+      connected[p.provider as 'claude' | 'codex' | 'gemini'] &&
       typeof p.weekly_used_pct === 'number'
   );
   if (weekly.length > 0) {
@@ -87,26 +116,41 @@ export function nextAi(
       (a.weekly_used_pct ?? 100) <= (b.weekly_used_pct ?? 100) ? a : b
     );
     const prov = normalizeProviderId(best.provider) as 'claude' | 'codex' | 'gemini';
+    const name = providerName(prov);
+    const p = provenanceFor(prov);
     return {
       provider: prov,
-      name: providerName(prov),
+      name,
+      unavailable: false,
       weeklyUsedPct: Math.round(best.weekly_used_pct ?? 0),
       resetLabel: best.reset_countdown_pt || best.reset_day_label_pt || null,
       source: 'weekly',
-      ...provenanceFor(prov),
+      ...p,
+      headlinePt: `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
+      headlineEn: `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
     };
   }
-  const fallbackId = normalizeProviderId(
-    agora?.coolest_provider_id || agora?.coolest_provider || 'codex'
-  );
-  const prov = fallbackId === 'local' ? 'codex' : fallbackId;
+  const rawFallback = normalizeProviderId(agora?.coolest_provider_id || agora?.coolest_provider || 'codex');
+  const candidate = rawFallback === 'local' ? 'codex' : rawFallback;
+  const prov: 'claude' | 'codex' | 'gemini' = connected[candidate]
+    ? candidate
+    : connected.codex
+      ? 'codex'
+      : connected.claude
+        ? 'claude'
+        : 'gemini';
+  const name = providerName(prov);
+  const p = provenanceFor(prov);
   return {
     provider: prov,
-    name: providerName(prov),
+    name,
+    unavailable: false,
     weeklyUsedPct: null,
     resetLabel: null,
     source: 'fallback',
-    ...provenanceFor(prov),
+    ...p,
+    headlinePt: `${name} está mais livre agora (${p.sourceWordPt}). Use em seguida.`,
+    headlineEn: `${name} is the least busy right now (${p.sourceWordEn}). Use it next.`,
   };
 }
 
@@ -118,24 +162,44 @@ export interface ReconciledSavings {
   cliFilterUsd: number;
   localNetLedgerUsd: number;
   isReconciled: boolean;
+  windowDays: number;
 }
 
 /**
- * Single reconciled savings figure shared by Now cards, the Savings drawer, Costs, and Limits.
- * Explicitly accounts for Review & Rework and Electricity so the breakdown sums to the cent.
+ * M12-03 + M12-04: Single cent-exact, time-windowed reconciled savings selector shared by Now,
+ * the Savings drawer, and Health > Costs.
+ * - Reads matching windowed adaptive totals (`summary_totals_7d` / `summary_totals_30d`) so 7d/30d never mixes lifetime runs!
+ * - Reconciles displayed integer cents so `localGross + cliFilter - reviewRework - power === totalSaved` to $0.00!
+ * - Preserves honest negative net savings instead of clamping them to $0.
  */
 export function savedUsd(
   economics: EconomicsReport | null | undefined,
-  adaptive: AdaptiveDashboard | null | undefined
+  adaptive: AdaptiveDashboard | null | undefined,
+  windowDays: 7 | 30 = 30
 ): ReconciledSavings {
-  const cli = Math.round((economics?.savings.cli_and_context_savings_usd ?? 0) * 100) / 100;
-  if (adaptive?.summary_totals && adaptive.summary_totals.total_trajectories > 0) {
-    const grossC = Math.round(adaptive.summary_totals.total_gross_usd * 100);
-    const revC = Math.round(adaptive.summary_totals.total_review_rework_usd * 100);
-    const pwrC = Math.round(adaptive.summary_totals.total_energy_usd * 100);
-    const netLedgerC = Math.round(adaptive.summary_totals.total_net_roi_usd * 100);
-    const cliC = Math.round(cli * 100);
-    const totalC = Math.max(0, netLedgerC + cliC);
+  const cliC = Math.round((economics?.savings.cli_and_context_savings_usd ?? 0) * 100);
+  const totals =
+    windowDays === 7
+      ? adaptive?.summary_totals_7d ?? adaptive?.summary_totals
+      : adaptive?.summary_totals_30d ?? adaptive?.summary_totals;
+
+  if (totals) {
+    let grossC = Math.round(totals.total_gross_usd * 100);
+    let revC = Math.round(totals.total_review_rework_usd * 100);
+    const pwrC = Math.round(totals.total_energy_usd * 100);
+    const netLedgerC = Math.round(totals.total_net_roi_usd * 100);
+    // Absorb at most ±1¢ display rounding drift across components so displayed lines ALWAYS sum exact to netLedgerC!
+    const diffC = netLedgerC - (grossC - revC - pwrC);
+    if (diffC !== 0) {
+      if (grossC >= revC && grossC + diffC >= 0) {
+        grossC += diffC;
+      } else if (revC - diffC >= 0) {
+        revC -= diffC;
+      } else {
+        grossC += diffC;
+      }
+    }
+    const totalC = netLedgerC + cliC;
     return {
       totalSavedUsd: totalC / 100,
       localGrossUsd: grossC / 100,
@@ -144,19 +208,22 @@ export function savedUsd(
       cliFilterUsd: cliC / 100,
       localNetLedgerUsd: netLedgerC / 100,
       isReconciled: true,
+      windowDays,
     };
   }
-  const gross = economics?.savings.local_gpu_savings_usd ?? 0;
-  const pwr = economics?.savings.local_gpu_power_usd ?? 0;
-  const direct = economics?.savings.direct_equinox_saved_usd ?? Math.max(0, gross + cli - pwr);
+  const grossC = Math.round((economics?.savings.local_gpu_savings_usd ?? 0) * 100);
+  const pwrC = Math.round((economics?.savings.local_gpu_power_usd ?? 0) * 100);
+  const netLocalC = grossC - pwrC;
+  const totalC = netLocalC + cliC;
   return {
-    totalSavedUsd: Math.round(direct * 100) / 100,
-    localGrossUsd: Math.round(gross * 100) / 100,
+    totalSavedUsd: totalC / 100,
+    localGrossUsd: grossC / 100,
     reviewReworkUsd: 0,
-    powerUsd: Math.round(pwr * 100) / 100,
-    cliFilterUsd: cli,
-    localNetLedgerUsd: Math.round((gross - pwr) * 100) / 100,
+    powerUsd: pwrC / 100,
+    cliFilterUsd: cliC / 100,
+    localNetLedgerUsd: netLocalC / 100,
     isReconciled: false,
+    windowDays,
   };
 }
 
@@ -422,21 +489,66 @@ export function laneView(
 
 export type VerifyStrengthKind = 'tests' | 'build' | 'lint' | 'whitespace' | 'custom' | 'none';
 
-/** Codex M11-05 + Critic §2.2: Never overstate a `git diff --check` as full test verification! */
-export function verifyStrength(verifyCmd: string | null | undefined): VerifyStrengthKind {
-  const c = (verifyCmd || '').trim().toLowerCase();
-  if (!c) return 'none';
-  if (/\bgit\s+diff\s+--check\b/.test(c)) return 'whitespace';
-  if (/\b(cargo\s+test|vitest|jest|pytest|go\s+test|npm\s+test|node\s+--test|phpunit|rspec|playwright)\b/.test(c)) {
+/**
+ * Codex M11-05 + M12-06: Conservative verification strength classifier.
+ * - Never overstates `git diff --check`, `echo pytest`, or `cargo test --no-run` as full test execution!
+ * - Splits compound `&&`/`||`/`;` pipelines and takes the strongest genuine command.
+ */
+function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
+  const s = seg
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
+  if (!s) return 'none';
+  if (/^(?:echo|printf|true|:|exit|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
+  if (/^git\s+diff\b.*--check\b/.test(s)) return 'whitespace';
+  if (/^cargo\s+test\b/.test(s)) {
+    if (/(?:^|\s)(?:--no-run|--list)\b/.test(s)) return 'build';
     return 'tests';
   }
-  if (/\b(cargo\s+build|cargo\s+check|tsc|vite\s+build|npm\s+run\s+build|next\s+build|webpack|go\s+build)\b/.test(c)) {
+  if (
+    /^(?:(?:npx|pnpm|yarn|bun)\s+(?:run\s+)?)?(?:vitest|jest|playwright)\b/.test(s) ||
+    /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\b|:)/.test(s) ||
+    /^(?:(?:python3?|py|uv\s+run)\s+(?:-m\s+)?)?pytest\b/.test(s) ||
+    /^(?:go\s+test|node\s+--test|phpunit|rspec|dotnet\s+test)\b/.test(s)
+  ) {
+    if (/(?:^|\s)(?:--dry-run|--list|--collect-only|--help)\b/.test(s)) return 'custom';
+    return 'tests';
+  }
+  if (
+    /^(?:cargo\s+(?:build|check)|(?:npx\s+)?tsc|vite\s+build|(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|typecheck)|next\s+build|webpack|go\s+build)\b/.test(
+      s
+    )
+  ) {
     return 'build';
   }
-  if (/\b(eslint|clippy|ruff|flake8|node\s+--check|prettier|biome|stylelint)\b/.test(c)) {
+  if (
+    /^(?:(?:npx|pnpm|yarn|bun)\s+)?(?:eslint|prettier|biome|stylelint|ruff|flake8|mypy)\b/.test(s) ||
+    /^(?:cargo\s+clippy|node\s+--check)\b/.test(s)
+  ) {
     return 'lint';
   }
   return 'custom';
+}
+
+export function verifyStrength(verifyCmd: string | null | undefined): VerifyStrengthKind {
+  const raw = (verifyCmd || '').trim();
+  if (!raw) return 'none';
+  const segments = raw.split(/\s*(?:&&|\|\||;)\s*/).filter(Boolean);
+  const rank: Record<VerifyStrengthKind, number> = {
+    tests: 5,
+    build: 4,
+    lint: 3,
+    whitespace: 2,
+    custom: 1,
+    none: 0,
+  };
+  let best: VerifyStrengthKind = 'none';
+  for (const seg of segments) {
+    const kind = classifySingleVerifySegment(seg);
+    if (rank[kind] > rank[best]) best = kind;
+  }
+  return best;
 }
 
 export interface RunVerdictInfo {
