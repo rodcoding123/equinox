@@ -110,10 +110,12 @@ async fn dispatch_tool_call(
                     .unwrap_or(false)
                     || !cfg.local_engine.endpoint.trim().is_empty();
                 if has_local {
-                    let model_label = if cfg.local_engine.model.trim().is_empty() {
+                    // M-07: Display the effective coder model matching the coder-based adaptive allowances!
+                    let coder_name = cfg.local_engine.coder_model_name();
+                    let model_label = if coder_name.is_empty() {
                         "local GPU model".to_string()
                     } else {
-                        cfg.local_engine.model.clone()
+                        coder_name.to_string()
                     };
                     let is_maximum = cfg.routing.offload_mode == "maximum";
                     let adaptive_directive = crate::adaptive::build_provider_directive(db, &cfg, caller);

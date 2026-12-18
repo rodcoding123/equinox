@@ -455,14 +455,17 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
     let local_queue_busy = !crate::worker::queue_is_empty();
     let b = &cfg.resource_budget;
 
-    // P2 Placement-Aware VRAM Isolation: ONLY drop RAM floor to 0.7 GB when the active coder model
-    // is verified `ModelPlacement::VramOnly` with 0 MiB estimated RAM spill! External Magnitude MoE
-    // (`VramRam` / `VramRamNvme` / `Unknown`) NEVER enters the pure-VRAM exemption!
+    // P2 + M-03 Placement-Aware VRAM Isolation: ONLY drop RAM floor to 0.7 GB when the active coder model
+    // is NOT a Magnitude endpoint, is classified `ModelPlacement::VramOnly` with 0 MiB estimated RAM spill,
+    // AND free VRAM has comfortable headroom above the estimated model footprint!
+    let coder_cfg = cfg.local_engine.for_coder_role();
     let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
     let model_placement = cfg.estimated_model_placement(vram_total_mb);
     let estimated_spill_mb = cfg.estimated_ram_spill_mb(vram_total_mb);
     let estimated_ram_spill_gb = ((estimated_spill_mb as f32 / 1024.0) * 10.0).round() / 10.0;
+    let is_magnitude_coder = config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let pure_vram_model = hw.gpu.is_some()
+        && !is_magnitude_coder
         && model_placement == config::ModelPlacement::VramOnly
         && estimated_spill_mb == 0
         && vram_free_gb.unwrap_or(0.0) >= 2.2;

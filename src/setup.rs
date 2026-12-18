@@ -96,6 +96,9 @@ pub struct DualLaneConfigReq {
     pub coder_backend: Option<String>,
     #[serde(default)]
     pub clear_coder_lane: bool,
+    /// H-01: Must be explicitly set `true` (and `coder_backend = "custom"`) to allow a non-loopback endpoint.
+    #[serde(default)]
+    pub allow_remote_endpoint: bool,
 }
 
 pub const MAGNITUDE_PRIVACY_NOTE_PT: &str =
@@ -103,18 +106,49 @@ pub const MAGNITUDE_PRIVACY_NOTE_PT: &str =
 pub const MAGNITUDE_PRIVACY_NOTE_EN: &str =
     "Transparency: Magnitude sends an hourly install-ID & hardware check. For 100% offline zero-telemetry inference, keep Ollama or llama-server.";
 
-fn validate_local_http_endpoint(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err(anyhow!(
-            "Endpoint inválido `{trimmed}` — use uma URL `http://` ou `https://`."
-        ));
+/// M-06: Ensures an explicit `coder_backend` hint agrees with the resolved `coder_endpoint`.
+pub fn validate_backend_endpoint_consistency(backend: &str, endpoint: &str) -> Result<()> {
+    match backend.trim().to_ascii_lowercase().as_str() {
+        "magnitude" => {
+            if !config::LocalEngineConfig::is_magnitude_endpoint(endpoint) {
+                return Err(anyhow!(
+                    "Inconsistência Dual-Lane: backend `magnitude` exige porta `:10100` ou path `/inference/v1` (recebido `{endpoint}`)."
+                ));
+            }
+        }
+        "ollama" => {
+            if !config::LocalEngineConfig::is_ollama_endpoint(endpoint) {
+                return Err(anyhow!(
+                    "Inconsistência Dual-Lane: backend `ollama` exige porta `:11434` (recebido `{endpoint}`)."
+                ));
+            }
+        }
+        "llama-server" => {
+            if !config::LocalEngineConfig::is_llama_server_endpoint(endpoint) {
+                return Err(anyhow!(
+                    "Inconsistência Dual-Lane: backend `llama-server` exige porta `:8080` (recebido `{endpoint}`)."
+                ));
+            }
+        }
+        "lm-studio" => {
+            if !config::LocalEngineConfig::is_lm_studio_endpoint(endpoint) {
+                return Err(anyhow!(
+                    "Inconsistência Dual-Lane: backend `lm-studio` exige porta `:1234` (recebido `{endpoint}`)."
+                ));
+            }
+        }
+        "custom" => {}
+        other => {
+            return Err(anyhow!(
+                "Backend coder inválido `{other}` — use `ollama`, `magnitude`, `llama-server`, `lm-studio` ou `custom`."
+            ));
+        }
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(anyhow!("Endpoint inválido `{trimmed}` — contém espaços ou caracteres de controle."));
-    }
-    Ok(EquinoxConfig::normalize_local_endpoint(trimmed, "external"))
+    Ok(())
+}
+
+fn validate_local_http_endpoint(raw: &str, require_loopback: bool) -> Result<String> {
+    config::LocalEngineConfig::parse_and_validate_endpoint(raw, "external", require_loopback)
 }
 
 pub async fn configure_dual_lane(
@@ -123,14 +157,6 @@ pub async fn configure_dual_lane(
     tx: &broadcast::Sender<String>,
     req: DualLaneConfigReq,
 ) -> Result<config::LocalEngineConfig> {
-    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ep) => Some(validate_local_http_endpoint(ep)?),
-        None => None,
-    };
-    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ep) => Some(validate_local_http_endpoint(ep)?),
-        None => None,
-    };
     let norm_coder_backend = req
         .coder_backend
         .as_deref()
@@ -144,15 +170,43 @@ pub async fn configure_dual_lane(
         }
     }
 
+    // H-01: Local presets strictly require loopback endpoints; remote URLs are allowed ONLY when
+    // `allow_remote_endpoint == true` AND `coder_backend == "custom"`.
+    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep, !req.allow_remote_endpoint)?),
+        None => None,
+    };
+    let coder_require_loopback = !(req.allow_remote_endpoint && norm_coder_backend.as_deref() == Some("custom"));
+    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep, coder_require_loopback)?),
+        None => None,
+    };
+
+    if let (Some(b), Some(ep)) = (norm_coder_backend.as_deref(), norm_coder_ep.as_deref()) {
+        validate_backend_endpoint_consistency(b, ep)?;
+    }
+
     let saved = {
         let mut cfg = cfg_lock.write().await;
         cfg.mutate_locked(|c| {
+            let prev_primary_origin = config::LocalEngineConfig::endpoint_origin(&c.local_engine.endpoint);
+            let prev_coder_origin = c
+                .local_engine
+                .coder_endpoint
+                .as_deref()
+                .and_then(config::LocalEngineConfig::endpoint_origin);
+
             if let Some(ref ep) = norm_primary_ep {
                 c.local_engine.endpoint = ep.clone();
                 if config::LocalEngineConfig::is_magnitude_endpoint(ep) {
                     c.local_engine.mode = "external".to_string();
-                } else if ep.contains(":11434") && c.local_engine.mode == "managed_llama_server" {
+                } else if config::LocalEngineConfig::is_ollama_endpoint(ep)
+                    && c.local_engine.mode == "managed_llama_server"
+                {
                     c.local_engine.mode = "auto".to_string();
+                }
+                if config::LocalEngineConfig::endpoint_origin(ep) != prev_primary_origin {
+                    c.local_engine.api_key = None;
                 }
             }
             if let Some(ref pm) = req.primary_model {
@@ -165,24 +219,49 @@ pub async fn configure_dual_lane(
                 c.local_engine.coder_model = None;
                 c.local_engine.coder_endpoint = None;
                 c.local_engine.coder_backend = None;
+                c.local_engine.coder_api_key = None;
             } else {
                 if let Some(ref cm) = req.coder_model {
                     let t = cm.trim();
                     c.local_engine.coder_model = if t.is_empty() { None } else { Some(t.to_string()) };
                 }
+                // M-06: Changing `coder_backend` without an explicit `coder_endpoint` ALWAYS updates
+                // to the new backend's canonical endpoint instead of preserving a stale endpoint!
                 if let Some(ref cep) = norm_coder_ep {
                     c.local_engine.coder_endpoint = Some(cep.clone());
-                } else if norm_coder_backend.as_deref() == Some("magnitude") {
-                    c.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".to_string());
-                } else if norm_coder_backend.as_deref() == Some("ollama") {
-                    c.local_engine.coder_endpoint = Some("http://127.0.0.1:11434/v1".to_string());
+                } else if let Some(ref b) = norm_coder_backend {
+                    if let Some(default_ep) = config::LocalEngineConfig::default_endpoint_for_backend(b) {
+                        c.local_engine.coder_endpoint = Some(default_ep.to_string());
+                    } else if b == "custom" {
+                        // Keep existing custom endpoint ONLY if one is already set; otherwise require explicit URL!
+                        if c.local_engine.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                            return Err(anyhow!(
+                                "Backend `custom` exige informar um `coder_endpoint` explícito."
+                            ));
+                        }
+                    }
                 }
-                if norm_coder_backend.is_some() {
-                    c.local_engine.coder_backend = norm_coder_backend.clone();
+                if let Some(ref b) = norm_coder_backend {
+                    c.local_engine.coder_backend = Some(b.clone());
                 } else if let Some(ref cep) = c.local_engine.coder_endpoint {
                     c.local_engine.coder_backend = Some(
                         config::LocalEngineConfig::backend_kind_for_endpoint(cep, "external").to_string(),
                     );
+                }
+                // Final consistency guard against any retained stale combination (`M-06`)
+                if let (Some(ref b), Some(ref cep)) = (
+                    c.local_engine.coder_backend.as_deref(),
+                    c.local_engine.coder_endpoint.as_deref(),
+                ) {
+                    validate_backend_endpoint_consistency(b, cep)?;
+                }
+                let next_coder_origin = c
+                    .local_engine
+                    .coder_endpoint
+                    .as_deref()
+                    .and_then(config::LocalEngineConfig::endpoint_origin);
+                if next_coder_origin != prev_coder_origin {
+                    c.local_engine.coder_api_key = None;
                 }
             }
             Ok(c.local_engine.clone())
@@ -193,7 +272,7 @@ pub async fn configure_dual_lane(
     crate::warm_cache::evict_prefix("setup");
     crate::warm_cache::evict_prefix("topology");
     crate::warm_cache::evict_prefix("adaptive");
-    crate::warm_cache::evict_prefix("models");
+    crate::warm_cache::evict_prefix("models:");
     let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
     Ok(saved)
 }
@@ -252,7 +331,7 @@ pub async fn get_setup_status(
         .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
     let magnitude_models = mag_backend.map(|b| b.models.clone()).unwrap_or_default();
     let magnitude_hardware = if magnitude_installed || magnitude_online {
-        config::probe_magnitude_hardware_cached()
+        config::probe_magnitude_hardware_cached_async().await
     } else {
         None
     };
@@ -530,29 +609,31 @@ pub async fn recommend_catalog(
 ) -> catalog::CatalogResponse {
     let hw = config::detect_hardware();
     let eng_st = engine.status(&cfg.local_engine).await;
-    let mut installed_models = if which_binary("ollama").is_some() {
+    let installed_ollama = if which_binary("ollama").is_some() {
         detect_ollama_models().await
     } else {
         vec![]
     };
-    if let Some(mag) = eng_st.discovered_backends.iter().find(|b| {
-        b.online && (b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
-    }) {
-        for m in &mag.models {
-            if !installed_models.iter().any(|x| x.eq_ignore_ascii_case(m)) {
-                installed_models.push(m.clone());
-            }
-        }
-    }
+    let installed_magnitude: Vec<String> = eng_st
+        .discovered_backends
+        .iter()
+        .find(|b| {
+            b.online
+                && (b.name == "magnitude"
+                    || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
+        })
+        .map(|b| b.models.clone())
+        .unwrap_or_default();
     let active_display = if !cfg.local_engine.coder_model_name().is_empty() {
         cfg.local_engine.coder_model_name().to_string()
     } else {
         eng_st.active_model.clone()
     };
-    let base = catalog::recommend_for_hardware(
+    let base = catalog::recommend_for_hardware_with_backends(
         &hw,
         use_case,
-        &installed_models,
+        &installed_ollama,
+        &installed_magnitude,
         &active_display,
         has_qwen4_fable_files(),
     );
@@ -560,7 +641,7 @@ pub async fn recommend_catalog(
         db,
         cfg,
         base,
-        &installed_models,
+        &installed_ollama,
         &active_display,
         force_refresh,
     )
@@ -597,7 +678,8 @@ pub async fn search_hf_models_for_hardware(
     .await
 }
 
-/// Unified 1-click installer/activator for ANY catalog model (Ollama streaming pull OR auto llama-server CUDA + Qwen4 Fable-5 + PLE).
+/// Unified 1-click installer/activator for ANY catalog model (Ollama streaming pull, Magnitude Dual-Lane, OR auto llama-server CUDA + Qwen4 Fable-5 + PLE).
+#[allow(dead_code)]
 pub async fn install_or_activate_model(
     model_id: &str,
     cfg_lock: Arc<RwLock<EquinoxConfig>>,
@@ -606,10 +688,132 @@ pub async fn install_or_activate_model(
     db: Db,
     tx: broadcast::Sender<String>,
 ) -> Result<InstallJobState> {
-    // Allow instant switching to ANY already-installed Ollama model (even if not in the curated 9-model catalog, e.g. qwen2.5:1.5b)
+    install_or_activate_model_with_backend(model_id, None, None, cfg_lock, engine, job, db, tx).await
+}
+
+/// M-10 + M-12: Backend-qualified model installer/activator so shootout winners on Magnitude, LM Studio,
+/// or llama-server NEVER enter the Ollama download path, and Magnitude activation accurately reports
+/// whether the daemon is online AND the requested model is actually available!
+#[allow(clippy::too_many_arguments)]
+pub async fn install_or_activate_model_with_backend(
+    model_id: &str,
+    backend_hint: Option<&str>,
+    endpoint_hint: Option<&str>,
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    job: Arc<RwLock<InstallJobState>>,
+    db: Db,
+    tx: broadcast::Sender<String>,
+) -> Result<InstallJobState> {
+    let norm_hint = backend_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    // M-10: Explicit non-Ollama backend activation (e.g. AutoResearch winner on Magnitude / LM Studio / llama-server)
+    if let Some(ref bh) = norm_hint {
+        if matches!(bh.as_str(), "magnitude" | "lm-studio" | "llama-server" | "custom") {
+            let trimmed = model_id.trim();
+            if trimmed.is_empty() || trimmed.len() > 180 {
+                return Err(anyhow!("Identificador de modelo inválido: `{model_id}`."));
+            }
+            let target_ep = endpoint_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| config::LocalEngineConfig::default_endpoint_for_backend(bh).map(str::to_string));
+            let saved = configure_dual_lane(
+                &cfg_lock,
+                &engine,
+                &tx,
+                DualLaneConfigReq {
+                    primary_endpoint: None,
+                    primary_model: None,
+                    coder_model: Some(trimmed.to_string()),
+                    coder_endpoint: target_ep.clone(),
+                    coder_backend: Some(bh.clone()),
+                    clear_coder_lane: false,
+                    allow_remote_endpoint: false,
+                },
+            )
+            .await?;
+            let resolved_ep = saved.for_coder_role().endpoint;
+            let eng_st = engine.status(&saved).await;
+            let matched_backend = eng_st
+                .discovered_backends
+                .iter()
+                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&resolved_ep));
+            let online = matched_backend.is_some();
+            let model_present = matched_backend
+                .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed)))
+                .unwrap_or(false);
+            let (step, msg) = if bh == "magnitude" {
+                if online && model_present {
+                    (
+                        "Faixa Coder Magnitude pronta!".to_string(),
+                        format!(
+                            "{trimmed} pronto na faixa Coder via Magnitude ({resolved_ep}) com exclusão mútua de VRAM."
+                        ),
+                    )
+                } else if online {
+                    (
+                        "Configurado (modelo pendente no Magnitude)".to_string(),
+                        format!(
+                            "Magnitude online em {resolved_ep}, mas `{trimmed}` não consta em /models. Rode `magnitude pull {trimmed}`."
+                        ),
+                    )
+                } else {
+                    (
+                        "Configurado (Magnitude offline)".to_string(),
+                        format!(
+                            "{trimmed} salvo na faixa Coder ({resolved_ep}), mas o daemon Magnitude está offline. Inicie com `magnitude serve` e garanta `magnitude pull {trimmed}`."
+                        ),
+                    )
+                }
+            } else if online && model_present {
+                (
+                    format!("Faixa Coder ({bh}) pronta!"),
+                    format!("{trimmed} ativado na faixa Coder via {bh} ({resolved_ep})."),
+                )
+            } else {
+                (
+                    format!("Faixa Coder ({bh}) configurada"),
+                    format!("{trimmed} salvo na faixa Coder via {bh} ({resolved_ep}). Verifique se o servidor local está online com o modelo carregado."),
+                )
+            };
+            let done = InstallJobState {
+                state: "done".to_string(),
+                percent: 100,
+                step,
+                message: msg,
+            };
+            *job.write().await = done.clone();
+            let _ = db.log_event(
+                "engine",
+                "local",
+                &format!("Faixa Coder ({bh}): {trimmed}"),
+                &resolved_ep,
+                0,
+                0,
+            );
+            let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+            return Ok(done);
+        }
+    }
+
+    // Allow instant switching to ANY already-installed Ollama model (even if not in the curated catalog, e.g. qwen2.5:1.5b)
     let catalog_spec = catalog::all_models()
         .into_iter()
-        .find(|m| m.id == model_id || m.source_ref == model_id);
+        .find(|m| {
+            let id_match = m.id == model_id || m.source_ref == model_id;
+            if !id_match {
+                return false;
+            }
+            match norm_hint.as_deref() {
+                Some("ollama") => m.install_method == "ollama",
+                Some("magnitude") => m.install_method == "magnitude",
+                _ => true,
+            }
+        });
 
     let spec = if let Some(found) = catalog_spec {
         found
@@ -690,9 +894,10 @@ pub async fn install_or_activate_model(
         }
     };
 
-    // P1/P3: Magnitude catalog models wire cleanly into the Dual-Lane Coder route (`:10100/inference/v1`)
-    // preserving the fast VRAM primary model, and NEVER execute `ollama pull` or remote shell pipes!
+    // P1/P3 + M-12: Magnitude catalog models wire cleanly into the Dual-Lane Coder route (`:10100/inference/v1`)
+    // preserving the fast VRAM primary model, and accurately distinguish `ready` vs `pending_model` vs `offline`!
     if spec.install_method == "magnitude" {
+        let target_ep = "http://127.0.0.1:10100/inference/v1".to_string();
         let saved = configure_dual_lane(
             &cfg_lock,
             &engine,
@@ -701,35 +906,51 @@ pub async fn install_or_activate_model(
                 primary_endpoint: None,
                 primary_model: None,
                 coder_model: Some(spec.source_ref.clone()),
-                coder_endpoint: Some("http://127.0.0.1:10100/inference/v1".to_string()),
+                coder_endpoint: Some(target_ep.clone()),
                 coder_backend: Some("magnitude".to_string()),
                 clear_coder_lane: false,
+                allow_remote_endpoint: false,
             },
         )
         .await?;
         let eng_st = engine.status(&saved).await;
-        let mag_online = eng_st.discovered_backends.iter().any(|b| {
-            b.online && (b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
-        });
-        let msg = if mag_online {
-            format!(
-                "{} configurado na faixa Coder via Magnitude (:10100/inference/v1) com exclusão mútua de VRAM.",
-                spec.name
+        let mag_backend = eng_st
+            .discovered_backends
+            .iter()
+            .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&target_ep));
+        let mag_online = mag_backend.is_some();
+        let model_listed = mag_backend
+            .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(&spec.source_ref)))
+            .unwrap_or(false);
+        let (step, msg) = if mag_online && model_listed {
+            (
+                "Faixa Coder Magnitude pronta!".to_string(),
+                format!(
+                    "{} pronto na faixa Coder via Magnitude (:10100/inference/v1) com exclusão mútua de VRAM.",
+                    spec.name
+                ),
+            )
+        } else if mag_online {
+            (
+                "Configurado (modelo pendente no Magnitude)".to_string(),
+                format!(
+                    "Magnitude online em :10100/inference/v1, mas `{}` ainda não aparece em /models. Rode `magnitude pull {}`.",
+                    spec.source_ref, spec.source_ref
+                ),
             )
         } else {
-            format!(
-                "{} configurado na faixa Coder via Magnitude (:10100/inference/v1). Inicie o daemon com `magnitude serve` (e baixe o modelo com `magnitude pull {}`).",
-                spec.name, spec.source_ref
+            (
+                "Configurado (Magnitude offline)".to_string(),
+                format!(
+                    "{} salvo na faixa Coder via Magnitude (:10100/inference/v1), mas o daemon está offline. Inicie com `magnitude serve` e baixe com `magnitude pull {}`.",
+                    spec.name, spec.source_ref
+                ),
             )
         };
         let done = InstallJobState {
             state: "done".to_string(),
             percent: 100,
-            step: if mag_online {
-                "Faixa Coder Magnitude ativa!".to_string()
-            } else {
-                "Configurado (aguardando Magnitude)".to_string()
-            },
+            step,
             message: msg,
         };
         *job.write().await = done.clone();
@@ -968,8 +1189,22 @@ pub async fn install_or_activate_model(
 
 /// Permanently removes an installed local model (Ollama model or managed Qwen4 Fable-5 folder)
 /// to reclaim SSD space, unloading it first if active and safely switching to another installed model.
+#[allow(dead_code)]
 pub async fn uninstall_model(
     model_id: &str,
+    cfg_lock: Arc<RwLock<EquinoxConfig>>,
+    engine: LocalEngineManager,
+    db: Db,
+    tx: broadcast::Sender<String>,
+) -> Result<Value> {
+    uninstall_model_with_backend(model_id, None, cfg_lock, engine, db, tx).await
+}
+
+/// H-05: Backend-qualified disk uninstaller — strictly rejects Magnitude / external non-Ollama
+/// models server-side so a Magnitude uninstall can NEVER delete an Ollama model!
+pub async fn uninstall_model_with_backend(
+    model_id: &str,
+    backend_hint: Option<&str>,
     cfg_lock: Arc<RwLock<EquinoxConfig>>,
     engine: LocalEngineManager,
     db: Db,
@@ -979,10 +1214,47 @@ pub async fn uninstall_model(
     if trimmed.is_empty() {
         return Err(anyhow!("Informe qual modelo deseja remover."));
     }
+    let norm_backend = backend_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    // H-05: Reject Magnitude or unsupported external backends unconditionally BEFORE touching Ollama!
+    if norm_backend.as_deref() == Some("magnitude") {
+        return Err(anyhow!(
+            "Remoção de disco para modelos Magnitude (`{trimmed}`) não é gerenciada pelo Ollama. Remova manualmente via CLI do Magnitude ou limpe a faixa Coder em Ajustes."
+        ));
+    }
+    if let Some(ref b) = norm_backend {
+        if matches!(b.as_str(), "lm-studio" | "custom") {
+            return Err(anyhow!(
+                "Remoção de disco pelo Equinox suporta apenas modelos Ollama e Qwen4 gerenciado (backend recebido: `{b}`)."
+            ));
+        }
+    }
 
     let catalog_spec = catalog::all_models()
         .into_iter()
-        .find(|m| m.id == trimmed || m.source_ref == trimmed);
+        .find(|m| {
+            let hit = m.id == trimmed || m.source_ref == trimmed;
+            if !hit {
+                return false;
+            }
+            match norm_backend.as_deref() {
+                Some("ollama") => m.install_method == "ollama",
+                Some("llama-server") => m.install_method == "llama_server_qwen4",
+                _ => true,
+            }
+        });
+
+    if catalog_spec
+        .as_ref()
+        .map(|s| s.install_method == "magnitude")
+        .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "O modelo `{trimmed}` pertence ao backend Magnitude e não pode ser removido via Ollama. Remova manualmente pelo CLI do Magnitude ou limpe a faixa Coder em Ajustes."
+        ));
+    }
 
     let is_qwen4_managed = trimmed.eq_ignore_ascii_case("qwen4-fable5")
         || trimmed.to_ascii_lowercase().contains("fable-5")
@@ -3389,25 +3661,66 @@ pub async fn run_onboard_cli(
     if let Some(pref_raw) = local_engine.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         match pref_raw.as_str() {
             "magnitude" => {
+                // M-12: Resolve a compatible Magnitude coder model (from live `/models` if online, else hardware-appropriate catalog pick)
+                let engine_probe = LocalEngineManager::new(&cfg.local_engine);
+                let mut probe_cfg = cfg.local_engine.clone();
+                probe_cfg.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".to_string());
+                let backends = engine_probe.probe_backends_loopback(&probe_cfg).await;
+                let mag_b = backends.iter().find(|b| {
+                    b.online && b.endpoint.eq_ignore_ascii_case("http://127.0.0.1:10100/inference/v1")
+                });
+                let default_mag_model = if hw.ram_total_mb >= 56_000 {
+                    "qwen3-next-80b-a3b"
+                } else {
+                    "qwen3-coder-30b-a3b"
+                };
+                let resolved_coder_model = mag_b
+                    .and_then(|b| b.models.first().cloned())
+                    .unwrap_or_else(|| default_mag_model.to_string());
+                let mag_online = mag_b.is_some();
+                let mag_model_ready = mag_b
+                    .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(&resolved_coder_model)))
+                    .unwrap_or(false);
+
                 cfg.mutate_locked(|c| {
                     c.local_engine.coder_backend = Some("magnitude".to_string());
                     c.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".to_string());
+                    c.local_engine.coder_model = Some(resolved_coder_model.clone());
+                    c.local_engine.coder_api_key = None;
                     Ok(())
                 })?;
-                lines.push("  ✓ local-engine: Dual-Lane coder routed to Magnitude (`http://127.0.0.1:10100/inference/v1`)".to_string());
+                let status_tag = if mag_online && mag_model_ready {
+                    "online & model ready"
+                } else if mag_online {
+                    "daemon online (model pending pull)"
+                } else if which_binary("magnitude").is_some() {
+                    "CLI installed, daemon offline (`magnitude serve`)"
+                } else {
+                    "configured, CLI not installed (https://magnitude.dev)"
+                };
+                lines.push(format!(
+                    "  ✓ local-engine: Dual-Lane coder -> Magnitude (`http://127.0.0.1:10100/inference/v1`, model `{resolved_coder_model}`, status: {status_tag})"
+                ));
                 lines.push(format!("  ℹ privacy: {}", MAGNITUDE_PRIVACY_NOTE_EN));
             }
             "ollama" => {
+                // M-12: Clear any stale Magnitude/external coder override so 100% offline zero-telemetry claim is truthful!
                 cfg.mutate_locked(|c| {
                     c.local_engine.mode = "auto".to_string();
                     c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                    c.local_engine.coder_backend = None;
+                    c.local_engine.coder_endpoint = None;
+                    c.local_engine.coder_model = None;
+                    c.local_engine.coder_api_key = None;
                     Ok(())
                 })?;
-                lines.push("  ✓ local-engine: primary engine set to Ollama (`http://127.0.0.1:11434/v1`, 100% offline)".to_string());
+                lines.push("  ✓ local-engine: primary engine set to Ollama (`http://127.0.0.1:11434/v1`, coder lane cleared, 100% offline zero-telemetry)".to_string());
             }
             "auto" => {}
             other => {
-                lines.push(format!("  ! local-engine: unrecognized `{other}` (expected auto | ollama | magnitude); keeping existing config"));
+                return Err(anyhow!(
+                    "Invalid `--local-engine` preset `{other}` — expected `auto`, `ollama`, or `magnitude`."
+                ));
             }
         }
     }
@@ -3873,6 +4186,133 @@ mod tests {
         assert!(std::fs::read_to_string(&proto_md).unwrap().contains(TERSE_BEGIN));
         let ev = rx.try_recv().expect("SSE setup_updated must be emitted");
         assert!(ev.contains("\"terse_mode\":\"ultra\""));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn magnitude_cycle2_dual_lane_validation_and_uninstall_guard() {
+        let dir = std::env::temp_dir().join(format!("eq_mag_c2_setup_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("setup.db")).unwrap();
+        let mut init_cfg = EquinoxConfig::default();
+        init_cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        init_cfg.local_engine.model = "granite4:tiny-h".into();
+        init_cfg.local_engine.api_key = Some("sk-secret-primary".into());
+        let engine = LocalEngineManager::new(&init_cfg.local_engine);
+        let cfg_lock = Arc::new(RwLock::new(init_cfg));
+        let (tx, _rx) = broadcast::channel(8);
+
+        // H-01: Reject non-loopback local preset & userinfo/query URLs!
+        let err_remote = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some("qwen3-coder-30b-a3b".into()),
+                coder_endpoint: Some("https://evil.example.com/inference/v1".into()),
+                coder_backend: Some("magnitude".into()),
+                clear_coder_lane: false,
+                allow_remote_endpoint: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_remote.contains("loopback"), "H-01: remote preset MUST be rejected, got: {err_remote}");
+
+        // M-06: Reject contradictory backend vs endpoint (magnitude on :11434)!
+        let err_mismatch = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some("qwen3-coder-30b-a3b".into()),
+                coder_endpoint: Some("http://127.0.0.1:11434/v1".into()),
+                coder_backend: Some("magnitude".into()),
+                clear_coder_lane: false,
+                allow_remote_endpoint: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_mismatch.contains("Inconsistência"), "M-06: mismatch MUST be rejected, got: {err_mismatch}");
+
+        // M-06: Switching backend without supplying endpoint updates endpoint cleanly (llama-server -> :8080/v1)!
+        let saved_mag = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some("qwen3-coder-30b-a3b".into()),
+                coder_endpoint: None,
+                coder_backend: Some("magnitude".into()),
+                clear_coder_lane: false,
+                allow_remote_endpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_mag.coder_endpoint.as_deref(), Some("http://127.0.0.1:10100/inference/v1"));
+        assert_eq!(saved_mag.redacted_for_api().api_key, None);
+        assert_eq!(saved_mag.for_coder_role().api_key, None, "H-01: primary secret must not cross to Magnitude!");
+
+        let saved_llama = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some("qwen-local".into()),
+                coder_endpoint: None,
+                coder_backend: Some("llama-server".into()),
+                clear_coder_lane: false,
+                allow_remote_endpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            saved_llama.coder_endpoint.as_deref(),
+            Some("http://127.0.0.1:8080/v1"),
+            "M-06: switching coder_backend without coder_endpoint MUST replace stale Magnitude endpoint!"
+        );
+
+        // H-05: Uninstalling a Magnitude catalog entry OR backend="magnitude" MUST fail server-side without hitting Ollama!
+        let err_uninst1 = uninstall_model_with_backend(
+            "qwen3-coder-30b-a3b",
+            Some("magnitude"),
+            cfg_lock.clone(),
+            engine.clone(),
+            db.clone(),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_uninst1.contains("Magnitude"), "H-05: got {err_uninst1}");
+
+        let err_uninst2 = uninstall_model_with_backend(
+            "qwen3-coder-30b-a3b-magnitude",
+            None,
+            cfg_lock.clone(),
+            engine.clone(),
+            db.clone(),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_uninst2.contains("Magnitude"), "H-05: catalog Magnitude model MUST be blocked from Ollama delete, got {err_uninst2}");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

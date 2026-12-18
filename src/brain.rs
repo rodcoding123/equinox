@@ -62,7 +62,13 @@ pub fn build_compact_digest_for_repo(
         .unwrap_or("global");
 
     let memories: Vec<MemoryItem> = db.list_memories(Some(effective_scope), None, 24)?;
-    let events: Vec<TransitEvent> = db.list_events(12)?;
+    // H-02: Global transit bus events contain unscoped cross-repo lease patterns and mail excerpts —
+    // NEVER include them when building a repository-scoped digest!
+    let events: Vec<TransitEvent> = if repo_filter.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        Vec::new()
+    } else {
+        db.list_events(12)?
+    };
 
     let mut md = String::new();
     md.push_str(&format!(
@@ -204,5 +210,87 @@ mod tests {
     fn compact_line_collapses_whitespace_and_adds_ellipsis() {
         assert_eq!(compact_line("  olá\n   mundo\t  equinox  ", 10), "olá mundo …");
         assert_eq!(compact_line("ok", 10), "ok");
+    }
+
+    #[test]
+    fn repo_scoped_digest_isolates_same_basename_repos_and_excludes_global_transit_bus() {
+        let dir = std::env::temp_dir().join(format!("equinox_brain_iso_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("brain.db")).unwrap();
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+
+        let _ = crate::orchestrator::acquire_file_leases(
+            &db,
+            &tx,
+            crate::orchestrator::AcquireLeaseReq {
+                repo_path: "D:/CompanyB/Equinox".into(),
+                files: vec!["src/secret_repo_b_ledger.rs".into()],
+                literal_files: vec![],
+                holder_provider: "claude".into(),
+                holder_session: Some("b1".into()),
+                reason: Some("Repo B private work".into()),
+                ttl_mins: Some(20),
+            },
+        )
+        .unwrap();
+        let _ = crate::orchestrator::send_agent_message(
+            &db,
+            &tx,
+            crate::orchestrator::SendAgentMsgReq {
+                from_provider: "claude".into(),
+                to_provider: "local".into(),
+                project: Some("D:/CompanyB/Equinox".into()),
+                subject: "SECRET_REPO_B_SUBJECT".into(),
+                body: "Confidential repo B excerpt".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        )
+        .unwrap();
+        let _ = crate::orchestrator::acquire_file_leases(
+            &db,
+            &tx,
+            crate::orchestrator::AcquireLeaseReq {
+                repo_path: "D:/CompanyA/Equinox".into(),
+                files: vec!["src/repo_a_feature.rs".into()],
+                literal_files: vec![],
+                holder_provider: "codex".into(),
+                holder_session: Some("a1".into()),
+                reason: Some("Repo A task".into()),
+                ttl_mins: Some(20),
+            },
+        )
+        .unwrap();
+
+        let digest_a = build_compact_digest_for_repo(
+            &db,
+            Some("CompanyA"),
+            Some("D:/CompanyA/Equinox"),
+            "local",
+            4000,
+        )
+        .unwrap();
+
+        assert!(digest_a.markdown.contains("src/repo_a_feature.rs"));
+        assert!(
+            !digest_a.markdown.contains("secret_repo_b_ledger.rs"),
+            "H-02: Repo B lease MUST NOT leak via leases or Transit Bus!\n{}",
+            digest_a.markdown
+        );
+        assert!(
+            !digest_a.markdown.contains("SECRET_REPO_B_SUBJECT")
+                && !digest_a.markdown.contains("Confidential repo B excerpt"),
+            "H-02: Repo B mail MUST NOT leak via Inbox or Transit Bus!\n{}",
+            digest_a.markdown
+        );
+        assert!(
+            !digest_a.markdown.contains("Live Cross-Provider Transit Bus"),
+            "H-02: Unscoped Transit Bus MUST be omitted in repo-scoped digests!"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

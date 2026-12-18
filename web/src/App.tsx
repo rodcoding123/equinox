@@ -387,6 +387,10 @@ export default function App() {
           }
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');
+          invalidateCachedPrefix('topology');
+          invalidateCachedPrefix('adaptive');
+          window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: msg.data }));
+          setRefreshTick((n) => n + 1);
         }
         if (msg.type === 'models_intel_updated' || msg.type === 'profile_updated') {
           invalidateCachedPrefix('setup:');

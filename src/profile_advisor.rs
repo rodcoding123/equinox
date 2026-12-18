@@ -950,6 +950,11 @@ pub fn build_local_duo(
         .iter()
         .filter(|m| m.fit == "ideal" && m.size_gb <= 10.5 && m.install_method != "magnitude")
         .max_by_key(|m| (m.profile_match as i32) * 10 + (m.scores.efficiency as i32))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.install_method != "magnitude" && (m.fit == "ideal" || m.fit == "good"))
+        })
         .or_else(|| models.iter().find(|m| m.fit == "ideal" || m.fit == "good"))?;
 
     let heavy = models
@@ -988,17 +993,31 @@ pub fn build_local_duo(
             mag_boost + cap * 10 + m.profile_match as i32
         });
 
+    // L-04: Condition the `100% VRAM` promise strictly on `ModelPlacement::VramOnly`!
+    let daily_is_pure_vram = daily.placement == crate::config::ModelPlacement::VramOnly;
     let daily_pick = LocalDuoPick {
         id: daily.id.clone(),
         name: daily.name.clone(),
-        role_label_pt: "⚡ Rápido · 100% VRAM".into(),
+        role_label_pt: if daily_is_pure_vram {
+            "⚡ Rápido · 100% VRAM".into()
+        } else {
+            format!("⚡ Rápido · {}", daily.placement.label_pt())
+        },
         size_gb: daily.size_gb,
         fit_label: daily.fit_label.clone(),
         profile_match: daily.profile_match,
-        why_pt: format!(
-            "{} — mantém a GPU folgada ({:.1} GB livres) para testes, resumos e trabalho em paralelo.",
-            daily.speed_hint, daily.vram_headroom_gb
-        ),
+        why_pt: if daily_is_pure_vram {
+            format!(
+                "{} — mantém a GPU folgada ({:.1} GB livres) para testes, resumos e trabalho em paralelo.",
+                daily.speed_hint, daily.vram_headroom_gb
+            )
+        } else {
+            format!(
+                "{} — melhor equilíbrio diário para a memória atual ({}).",
+                daily.speed_hint,
+                daily.placement.label_pt()
+            )
+        },
         already_installed: daily.already_installed,
         active: daily.active,
         backend: daily.recommended_backend.clone(),

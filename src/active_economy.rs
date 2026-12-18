@@ -402,6 +402,8 @@ pub async fn run_patrol_once(
         return get_status(cfg);
     }
 
+    // M-07: Work solicitations advertise the coding model (`coder_model_name`), while Shadow Copilot
+    // reviews run on the fast primary lane and attribute each review to the ACTUAL `resp.model` returned!
     let coder_name = cfg.local_engine.coder_model_name();
     let model_name = if !coder_name.is_empty() {
         coder_name.to_string()
@@ -784,6 +786,14 @@ async fn run_next_shadow_stage_for_repo(
             let out_tokens = (findings.len() as i64 / 4).max(120);
             let tokens_saved = stage.est_tokens_saved.saturating_sub(out_tokens).max(450);
 
+            let actual_shadow_model = if !resp.model.trim().is_empty() {
+                resp.model.trim().to_string()
+            } else if !cfg.local_engine.model.trim().is_empty() {
+                cfg.local_engine.model.trim().to_string()
+            } else {
+                model_name.to_string()
+            };
+
             let item = ShadowReviewItem {
                 id: format!("shd_{}", &Uuid::new_v4().simple().to_string()[..10]),
                 kind: stage.kind.to_string(),
@@ -793,7 +803,7 @@ async fn run_next_shadow_stage_for_repo(
                 project: project.to_string(),
                 repo_path: repo_path.to_string(),
                 diff_hash: stage.content_hash.clone(),
-                model: model_name.to_string(),
+                model: actual_shadow_model,
                 summary_pt: first_line.clone(),
                 findings_md: findings.clone(),
                 tokens_saved,

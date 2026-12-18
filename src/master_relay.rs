@@ -1534,7 +1534,8 @@ async fn spawn_provider_session_internal(
             id: sid.clone(),
             target_provider: "local".into(),
             requested_by: requester.clone(),
-            model: Some(cfg.local_engine.model.clone()),
+            // M-07: Attribute local coding sessions to the effective coder model (`coder_model_name`)!
+            model: Some(cfg.local_engine.coder_model_name().to_string()),
             repo_path: repo_clean.clone(),
             project: project.clone(),
             title: req.title.trim().to_string(),

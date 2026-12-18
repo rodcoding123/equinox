@@ -3372,7 +3372,16 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     <> · {t('Rápido:', 'Fast:')} <span className="mono">{topology.local_gpu.model}</span></>
                   )}
                   {' · '}
-                  {topology.local_gpu.pressure_summary_pt}
+                  {t(
+                    topology.local_gpu.pressure_summary_pt,
+                    topology.local_gpu.pressure === 'protected'
+                      ? `Crash guard active (${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB free RAM)`
+                      : topology.local_gpu.pressure === 'tight'
+                        ? `Tight memory (${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB free RAM)`
+                        : topology.local_gpu.pressure === 'busy'
+                          ? `Queue active (${topology.local_gpu.running_count} running, ${topology.local_gpu.queued_count} queued)`
+                          : `PC smooth · Queue idle (${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB free RAM)`
+                  )}
                 </div>
               </div>
               <button
@@ -3434,10 +3443,15 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                               `${topology.local_gpu.magnitude.models_count} modelo(s) · ${topology.local_gpu.magnitude.tier_summary || 'Tiering VRAM → RAM → NVMe'}`,
                               `${topology.local_gpu.magnitude.models_count} model(s) · ${topology.local_gpu.magnitude.tier_summary || 'VRAM → RAM → NVMe tiering'}`
                             )
-                          : t(
-                              'Instalado mas offline — inicie com `magnitude serve` para ativar MoE tiered.',
-                              'Installed but offline — start with `magnitude serve` for tiered MoE.'
-                            )}
+                          : topology.local_gpu.magnitude.installed
+                            ? t(
+                                'Instalado mas offline — inicie com `magnitude serve` para ativar MoE tiered.',
+                                'Installed but offline — start with `magnitude serve` for tiered MoE.'
+                              )
+                            : t(
+                                'Faixa Coder apontada para Magnitude (:10100), mas CLI não detectado — instale em magnitude.dev e rode `magnitude serve`.',
+                                'Coder lane configured for Magnitude (:10100), CLI not detected — install from magnitude.dev and run `magnitude serve`.'
+                              )}
                       </div>
                     </div>
                     {topology.local_gpu.magnitude.online && (

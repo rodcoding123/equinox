@@ -179,10 +179,46 @@ impl Drop for QueueSlotGuard {
     }
 }
 
+/// H-03: Pure cold-load RAM admission check for the resolved coder lane.
+/// Exempts admission ONLY when `coder_model_resident == true` (exact model on exact backend verified loaded).
+fn evaluate_cold_load_ram_admission(
+    cfg: &EquinoxConfig,
+    coder_model_resident: bool,
+    ram_available_mb: u64,
+    vram_total_mb: Option<u64>,
+) -> std::result::Result<(), (u64, u64)> {
+    if coder_model_resident {
+        return Ok(());
+    }
+    let min_ram = cfg.effective_min_free_ram_mb(vram_total_mb);
+    let spill_mb = cfg.estimated_ram_spill_mb(vram_total_mb);
+    if ram_available_mb >= min_ram {
+        Ok(())
+    } else {
+        Err((min_ram, spill_mb))
+    }
+}
+
+/// M-08: Evaluates whether verification is currently failing for the LATEST edit generation,
+/// tracking official and optional verifications independently so optional verify failures on
+/// `verify_cmd = None` jobs still trigger Self-Repair Gate while post-verify edits invalidate stale failures!
+fn verify_failure_is_fresh(
+    edit_gen: u64,
+    official_verify_gen: Option<u64>,
+    last_verify_passed: Option<bool>,
+    optional_verify_gen: Option<u64>,
+    last_optional_verify_passed: Option<bool>,
+) -> bool {
+    let official_fail = official_verify_gen == Some(edit_gen) && last_verify_passed == Some(false);
+    let optional_fail = optional_verify_gen == Some(edit_gen) && last_optional_verify_passed == Some(false);
+    official_fail || optional_fail
+}
+
 pub async fn queue_status(cfg: &EquinoxConfig, engine: &LocalEngineManager) -> QueueStatus {
     let hw = crate::config::detect_hardware();
-    let eng = engine.status(&cfg.local_engine).await;
-    let engine_loaded = eng.status == "ready" || eng.managed_pid.is_some();
+    // H-03: Resolve the CODER lane FIRST and verify exact model residency (NOT primary daemon reachability)!
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let engine_loaded = engine.is_model_resident(&coder_cfg).await;
     let (running_ids, queued_ids) = queue_state()
         .inner
         .lock()
@@ -195,7 +231,7 @@ pub async fn queue_status(cfg: &EquinoxConfig, engine: &LocalEngineManager) -> Q
     let ram_spill_mb = cfg.estimated_ram_spill_mb(vram_total);
     let min_free = cfg.effective_min_free_ram_mb(vram_total);
 
-    let (pressure, summary_pt) = if !engine_loaded && hw.ram_available_mb < min_free {
+    let (pressure, summary_pt) = if evaluate_cold_load_ram_admission(cfg, engine_loaded, hw.ram_available_mb, vram_total).is_err() {
         let tip = if ram_spill_mb > 0 {
             " (modelo híbrido GPU+RAM — troque para um modelo 100% VRAM como Qwen 3.5 9B ou GPT-OSS 20B em Minhas IAs para usar 0 GB de RAM)"
         } else {
@@ -325,19 +361,18 @@ async fn acquire_local_queue_slot(
         notified.await;
     }
 
-    // Memory/VRAM anti-crash admission guard before cold-loading heavy local weights
-    let eng_st = engine.status(&cfg.local_engine).await;
-    let already_loaded = eng_st.status == "ready" || eng_st.managed_pid.is_some();
+    // H-03: Memory/VRAM anti-crash admission guard before cold-loading heavy local weights.
+    // Resolve the CODER lane FIRST and only exempt when the exact coder model is confirmed resident on its backend!
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let already_loaded = engine.is_model_resident(&coder_cfg).await;
     if !already_loaded {
         let mut waited_checks = 0u8;
         loop {
             let hw = crate::config::detect_hardware();
             let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
-            let min_ram = cfg.effective_min_free_ram_mb(vram_total);
-            let spill_mb = cfg.estimated_ram_spill_mb(vram_total);
-            if hw.ram_available_mb >= min_ram {
+            let Err((min_ram, spill_mb)) = evaluate_cold_load_ram_admission(cfg, false, hw.ram_available_mb, vram_total) else {
                 break;
-            }
+            };
             // Fail fast when RAM deficit is large (> 2 GB short) so agents never stall for 25s+ and PC never freezes!
             let deficit_mb = min_ram.saturating_sub(hw.ram_available_mb);
             if deficit_mb > 2048 || waited_checks >= 6 {
@@ -1123,7 +1158,10 @@ Rules:
     let mut last_verify_failure_category: Option<WorkOrderFailureCategory> = None;
     let mut last_verified_patch_sha: Option<String> = None;
     let mut in_place_verify_digest: Option<String> = None;
-    let mut edited_since_verify = false;
+    // M-08: Track edit and verification generations separately for official vs optional commands!
+    let mut edit_gen: u64 = 0;
+    let mut official_verify_gen: Option<u64> = None;
+    let mut optional_verify_gen: Option<u64> = None;
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
@@ -1147,7 +1185,11 @@ Rules:
             let in_place_unchanged = wo.worktree_path.is_some()
                 || (in_place_verify_digest.is_some()
                     && compute_touched_files_digest(&workspace_dir, &touched_files) == in_place_verify_digest);
-            if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() && in_place_unchanged {
+            if last_verify_passed == Some(true)
+                && official_verify_gen == Some(edit_gen)
+                && !touched_files.is_empty()
+                && in_place_unchanged
+            {
                 finished_summary = Some(format!(
                     "Verified edits completed cleanly ({} steps; finalization hit SLA timeout).",
                     wo.steps_taken
@@ -1229,7 +1271,11 @@ Rules:
                 let in_place_unchanged = wo.worktree_path.is_some()
                     || (in_place_verify_digest.is_some()
                         && compute_touched_files_digest(&workspace_dir, &touched_files) == in_place_verify_digest);
-                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() && in_place_unchanged {
+                if last_verify_passed == Some(true)
+                && official_verify_gen == Some(edit_gen)
+                && !touched_files.is_empty()
+                && in_place_unchanged
+            {
                     finished_summary = Some(format!(
                         "Verified edits completed cleanly ({} steps; final turn timed out).",
                         wo.steps_taken
@@ -1271,8 +1317,14 @@ Rules:
             let trimmed = resp.content.trim();
             let lower = trimmed.to_ascii_lowercase();
             let is_repeat_loop = is_degenerate_repetition(trimmed);
-            let verify_currently_failing = !edited_since_verify
-                && (last_verify_passed == Some(false) || last_optional_verify_passed == Some(false));
+            let edited_since_official = edit_gen > 0 && official_verify_gen != Some(edit_gen);
+            let verify_currently_failing = verify_failure_is_fresh(
+                edit_gen,
+                official_verify_gen,
+                last_verify_passed,
+                optional_verify_gen,
+                last_optional_verify_passed,
+            );
             let looks_mid_task = !trimmed.is_empty()
                 && trimmed.len() < 260
                 && (trimmed.ends_with(':')
@@ -1281,7 +1333,7 @@ Rules:
                     || lower.starts_with("next, ")
                     || lower.starts_with("let me ")
                     || lower.starts_with("agora vou"));
-            let unverified_edits = edited_since_verify && wo.verify_cmd.is_some();
+            let unverified_edits = edited_since_official && wo.verify_cmd.is_some();
             let rem_secs_turn = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
 
             // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop (own budget — L16-01!) OR prose-only turn while verification is failing!
@@ -1299,7 +1351,7 @@ Rules:
                     nudged_empty_turn_count += 1;
                 }
                 let nudge_msg = if is_repeat_loop {
-                    let err_tail = if edited_since_verify {
+                    let err_tail = if !verify_currently_failing {
                         String::new()
                     } else {
                         last_verify_output
@@ -1582,7 +1634,10 @@ Rules:
                 tool_errors_count += 1;
             }
             if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
-                edited_since_verify = true;
+                edit_gen = edit_gen.saturating_add(1);
+                // M-08: Invalidate stale optional verification state & output alongside official hashes!
+                last_optional_verify_passed = None;
+                optional_verify_gen = None;
                 last_verify_output = None;
                 last_verify_failure_category = None;
                 last_verified_patch_sha = None;
@@ -1608,6 +1663,8 @@ Rules:
                     _ => false,
                 };
                 if is_official {
+                    official_verify_gen = Some(edit_gen);
+                    optional_verify_gen = None;
                     last_verify_passed = Some(ok);
                     last_optional_verify_passed = None;
                     last_verify_output = Some(output.clone());
@@ -1622,7 +1679,6 @@ Rules:
                     } else {
                         None
                     };
-                    edited_since_verify = false;
                     // Cycle 15: Auto-finish immediately when official verification PASSES and all hinted files are touched!
                     if ok && !touched_files.is_empty() {
                         let (missing_all, missing_tests) =
@@ -1636,8 +1692,9 @@ Rules:
                         }
                     }
                 } else {
-                    // M15-04 + M19-03 + M21-01: Track executed optional verification independently
+                    // M15-04 + M19-03 + M21-01 + M-08: Track executed optional verification at current edit_gen
                     // WITHOUT overwriting an outstanding official verification failure category!
+                    optional_verify_gen = Some(edit_gen);
                     last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     if !ok {
@@ -1680,9 +1737,10 @@ Rules:
                     }));
                     continue;
                 }
-                // Unverified Edits Gate: if the worker edited files after the last verify run,
+                // Unverified Edits Gate: if the worker edited files after the last official verify run,
                 // ask it to run `run_verify` NOW instead of feeding stale pre-edit failure output!
-                if edited_since_verify
+                let edited_since_official = edit_gen > 0 && official_verify_gen != Some(edit_gen);
+                if edited_since_official
                     && wo.verify_cmd.is_some()
                     && nudged_verify_repair_count < 2
                     && step < wo.max_steps
@@ -1710,9 +1768,15 @@ Rules:
                     }));
                     continue;
                 }
-                // Cycle 15 Self-Repair Gate: Reject premature finish while verification is failing (official or optional)
-                let verify_failed = !edited_since_verify
-                    && (last_verify_passed == Some(false) || last_optional_verify_passed == Some(false));
+                // Cycle 15 + M-08 Self-Repair Gate: Reject premature finish while verification is failing
+                // for the CURRENT edit generation (official OR optional on `verify_cmd = None` jobs!)
+                let verify_failed = verify_failure_is_fresh(
+                    edit_gen,
+                    official_verify_gen,
+                    last_verify_passed,
+                    optional_verify_gen,
+                    last_optional_verify_passed,
+                );
                 if verify_failed
                     && nudged_verify_repair_count < 2
                     && step < wo.max_steps
@@ -1831,7 +1895,8 @@ Rules:
     // H15-01 + H15-02: Bound BOTH the lock wait and verify execution by `hard_deadline`, and certify pre==post in BOTH worktree & in-place modes!
     if wo.error.is_none() {
         if let Some(vcmd) = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if last_verify_passed.is_none() || edited_since_verify {
+            let edited_since_official = edit_gen > 0 && official_verify_gen != Some(edit_gen);
+            if last_verify_passed.is_none() || edited_since_official {
                 let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
                 if rem_lock.is_zero() {
                     let msg = "SLA local atingido antes da verificação final.".to_string();
@@ -6552,6 +6617,79 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn magnitude_cycle2_cold_load_ram_admission_and_optional_verify_self_repair_gate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // H-03: Primary Ollama daemon online with small fast model, Coder lane set to cold 80B Magnitude MoE ->
+        // `is_model_resident(&coder_cfg)` MUST return `false`, and RAM admission MUST reject insufficient RAM!
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = ollama_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /api/ps") {
+                        r#"{"models":[{"name":"granite4:tiny-h"}]}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"granite4:tiny-h"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = format!("http://{}/v1", ollama_addr);
+        cfg.local_engine.model = "granite4:tiny-h".into();
+        cfg.local_engine.coder_backend = Some("magnitude".into());
+        cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".into());
+        cfg.local_engine.coder_model = Some("qwen3-next-80b-a3b".into());
+
+        let engine = LocalEngineManager::new_for_test(
+            &cfg.local_engine,
+            Some(16_384),
+            Some(format!("http://{}", ollama_addr)),
+        );
+        // Primary Ollama is reachable and `status` would be "ready", yet coder lane is NOT resident!
+        let coder_cfg = cfg.local_engine.for_coder_role();
+        let resident = engine.is_model_resident(&coder_cfg).await;
+        assert!(!resident, "H-03: Cold Magnitude 80B coder MUST NOT be treated as resident!");
+        let admission = evaluate_cold_load_ram_admission(&cfg, resident, 4096, Some(16_384));
+        assert!(
+            admission.is_err(),
+            "H-03: Cold 80B Magnitude load with only 4 GiB free RAM MUST fail admission!"
+        );
+        srv.abort();
+
+        // M-08: Optional `run_verify` failure after edit on `verify_cmd = None` job MUST trigger Self-Repair Gate,
+        // and a subsequent edit MUST invalidate the stale optional failure!
+        assert!(
+            verify_failure_is_fresh(1, None, None, Some(1), Some(false)),
+            "M-08: Fresh optional verify failure at edit_gen=1 MUST trigger Self-Repair Gate!"
+        );
+        assert!(
+            !verify_failure_is_fresh(2, None, None, Some(1), Some(false)),
+            "M-08: Post-failure edit (edit_gen=2) MUST invalidate stale optional failure from edit_gen=1!"
+        );
+        assert!(
+            !verify_failure_is_fresh(2, Some(1), Some(false), None, None),
+            "M-08: Post-failure edit MUST also invalidate stale official failure from edit_gen=1!"
+        );
+        assert!(
+            verify_failure_is_fresh(2, Some(2), Some(false), None, None),
+            "Fresh official verify failure at edit_gen=2 MUST trigger Self-Repair Gate!"
+        );
+    }
 }
 
 /// Strips accidental `read_file` line-number prefixes (`"42: code"`) ONLY when every
@@ -7463,5 +7601,78 @@ mod cycle7_verify_tests {
         drop(db);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn magnitude_cycle2_cold_load_ram_admission_and_optional_verify_self_repair_gate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // H-03: Primary Ollama daemon online with small fast model, Coder lane set to cold 80B Magnitude MoE ->
+        // `is_model_resident(&coder_cfg)` MUST return `false`, and RAM admission MUST reject insufficient RAM!
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = ollama_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /api/ps") {
+                        r#"{"models":[{"name":"granite4:tiny-h"}]}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"granite4:tiny-h"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = format!("http://{}/v1", ollama_addr);
+        cfg.local_engine.model = "granite4:tiny-h".into();
+        cfg.local_engine.coder_backend = Some("magnitude".into());
+        cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".into());
+        cfg.local_engine.coder_model = Some("qwen3-next-80b-a3b".into());
+
+        let engine = LocalEngineManager::new_for_test(
+            &cfg.local_engine,
+            Some(16_384),
+            Some(format!("http://{}", ollama_addr)),
+        );
+        // Primary Ollama is reachable and `status` would be "ready", yet coder lane is NOT resident!
+        let coder_cfg = cfg.local_engine.for_coder_role();
+        let resident = engine.is_model_resident(&coder_cfg).await;
+        assert!(!resident, "H-03: Cold Magnitude 80B coder MUST NOT be treated as resident!");
+        let admission = evaluate_cold_load_ram_admission(&cfg, resident, 4096, Some(16_384));
+        assert!(
+            admission.is_err(),
+            "H-03: Cold 80B Magnitude load with only 4 GiB free RAM MUST fail admission!"
+        );
+        srv.abort();
+
+        // M-08: Optional `run_verify` failure after edit on `verify_cmd = None` job MUST trigger Self-Repair Gate,
+        // and a subsequent edit MUST invalidate the stale optional failure!
+        assert!(
+            verify_failure_is_fresh(1, None, None, Some(1), Some(false)),
+            "M-08: Fresh optional verify failure at edit_gen=1 MUST trigger Self-Repair Gate!"
+        );
+        assert!(
+            !verify_failure_is_fresh(2, None, None, Some(1), Some(false)),
+            "M-08: Post-failure edit (edit_gen=2) MUST invalidate stale optional failure from edit_gen=1!"
+        );
+        assert!(
+            !verify_failure_is_fresh(2, Some(1), Some(false), None, None),
+            "M-08: Post-failure edit MUST also invalidate stale official failure from edit_gen=1!"
+        );
+        assert!(
+            verify_failure_is_fresh(2, Some(2), Some(false), None, None),
+            "Fresh official verify failure at edit_gen=2 MUST trigger Self-Repair Gate!"
+        );
     }
 }

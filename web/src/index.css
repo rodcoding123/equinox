@@ -70,6 +70,7 @@
   --eq-codex: #18181b;
   --eq-gemini: #0066ff;
   --eq-local: #15803d;
+  --eq-accent-purple: #6d28d9;
 
   /* Typography */
   --eq-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter',
@@ -110,6 +111,7 @@
   --eq-ink-2: #b4b4be;
   --eq-ink-3: #9e9ea9;
   --eq-ink-4: #8c8c99;
+  --eq-accent-purple: #c4b5fd;
 
   --eq-line: rgba(255, 255, 255, 0.08);
   --eq-line-strong: rgba(255, 255, 255, 0.15);
@@ -1848,6 +1850,10 @@ body,
     flex-wrap: nowrap;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
+  }
+  .eq-seg.eq-seg-wrap {
+    flex-wrap: wrap;
+    overflow-x: visible;
   }
   .eq-seg::-webkit-scrollbar {
     display: none;

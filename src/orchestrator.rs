@@ -1172,45 +1172,84 @@ pub fn build_orchestrator_context_snippet(db: &Db, caller_provider: &str) -> Str
     build_orchestrator_context_snippet_for_repo(db, caller_provider, None)
 }
 
-fn repo_matches_filter(candidate: &str, filter_raw: &str) -> bool {
+/// H-02: Strict canonical repository identity comparison for File Leases — NEVER falls back to
+/// basename matching across distinct absolute paths (`D:\CompanyA\Equinox` != `D:\CompanyB\Equinox`)
+/// and preserves case sensitivity on case-sensitive Unix filesystems.
+fn lease_repo_matches_filter(lease_repo: &str, filter_raw: &str) -> bool {
     let f_norm = crate::config::normalize_raw_dir_identity(filter_raw);
-    let c_norm = crate::config::normalize_raw_dir_identity(candidate);
-    if !f_norm.is_empty() && !c_norm.is_empty() && f_norm == c_norm {
+    let c_norm = crate::config::normalize_raw_dir_identity(lease_repo);
+    if f_norm.is_empty() || c_norm.is_empty() {
+        return false;
+    }
+    if f_norm == c_norm {
         return true;
     }
-    let f_base = std::path::Path::new(filter_raw)
+    if let (Some(f_root), Some(c_root)) = (
+        crate::config::resolve_git_toplevel_path(Path::new(filter_raw)),
+        crate::config::resolve_git_toplevel_path(Path::new(lease_repo)),
+    ) {
+        let fr = crate::config::normalize_raw_dir_identity(&f_root.to_string_lossy());
+        let cr = crate::config::normalize_raw_dir_identity(&c_root.to_string_lossy());
+        if !fr.is_empty() && fr == cr {
+            return true;
+        }
+    }
+    false
+}
+
+/// H-02: Unambiguous project identity matching for Agent Mail:
+/// - `"global"` matches any repo.
+/// - Path-like project values (containing `/`, `\`, or `:`) MUST match canonically via `lease_repo_matches_filter`.
+/// - Bare single-segment project aliases match ONLY the target repo's final component, respecting filesystem case sensitivity.
+fn mail_project_matches_filter(mail_project: &str, filter_raw: &str) -> bool {
+    let trimmed = mail_project.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("global") {
+        return true;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':') {
+        return lease_repo_matches_filter(trimmed, filter_raw);
+    }
+    let f_base = Path::new(filter_raw)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(filter_raw)
-        .trim()
-        .to_ascii_lowercase();
-    let c_clean = candidate.trim().to_ascii_lowercase();
-    !f_base.is_empty() && (c_clean == f_base || c_clean.ends_with(&format!("/{f_base}")) || c_clean.ends_with(&format!("\\{f_base}")))
+        .unwrap_or("")
+        .trim();
+    if f_base.is_empty() {
+        return false;
+    }
+    if repo_is_case_insensitive(Some(Path::new(filter_raw))) {
+        trimmed.eq_ignore_ascii_case(f_base)
+    } else {
+        trimmed == f_base
+    }
 }
 
 /// Repo-scoped orchestrator context snippet: when `repo_filter` is `Some(path)`, ONLY includes
-/// File Leases for that repository (and for `local` workers, only unread messages matching that
-/// project or `"global"`), keeping the local worker's compact system prompt noise-free!
+/// File Leases for that exact canonical repository (and for `local` workers, only unread messages
+/// matching that project or `"global"`), querying a wide unread window BEFORE filtering (`L-01`).
 pub fn build_orchestrator_context_snippet_for_repo(
     db: &Db,
     caller_provider: &str,
     repo_filter: Option<&str>,
 ) -> String {
     let filter_trimmed = repo_filter.map(str::trim).filter(|s| !s.is_empty());
+    // L-01: Fetch a wide unread window before repo filtering so unrelated inbox traffic cannot bury relevant messages!
+    let fetch_limit = if filter_trimmed.is_some() { 128 } else { 16 };
     let mut unread = db
-        .list_agent_messages(Some(caller_provider), true, 8)
+        .list_agent_messages(Some(caller_provider), true, fetch_limit)
         .unwrap_or_default();
     if let Some(rf) = filter_trimmed {
         if caller_provider.eq_ignore_ascii_case("local") {
-            unread.retain(|m| {
-                m.project.eq_ignore_ascii_case("global") || repo_matches_filter(&m.project, rf)
-            });
+            unread.retain(|m| mail_project_matches_filter(&m.project, rf));
         }
     }
     unread.truncate(4);
     let mut leases = db.list_active_leases(None).unwrap_or_default();
     if let Some(rf) = filter_trimmed {
-        leases.retain(|l| repo_matches_filter(&l.repo_path, rf));
+        leases.retain(|l| lease_repo_matches_filter(&l.repo_path, rf));
     }
     if unread.is_empty() && leases.is_empty() {
         return String::new();
@@ -1307,6 +1346,75 @@ mod tests {
         let eq_snip = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
         assert!(eq_snip.contains("src/api.rs"), "Matching repo lease MUST be included!");
         assert!(!eq_snip.contains("scenes/city.gd"), "Unrelated Hearthbar lease MUST be filtered out!");
+
+        // H-02: Identical basename in a DIFFERENT directory (`D:/CompanyB/Equinox`) MUST NOT leak into `D:/Projects/Equinox`!
+        let _ = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: "D:/CompanyB/Equinox".into(),
+                files: vec!["secrets/billing_keys.rs".into()],
+                literal_files: vec![],
+                holder_provider: "claude".into(),
+                holder_session: Some("cb1".into()),
+                reason: Some("Confidential billing".into()),
+                ttl_mins: Some(15),
+            },
+        )
+        .unwrap();
+        let eq_snip_same_base = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
+        assert!(
+            !eq_snip_same_base.contains("billing_keys.rs"),
+            "H-02: Lease from distinct path with identical basename MUST NOT match!"
+        );
+        // Path-like mail project from CompanyB/Equinox MUST NOT match Projects/Equinox!
+        assert!(!mail_project_matches_filter("D:/CompanyB/Equinox", "D:/Projects/Equinox"));
+        assert!(mail_project_matches_filter("D:/Projects/Equinox", "D:/Projects/Equinox"));
+        assert!(mail_project_matches_filter("global", "D:/Projects/Equinox"));
+
+        // L-01: Relevant directive MUST NOT disappear behind 10 unrelated newer messages!
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "local".into(),
+                project: Some("D:/Projects/Equinox".into()),
+                subject: "CRITICAL_EQUINOX_DIRECTIVE".into(),
+                body: "Keep parser strict".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        for i in 0..10 {
+            let _ = send_agent_message(
+                &db,
+                &tx,
+                SendAgentMsgReq {
+                    from_provider: "codex".into(),
+                    to_provider: "local".into(),
+                    project: Some(format!("D:/Other/Noise{i}")),
+                    subject: format!("Noise #{i}"),
+                    body: "Unrelated project traffic".into(),
+                    thread_id: None,
+                    kind: None,
+                    session_outcome: None,
+                    session_claim_token: None,
+                },
+            );
+        }
+        let eq_snip_after_noise = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
+        assert!(
+            eq_snip_after_noise.contains("CRITICAL_EQUINOX_DIRECTIVE"),
+            "L-01: Relevant directive MUST survive behind 10 unrelated messages!"
+        );
+        assert!(
+            !eq_snip_after_noise.contains("Noise #9"),
+            "H-02: Unrelated project mail MUST be excluded!"
+        );
+
         assert_eq!(r2.conflicts.len(), 1);
         assert_eq!(r2.conflicts[0].held_by_provider, "claude");
         assert_eq!(r2.acquired.len(), 1);
@@ -2066,7 +2174,7 @@ pub async fn build_live_topology_snapshot_with_epoch(
     let mag_installed = crate::setup::is_magnitude_binary_installed();
     let mag_coder_active = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let mag_hw = if mag_installed || mag_online {
-        crate::config::probe_magnitude_hardware_cached()
+        crate::config::probe_magnitude_hardware_cached_async().await
     } else {
         None
     };

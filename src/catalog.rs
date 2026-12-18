@@ -1096,6 +1096,26 @@ pub fn recommend_for_hardware(
     active_model: &str,
     qwen4_fable_present: bool,
 ) -> CatalogResponse {
+    recommend_for_hardware_with_backends(
+        hw,
+        use_case,
+        installed_ollama,
+        &[],
+        active_model,
+        qwen4_fable_present,
+    )
+}
+
+/// H-05: Backend-qualified catalog recommendation keeping Ollama and Magnitude model inventories
+/// strictly separated so a model installed on one backend NEVER marks the other backend as installed!
+pub fn recommend_for_hardware_with_backends(
+    hw: &HardwareProfile,
+    use_case: &str,
+    installed_ollama: &[String],
+    installed_magnitude: &[String],
+    active_model: &str,
+    qwen4_fable_present: bool,
+) -> CatalogResponse {
     let normalized_use = match use_case {
         "for_you" | "balanced" | "fast" | "reasoning" | "gems" | "coding" => use_case,
         _ => "for_you",
@@ -1281,11 +1301,13 @@ pub fn recommend_for_hardware(
 
             let friction_bonus = if m.install_method == "ollama" { 8 } else { 0 };
 
-            let installed = if m.install_method == "ollama" || m.install_method == "magnitude" {
+            let installed = if m.install_method == "ollama" {
                 installed_ollama.iter().any(|im| {
                     im.eq_ignore_ascii_case(&m.source_ref)
                         || im.to_ascii_lowercase().starts_with(&format!("{}:", m.source_ref.to_ascii_lowercase()))
                 })
+            } else if m.install_method == "magnitude" {
+                installed_magnitude.iter().any(|im| im.eq_ignore_ascii_case(&m.source_ref))
             } else {
                 qwen4_fable_present
             };
@@ -1475,10 +1497,40 @@ mod tests {
         let laptop = HardwareProfile {
             gpu: None,
             ram_total_mb: 16384,
-            ..desktop
+            ..desktop.clone()
         };
         let rec_lap = recommend_for_hardware(&laptop, "coding", &[], "", false);
         let top_lap = rec_lap.models.iter().find(|m| m.recommended).unwrap();
         assert_eq!(top_lap.id, "gemma4:e4b");
+
+        // H-05: An Ollama model sharing a Magnitude model's `source_ref` MUST NOT mark Magnitude installed!
+        let sep = recommend_for_hardware_with_backends(
+            &desktop,
+            "coding",
+            &["qwen3-coder-30b-a3b".into()],
+            &[],
+            "",
+            false,
+        );
+        let mag_entry = sep
+            .models
+            .iter()
+            .find(|m| m.install_method == "magnitude" && m.source_ref == "qwen3-coder-30b-a3b")
+            .unwrap();
+        assert!(!mag_entry.already_installed, "H-05: Ollama inventory MUST NOT mark Magnitude catalog entries installed!");
+        let sep_mag = recommend_for_hardware_with_backends(
+            &desktop,
+            "coding",
+            &[],
+            &["qwen3-coder-30b-a3b".into()],
+            "",
+            false,
+        );
+        let mag_entry2 = sep_mag
+            .models
+            .iter()
+            .find(|m| m.install_method == "magnitude" && m.source_ref == "qwen3-coder-30b-a3b")
+            .unwrap();
+        assert!(mag_entry2.already_installed, "H-05: Magnitude inventory MUST mark matching Magnitude entry installed!");
     }
 }

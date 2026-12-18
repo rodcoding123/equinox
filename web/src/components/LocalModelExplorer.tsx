@@ -148,6 +148,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     () => getCached<{ latest_autoresearch: AutoResearchResult | null }>('kaizen')?.latest_autoresearch ?? null
   );
   const [busy, setBusy] = useState<string | null>(null);
+  // H-05: Two-click confirmation state before permanent disk removal of local models
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Clean Profile Editor Modal state (hidden at rest!)
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -261,31 +263,56 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleInstall(id: string, displayName: string) {
+  async function handleInstall(
+    id: string,
+    displayName: string,
+    opts?: { backend?: string; endpoint?: string }
+  ) {
     setBusy(`inst_${id}`);
     try {
-      const res = await api.setupInstallModel(id);
+      const res = await api.setupInstallModel(id, opts);
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
-      onToast(res.message || `Instalando/ativando ${displayName}…`);
+      invalidateCachedPrefix('topology');
+      onToast(
+        res.message ||
+          t(`Instalando/ativando ${displayName}…`, `Installing/activating ${displayName}…`)
+      );
       onRefresh();
       await loadCatalog(useCase, true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Erro ao instalar modelo.');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Erro ao instalar modelo.', 'Failed to install/activate model.')
+      );
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleUninstall(id: string) {
+  async function handleUninstall(id: string, backend?: string) {
+    // H-05: Never allow Magnitude models to hit the Ollama disk deletion endpoint!
+    if (backend === 'magnitude') {
+      onToast(
+        t(
+          'Modelos Magnitude não são removidos pelo Ollama; limpe a faixa Coder em Ajustes ou use o CLI do Magnitude.',
+          'Magnitude models are not deleted via Ollama; clear the Coder lane in Settings or use the Magnitude CLI.'
+        )
+      );
+      setConfirmDeleteId(null);
+      return;
+    }
     setBusy(`del_${id}`);
     try {
-      const r = await api.setupUninstallModel(id);
+      const r = await api.setupUninstallModel(id, backend);
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
+      invalidateCachedPrefix('topology');
       onToast(r.message);
+      setConfirmDeleteId(null);
       onRefresh();
       await loadCatalog(useCase, true);
     } catch (err) {
@@ -554,18 +581,42 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               </div>
             )}
 
-            {/* AutoResearch Local Tournament Winner */}
+            {/* AutoResearch Local Tournament Winner (`M-10` backend-qualified activation!) */}
             {autoRun && autoRun.winner_model && (
               <div className="st-row" style={{ background: 'var(--eq-green-bg)', borderTop: '1px solid var(--eq-line)' }}>
-                <div>
-                  <div className="st-row-title">Vencedor no torneio real da sua GPU: {autoRun.winner_model}</div>
-                  <div className="st-row-sub">{autoRun.summary_pt}</div>
+                <div style={{ minWidth: 0 }}>
+                  <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span>
+                      {t('Vencedor no torneio real da sua GPU:', 'Winner in your GPU shootout:')}{' '}
+                      <span className="mono">{autoRun.winner_model}</span>
+                    </span>
+                    {autoRun.winner_backend && (
+                      <span className="eq-pill blue" style={{ fontSize: 10 }}>
+                        {autoRun.winner_backend}
+                      </span>
+                    )}
+                  </div>
+                  <div className="st-row-sub">
+                    {t(
+                      autoRun.summary_pt,
+                      `Empirical multi-backend winner: ${autoRun.winner_model}${autoRun.winner_backend ? ` via ${autoRun.winner_backend}` : ''} across ${autoRun.tasks_count} coding & JSON tasks.`
+                    )}
+                  </div>
                 </div>
                 <button
+                  type="button"
                   className="eq-btn primary sm"
-                  onClick={() => handleInstall(autoRun.winner_model, autoRun.winner_model)}
+                  disabled={busy === `inst_${autoRun.winner_model}` || job?.state === 'running'}
+                  onClick={() =>
+                    handleInstall(autoRun.winner_model, autoRun.winner_model, {
+                      backend: autoRun.winner_backend || undefined,
+                      endpoint: autoRun.winner_endpoint || undefined,
+                    })
+                  }
                 >
-                  Ativar
+                  {autoRun.winner_backend === 'magnitude'
+                    ? t('Usar na Faixa Coder', 'Use in Coder Lane')
+                    : t('Ativar', 'Activate')}
                 </button>
               </div>
             )}
@@ -622,19 +673,54 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
           </div>
 
           {/* 2B. FOR YOU EXCLUSIVE: P3 3-Pick Local Recommendation (`Rápido` · `Equilibrado` · `Capacidade Máxima`) */}
-          {useCase === 'for_you' && duo && (
+          {useCase === 'for_you' && duo && (() => {
+            const tierPicks = [
+              duo.daily_driver,
+              ...(duo.heavy_hitter ? [duo.heavy_hitter] : []),
+              ...(duo.max_capacity ? [duo.max_capacity] : []),
+            ];
+            const localizedRole = (idx: number, pick: typeof duo.daily_driver) => {
+              if (idx === 0) {
+                return pick.placement === 'vram_only'
+                  ? t('⚡ Rápido · 100% VRAM', '⚡ Fast · 100% VRAM')
+                  : t(pick.role_label_pt, '⚡ Fast · Daily driver');
+              }
+              if (idx === 1 && duo.heavy_hitter && pick.id === duo.heavy_hitter.id) {
+                return t(pick.role_label_pt, '⚖️ Balanced · Code & Agents');
+              }
+              return pick.backend === 'magnitude'
+                ? t('🧠 Capacidade Máxima · Magnitude', '🧠 Max Capacity · Magnitude')
+                : t('🧠 Capacidade Máxima', '🧠 Max Capacity');
+            };
+            const localizedFit = (fitLabel: string, placement?: string) => {
+              const lower = fitLabel.toLowerCase();
+              if (lower.includes('ideal') || placement === 'vram_only') return t(fitLabel, 'Fits VRAM');
+              if (lower.includes('tier') || lower.includes('nvme')) return t(fitLabel, 'VRAM + RAM/NVMe');
+              if (lower.includes('híbrido') || lower.includes('ram')) return t(fitLabel, 'VRAM + RAM');
+              return t(fitLabel, 'Compatible');
+            };
+            const tierCount = tierPicks.length;
+            const enRationale =
+              tierCount === 3
+                ? `3 tiers for your hardware: ${tierPicks[0].name} for fast daily tasks, ${tierPicks[1].name} for balanced VRAM coding, and ${tierPicks[2].name} for maximum local capacity.`
+                : tierCount === 2
+                  ? `2 tiers for your hardware: ${tierPicks[0].name} for fast daily tasks and ${tierPicks[1].name} when you need higher local accuracy.`
+                  : `${tierPicks[0].name} delivers the best overall fit for your current hardware.`;
+            return (
             <div className="st-panel">
               <div className="st-row" style={{ background: 'var(--eq-canvas)', paddingTop: 10, paddingBottom: 10 }}>
-                <div>
+                <div style={{ minWidth: 0 }}>
                   <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
                     <Layers size={13} />
                     <span>
-                      {duo.max_capacity
+                      {tierCount >= 3
                         ? t('3 Faixas Recomendadas para o seu Hardware', '3 Recommended Tiers for Your Hardware')
-                        : t('Dupla Local Recomendada para o seu Perfil', 'Recommended Local Duo for Your Profile')}
+                        : tierCount === 2
+                          ? t('Dupla Local Recomendada para o seu Perfil', '2 Recommended Local Tiers for Your Profile')
+                          : t('Recomendação Local para o seu Hardware', 'Recommended Local Model for Your Hardware')}
                     </span>
                   </div>
-                  <div className="st-row-sub" style={{ marginTop: 1 }}>{duo.rationale_pt}</div>
+                  <div className="st-row-sub" style={{ marginTop: 1 }}>{t(duo.rationale_pt, enRationale)}</div>
                 </div>
               </div>
               <div
@@ -645,12 +731,9 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   padding: 12,
                 }}
               >
-                {[
-                  duo.daily_driver,
-                  ...(duo.heavy_hitter ? [duo.heavy_hitter] : []),
-                  ...(duo.max_capacity ? [duo.max_capacity] : []),
-                ].map((pick, i) => {
+                {tierPicks.map((pick, i) => {
                   const isMag = pick.backend === 'magnitude';
+                  const isMaxTier = duo.max_capacity != null && pick.id === duo.max_capacity.id;
                   const placementTxt =
                     pick.placement === 'vram_only'
                       ? '100% VRAM'
@@ -659,6 +742,11 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                         : pick.placement === 'vram_ram_nvme'
                           ? 'VRAM + RAM + NVMe'
                           : null;
+                  const enWhy = isMag
+                    ? 'MoE coding model routed via Magnitude (:10100) with VRAM/RAM/NVMe tiering and WDDM protection.'
+                    : i === 0
+                      ? 'Fast, lightweight daily driver keeping GPU headroom free for parallel coding and summaries.'
+                      : 'Stronger local coding & agent accuracy while keeping responsive throughput.';
                   return (
                     <div
                       key={pick.id}
@@ -671,22 +759,23 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                         flexDirection: 'column',
                         justifyContent: 'space-between',
                         gap: 8,
+                        minWidth: 0,
                       }}
                     >
-                      <div>
+                      <div style={{ minWidth: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
                           <span
                             style={{
                               fontSize: 10.5,
                               fontWeight: 600,
-                              color: i === 0 ? 'var(--eq-green)' : i === 1 ? 'var(--eq-blue)' : '#7c3aed',
+                              color: i === 0 ? 'var(--eq-green)' : isMaxTier ? 'var(--eq-accent-purple)' : 'var(--eq-blue)',
                               textTransform: 'uppercase',
                               letterSpacing: '0.03em',
                             }}
                           >
-                            {pick.role_label_pt}
+                            {localizedRole(i, pick)}
                           </span>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                             {pick.verified_score != null && (
                               <span className="eq-pill green" style={{ fontSize: 10 }}>
                                 {t('Verif.', 'Verif.')} {pick.verified_score}%
@@ -697,7 +786,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             </span>
                           </div>
                         </div>
-                        <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 4 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 4, overflowWrap: 'anywhere' }}>
                           {pick.name}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
@@ -707,18 +796,18 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             </span>
                           )}
                           {placementTxt && (
-                            <span className={`eq-pill ${pick.placement === 'vram_only' ? 'green' : 'gray'}`} style={{ fontSize: 10, padding: '1px 6px' }}>
+                            <span className={`eq-pill ${pick.placement === 'vram_only' ? 'green' : 'gray'}`} style={{ fontSize: 10, padding: '1px 6px', whiteSpace: 'nowrap' }}>
                               {placementTxt}
                             </span>
                           )}
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 5, lineHeight: 1.4 }}>
-                          {pick.why_pt}
+                          {t(pick.why_pt, enWhy)}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                          {pick.size_gb.toFixed(1)} GB · {pick.fit_label}
+                          {pick.size_gb.toFixed(1)} GB · {localizedFit(pick.fit_label, pick.placement)}
                         </span>
                         {pick.active ? (
                           <span className="eq-pill green">{t('Ativo agora', 'Active now')}</span>
@@ -727,7 +816,11 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             type="button"
                             className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
                             disabled={busy === `inst_${pick.id}` || job?.state === 'running'}
-                            onClick={() => handleInstall(pick.id, pick.name)}
+                            onClick={() =>
+                              handleInstall(pick.id, pick.name, {
+                                backend: pick.backend || undefined,
+                              })
+                            }
                           >
                             <Download size={11} />{' '}
                             {isMag
@@ -743,7 +836,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 })}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {useCase === 'for_you' && squad.length > 0 && (
             <div className="st-panel">
@@ -755,7 +849,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <Compass size={13} color="#0066ff" />
                   <span className="st-row-title" style={{ fontSize: 12.5 }}>
-                    Qual IA usar para quê — Guia do seu Squad ({profile?.effective_role_label_pt || 'Seu perfil'})
+                    {t(
+                      `Qual IA usar para quê — Guia do seu Squad (${profile?.effective_role_label_pt || 'Seu perfil'})`,
+                      'Which AI for what — Your Squad Guide'
+                    )}
                   </span>
                 </div>
                 <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -890,44 +987,87 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             <div
                               style={{
                                 display: 'grid',
-                                gridTemplateColumns: 'repeat(4, minmax(68px, 118px))',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(68px, 118px))',
                                 gap: 12,
                                 marginTop: 9,
                               }}
                             >
-                              <AxisBar label="Código" value={m.scores.code} />
-                              <AxisBar label="Agentes" value={m.scores.agents} />
-                              <AxisBar label="Raciocínio" value={m.scores.reasoning} />
-                              <AxisBar label="Eficiência" value={m.scores.efficiency} />
+                              <AxisBar label={t('Código', 'Code')} value={m.scores.code} />
+                              <AxisBar label={t('Agentes', 'Agents')} value={m.scores.agents} />
+                              <AxisBar label={t('Raciocínio', 'Reasoning')} value={m.scores.reasoning} />
+                              <AxisBar label={t('Eficiência', 'Efficiency')} value={m.scores.efficiency} />
                             </div>
                           </div>
                         </div>
 
-                        {/* Right Action Column */}
+                        {/* Right Action Column (`H-05` + `M-12`: Magnitude uses Coder Lane action & NEVER shows Ollama delete!) */}
                         <div
-                          style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+                          style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}
                           onClick={(e) => e.stopPropagation()}
                         >
-                          {!m.active && (
-                            <button
-                              className={`eq-btn sm ${m.recommended ? 'primary' : 'soft'}`}
-                              disabled={busy === `inst_${m.id}` || job?.state === 'running'}
-                              onClick={() => handleInstall(m.id, m.name)}
-                            >
-                              <Download size={12} /> {m.already_installed ? 'Usar' : 'Baixar'}
-                            </button>
-                          )}
-                          {m.already_installed && (
-                            <button
-                              className="st-icon-btn"
-                              title={t('Remover modelo do disco', 'Remove model from disk')}
-                              aria-label={t('Remover modelo do disco', 'Remove model from disk')}
-                              disabled={busy === `del_${m.id}`}
-                              onClick={() => handleUninstall(m.id)}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          )}
+                          {(() => {
+                            const isMagRow =
+                              m.install_method === 'magnitude' || m.recommended_backend === 'magnitude';
+                            const canDeleteDisk =
+                              m.already_installed && !isMagRow && (m.install_method === 'ollama' || m.install_method === 'llama_server_qwen4');
+                            return (
+                              <>
+                                {!m.active && (
+                                  <button
+                                    type="button"
+                                    className={`eq-btn sm ${m.recommended ? 'primary' : 'soft'}`}
+                                    disabled={busy === `inst_${m.id}` || job?.state === 'running'}
+                                    onClick={() =>
+                                      handleInstall(m.id, m.name, {
+                                        backend: isMagRow ? 'magnitude' : m.recommended_backend || undefined,
+                                      })
+                                    }
+                                  >
+                                    <Download size={12} />{' '}
+                                    {isMagRow
+                                      ? t('Usar na Faixa Coder', 'Use in Coder Lane')
+                                      : m.already_installed
+                                        ? t('Usar', 'Use')
+                                        : t('Baixar', 'Download')}
+                                  </button>
+                                )}
+                                {canDeleteDisk &&
+                                  (confirmDeleteId === m.id ? (
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                      <button
+                                        type="button"
+                                        className="eq-btn danger sm"
+                                        disabled={busy === `del_${m.id}`}
+                                        onClick={() => handleUninstall(m.id, m.recommended_backend || m.install_method)}
+                                      >
+                                        {busy === `del_${m.id}`
+                                          ? t('Removendo…', 'Removing…')
+                                          : t('Confirmar', 'Confirm')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="eq-btn ghost sm"
+                                        disabled={busy === `del_${m.id}`}
+                                        onClick={() => setConfirmDeleteId(null)}
+                                      >
+                                        {t('Cancelar', 'Cancel')}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="st-icon-btn"
+                                      title={t('Remover modelo do disco', 'Remove model from disk')}
+                                      aria-label={t('Remover modelo do disco', 'Remove model from disk')}
+                                      disabled={busy === `del_${m.id}`}
+                                      onClick={() => setConfirmDeleteId(m.id)}
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  ))}
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
 

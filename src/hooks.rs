@@ -759,25 +759,28 @@ fn probe_hook_env(
         .map(|a| a.spec.code.clone())
         .unwrap_or_else(|| "L1".to_string());
     let within_resource_budget = allowance.as_ref().map(|a| a.within_budget).unwrap_or(true);
-    let local_endpoint_online = if cfg.local_engine.mode == "managed_llama_server" {
-        is_endpoint_reachable(&cfg.local_engine.endpoint)
+    // M-07: Check readiness and disk weights for the ACTUAL CODER LANE (`for_coder_role`) so a fast
+    // Ollama primary being online NEVER causes hooks to force offload to an offline Magnitude coder!
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let coder_is_magnitude = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
+    let local_endpoint_online = if coder_cfg.mode == "managed_llama_server" || coder_is_magnitude || cfg.local_engine.is_dual_lane_active() {
+        is_endpoint_reachable(&coder_cfg.endpoint)
     } else {
-        is_endpoint_reachable(&cfg.local_engine.endpoint)
+        is_endpoint_reachable(&coder_cfg.endpoint)
             || is_endpoint_reachable("http://127.0.0.1:11434/v1")
     };
-    let local_model_on_disk = cfg
-        .local_engine
+    let local_model_on_disk = coder_cfg
         .model_path
         .as_deref()
         .map(|p| !p.trim().is_empty() && Path::new(p).is_file())
         .unwrap_or(false);
 
-    let (available_ram_mb, required_free_ram_mb) = if !local_endpoint_online {
+    let (available_ram_mb, required_free_ram_mb) = if !local_endpoint_online || coder_is_magnitude {
         let mut sys = System::new();
         sys.refresh_memory();
         let avail = sys.available_memory() / (1024 * 1024);
-        // Fast check: only probe nvidia-smi if managed_llama_server has weights on disk; otherwise base floor applies
-        let vram_total = if local_model_on_disk && cfg.local_engine.mode == "managed_llama_server" {
+        // Check VRAM when evaluating managed_llama_server or Magnitude MoE spill requirements
+        let vram_total = if (local_model_on_disk && coder_cfg.mode == "managed_llama_server") || coder_is_magnitude {
             crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb)
         } else {
             None

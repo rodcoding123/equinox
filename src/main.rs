@@ -40,8 +40,25 @@ mod wiki;
 mod worker;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use config::EquinoxConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OnboardLocalEngine {
+    Auto,
+    Ollama,
+    Magnitude,
+}
+
+impl OnboardLocalEngine {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ollama => "ollama",
+            Self::Magnitude => "magnitude",
+        }
+    }
+}
 use db::Db;
 use llm::LocalEngineManager;
 use std::sync::Arc;
@@ -238,8 +255,8 @@ enum Commands {
         #[arg(long)]
         apply: bool,
         /// Optional local engine preset (`auto` | `ollama` | `magnitude`) — never auto-runs remote shell installers
-        #[arg(long)]
-        local_engine: Option<String>,
+        #[arg(long, value_enum)]
+        local_engine: Option<OnboardLocalEngine>,
     },
     /// Cleanly remove Equinox MCP entries and optionally restore pre-Equinox config backups
     Uninstall {
@@ -295,10 +312,10 @@ async fn main() -> Result<()> {
     }
     if let Some(Commands::Onboard {
         apply: false,
-        ref local_engine,
+        local_engine,
     }) = cli.command
     {
-        let report = setup::run_onboard_dry_run_cli(local_engine.as_deref())?;
+        let report = setup::run_onboard_dry_run_cli(local_engine.map(OnboardLocalEngine::as_str))?;
         println!("{report}");
         return Ok(());
     }
@@ -357,7 +374,8 @@ async fn main() -> Result<()> {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
                 }
             }
-            if let Ok(backfilled) = worker::backfill_historical_work_orders(&db, &cfg.local_engine.model) {
+            // M-07: Never blame the current primary model for unattributed legacy historical Work Orders!
+            if let Ok(backfilled) = worker::backfill_historical_work_orders(&db, "unknown_legacy") {
                 if backfilled > 0 {
                     tracing::info!("Backfilled v2.0 benchmark/quality metrics on {backfilled} historical Work Order(s)");
                 }
@@ -929,8 +947,14 @@ async fn main() -> Result<()> {
         } => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let (tx, _) = broadcast::channel::<String>(8);
-            let report =
-                setup::run_onboard_cli(&db, &mut cfg, &tx, apply, local_engine.as_deref()).await?;
+            let report = setup::run_onboard_cli(
+                &db,
+                &mut cfg,
+                &tx,
+                apply,
+                local_engine.map(OnboardLocalEngine::as_str),
+            )
+            .await?;
             println!("{report}");
         }
         Commands::Uninstall { restore } => {
@@ -1082,4 +1106,25 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn onboard_local_engine_validates_strict_enum_via_clap() {
+        let ok_mag = Cli::try_parse_from(["equinox", "onboard", "--local-engine", "magnitude"]).unwrap();
+        match ok_mag.command {
+            Some(Commands::Onboard {
+                apply: false,
+                local_engine: Some(OnboardLocalEngine::Magnitude),
+            }) => {}
+            _ => panic!("unexpected parse for onboard magnitude"),
+        }
+        assert!(
+            Cli::try_parse_from(["equinox", "onboard", "--local-engine", "bogus_engine"]).is_err(),
+            "M-12: Invalid `--local-engine` preset MUST fail CLI validation before applying changes!"
+        );
+    }
 }

@@ -624,6 +624,9 @@ export interface KaizenExperiment {
 
 export interface AutoResearchModelScore {
   model: string;
+  backend?: string;
+  endpoint?: string;
+  placement?: ModelPlacement;
   overall_score: number;
   accuracy_pct: number;
   zero_refusal_pct: number;
@@ -641,6 +644,8 @@ export interface AutoResearchResult {
   created_at: string;
   tasks_count: number;
   winner_model: string;
+  winner_backend?: string | null;
+  winner_endpoint?: string | null;
   summary_pt: string;
   models: AutoResearchModelScore[];
 }
@@ -1022,7 +1027,11 @@ export interface LocalEngineConfig {
   mode: string;
   endpoint: string;
   model: string;
-  api_key: string | null;
+  coder_model?: string | null;
+  coder_endpoint?: string | null;
+  coder_backend?: string | null;
+  /** Always redacted (`null`) in public HTTP API responses (`H-01`). */
+  api_key?: string | null;
   idle_unload_secs: number;
   llama_server_bin: string | null;
   model_path: string | null;
@@ -2462,19 +2471,29 @@ export const api = {
     coder_endpoint?: string;
     coder_backend?: string;
     clear_coder_lane?: boolean;
+    allow_remote_endpoint?: boolean;
   }) =>
-    req<{ ok: boolean; dual_lane_active: boolean }>('/api/setup/dual-lane', {
+    req<{
+      ok: boolean;
+      local_engine: LocalEngineConfig;
+      status: EngineRuntimeStatus;
+      dual_lane_active: boolean;
+    }>('/api/setup/dual-lane', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   setupInstallQwen4: () =>
     req<InstallJobState>('/api/setup/install-qwen4', { method: 'POST', body: '{}' }),
-  setupInstallModel: (model_id: string) =>
+  setupInstallModel: (model_id: string, opts?: { backend?: string; endpoint?: string }) =>
     req<InstallJobState>('/api/setup/install-model', {
       method: 'POST',
-      body: JSON.stringify({ model_id }),
+      body: JSON.stringify({
+        model_id,
+        ...(opts?.backend ? { backend: opts.backend } : {}),
+        ...(opts?.endpoint ? { endpoint: opts.endpoint } : {}),
+      }),
     }),
-  setupUninstallModel: (model_id: string) =>
+  setupUninstallModel: (model_id: string, backend?: string) =>
     req<{
       ok: boolean;
       removed: string;
@@ -2483,7 +2502,7 @@ export const api = {
       message: string;
     }>('/api/setup/uninstall-model', {
       method: 'POST',
-      body: JSON.stringify({ model_id }),
+      body: JSON.stringify({ model_id, ...(backend ? { backend } : {}) }),
     }),
   modelsRecommend: (
     use_case: 'for_you' | 'coding' | 'balanced' | 'fast' | 'reasoning' | 'gems' = 'for_you',

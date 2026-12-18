@@ -86,6 +86,8 @@ pub struct AutoResearchModelScore {
     #[serde(default)]
     pub backend: String,
     #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
     pub placement: crate::config::ModelPlacement,
     pub overall_score: f64,
     pub accuracy_pct: f64,
@@ -98,10 +100,10 @@ pub struct AutoResearchModelScore {
     pub notes: String,
 }
 
-/// P3 Placement-Aware Shootout Scoring:
+/// P3 + M-09 Placement-Aware Shootout Scoring:
 /// Replaces the old raw `+15 pts` VRAM-only penalty with verified accuracy (60%), zero-refusal
-/// reliability (20%), continuous throughput (15%), and modest placement headroom (5%) so an
-/// accurate Magnitude MoE is judged fairly on real output quality instead of being blindly penalized!
+/// reliability (20%), continuous throughput (15%), and modest placement headroom (5%).
+/// A candidate with `passed == 0` ALWAYS scores `0.0` (cannot earn placement/speed points or win!).
 pub fn compute_shootout_score(
     passed: usize,
     refusals: usize,
@@ -118,12 +120,15 @@ pub fn compute_shootout_score(
     } else {
         0.0
     };
+    if passed == 0 {
+        return (0.0, 0.0, (zero_ref * 10.0).round() / 10.0, tok_s);
+    }
     let speed_pts = (tok_s.min(60.0) / 60.0) * 15.0;
     let placement_pts = match placement {
         crate::config::ModelPlacement::VramOnly => 5.0,
         crate::config::ModelPlacement::VramRam => 3.0,
         crate::config::ModelPlacement::VramRamNvme => 1.5,
-        crate::config::ModelPlacement::Unknown => 2.0,
+        crate::config::ModelPlacement::Unknown => 0.0,
     };
     let overall = ((acc * 0.60) + (zero_ref * 0.20) + speed_pts + placement_pts).clamp(0.0, 100.0);
     (
@@ -141,6 +146,11 @@ pub struct AutoResearchResult {
     pub created_at: String,
     pub tasks_count: usize,
     pub winner_model: String,
+    /// M-10: Structured backend & endpoint identity of the winner so activation NEVER drops into Ollama blindly!
+    #[serde(default)]
+    pub winner_backend: Option<String>,
+    #[serde(default)]
+    pub winner_endpoint: Option<String>,
     pub summary_pt: String,
     pub models: Vec<AutoResearchModelScore>,
 }
@@ -216,12 +226,28 @@ pub fn compute_kaizen_dashboard(db: &Db) -> KaizenDashboard {
     let latest_ar = ar_hist.first().and_then(|row| {
         let models: Vec<AutoResearchModelScore> =
             serde_json::from_str(&row.results_json).unwrap_or_default();
+        let win_entry = if row.winner_model.trim().is_empty() {
+            None
+        } else {
+            models
+                .iter()
+                .find(|m| m.tasks_passed > 0 && m.model == row.winner_model)
+                .or_else(|| models.iter().find(|m| m.model == row.winner_model))
+        };
+        let winner_backend = win_entry
+            .map(|w| w.backend.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let winner_endpoint = win_entry
+            .map(|w| w.endpoint.trim().to_string())
+            .filter(|s| !s.is_empty());
         Some(AutoResearchResult {
             id: row.id.clone(),
             trigger_source: row.trigger_source.clone(),
             created_at: row.created_at.clone(),
             tasks_count: row.tasks_count as usize,
             winner_model: row.winner_model.clone(),
+            winner_backend,
+            winner_endpoint,
             summary_pt: row.summary_pt.clone(),
             models,
         })
@@ -747,44 +773,41 @@ pub async fn run_autoresearch_shootout(
     }
     let _guard = ResetFlag;
 
-    // P3 Multi-Backend Discovery: probe ALL online local backends (Ollama, Magnitude, llama-server,
-    // LM Studio, configured/coder endpoints) — NEVER hardcode `:11434`!
-    let backends = engine.probe_backends(&cfg.local_engine).await;
-    let mut raw_candidates: Vec<(String, String, String)> = Vec::new();
+    // P3 + H-06 + M-09: Strictly loopback multi-backend discovery + round-robin candidate allocation
+    // across backends so one backend with many models cannot crowd out Magnitude or llama-server!
+    let backends = engine.probe_backends_loopback(&cfg.local_engine).await;
+    let mut grouped_by_backend: Vec<Vec<(String, String, String)>> = Vec::new();
     let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for b in backends.into_iter().filter(|b| b.online) {
+        if !LocalEngineManager::is_loopback_endpoint(&b.endpoint) {
+            continue;
+        }
         let b_kind = crate::config::LocalEngineConfig::backend_kind_for_endpoint(&b.endpoint, &cfg.local_engine.mode).to_string();
+        let mut group = Vec::new();
         for m in b.models {
             let key = (b.endpoint.to_ascii_lowercase(), m.to_ascii_lowercase());
             if seen_pairs.insert(key) {
-                raw_candidates.push((b_kind.clone(), b.endpoint.clone(), m));
+                group.push((b_kind.clone(), b.endpoint.clone(), m));
             }
+        }
+        if !group.is_empty() {
+            grouped_by_backend.push(group);
         }
     }
 
-    let mut candidates: Vec<(String, String, String)> = raw_candidates
-        .iter()
-        .filter(|(_, _, m)| {
-            let l = m.to_ascii_lowercase();
-            // Skip tiny <3B models or embedding models when larger coding models exist
-            !l.contains("1.5b") && !l.contains("0.5b") && !l.contains("embed")
-        })
-        .cloned()
-        .collect();
-    if candidates.is_empty() {
-        candidates = raw_candidates;
-    }
+    let candidates = select_balanced_shootout_candidates(grouped_by_backend, 6);
     if candidates.is_empty() {
         return Err(anyhow!(
             "Nenhum modelo local online encontrado (Ollama :11434, Magnitude :10100, llama-server :8080 ou LM Studio :1234). Inicie uma engine local e tente novamente."
         ));
     }
-    candidates.truncate(6);
 
     let suite = benchmark_suite();
     let mut scores = Vec::new();
+    // M-09 + M-02: Strictly no-redirect, no-proxy client for `/api/ps` residency measurements.
     let ps_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .ok();
@@ -792,23 +815,13 @@ pub async fn run_autoresearch_shootout(
     let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
 
     for (backend_kind, endpoint, model_name) in &candidates {
-        let mut model_cfg = cfg.local_engine.clone();
-        model_cfg.endpoint = endpoint.clone();
-        model_cfg.model = model_name.clone();
-        model_cfg.coder_model = None;
-        model_cfg.coder_endpoint = None;
-        model_cfg.coder_backend = None;
-        if backend_kind == "magnitude" || backend_kind == "lm-studio" {
-            model_cfg.mode = "external".into();
-        } else if backend_kind == "ollama" {
-            model_cfg.mode = "auto".into();
-        }
+        let model_cfg = build_isolated_shootout_candidate_cfg(&cfg.local_engine, backend_kind, endpoint, model_name);
 
         let mut passed = 0usize;
         let mut refusals = 0usize;
         let mut total_ms = 0u64;
         let mut total_out_tok = 0i64;
-        let mut vram_clean = true;
+        let mut vram_clean = false;
 
         for task in &suite {
             let t0 = Instant::now();
@@ -816,7 +829,8 @@ pub async fn run_autoresearch_shootout(
                 json!({"role": "system", "content": "You are a precise software engineer. Follow instructions strictly and concisely."}),
                 json!({"role": "user", "content": task.prompt}),
             ];
-            match engine.chat(&model_cfg, &msgs, None, 0.05, 512).await {
+            // H-06 + M-09: Strictly loopback-only, pinned backend + pinned model inference (ZERO credential carryover, ZERO fallback rerouting!)
+            match engine.chat_pinned_local(&model_cfg, &msgs, None, 0.05, 512).await {
                 Ok(resp) => {
                     let ms = t0.elapsed().as_millis() as u64;
                     total_ms += ms;
@@ -835,29 +849,50 @@ pub async fn run_autoresearch_shootout(
             }
         }
 
-        // Determine truthful ModelPlacement: query Ollama `/api/ps` ONLY for Ollama candidates,
-        // and use `estimated_model_placement` for Magnitude / llama-server / LM Studio!
+        // M-09: Determine truthful ModelPlacement — query `/api/ps` at the candidate's ACTUAL Ollama origin
+        // (bounded 512 KiB, no redirects), matching ONLY `model_name`, and report `Unknown` on failure!
         let mut cand_full_cfg = cfg.clone();
         cand_full_cfg.local_engine = model_cfg.clone();
         let mut placement = cand_full_cfg.estimated_model_placement(vram_total_mb);
         if backend_kind == "ollama" {
-            if let Some(ref c) = ps_client {
-                if let Ok(r) = c.get("http://127.0.0.1:11434/api/ps").send().await {
-                    if let Ok(v) = r.json::<Value>().await {
-                        if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
-                            for m in arr {
-                                let sz = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-                                let vram = m.get("size_vram").and_then(|x| x.as_u64()).unwrap_or(0);
-                                if sz > 0 && vram + 512_000_000 < sz {
-                                    vram_clean = false;
-                                    placement = crate::config::ModelPlacement::VramRam;
-                                } else if sz > 0 {
-                                    placement = crate::config::ModelPlacement::VramOnly;
+            let mut measured = false;
+            if let (Some(c), Some(origin)) = (
+                ps_client.as_ref(),
+                crate::llm::endpoint_origin_base(endpoint),
+            ) {
+                if let Ok(r) = c.get(format!("{origin}/api/ps")).send().await {
+                    if r.status().is_success() {
+                        if let Some(bytes) = crate::llm::read_response_bytes_bounded(r, 512 * 1024).await {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                                    if let Some(m) = arr.iter().find(|item| {
+                                        item.get("name")
+                                            .or_else(|| item.get("model"))
+                                            .and_then(|x| x.as_str())
+                                            .map(|n| crate::llm::ollama_model_matches(n, model_name))
+                                            .unwrap_or(false)
+                                    }) {
+                                        let sz = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        let vram = m.get("size_vram").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        if sz > 0 && vram + 512_000_000 < sz {
+                                            vram_clean = false;
+                                            placement = crate::config::ModelPlacement::VramRam;
+                                            measured = true;
+                                        } else if sz > 0 {
+                                            vram_clean = true;
+                                            placement = crate::config::ModelPlacement::VramOnly;
+                                            measured = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !measured {
+                placement = crate::config::ModelPlacement::Unknown;
+                vram_clean = false;
             }
         } else {
             vram_clean = placement == crate::config::ModelPlacement::VramOnly;
@@ -877,6 +912,7 @@ pub async fn run_autoresearch_shootout(
         scores.push(AutoResearchModelScore {
             model: model_name.clone(),
             backend: backend_kind.clone(),
+            endpoint: endpoint.clone(),
             placement,
             overall_score: overall,
             accuracy_pct: acc,
@@ -896,15 +932,32 @@ pub async fn run_autoresearch_shootout(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let winner = scores
-        .first()
-        .map(|s| s.model.clone())
-        .unwrap_or_else(|| cfg.local_engine.coder_model_name().to_string());
-    let winner_score = scores.first().map(|s| s.overall_score).unwrap_or(0.0);
-    let summary_pt = format!(
-        "Vencedor empírico multi-backend: `{winner}` (nota {winner_score:.0}/100 em {} tarefas práticas de código e auditoria JSON).",
-        suite.len()
-    );
+    // M-09 + M-10: Require at least 1 passed task before declaring a winner, and persist full backend + endpoint identity!
+    let valid_winner = scores.iter().find(|s| s.tasks_passed > 0);
+    let (winner, winner_backend, winner_endpoint, summary_pt) = if let Some(w) = valid_winner {
+        (
+            w.model.clone(),
+            Some(w.backend.clone()),
+            Some(w.endpoint.clone()),
+            format!(
+                "Vencedor empírico multi-backend: `{}` via {} (nota {:.0}/100 em {} tarefas práticas de código e auditoria JSON).",
+                w.model,
+                w.backend,
+                w.overall_score,
+                suite.len()
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            None,
+            None,
+            format!(
+                "Nenhum modelo local passou em pelo menos 1 das {} tarefas do shootout — verifique os backends locais antes de trocar.",
+                suite.len()
+            ),
+        )
+    };
 
     let tested_labels: Vec<String> = candidates
         .iter()
@@ -924,7 +977,10 @@ pub async fn run_autoresearch_shootout(
     };
     db.insert_autoresearch_run(&row)?;
     let _ = db.log_event("kaizen", "local", "AutoResearch Local concluído", &summary_pt, 0, 0);
-    let _ = tx.send(json!({"type": "autoresearch_updated", "data": {"id": id, "winner": winner}}).to_string());
+    let _ = tx.send(json!({
+        "type": "autoresearch_updated",
+        "data": {"id": id, "winner": winner, "winner_backend": winner_backend}
+    }).to_string());
 
     Ok(AutoResearchResult {
         id,
@@ -932,9 +988,83 @@ pub async fn run_autoresearch_shootout(
         created_at: now,
         tasks_count: suite.len(),
         winner_model: winner,
+        winner_backend,
+        winner_endpoint,
         summary_pt,
         models: scores,
     })
+}
+
+/// H-06: Builds a strictly credential-isolated candidate config for local shootout runs so
+/// primary `api_key` / `coder_api_key` NEVER leaks to discovered engines!
+fn build_isolated_shootout_candidate_cfg(
+    base: &crate::config::LocalEngineConfig,
+    backend_kind: &str,
+    endpoint: &str,
+    model_name: &str,
+) -> crate::config::LocalEngineConfig {
+    let mut model_cfg = base.clone();
+    model_cfg.endpoint = endpoint.to_string();
+    model_cfg.model = model_name.to_string();
+    model_cfg.coder_model = None;
+    model_cfg.coder_endpoint = None;
+    model_cfg.coder_backend = None;
+    // H-06: Strip all secrets for discovered local shootout candidates!
+    model_cfg.api_key = None;
+    model_cfg.coder_api_key = None;
+    if backend_kind == "magnitude" || backend_kind == "lm-studio" || backend_kind == "custom" {
+        model_cfg.mode = "external".into();
+    } else if backend_kind == "ollama" {
+        model_cfg.mode = "auto".into();
+    }
+    model_cfg
+}
+
+/// M-09: Round-robin candidate selection across backends up to `limit` (preferring coding-sized models
+/// over tiny <3B / embedding models, falling back if needed) so no single backend crowds out others!
+fn select_balanced_shootout_candidates(
+    groups: Vec<Vec<(String, String, String)>>,
+    limit: usize,
+) -> Vec<(String, String, String)> {
+    let filter_coding = |g: &Vec<(String, String, String)>| -> Vec<(String, String, String)> {
+        let preferred: Vec<_> = g
+            .iter()
+            .filter(|(_, _, m)| {
+                let l = m.to_ascii_lowercase();
+                !l.contains("1.5b") && !l.contains("0.5b") && !l.contains("embed")
+            })
+            .cloned()
+            .collect();
+        if preferred.is_empty() {
+            g.clone()
+        } else {
+            preferred
+        }
+    };
+    let filtered: Vec<Vec<(String, String, String)>> = groups
+        .iter()
+        .map(filter_coding)
+        .filter(|g| !g.is_empty())
+        .collect();
+    let mut out = Vec::with_capacity(limit);
+    let mut idx = 0usize;
+    loop {
+        let mut pushed_any = false;
+        for g in &filtered {
+            if let Some(item) = g.get(idx) {
+                out.push(item.clone());
+                pushed_any = true;
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+        idx += 1;
+    }
+    out
 }
 
 /// Safe idle AutoResearch hook: runs at most once every 72h when PC idle >= 20 min, queue empty,
@@ -1063,6 +1193,46 @@ mod tests {
             moe_score > small_vram_score + 15.0,
             "P3: 100% accurate Magnitude MoE ({moe_score}) MUST beat 50% accurate pure-VRAM model ({small_vram_score})!"
         );
+
+        // M-09: Completely failed benchmark (0 passed) MUST score 0.0 (never earn placement points!)
+        let (zero_score, zero_acc, _, _) = compute_shootout_score(
+            0,
+            4,
+            4,
+            2_000,
+            20,
+            crate::config::ModelPlacement::VramOnly,
+        );
+        assert_eq!(zero_score, 0.0);
+        assert_eq!(zero_acc, 0.0);
+
+        // M-09: Balanced round-robin candidate selection MUST NOT starve Magnitude behind 6 Ollama models!
+        let ollama_six: Vec<_> = (0..6)
+            .map(|i| ("ollama".into(), "http://127.0.0.1:11434/v1".into(), format!("ollama-m{i}:7b")))
+            .collect();
+        let mag_two = vec![
+            ("magnitude".into(), "http://127.0.0.1:10100/inference/v1".into(), "qwen3-coder-30b-a3b".into()),
+            ("magnitude".into(), "http://127.0.0.1:10100/inference/v1".into(), "qwen3-next-80b-a3b".into()),
+        ];
+        let picked = select_balanced_shootout_candidates(vec![ollama_six, mag_two], 6);
+        assert_eq!(picked.len(), 6);
+        assert!(
+            picked.iter().filter(|(b, _, _)| b == "magnitude").count() == 2,
+            "M-09: Round-robin MUST include Magnitude models instead of truncating 6 Ollama models! got: {picked:?}"
+        );
+
+        // H-06: Candidate config MUST strip primary `api_key` and `coder_api_key`!
+        let mut base_le = crate::config::EquinoxConfig::default().local_engine;
+        base_le.api_key = Some("sk-top-secret".into());
+        base_le.coder_api_key = Some("sk-coder-secret".into());
+        let cand_le = build_isolated_shootout_candidate_cfg(
+            &base_le,
+            "magnitude",
+            "http://127.0.0.1:10100/inference/v1",
+            "qwen3-coder-30b-a3b",
+        );
+        assert_eq!(cand_le.api_key, None, "H-06: Shootout candidate MUST strip primary api_key!");
+        assert_eq!(cand_le.coder_api_key, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

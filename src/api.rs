@@ -1087,14 +1087,20 @@ async fn install_qwen4_oneclick(State(state): State<AppState>) -> impl IntoRespo
 #[derive(Deserialize)]
 struct InstallModelBody {
     model_id: String,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
 }
 
 async fn install_model_oneclick(
     State(state): State<AppState>,
     Json(body): Json<InstallModelBody>,
 ) -> impl IntoResponse {
-    match setup::install_or_activate_model(
+    match setup::install_or_activate_model_with_backend(
         &body.model_id,
+        body.backend.as_deref(),
+        body.endpoint.as_deref(),
         state.cfg.clone(),
         state.engine.clone(),
         state.install_job.clone(),
@@ -1105,7 +1111,8 @@ async fn install_model_oneclick(
     {
         Ok(job) => {
             warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup:");
+            warm_cache::evict_prefix("setup");
+            warm_cache::evict_prefix("topology");
             warm_cache::mark_stale_prefix("overview");
             (StatusCode::ACCEPTED, Json(job)).into_response()
         }
@@ -1117,8 +1124,9 @@ async fn uninstall_model_oneclick(
     State(state): State<AppState>,
     Json(body): Json<InstallModelBody>,
 ) -> impl IntoResponse {
-    match setup::uninstall_model(
+    match setup::uninstall_model_with_backend(
         &body.model_id,
+        body.backend.as_deref(),
         state.cfg.clone(),
         state.engine.clone(),
         state.db.clone(),
@@ -1128,7 +1136,8 @@ async fn uninstall_model_oneclick(
     {
         Ok(res) => {
             warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup:");
+            warm_cache::evict_prefix("setup");
+            warm_cache::evict_prefix("topology");
             warm_cache::mark_stale_prefix("overview");
             (StatusCode::OK, Json(res)).into_response()
         }
@@ -1251,7 +1260,7 @@ async fn get_providers(State(state): State<AppState>) -> impl IntoResponse {
         "providers": provs,
         "engine": engine,
         "hardware": hw,
-        "local_engine_config": cfg.local_engine,
+        "local_engine_config": cfg.local_engine.redacted_for_api(),
         "routing_config": cfg.routing,
         "mcp_snippets": mcp_snippets,
         "qwen4_bootstrap": qwen4_bootstrap,
@@ -1338,18 +1347,80 @@ async fn update_local_engine_config(
     State(state): State<AppState>,
     Json(mut new_le): Json<LocalEngineConfig>,
 ) -> impl IntoResponse {
-    new_le.endpoint = EquinoxConfig::normalize_local_endpoint(&new_le.endpoint, &new_le.mode);
+    // H-01 + M-06: Parse & strictly validate primary and coder endpoints; require loopback for local presets.
+    let primary_require_loopback = new_le.mode != "external";
+    new_le.endpoint = match LocalEngineConfig::parse_and_validate_endpoint(
+        &new_le.endpoint,
+        &new_le.mode,
+        primary_require_loopback,
+    ) {
+        Ok(ep) => ep,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let norm_coder_backend = new_le
+        .coder_backend
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref b) = norm_coder_backend {
+        if !matches!(b.as_str(), "ollama" | "magnitude" | "llama-server" | "lm-studio" | "custom") {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("Backend coder inválido `{b}` — use `ollama`, `magnitude`, `llama-server`, `lm-studio` ou `custom`."),
+            );
+        }
+    }
+    new_le.coder_backend = norm_coder_backend.clone();
+
     if let Some(ref cep) = new_le.coder_endpoint {
         let t = cep.trim();
-        new_le.coder_endpoint = if t.is_empty() {
-            None
+        if t.is_empty() {
+            new_le.coder_endpoint = None;
         } else {
-            Some(EquinoxConfig::normalize_local_endpoint(t, "external"))
-        };
+            let coder_require_loopback = norm_coder_backend.as_deref() != Some("custom");
+            let norm = match LocalEngineConfig::parse_and_validate_endpoint(
+                t,
+                "external",
+                coder_require_loopback,
+            ) {
+                Ok(ep) => ep,
+                Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
+            };
+            if let Some(ref b) = norm_coder_backend {
+                if let Err(e) = setup::validate_backend_endpoint_consistency(b, &norm) {
+                    return err_json(StatusCode::BAD_REQUEST, e.to_string());
+                }
+            }
+            new_le.coder_endpoint = Some(norm);
+        }
+    } else if let Some(ref b) = norm_coder_backend {
+        if let Some(def) = LocalEngineConfig::default_endpoint_for_backend(b) {
+            new_le.coder_endpoint = Some(def.to_string());
+        }
     }
+
     let saved_le = {
         let mut cfg = state.cfg.write().await;
         match cfg.mutate_locked(|c| {
+            // Preserve existing secret keys ONLY when omitted by redacted UI AND origin did not change (`H-01`).
+            let old_primary_origin = LocalEngineConfig::endpoint_origin(&c.local_engine.endpoint);
+            let new_primary_origin = LocalEngineConfig::endpoint_origin(&new_le.endpoint);
+            if new_le.api_key.is_none() && old_primary_origin.is_some() && old_primary_origin == new_primary_origin {
+                new_le.api_key = c.local_engine.api_key.clone();
+            }
+            let old_coder_origin = c
+                .local_engine
+                .coder_endpoint
+                .as_deref()
+                .and_then(LocalEngineConfig::endpoint_origin);
+            let new_coder_origin = new_le
+                .coder_endpoint
+                .as_deref()
+                .and_then(LocalEngineConfig::endpoint_origin);
+            if new_le.coder_api_key.is_none() && old_coder_origin.is_some() && old_coder_origin == new_coder_origin {
+                new_le.coder_api_key = c.local_engine.coder_api_key.clone();
+            }
             c.local_engine = new_le;
             Ok(c.local_engine.clone())
         }) {
@@ -1360,8 +1431,13 @@ async fn update_local_engine_config(
     warm_cache::evict_prefix("setup");
     warm_cache::evict_prefix("topology");
     warm_cache::evict_prefix("adaptive");
+    warm_cache::evict_prefix("models:");
     let st = state.engine.status(&saved_le).await;
-    (StatusCode::OK, Json(json!({"local_engine": saved_le, "status": st}))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({"local_engine": saved_le.redacted_for_api(), "status": st})),
+    )
+        .into_response()
 }
 
 async fn configure_dual_lane_api(
@@ -1375,7 +1451,7 @@ async fn configure_dual_lane_api(
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
-                    "local_engine": saved_le,
+                    "local_engine": saved_le.redacted_for_api(),
                     "status": st,
                     "dual_lane_active": saved_le.is_dual_lane_active()
                 })),

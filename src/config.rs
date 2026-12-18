@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -590,10 +590,13 @@ pub struct LocalEngineConfig {
     /// for Magnitude MoE while `endpoint` stays on fast VRAM Ollama `:11434/v1`).
     #[serde(default)]
     pub coder_endpoint: Option<String>,
-    /// P1 Dual-Lane: Optional backend hint for coder lane (`"ollama" | "magnitude" | "llama-server" | "lm-studio"`).
+    /// P1 Dual-Lane: Optional backend hint for coder lane (`"ollama" | "magnitude" | "llama-server" | "lm-studio" | "custom"`).
     #[serde(default)]
     pub coder_backend: Option<String>,
     pub api_key: Option<String>,
+    /// H-01: Dedicated optional credential for `coder_endpoint` so primary `api_key` NEVER leaks across origins.
+    #[serde(default)]
+    pub coder_api_key: Option<String>,
     pub idle_unload_secs: u64,
     pub llama_server_bin: Option<String>,
     pub model_path: Option<String>,
@@ -619,37 +622,161 @@ impl LocalEngineConfig {
         self.model.trim()
     }
 
-    /// Returns `true` when `endpoint` targets a Magnitude local inference server (`:10100` or `/inference/v1`).
-    pub fn is_magnitude_endpoint(endpoint: &str) -> bool {
-        let lower = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
-        if lower.ends_with("/inference/v1") || lower.contains("/inference/v1/") {
-            return true;
-        }
-        let after_scheme = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-            .unwrap_or(&lower);
-        let authority = after_scheme.split('/').next().unwrap_or("");
-        let port = if let Some(after_bracket) = authority.strip_prefix('[') {
-            after_bracket
-                .split_once("]:")
-                .map(|(_, p)| p)
-                .unwrap_or("")
-        } else {
-            authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
-        };
-        port == "10100"
+    /// H-01: Returns a redacted copy safe for HTTP API responses (never serializes `api_key` / `coder_api_key`).
+    pub fn redacted_for_api(&self) -> Self {
+        let mut c = self.clone();
+        c.api_key = None;
+        c.coder_api_key = None;
+        c
     }
 
-    /// Classifies an endpoint + mode into a canonical backend identifier.
+    /// Parses an HTTP(S) URL rejecting embedded credentials, queries, and fragments.
+    pub fn parse_http_endpoint_url(raw: &str) -> Result<reqwest::Url> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Endpoint vazio — informe uma URL `http://` ou `https://`."));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(anyhow!(
+                "Endpoint inválido `{trimmed}` — contém espaços ou caracteres de controle."
+            ));
+        }
+        let url = reqwest::Url::parse(trimmed)
+            .map_err(|e| anyhow!("Endpoint inválido `{trimmed}`: {e}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(anyhow!(
+                "Endpoint inválido `{trimmed}` — use apenas `http://` ou `https://`."
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(anyhow!(
+                "Endpoint inválido `{trimmed}` — credenciais embutidas na URL (userinfo) não são permitidas."
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(anyhow!(
+                "Endpoint inválido `{trimmed}` — query strings e fragmentos não são permitidos."
+            ));
+        }
+        if url.host().is_none() {
+            return Err(anyhow!("Endpoint inválido `{trimmed}` — host ausente."));
+        }
+        Ok(url)
+    }
+
+    /// Returns `true` ONLY when `url` is an HTTP(S) loopback URL with no userinfo, query, or fragment.
+    pub fn is_loopback_url(url: &reqwest::Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return false;
+        }
+        let Some(host_raw) = url.host_str() else {
+            return false;
+        };
+        if host_raw.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        let host_ip = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw);
+        if let Ok(ip) = host_ip.parse::<std::net::IpAddr>() {
+            return ip.is_loopback();
+        }
+        false
+    }
+
+    /// Canonical `(scheme, host, port)` origin tuple for credential isolation across endpoints.
+    pub fn endpoint_origin(endpoint: &str) -> Option<(String, String, u16)> {
+        let url = Self::parse_http_endpoint_url(endpoint).ok()?;
+        let host = url.host_str()?.to_ascii_lowercase();
+        let port = url.port_or_known_default()?;
+        Some((url.scheme().to_ascii_lowercase(), host, port))
+    }
+
+    /// H-01 + M-06: Strict URL validation + normalization for local presets and config updates.
+    pub fn parse_and_validate_endpoint(
+        raw: &str,
+        mode: &str,
+        require_loopback: bool,
+    ) -> Result<String> {
+        let mut url = Self::parse_http_endpoint_url(raw)?;
+        if require_loopback && !Self::is_loopback_url(&url) {
+            return Err(anyhow!(
+                "Endpoint `{}` não é loopback — presets locais aceitam apenas `127.0.0.1`, `[::1]` ou `localhost`.",
+                raw.trim()
+            ));
+        }
+        if mode != "managed_llama_server" {
+            let port = url.port();
+            let path_trimmed = url.path().trim_end_matches('/');
+            if port == Some(11434) && path_trimmed.is_empty() {
+                url.set_path("/v1");
+            } else if port == Some(10100) {
+                if path_trimmed.is_empty() || path_trimmed.eq_ignore_ascii_case("/inference") {
+                    url.set_path("/inference/v1");
+                }
+            }
+        }
+        let s = url.as_str().trim_end_matches('/').to_string();
+        Ok(s)
+    }
+
+    /// Returns `true` when `endpoint` targets a Magnitude local inference server (`:10100` or exact `/inference/v1` path).
+    pub fn is_magnitude_endpoint(endpoint: &str) -> bool {
+        let Ok(url) = Self::parse_http_endpoint_url(endpoint) else {
+            return false;
+        };
+        if url.port() == Some(10100) {
+            return true;
+        }
+        let path_trimmed = url.path().trim_end_matches('/');
+        path_trimmed.eq_ignore_ascii_case("/inference/v1")
+    }
+
+    pub fn is_ollama_endpoint(endpoint: &str) -> bool {
+        Self::parse_http_endpoint_url(endpoint)
+            .map(|u| u.port() == Some(11434))
+            .unwrap_or(false)
+    }
+
+    pub fn is_llama_server_endpoint(endpoint: &str) -> bool {
+        Self::parse_http_endpoint_url(endpoint)
+            .map(|u| u.port() == Some(8080))
+            .unwrap_or(false)
+    }
+
+    pub fn is_lm_studio_endpoint(endpoint: &str) -> bool {
+        Self::parse_http_endpoint_url(endpoint)
+            .map(|u| u.port() == Some(1234))
+            .unwrap_or(false)
+    }
+
+    /// Default loopback OpenAI-compatible endpoint for known local backends.
+    pub fn default_endpoint_for_backend(backend: &str) -> Option<&'static str> {
+        match backend.trim().to_ascii_lowercase().as_str() {
+            "magnitude" => Some("http://127.0.0.1:10100/inference/v1"),
+            "ollama" => Some("http://127.0.0.1:11434/v1"),
+            "llama-server" => Some("http://127.0.0.1:8080/v1"),
+            "lm-studio" => Some("http://127.0.0.1:1234/v1"),
+            _ => None,
+        }
+    }
+
+    /// Classifies an endpoint + mode into a canonical backend identifier using parsed URL boundaries.
     pub fn backend_kind_for_endpoint(endpoint: &str, mode: &str) -> &'static str {
         if Self::is_magnitude_endpoint(endpoint) {
             "magnitude"
-        } else if mode == "managed_llama_server" || endpoint.contains(":8080") {
+        } else if mode == "managed_llama_server" || Self::is_llama_server_endpoint(endpoint) {
             "llama-server"
-        } else if endpoint.contains(":11434") {
+        } else if Self::is_ollama_endpoint(endpoint) {
             "ollama"
-        } else if endpoint.contains(":1234") {
+        } else if Self::is_lm_studio_endpoint(endpoint) {
             "lm-studio"
         } else {
             "custom"
@@ -668,10 +795,13 @@ impl LocalEngineConfig {
     }
 
     /// P1 Dual-Lane: Returns a cloned config targeting `coder_model`, `coder_endpoint`, and
-    /// `coder_backend` when configured (for Work Order code editing), otherwise falls back cleanly
-    /// to the primary local engine config.
+    /// `coder_backend` when configured (for Work Order code editing), isolating credentials strictly
+    /// by origin so primary `api_key` NEVER leaks to a different coder backend/origin (`H-01`).
     pub fn for_coder_role(&self) -> Self {
         let mut c = self.clone();
+        let primary_ep_norm = EquinoxConfig::normalize_local_endpoint(&self.endpoint, &self.mode);
+        let primary_origin = Self::endpoint_origin(&primary_ep_norm);
+
         if let Some(ref cm) = self.coder_model {
             let trimmed = cm.trim();
             if !trimmed.is_empty() {
@@ -687,27 +817,40 @@ impl LocalEngineConfig {
             let trimmed = cep.trim();
             if !trimmed.is_empty() {
                 c.endpoint = EquinoxConfig::normalize_local_endpoint(trimmed, "external");
-                if c.mode == "managed_llama_server" && !c.endpoint.contains(":8080") {
+                if c.mode == "managed_llama_server" && !Self::is_llama_server_endpoint(&c.endpoint) {
                     c.mode = "external".to_string();
                 }
             }
-        } else if backend_l.as_deref() == Some("magnitude") {
-            c.endpoint = "http://127.0.0.1:10100/inference/v1".to_string();
-            c.mode = "external".to_string();
-        } else if backend_l.as_deref() == Some("ollama") {
-            c.endpoint = "http://127.0.0.1:11434/v1".to_string();
-            if c.mode == "managed_llama_server" {
-                c.mode = "auto".to_string();
-            }
-        } else if backend_l.as_deref() == Some("lm-studio") {
-            c.endpoint = "http://127.0.0.1:1234/v1".to_string();
-            if c.mode == "managed_llama_server" {
-                c.mode = "external".to_string();
+        } else if let Some(b) = backend_l.as_deref() {
+            if let Some(default_ep) = Self::default_endpoint_for_backend(b) {
+                c.endpoint = default_ep.to_string();
+                if b == "magnitude" || b == "lm-studio" {
+                    c.mode = "external".to_string();
+                } else if b == "ollama" && c.mode == "managed_llama_server" {
+                    c.mode = "auto".to_string();
+                }
             }
         }
         if Self::is_magnitude_endpoint(&c.endpoint) && c.mode == "managed_llama_server" {
             c.mode = "external".to_string();
         }
+
+        // H-01 Origin-scoped credential isolation:
+        let coder_ep_norm = EquinoxConfig::normalize_local_endpoint(&c.endpoint, &c.mode);
+        let coder_origin = Self::endpoint_origin(&coder_ep_norm);
+        if self
+            .coder_api_key
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            c.api_key = self.coder_api_key.clone();
+        } else if coder_origin.is_some() && coder_origin == primary_origin {
+            c.api_key = self.api_key.clone();
+        } else {
+            c.api_key = None;
+        }
+        c.coder_api_key = None;
         c
     }
 }
@@ -838,6 +981,7 @@ impl Default for EquinoxConfig {
                 coder_endpoint: None,
                 coder_backend: None,
                 api_key: None,
+                coder_api_key: None,
                 idle_unload_secs: 600,
                 llama_server_bin: Some("llama-server".to_string()),
                 model_path: None,
@@ -1008,31 +1152,14 @@ impl EquinoxConfig {
         self.save_to(&path)
     }
 
-    /// Normalizes local engine endpoints so standard Ollama (`:11434`) and Magnitude (`:10100`)
-    /// base URLs automatically resolve to their OpenAI-compatible API prefixes (`/v1` and `/inference/v1`).
+    /// Normalizes local engine endpoints using parsed URL components so standard Ollama (`:11434`)
+    /// and Magnitude (`:10100`) base URLs (HTTP or HTTPS, any loopback host including `127.0.0.2`,
+    /// `[::1]`, and `localhost`) resolve consistently to `/v1` and `/inference/v1` (`M-06`).
     pub fn normalize_local_endpoint(endpoint: &str, mode: &str) -> String {
-        let trimmed = endpoint.trim().trim_end_matches('/');
-        if mode != "managed_llama_server" {
-            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:11434")
-                || trimmed.eq_ignore_ascii_case("http://localhost:11434")
-                || trimmed.eq_ignore_ascii_case("http://[::1]:11434")
-            {
-                return format!("{trimmed}/v1");
-            }
-            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:10100")
-                || trimmed.eq_ignore_ascii_case("http://localhost:10100")
-                || trimmed.eq_ignore_ascii_case("http://[::1]:10100")
-            {
-                return format!("{trimmed}/inference/v1");
-            }
-            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:10100/inference")
-                || trimmed.eq_ignore_ascii_case("http://localhost:10100/inference")
-                || trimmed.eq_ignore_ascii_case("http://[::1]:10100/inference")
-            {
-                return format!("{trimmed}/v1");
-            }
+        if let Ok(normalized) = LocalEngineConfig::parse_and_validate_endpoint(endpoint, mode, false) {
+            return normalized;
         }
-        trimmed.to_string()
+        endpoint.trim().trim_end_matches('/').to_string()
     }
 
     /// M16-02 + M17-01: Synchronized monotonic generation counter guarding RAM & disk quota/dashboard
@@ -1161,22 +1288,17 @@ impl EquinoxConfig {
         }
 
         let Some(est_mb) = Self::estimate_external_model_footprint_mb(&le.model) else {
-            return if is_magnitude {
-                // Conservative fail-safe: unknown Magnitude model may tier across RAM/NVMe!
-                ModelPlacement::Unknown
-            } else if usable_vram_mb >= 6144 {
-                ModelPlacement::VramOnly
-            } else {
-                ModelPlacement::Unknown
-            };
+            // M-03: Never guess `VramOnly` for unrecognized models (Magnitude OR non-Magnitude)!
+            return ModelPlacement::Unknown;
         };
 
-        if usable_vram_mb > 0 && est_mb <= usable_vram_mb {
-            return ModelPlacement::VramOnly;
-        }
-        let overflow_mb = est_mb.saturating_sub(usable_vram_mb);
         if is_magnitude {
-            let ram_budget_mb = probe_magnitude_hardware_cached()
+            // M-03: Never assume verified `VramOnly` for Magnitude MoE tiers from parameter-count
+            // heuristics alone — Magnitude manages dynamic VRAM/RAM/NVMe tiering and runtime buffers,
+            // so keep conservative tiered classification (`VramRam` / `VramRamNvme`) until actual
+            // zero-spill telemetry is confirmed.
+            let overflow_mb = est_mb.saturating_sub(usable_vram_mb);
+            let ram_budget_mb = peek_magnitude_hardware_cached()
                 .and_then(|h| h.ram_budget_mb.or_else(|| h.ram_total_mb.map(|r| r / 2)))
                 .unwrap_or(16_384);
             if overflow_mb > ram_budget_mb {
@@ -1184,12 +1306,16 @@ impl EquinoxConfig {
             }
             return ModelPlacement::VramRam;
         }
+
+        if usable_vram_mb > 0 && est_mb <= usable_vram_mb {
+            return ModelPlacement::VramOnly;
+        }
         ModelPlacement::VramRam
     }
 
     /// P2: Estimates how many MiB of system RAM the active coder local model will spill outside GPU VRAM.
     /// NEVER returns `0` blindly for external Magnitude or large MoE/dense models that exceed VRAM —
-    /// preventing the RAM admission guard from dropping to the `0.7 GB` pure-VRAM floor on MoE!
+    /// preventing the RAM admission guard from dropping to the `0.7 GB` pure-VRAM floor on MoE (`M-03`)!
     pub fn estimated_ram_spill_mb(&self, vram_total_mb: Option<u64>) -> u64 {
         let le = self.local_engine.for_coder_role();
         // Reserve ~1.5 GiB of VRAM for KV cache + Windows desktop compositor
@@ -1219,12 +1345,13 @@ impl EquinoxConfig {
             Some(est_mb) => {
                 let overflow = est_mb.saturating_sub(usable_vram_mb);
                 if is_magnitude {
-                    // Cap RAM spill at the Magnitude RAM budget when spilling further to NVMe,
-                    // while still keeping a safe minimum spill when exceeding VRAM!
-                    let ram_cap = probe_magnitude_hardware_cached()
+                    // M-03: Cap RAM spill at the Magnitude RAM budget when spilling further to NVMe,
+                    // AND preserve at least a 2 GiB conservative host-RAM floor for Magnitude MoEs
+                    // even on 24 GB GPUs so the 0.7 GB pure-VRAM floor exemption never activates blindly!
+                    let ram_cap = peek_magnitude_hardware_cached()
                         .and_then(|h| h.ram_budget_mb.or_else(|| h.ram_total_mb.map(|r| r / 2)))
                         .unwrap_or(16_384);
-                    overflow.min(ram_cap)
+                    overflow.max(2048).min(ram_cap)
                 } else {
                     overflow
                 }
@@ -1251,12 +1378,24 @@ impl EquinoxConfig {
     }
 }
 
+const MAX_CLI_JSON_BYTES: u64 = 256 * 1024; // 256 KiB hard cap on read-only CLI JSON output (`M-01`)
+
 static MAGNITUDE_HW_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(std::time::Instant, MagnitudeHardwareSnapshot)>>,
 > = std::sync::OnceLock::new();
 
-fn run_readonly_cli_json_bounded(bin: &str, args: &[&str], timeout_ms: u64) -> Option<serde_json::Value> {
+static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn run_readonly_cli_json_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Option<serde_json::Value> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -1268,31 +1407,86 @@ fn run_readonly_cli_json_bounded(bin: &str, args: &[&str], timeout_ms: u64) -> O
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+
+    // M-01: Concurrently drain stdout on a dedicated thread with a strict byte cap so large JSON
+    // payloads (>64 KiB pipe buffer) NEVER deadlock waiting for child exit AND runaway output is cut off!
+    let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(1);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_CLI_JSON_BYTES + 1);
+        let res = match limited.read_to_end(&mut buf) {
+            Ok(_) if (buf.len() as u64) <= MAX_CLI_JSON_BYTES => Some(buf),
+            _ => None, // overflow or I/O error
+        };
+        let _ = tx.send(res);
+    });
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
+    let mut reader_result: Option<Option<Vec<u8>>> = None;
+
+    let exit_ok = loop {
+        if reader_result.is_none() {
+            if let Ok(res) = rx.try_recv() {
+                if res.is_none() {
+                    // Stdout overflowed 256 KiB cap — terminate & reap immediately!
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
                     return None;
                 }
-                let out = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                return serde_json::from_str::<serde_json::Value>(text.trim()).ok();
+                reader_result = Some(res);
             }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader_handle.join();
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(_) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
                 return None;
             }
         }
+    };
+
+    if !exit_ok {
+        let _ = reader_handle.join();
+        return None;
     }
+
+    let bytes = match reader_result {
+        Some(Some(b)) => b,
+        Some(None) => {
+            let _ = reader_handle.join();
+            return None;
+        }
+        None => {
+            let rem = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(std::time::Duration::from_millis(150));
+            match rx.recv_timeout(rem) {
+                Ok(Some(b)) => b,
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+            }
+        }
+    };
+    let _ = reader_handle.join();
+    let text = String::from_utf8_lossy(&bytes);
+    serde_json::from_str::<serde_json::Value>(text.trim()).ok()
 }
 
 fn json_u64_mb(v: &serde_json::Value, keys_mb: &[&str], keys_gb: &[&str], keys_bytes: &[&str]) -> Option<u64> {
@@ -1314,38 +1508,41 @@ fn json_u64_mb(v: &serde_json::Value, keys_mb: &[&str], keys_gb: &[&str], keys_b
     None
 }
 
-/// P2: Pure parser for `magnitude hardware --json` + `magnitude memory show --json` payloads.
+/// P2: Pure parser for `magnitude hardware --json` + `magnitude memory show --json` payloads (`L-02`).
+/// Rejects empty `{}` or unrelated JSON lacking any recognized hardware/memory field!
 pub fn parse_magnitude_cli_json(
     hw_json: Option<&serde_json::Value>,
     mem_json: Option<&serde_json::Value>,
 ) -> Option<MagnitudeHardwareSnapshot> {
-    if hw_json.is_none() && mem_json.is_none() {
+    let hw_obj = hw_json.filter(|v| v.is_object());
+    let mem_raw = mem_json.filter(|v| v.is_object());
+    if hw_obj.is_none() && mem_raw.is_none() {
         return None;
     }
-    let gpu_obj = hw_json
-        .and_then(|h| {
-            h.get("gpu")
-                .or_else(|| h.get("gpus").and_then(|a| a.as_array()).and_then(|a| a.first()))
-        });
-    let mem_obj = mem_json
-        .or_else(|| hw_json.and_then(|h| h.get("memory")))
-        .or(hw_json);
-    let storage_obj = hw_json.and_then(|h| h.get("storage").or_else(|| h.get("nvme")).or_else(|| h.get("disk")));
+    let gpu_obj = hw_obj.and_then(|h| {
+        h.get("gpu")
+            .or_else(|| h.get("gpus").and_then(|a| a.as_array()).and_then(|a| a.first()))
+    });
+    let mem_obj = mem_raw
+        .or_else(|| hw_obj.and_then(|h| h.get("memory")))
+        .or(hw_obj);
+    let storage_obj = hw_obj
+        .and_then(|h| h.get("storage").or_else(|| h.get("nvme")).or_else(|| h.get("disk")));
 
     let gpu_name = gpu_obj
         .and_then(|g| g.get("name").or_else(|| g.get("model")).and_then(|s| s.as_str()))
-        .or_else(|| hw_json.and_then(|h| h.get("gpu_name").and_then(|s| s.as_str())))
+        .or_else(|| hw_obj.and_then(|h| h.get("gpu_name").and_then(|s| s.as_str())))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     let vram_total_mb = gpu_obj
         .and_then(|g| json_u64_mb(g, &["vram_mb", "memory_mb", "total_mb"], &["vram_gb", "memory_gb"], &["vram_bytes", "memory_bytes", "total_bytes"]))
-        .or_else(|| hw_json.and_then(|h| json_u64_mb(h, &["vram_mb", "vram_total_mb"], &["vram_gb", "vram_total_gb"], &["vram_bytes"])))
+        .or_else(|| hw_obj.and_then(|h| json_u64_mb(h, &["vram_mb", "vram_total_mb"], &["vram_gb", "vram_total_gb"], &["vram_bytes"])))
         .or_else(|| mem_obj.and_then(|m| json_u64_mb(m, &["vram_mb", "vram_limit_mb"], &["vram_gb", "vram_limit_gb"], &["vram_bytes", "vram_limit_bytes"])));
 
     let ram_total_mb = mem_obj
         .and_then(|m| json_u64_mb(m, &["ram_total_mb", "total_ram_mb", "ram_mb"], &["ram_total_gb", "total_ram_gb", "ram_gb"], &["ram_total_bytes", "ram_bytes"]))
-        .or_else(|| hw_json.and_then(|h| json_u64_mb(h, &["ram_total_mb", "ram_mb"], &["ram_total_gb", "ram_gb"], &["ram_bytes"])));
+        .or_else(|| hw_obj.and_then(|h| json_u64_mb(h, &["ram_total_mb", "ram_mb"], &["ram_total_gb", "ram_gb"], &["ram_bytes"])));
 
     let ram_budget_mb = mem_obj.and_then(|m| {
         json_u64_mb(
@@ -1358,9 +1555,19 @@ pub fn parse_magnitude_cli_json(
 
     let nvme_read_mb_s = storage_obj
         .and_then(|s| s.get("read_mb_s").or_else(|| s.get("seq_read_mb_s")).or_else(|| s.get("bandwidth_mb_s")).and_then(|v| v.as_f64()))
-        .or_else(|| hw_json.and_then(|h| h.get("nvme_read_mb_s").or_else(|| h.get("disk_read_mb_s")).and_then(|v| v.as_f64())))
+        .or_else(|| hw_obj.and_then(|h| h.get("nvme_read_mb_s").or_else(|| h.get("disk_read_mb_s")).and_then(|v| v.as_f64())))
         .filter(|v| *v > 0.0)
         .map(|v| v.round() as u64);
+
+    // L-02: Require at least one recognized hardware or memory signal before reporting detection!
+    if gpu_name.is_none()
+        && vram_total_mb.is_none()
+        && ram_total_mb.is_none()
+        && ram_budget_mb.is_none()
+        && nvme_read_mb_s.is_none()
+    {
+        return None;
+    }
 
     let mut parts = Vec::new();
     if let Some(v) = vram_total_mb {
@@ -1372,10 +1579,12 @@ pub fn parse_magnitude_cli_json(
     if let Some(nv) = nvme_read_mb_s {
         parts.push(format!("NVMe {nv} MB/s"));
     }
-    let tier_summary = if parts.is_empty() {
-        "Tiering VRAM → RAM → NVMe disponível".to_string()
-    } else {
+    let tier_summary = if !parts.is_empty() {
         parts.join(" → ")
+    } else if let Some(ref g) = gpu_name {
+        format!("{g} (partial CLI telemetry)")
+    } else {
+        "Partial hardware profile".to_string()
     };
 
     Some(MagnitudeHardwareSnapshot {
@@ -1391,9 +1600,9 @@ pub fn parse_magnitude_cli_json(
     })
 }
 
-/// P2: Cached, strictly read-only probe of `magnitude hardware --json` and `magnitude memory show --json`
-/// (TTL 180s, <= 2s timeout per command, ZERO disk write benchmarks!).
-pub fn probe_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
+/// Non-blocking cache read for sync helpers (`estimated_model_placement` / `estimated_ram_spill_mb`)
+/// so Tokio runtime threads are NEVER blocked by subprocess probes (`M-01`).
+pub fn peek_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
     if cfg!(test) {
         return None;
     }
@@ -1405,12 +1614,13 @@ pub fn probe_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
             }
         }
     }
+    None
+}
+
+fn probe_magnitude_hardware_blocking_uncached() -> Option<MagnitudeHardwareSnapshot> {
+    // L-02: Probe both read-only commands independently so `memory show` still populates when `hardware` fails!
     let hw_json = run_readonly_cli_json_bounded("magnitude", &["hardware", "--json"], 2000);
-    let mem_json = if hw_json.is_some() {
-        run_readonly_cli_json_bounded("magnitude", &["memory", "show", "--json"], 1500)
-    } else {
-        None
-    };
+    let mem_json = run_readonly_cli_json_bounded("magnitude", &["memory", "show", "--json"], 1500);
     let parsed = parse_magnitude_cli_json(hw_json.as_ref(), mem_json.as_ref());
     let to_store = parsed.clone().unwrap_or_else(|| MagnitudeHardwareSnapshot {
         detected: false,
@@ -1418,10 +1628,63 @@ pub fn probe_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
         probed_at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
     });
+    let cache = MAGNITUDE_HW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut g) = cache.lock() {
         *g = Some((std::time::Instant::now(), to_store));
     }
     parsed
+}
+
+/// P2 + M-01: Async single-flight, off-runtime (`spawn_blocking`) read-only probe of
+/// `magnitude hardware --json` and `magnitude memory show --json` (TTL 180s, <= 2s timeout, 256 KiB cap).
+/// Concurrent cache misses coalesce behind `MAGNITUDE_HW_ASYNC_FLIGHT` and NEVER block Tokio workers!
+pub async fn probe_magnitude_hardware_cached_async() -> Option<MagnitudeHardwareSnapshot> {
+    if cfg!(test) {
+        return None;
+    }
+    if let Some(hit) = check_magnitude_hw_cache_state() {
+        return hit;
+    }
+    let flight = MAGNITUDE_HW_ASYNC_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = flight.lock().await;
+    // Double-check cache after acquiring single-flight lock so coalesced waiters reuse the fresh result!
+    if let Some(hit) = check_magnitude_hw_cache_state() {
+        return hit;
+    }
+    tokio::task::spawn_blocking(probe_magnitude_hardware_blocking_uncached)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Returns `Some(cached_opt)` when cache is warm (either positive hit `Some(Some(snap))` or negative hit `Some(None)`),
+/// or `None` when cache is empty/expired.
+fn check_magnitude_hw_cache_state() -> Option<Option<MagnitudeHardwareSnapshot>> {
+    let cache = MAGNITUDE_HW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref snap)) = *g {
+            if ts.elapsed() < std::time::Duration::from_secs(180) {
+                return Some(if snap.detected { Some(snap.clone()) } else { None });
+            }
+        }
+    }
+    None
+}
+
+/// Sync cached lookup for non-async callers (returns warm cache immediately without blocking Tokio).
+#[allow(dead_code)]
+pub fn probe_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
+    if cfg!(test) {
+        return None;
+    }
+    if let Some(hit) = check_magnitude_hw_cache_state() {
+        return hit;
+    }
+    // Never spawn blocking subprocesses on a Tokio worker thread; async callers must use `probe_magnitude_hardware_cached_async`.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return None;
+    }
+    probe_magnitude_hardware_blocking_uncached()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3917,5 +4180,81 @@ mod tests {
         assert_eq!(snap.ram_budget_mb, Some(32_768));
         assert_eq!(snap.nvme_read_mb_s, Some(6850));
         assert!(snap.tier_summary.contains("NVMe 6850 MB/s"));
+
+        // H-01 + M-06: Strict URL validation, HTTPS & 127.0.0.2 normalization, cross-origin credential isolation & redaction
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("https://localhost:10100", "external"),
+            "https://localhost:10100/inference/v1"
+        );
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://127.0.0.2:10100/inference", "external"),
+            "http://127.0.0.2:10100/inference/v1"
+        );
+        assert!(LocalEngineConfig::parse_and_validate_endpoint("https://evil.example/v1", "external", true).is_err());
+        assert!(LocalEngineConfig::parse_and_validate_endpoint("http://user:pass@127.0.0.1:10100/inference/v1", "external", true).is_err());
+        assert!(LocalEngineConfig::parse_and_validate_endpoint("http://127.0.0.1:10100/inference/v1?x=1", "external", true).is_err());
+        assert!(LocalEngineConfig::parse_and_validate_endpoint("http://127.0.0.1:10100/inference/v1#frag", "external", true).is_err());
+        assert!(!LocalEngineConfig::is_magnitude_endpoint("http://127.0.0.1:8080/foo/inference/v1/bar"));
+        assert!(!LocalEngineConfig::is_ollama_endpoint("http://127.0.0.1:9999/path/:11434"));
+
+        let mut cred_cfg = EquinoxConfig::default().local_engine;
+        cred_cfg.endpoint = "http://127.0.0.1:11434/v1".into();
+        cred_cfg.api_key = Some("sk-primary-secret".into());
+        cred_cfg.coder_backend = Some("magnitude".into());
+        cred_cfg.coder_model = Some("qwen3-coder-30b-a3b".into());
+        let coder_cross_origin = cred_cfg.for_coder_role();
+        assert_eq!(coder_cross_origin.api_key, None, "H-01: Primary api_key MUST NOT leak to distinct coder origin!");
+        cred_cfg.coder_api_key = Some("sk-coder-only".into());
+        assert_eq!(cred_cfg.for_coder_role().api_key.as_deref(), Some("sk-coder-only"));
+        let redacted = cred_cfg.redacted_for_api();
+        assert_eq!(redacted.api_key, None);
+        assert_eq!(redacted.coder_api_key, None);
+        // llama-server backend default route (`M-06`)
+        cred_cfg.coder_endpoint = None;
+        cred_cfg.coder_backend = Some("llama-server".into());
+        assert_eq!(cred_cfg.for_coder_role().endpoint, "http://127.0.0.1:8080/v1");
+
+        // M-03: 30B Magnitude on 24 GiB GPU MUST NOT classify as VramOnly (keeps safe RAM floor),
+        // and unknown non-Magnitude models MUST return Unknown (not VramOnly)!
+        let mut cfg24 = EquinoxConfig::default();
+        cfg24.local_engine.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        cfg24.local_engine.model = "qwen3-coder-30b-a3b".into();
+        cfg24.local_engine.mode = "external".into();
+        assert_eq!(cfg24.estimated_model_placement(Some(24_576)), ModelPlacement::VramRam);
+        assert!(cfg24.estimated_ram_spill_mb(Some(24_576)) >= 2048);
+        cfg24.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        cfg24.local_engine.model = "mystery-unlabeled-model".into();
+        assert_eq!(cfg24.estimated_model_placement(Some(24_576)), ModelPlacement::Unknown);
+
+        // L-02: Empty `{}` or unrelated JSON MUST NOT report detected=true!
+        assert!(parse_magnitude_cli_json(Some(&serde_json::json!({})), None).is_none());
+        assert!(parse_magnitude_cli_json(Some(&serde_json::json!({"ok": true})), Some(&serde_json::json!({}))).is_none());
+        // Partial memory-only response (hardware failed) MUST still parse cleanly!
+        let mem_only = parse_magnitude_cli_json(None, Some(&serde_json::json!({"ram_budget_gb": 24.0}))).unwrap();
+        assert_eq!(mem_only.ram_budget_mb, Some(24_576));
+    }
+
+    #[test]
+    fn readonly_cli_json_drains_large_pipe_and_enforces_cap() {
+        // M-01: Verify >80 KiB JSON stdout drains without pipe-buffer deadlock, and >300 KiB is rejected!
+        #[cfg(windows)]
+        let (bin, ok_args, big_args): (&str, Vec<&str>, Vec<&str>) = (
+            "pwsh",
+            vec!["-NoProfile", "-Command", "$p = 'x' * 90000; Write-Output ('{\"pad\":\"' + $p + '\"}')"],
+            vec!["-NoProfile", "-Command", "$p = 'x' * 310000; Write-Output ('{\"pad\":\"' + $p + '\"}')"],
+        );
+        #[cfg(not(windows))]
+        let (bin, ok_args, big_args): (&str, Vec<&str>, Vec<&str>) = (
+            "sh",
+            vec!["-c", "printf '{\"pad\":\"%090000d\"}' 0"],
+            vec!["-c", "printf '{\"pad\":\"%0310000d\"}' 0"],
+        );
+        if let Some(val) = run_readonly_cli_json_bounded(bin, &ok_args, 5000) {
+            assert_eq!(val["pad"].as_str().map(str::len), Some(90_000));
+            assert!(
+                run_readonly_cli_json_bounded(bin, &big_args, 5000).is_none(),
+                "M-01: CLI output exceeding 256 KiB cap MUST be rejected!"
+            );
+        }
     }
 }

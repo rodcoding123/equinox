@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api, MemoryItem, ModelPlacement, RemoteStatus, SetupStatus, SsotRule } from '../api';
 import type { ShowToastFn } from '../App';
+import { invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import { qrSvgToDataUri } from '../selectors';
 import { Overlay } from './Overlay';
@@ -58,26 +59,71 @@ export function StudioSettingsModal({
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const memSeqRef = useRef(0);
 
-  // P0/P1 Magnitude & Dual-Lane inline settings state
+  // P0/P1 + M-11 Magnitude & Dual-Lane inline settings state (supports ALL backends + dirty-draft guard)
+  type CoderBackendChoice = 'same' | 'ollama' | 'magnitude' | 'llama-server' | 'lm-studio' | 'custom';
   const [dualOpen, setDualOpen] = useState(false);
-  const [coderBackend, setCoderBackend] = useState<'same' | 'ollama' | 'magnitude'>('same');
+  const [coderBackend, setCoderBackend] = useState<CoderBackendChoice>('same');
   const [coderModelInput, setCoderModelInput] = useState('');
+  const [coderEndpointInput, setCoderEndpointInput] = useState('');
+  const [dualDirty, setDualDirty] = useState(false);
+
+  const installRunning = setup?.install_job?.state === 'running';
+  const dualMutating = busy === 'dual_lane' || installRunning;
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
-  useEffect(() => {
-    if (!setup) return;
-    if (setup.coder_backend === 'magnitude' || setup.coder_endpoint?.includes(':10100')) {
-      setCoderBackend('magnitude');
-    } else if (setup.coder_model) {
-      setCoderBackend('ollama');
-    } else {
-      setCoderBackend('same');
+  function deriveBackendFromSetup(s: SetupStatus): CoderBackendChoice {
+    const b = s.coder_backend?.trim().toLowerCase();
+    if (b === 'magnitude' || b === 'ollama' || b === 'llama-server' || b === 'lm-studio' || b === 'custom') {
+      return b;
     }
+    const ep = s.coder_endpoint?.trim().toLowerCase() ?? '';
+    if (ep.includes(':10100') || ep.endsWith('/inference/v1')) return 'magnitude';
+    if (ep.includes(':11434')) return 'ollama';
+    if (ep.includes(':8080')) return 'llama-server';
+    if (ep.includes(':1234')) return 'lm-studio';
+    if (ep) return 'custom';
+    if (s.coder_model) return 'ollama';
+    return 'same';
+  }
+
+  // M-11: Never overwrite unsaved user edits on background setup refresh!
+  useEffect(() => {
+    if (!setup || dualDirty) return;
+    setCoderBackend(deriveBackendFromSetup(setup));
     setCoderModelInput(setup.coder_model ?? '');
-  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model]);
+    setCoderEndpointInput(setup.coder_endpoint ?? '');
+  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model, dualDirty]);
+
+  function handleSelectCoderBackend(next: CoderBackendChoice) {
+    setCoderBackend(next);
+    setDualDirty(true);
+    if (next === 'same') {
+      return;
+    }
+    const cur = coderModelInput.trim();
+    const looksOllamaTag = cur.includes(':');
+    const ollamaList = setup?.ollama_models ?? [];
+    const magList = setup?.magnitude_models ?? [];
+    if (next === 'magnitude') {
+      setCoderEndpointInput('http://127.0.0.1:10100/inference/v1');
+      // M-11: Reset incompatible Ollama `:tag` when switching to Magnitude!
+      if (!cur || looksOllamaTag) {
+        setCoderModelInput(magList[0] || 'qwen3-coder-30b-a3b');
+      }
+    } else if (next === 'ollama') {
+      setCoderEndpointInput('http://127.0.0.1:11434/v1');
+      if (!cur || (cur.startsWith('qwen3-') && !looksOllamaTag && !ollamaList.includes(cur))) {
+        setCoderModelInput(ollamaList[0] || '');
+      }
+    } else if (next === 'llama-server') {
+      setCoderEndpointInput('http://127.0.0.1:8080/v1');
+    } else if (next === 'lm-studio') {
+      setCoderEndpointInput('http://127.0.0.1:1234/v1');
+    }
+  }
 
   function placementBadgeLabel(p?: ModelPlacement): string {
     switch (p) {
@@ -93,6 +139,7 @@ export function StudioSettingsModal({
   }
 
   async function handleSaveDualLane() {
+    if (dualMutating) return;
     setBusy('dual_lane');
     try {
       if (coderBackend === 'same') {
@@ -114,7 +161,7 @@ export function StudioSettingsModal({
             `Coder lane routed to Magnitude (${chosenModel}) with WDDM VRAM exclusion.`
           )
         );
-      } else {
+      } else if (coderBackend === 'ollama') {
         const chosenModel = coderModelInput.trim() || setup?.ollama_models?.[0] || '';
         await api.setupDualLane({
           coder_backend: 'ollama',
@@ -127,8 +174,33 @@ export function StudioSettingsModal({
             `Coder lane configured on Ollama (${chosenModel || 'default'}).`
           )
         );
+      } else {
+        // Preserve `llama-server` / `lm-studio` / `custom` explicitly without overwriting with Ollama!
+        const defaultEp =
+          coderBackend === 'llama-server'
+            ? 'http://127.0.0.1:8080/v1'
+            : coderBackend === 'lm-studio'
+              ? 'http://127.0.0.1:1234/v1'
+              : '';
+        const chosenEp = coderEndpointInput.trim() || defaultEp;
+        await api.setupDualLane({
+          coder_backend: coderBackend,
+          coder_endpoint: chosenEp || undefined,
+          coder_model: coderModelInput.trim() || undefined,
+        });
+        onToast(
+          t(
+            `Faixa Coder atualizada (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`,
+            `Coder lane updated (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`
+          )
+        );
       }
+      setDualDirty(false);
       setDualOpen(false);
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('topology');
+      window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao salvar Dual-Lane.', 'Failed to save Dual-Lane.'));
@@ -430,7 +502,10 @@ equinox filter -- git status`
                       )}
                     </div>
                   </div>
-                  <span className={`eq-pill ${setup?.model_placement === 'vram_only' ? 'green' : 'blue'}`} style={{ fontSize: 11 }}>
+                  <span
+                    className={`eq-pill ${setup?.model_placement === 'vram_only' ? 'green' : 'blue'}`}
+                    style={{ fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {placementBadgeLabel(setup?.model_placement)}
                   </span>
                 </div>
@@ -521,16 +596,16 @@ equinox filter -- git status`
 
                 {/* Dual-Lane Coder Row */}
                 <div className="st-row">
-                  <div style={{ minWidth: 0 }}>
+                  <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                     <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span>{t('Faixa Coder dedicada (Dual-Lane)', 'Dedicated Coder Lane (Dual-Lane)')}</span>
                       {setup?.dual_lane_active && (
-                        <span className="eq-pill blue" style={{ fontSize: 10.5 }}>
+                        <span className="eq-pill blue" style={{ fontSize: 10.5, maxWidth: '100%', overflowWrap: 'anywhere' }}>
                           {setup.coder_backend || 'dual'} · {setup.coder_model || setup.active_local_model}
                         </span>
                       )}
                     </div>
-                    <div className="st-row-sub">
+                    <div className="st-row-sub" style={{ overflowWrap: 'anywhere' }}>
                       {setup?.dual_lane_active
                         ? t(
                             `Faixa rápida: ${setup.active_local_model || 'padrão'} · Faixa código: ${setup.coder_model || setup.active_local_model} (${setup.coder_endpoint || setup.active_local_endpoint}).`,
@@ -545,36 +620,62 @@ equinox filter -- git status`
                   <button
                     type="button"
                     className="eq-btn soft sm"
-                    onClick={() => setDualOpen((v) => !v)}
+                    aria-expanded={dualOpen}
+                    aria-controls="equinox-dual-lane-panel"
+                    onClick={() => {
+                      if (dualOpen) setDualDirty(false);
+                      setDualOpen((v) => !v);
+                    }}
                   >
                     {dualOpen ? t('Fechar', 'Close') : t('Configurar', 'Configure')}
                   </button>
                 </div>
 
                 {dualOpen && (
-                  <div style={{ padding: '10px 12px 12px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 10, background: 'var(--eq-canvas)' }}>
+                  <div
+                    id="equinox-dual-lane-panel"
+                    style={{
+                      padding: '10px 12px 12px',
+                      borderTop: '1px solid var(--eq-line)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                      background: 'var(--eq-canvas)',
+                    }}
+                  >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                      <span id="equinox-coder-engine-lbl" style={{ fontSize: 11.5, fontWeight: 600 }}>
                         {t('Engine da faixa Coder', 'Coder lane engine')}
                       </span>
-                      <div className="eq-seg">
+                      <div
+                        className="eq-seg eq-seg-wrap"
+                        role="radiogroup"
+                        aria-labelledby="equinox-coder-engine-lbl"
+                      >
                         {(
                           [
-                            ['same', t('Mesma engine', 'Same engine')],
+                            ['same', t('Mesma', 'Same')],
                             ['ollama', 'Ollama'],
-                            ['magnitude', 'Magnitude (:10100)'],
-                          ] as const
+                            ['magnitude', 'Magnitude'],
+                            ...(coderBackend === 'llama-server' || setup?.coder_backend === 'llama-server'
+                              ? ([['llama-server', 'llama-server']] as const)
+                              : []),
+                            ...(coderBackend === 'lm-studio' || setup?.coder_backend === 'lm-studio'
+                              ? ([['lm-studio', 'LM Studio']] as const)
+                              : []),
+                            ...(coderBackend === 'custom' || setup?.coder_backend === 'custom'
+                              ? ([['custom', t('Custom', 'Custom')]] as const)
+                              : []),
+                          ] as ReadonlyArray<readonly [CoderBackendChoice, string]>
                         ).map(([id, lbl]) => (
                           <button
                             key={id}
                             type="button"
+                            role="radio"
+                            aria-checked={coderBackend === id}
+                            disabled={dualMutating}
                             className={`eq-seg-btn ${coderBackend === id ? 'active' : ''}`}
-                            onClick={() => {
-                              setCoderBackend(id);
-                              if (id === 'magnitude' && !coderModelInput.trim()) {
-                                setCoderModelInput(setup?.magnitude_models?.[0] || 'qwen3-coder-30b-a3b');
-                              }
-                            }}
+                            onClick={() => handleSelectCoderBackend(id)}
                           >
                             {lbl}
                           </button>
@@ -583,19 +684,54 @@ equinox filter -- git status`
                     </div>
 
                     {coderBackend !== 'same' && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                        <input
-                          className="eq-input"
-                          style={{ flex: 1, minWidth: 200 }}
-                          list="equinox-coder-models"
-                          placeholder={
-                            coderBackend === 'magnitude'
-                              ? 'qwen3-coder-30b-a3b'
-                              : t('Ex.: rnj-1:latest ou qwen3.5:9b', 'e.g. rnj-1:latest or qwen3.5:9b')
-                          }
-                          value={coderModelInput}
-                          onChange={(e) => setCoderModelInput(e.target.value)}
-                        />
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <label
+                            htmlFor="equinox-coder-model-input"
+                            style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-2)' }}
+                          >
+                            {t('Modelo da faixa Coder', 'Coder lane model')}
+                          </label>
+                          <input
+                            id="equinox-coder-model-input"
+                            className="eq-input"
+                            style={{ width: '100%' }}
+                            disabled={dualMutating}
+                            list="equinox-coder-models"
+                            placeholder={
+                              coderBackend === 'magnitude'
+                                ? 'qwen3-coder-30b-a3b'
+                                : t('Ex.: rnj-1:latest ou qwen3.5:9b', 'e.g. rnj-1:latest or qwen3.5:9b')
+                            }
+                            value={coderModelInput}
+                            onChange={(e) => {
+                              setCoderModelInput(e.target.value);
+                              setDualDirty(true);
+                            }}
+                          />
+                        </div>
+                        {(coderBackend === 'custom' || coderBackend === 'llama-server' || coderBackend === 'lm-studio') && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <label
+                              htmlFor="equinox-coder-endpoint-input"
+                              style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-2)' }}
+                            >
+                              {t('Endpoint loopback', 'Loopback endpoint')}
+                            </label>
+                            <input
+                              id="equinox-coder-endpoint-input"
+                              className="eq-input mono"
+                              style={{ width: '100%', fontSize: 12 }}
+                              disabled={dualMutating}
+                              placeholder="http://127.0.0.1:1234/v1"
+                              value={coderEndpointInput}
+                              onChange={(e) => {
+                                setCoderEndpointInput(e.target.value);
+                                setDualDirty(true);
+                              }}
+                            />
+                          </div>
+                        )}
                         <datalist id="equinox-coder-models">
                           {(coderBackend === 'magnitude'
                             ? [...(setup?.magnitude_models ?? []), 'qwen3-coder-30b-a3b', 'qwen3-next-80b-a3b']
@@ -612,20 +748,24 @@ equinox filter -- git status`
                     {coderBackend === 'magnitude' && (
                       <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
                         {t(
-                          'Proteção WDDM ativa: em GPUs ≤ 16 GB VRAM, o Equinox descarrega modelos residentes do Ollama/llama-server antes de despachar para o Magnitude.',
-                          'WDDM protection active: on ≤ 16 GB VRAM GPUs, Equinox evicts resident Ollama/llama-server weights before dispatching to Magnitude.'
+                          'Proteção WDDM ativa: em GPUs ≤ 16 GB VRAM, o Equinox descarrega modelos residentes do Ollama/llama-server antes de despachar para o Magnitude (:10100/inference/v1).',
+                          'WDDM protection active: on ≤ 16 GB VRAM GPUs, Equinox evicts resident Ollama/llama-server weights before dispatching to Magnitude (:10100/inference/v1).'
                         )}
                       </div>
                     )}
 
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="eq-btn primary sm"
-                        disabled={busy === 'dual_lane'}
+                        disabled={dualMutating}
                         onClick={handleSaveDualLane}
                       >
-                        {busy === 'dual_lane' ? t('Salvando…', 'Saving…') : t('Salvar faixa Coder', 'Save Coder lane')}
+                        {busy === 'dual_lane'
+                          ? t('Salvando…', 'Saving…')
+                          : installRunning
+                            ? t('Aguarde a instalação…', 'Install in progress…')
+                            : t('Salvar faixa Coder', 'Save Coder lane')}
                       </button>
                     </div>
                   </div>
