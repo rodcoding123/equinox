@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -487,11 +487,48 @@ pub struct KnownCheckoutRecord {
     pub aliases: Vec<String>,
 }
 
-/// M36-01 + M36-02 + M36-03 + H37-03: Atomic collection-time claim & validation result for queued
-/// Relay dispatches.
+/// H38-01 + H38-03: Unread peer message projected WITH its persisted ingestion-time checkout
+/// identity for autonomous watchdog routing (excluding already-delivered messages in
+/// `message_deliveries`!).
+#[derive(Debug, Clone)]
+pub struct WatchdogCandidateMessage {
+    pub msg: AgentMessage,
+    pub checkout_canon_key: Option<String>,
+    pub checkout_requires_git: Option<bool>,
+}
+
+/// M38-08 + H38-04 + CL-L38-01: Lightweight body-free metadata projection for indexed background
+/// sweep (omits potentially huge `body` payloads and carries persisted checkout identity on BOTH
+/// unread candidates and peer replies!).
+#[derive(Debug, Clone)]
+pub struct SweepMessageMeta {
+    pub id: String,
+    pub from_provider: String,
+    pub to_provider: String,
+    pub project: String,
+    pub subject: String,
+    pub thread_id: String,
+    pub session_outcome: Option<AgentMessageOutcome>,
+    pub created_at: String,
+    pub checkout_canon_key: Option<String>,
+    pub checkout_requires_git: Option<bool>,
+}
+
+/// H38-02: Collector-only dispatch payload returned EXCLUSIVELY by atomic claim collection
+/// (`GET /api/orchestrator/dispatch-queue`), keeping public `SpawnedSession` representations
+/// completely credential-free across all status/diagnostic endpoints!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedDispatch {
+    #[serde(flatten)]
+    pub session: SpawnedSession,
+    pub claim_token: String,
+}
+
+/// M36-01 + M36-02 + M36-03 + H37-03 + H38-02: Atomic collection-time claim & validation result
+/// for queued Relay dispatches.
 #[derive(Debug, Clone)]
 pub enum QueuedDispatchCheckResult {
-    Valid(SpawnedSession),
+    Valid(ClaimedDispatch),
     NoLongerQueued,
     AlreadyClaimed,
     Invalidated {
@@ -590,10 +627,6 @@ pub struct SpawnedSession {
     /// internal watchdog delivery path (pre-Cycle 33 / legacy HTTP rows default to `false`!).
     #[serde(default)]
     pub delivery_trusted: bool,
-    /// H37-03: Exclusive atomic Relay claim token minted at collection time so concurrent
-    /// collectors can NEVER execute the same queued mission twice!
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1191,6 +1224,13 @@ impl Db {
                 PRIMARY KEY (raw_norm, alias)
             );
 
+            CREATE TABLE IF NOT EXISTS message_deliveries (
+                msg_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS missions (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -1362,6 +1402,9 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_leases_expires ON agent_file_leases(expires_at);
             CREATE INDEX IF NOT EXISTS idx_agent_msgs_to ON agent_messages(to_provider, status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_msgs_status_created ON agent_messages(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_msgs_status_from_to_created ON agent_messages(status, from_provider, to_provider, created_at);
+            CREATE INDEX IF NOT EXISTS idx_agent_msgs_lower_pair_created ON agent_messages(LOWER(from_provider), LOWER(to_provider), created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_message_deliveries_session ON message_deliveries(session_id);
             CREATE INDEX IF NOT EXISTS idx_spawned_sessions_status ON spawned_sessions(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_mission_nodes_mid ON mission_nodes(mission_id, position_idx);
             CREATE INDEX IF NOT EXISTS idx_adaptive_traj_pm ON adaptive_trajectory(provider, local_model, created_at DESC);
@@ -1369,91 +1412,98 @@ impl Db {
             "#,
         )?;
 
-        // Additive non-destructive migrations for Equinox v2.0 granular benchmark columns on work_orders
-        for alter in [
-            "ALTER TABLE work_orders ADD COLUMN local_model TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE work_orders ADD COLUMN task_category TEXT NOT NULL DEFAULT 'other'",
-            "ALTER TABLE work_orders ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE work_orders ADD COLUMN diff_lines_added INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE work_orders ADD COLUMN diff_lines_removed INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE work_orders ADD COLUMN tool_errors INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
-            "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT",
-            "ALTER TABLE work_orders ADD COLUMN failure_category TEXT",
-            "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
-            "ALTER TABLE events ADD COLUMN work_order_id TEXT",
-            "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
-            "ALTER TABLE agent_messages ADD COLUMN session_outcome TEXT",
-            "ALTER TABLE agent_messages ADD COLUMN checkout_canon_key TEXT",
-            "ALTER TABLE agent_messages ADD COLUMN checkout_requires_git INTEGER",
-            "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT",
-            "ALTER TABLE spawned_sessions ADD COLUMN checkout_canon_key TEXT",
-            "ALTER TABLE spawned_sessions ADD COLUMN checkout_requires_git INTEGER",
-            "ALTER TABLE spawned_sessions ADD COLUMN claim_token TEXT",
-            "ALTER TABLE spawned_sessions ADD COLUMN claim_expires_at TEXT",
-            "ALTER TABLE spawned_sessions ADD COLUMN spawn_notification_msg_id TEXT",
+        // M38-06: Explicit PRAGMA-guarded additive migrations propagating genuine SQLite errors
+        // instead of silently swallowing `ALTER TABLE` failures!
+        let ensure_column = |table: &str, col: &str, ddl: &str| -> Result<()> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(ddl, [])?;
+            }
+            Ok(())
+        };
+        for (table, col, ddl) in [
+            ("work_orders", "local_model", "ALTER TABLE work_orders ADD COLUMN local_model TEXT NOT NULL DEFAULT ''"),
+            ("work_orders", "task_category", "ALTER TABLE work_orders ADD COLUMN task_category TEXT NOT NULL DEFAULT 'other'"),
+            ("work_orders", "duration_ms", "ALTER TABLE work_orders ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0"),
+            ("work_orders", "diff_lines_added", "ALTER TABLE work_orders ADD COLUMN diff_lines_added INTEGER NOT NULL DEFAULT 0"),
+            ("work_orders", "diff_lines_removed", "ALTER TABLE work_orders ADD COLUMN diff_lines_removed INTEGER NOT NULL DEFAULT 0"),
+            ("work_orders", "tool_errors", "ALTER TABLE work_orders ADD COLUMN tool_errors INTEGER NOT NULL DEFAULT 0"),
+            ("work_orders", "quality_score", "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0"),
+            ("work_orders", "audit_report", "ALTER TABLE work_orders ADD COLUMN audit_report TEXT"),
+            ("work_orders", "verified_patch_sha256", "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT"),
+            ("work_orders", "failure_category", "ALTER TABLE work_orders ADD COLUMN failure_category TEXT"),
+            ("arena_tasks", "curated_by", "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'"),
+            ("events", "work_order_id", "ALTER TABLE events ADD COLUMN work_order_id TEXT"),
+            ("agent_file_leases", "is_literal", "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0"),
+            ("agent_messages", "kind", "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'"),
+            ("agent_messages", "session_outcome", "ALTER TABLE agent_messages ADD COLUMN session_outcome TEXT"),
+            ("agent_messages", "checkout_canon_key", "ALTER TABLE agent_messages ADD COLUMN checkout_canon_key TEXT"),
+            ("agent_messages", "checkout_requires_git", "ALTER TABLE agent_messages ADD COLUMN checkout_requires_git INTEGER"),
+            ("spawned_sessions", "delivered_msg_ids", "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'"),
+            ("spawned_sessions", "delivery_trusted", "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0"),
+            ("spawned_sessions", "state_updated_at", "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT"),
+            ("spawned_sessions", "checkout_canon_key", "ALTER TABLE spawned_sessions ADD COLUMN checkout_canon_key TEXT"),
+            ("spawned_sessions", "checkout_requires_git", "ALTER TABLE spawned_sessions ADD COLUMN checkout_requires_git INTEGER"),
+            ("spawned_sessions", "claim_token", "ALTER TABLE spawned_sessions ADD COLUMN claim_token TEXT"),
+            ("spawned_sessions", "claim_expires_at", "ALTER TABLE spawned_sessions ADD COLUMN claim_expires_at TEXT"),
+            ("spawned_sessions", "spawn_notification_msg_id", "ALTER TABLE spawned_sessions ADD COLUMN spawn_notification_msg_id TEXT"),
         ] {
-            let _ = conn.execute(alter, []);
+            ensure_column(table, col, ddl)?;
         }
 
-        // L32-03: Heal Cycle 31 fresh databases that inadvertently added `delivered_msg_ids` to `work_orders`!
-        let wo_has_accidental_col = conn
-            .prepare("PRAGMA table_info(work_orders)")
-            .and_then(|mut stmt| {
-                let names: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                Ok(names.iter().any(|c| c == "delivered_msg_ids"))
-            })
-            .unwrap_or(false);
+        // L32-03 + M38-06: Heal Cycle 31 fresh databases that inadvertently added `delivered_msg_ids`
+        // to `work_orders` with explicit error propagation!
+        let wo_has_accidental_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(work_orders)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names.iter().any(|c| c == "delivered_msg_ids")
+        };
         if wo_has_accidental_col {
-            let _ = conn.execute("ALTER TABLE work_orders DROP COLUMN delivered_msg_ids", []);
+            conn.execute("ALTER TABLE work_orders DROP COLUMN delivered_msg_ids", [])?;
         }
 
-        // H36-01 + M36-07: Idempotently backfill `known_checkouts` from historical `spawned_sessions`,
-        // `agent_file_leases`, and `work_orders` on migrated databases so prior independent checkouts
-        // preserve their boundaries across patrols and restarts.
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT repo_path, project, checkout_canon_key, checkout_requires_git
-             FROM spawned_sessions
-             WHERE TRIM(COALESCE(repo_path, '')) != ''",
-        ) {
+        // H36-01 + M36-07 + M38-06: Idempotently backfill `known_checkouts`, heal Cycle 37
+        // contaminated standalone non-Git rows, AND backfill `message_deliveries` inside explicit
+        // error-propagating migration logic!
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT repo_path, project, checkout_canon_key, checkout_requires_git
+                 FROM spawned_sessions
+                 WHERE TRIM(COALESCE(repo_path, '')) != ''",
+            )?;
             let rows: Vec<(String, String, Option<String>, Option<i64>)> = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, String>(1).unwrap_or_default(),
-                        r.get::<_, Option<String>>(2).unwrap_or(None),
-                        r.get::<_, Option<i64>>(3).unwrap_or(None),
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
                     ))
-                })
-                .ok()
-                .map(|it| it.filter_map(|x| x.ok()).collect())
-                .unwrap_or_default();
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
             let now_iso = Utc::now().to_rfc3339();
             for (rp, proj, stored_ck, stored_rg) in rows {
-                let _ = Self::upsert_known_checkout_conn(&conn, &rp, Some(&proj));
+                Self::upsert_known_checkout_conn(&conn, &rp, Some(&proj))?;
                 // M37-02 + CL-L37-02: ONLY latch `had_own_git_root = 1` from persisted session
                 // history when `checkout_requires_git == Some(1)` (EXPLICITLY confirmed Git!).
-                // Legacy NULL rows keep `had_own_git_root = 0` so standalone non-Git directories
-                // are NEVER falsely promoted to permanent historical Git roots!
                 let raw_norm = crate::config::normalize_raw_dir_identity(&rp);
                 if !raw_norm.is_empty()
                     && stored_ck.as_deref() == Some(raw_norm.as_str())
                     && stored_rg == Some(1)
                 {
-                    let _ = conn.execute(
+                    conn.execute(
                         "UPDATE known_checkouts
                          SET had_own_git_root = 1, checkout_canon_key = ?2, updated_at = ?3
                          WHERE raw_norm = ?1",
                         params![raw_norm, raw_norm, now_iso],
-                    );
+                    )?;
                 }
             }
         }
@@ -1461,15 +1511,98 @@ impl Db {
             "SELECT DISTINCT repo_path FROM agent_file_leases WHERE TRIM(COALESCE(repo_path, '')) != ''",
             "SELECT DISTINCT repo_path FROM work_orders WHERE TRIM(COALESCE(repo_path, '')) != ''",
         ] {
-            if let Ok(mut stmt) = conn.prepare(sql) {
-                let paths: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .map(|it| it.filter_map(|x| x.ok()).collect())
-                    .unwrap_or_default();
-                drop(stmt);
-                for rp in paths {
-                    let _ = Self::upsert_known_checkout_conn(&conn, &rp, None);
+            let mut stmt = conn.prepare(sql)?;
+            let paths: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for rp in paths {
+                Self::upsert_known_checkout_conn(&conn, &rp, None)?;
+            }
+        }
+        // M38-06: Evidence-aware reconciliation of Cycle 37 contaminated standalone non-Git rows:
+        // ONLY heal `had_own_git_root = 1 -> 0` when:
+        // 1. Live directory state is `ConfirmedNonGit` (exists, NOT collapsed into a parent Git repo,
+        //    NOT inside a worktree container, and NO malformed `.git` metadata!)
+        // 2. Zero `spawned_sessions` rows carry explicit Git evidence (`checkout_requires_git = 1`)
+        // 3. At least one legacy/non-Git `spawned_sessions` row (`checkout_requires_git IS NULL OR 0`)
+        //    references this checkout (the exact Cycle 37 contamination signature!).
+        {
+            let mut stmt = conn.prepare(
+                "SELECT raw_norm, repo_path FROM known_checkouts WHERE had_own_git_root = 1",
+            )?;
+            let flagged: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let now_iso = Utc::now().to_rfc3339();
+            for (raw_norm, rp) in flagged {
+                if crate::config::inspect_git_checkout_state(std::path::Path::new(&rp))
+                    != crate::config::GitCheckoutState::ConfirmedNonGit
+                {
+                    continue;
+                }
+                let confirmed_git_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM spawned_sessions
+                     WHERE (checkout_canon_key = ?1 OR repo_path = ?2)
+                       AND checkout_requires_git = 1",
+                    params![raw_norm, rp],
+                    |r| r.get(0),
+                )?;
+                let legacy_or_nongit_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM spawned_sessions
+                     WHERE (checkout_canon_key = ?1 OR repo_path = ?2)
+                       AND (checkout_requires_git IS NULL OR checkout_requires_git = 0)",
+                    params![raw_norm, rp],
+                    |r| r.get(0),
+                )?;
+                if confirmed_git_cnt == 0 && legacy_or_nongit_cnt > 0 {
+                    conn.execute(
+                        "UPDATE known_checkouts
+                         SET had_own_git_root = 0, updated_at = ?2
+                         WHERE raw_norm = ?1",
+                        params![raw_norm, now_iso],
+                    )?;
+                }
+            }
+        }
+        // H38-03: Backfill durable `message_deliveries` from trusted `spawned_sessions` so
+        // completed/active deliveries survive daemon restarts & upgrades without duplicate dispatch!
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(state_updated_at, finished_at, created_at)
+                 FROM spawned_sessions
+                 WHERE COALESCE(delivery_trusted, 0) = 1
+                   AND COALESCE(delivered_msg_ids, '[]') != '[]'",
+            )?;
+            let trusted_rows: Vec<(String, String, String, String)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (sid, st, ids_json, ts) in trusted_rows {
+                let d_status = if matches!(st.as_str(), "succeeded" | "failed") {
+                    "completed"
+                } else {
+                    "active"
+                };
+                if let Ok(ids) = serde_json::from_str::<Vec<String>>(&ids_json) {
+                    for mid in ids {
+                        if !mid.trim().is_empty() {
+                            conn.execute(
+                                "INSERT OR IGNORE INTO message_deliveries (msg_id, session_id, status, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![mid, sid, d_status, ts],
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -1890,8 +2023,10 @@ impl Db {
     }
 
     pub fn record_known_checkout(&self, repo_path: &str, display_name: Option<&str>) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        Self::upsert_known_checkout_conn(&conn, repo_path, display_name)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::upsert_known_checkout_conn(&tx, repo_path, display_name)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3661,22 +3796,31 @@ impl Db {
         Ok(conn.execute("DELETE FROM agent_file_leases WHERE id = ?1", params![id])? > 0)
     }
 
-    /// CL-L37-03 + H37-02: Captures `(checkout_canon_key, checkout_requires_git)` atomically from
-    /// ONE `resolve_git_toplevel_path` snapshot so there is zero microsecond TOCTOU between them!
-    fn snapshot_checkout_identity(path_raw: &str) -> (String, i64) {
+    /// M38-04: Captures `(checkout_canon_key, checkout_requires_git)` atomically from ONE
+    /// `snapshot_checkout_identity_strict` observation. Returns `None` for missing or malformed-Git
+    /// paths so corrupt `.git` metadata is NEVER downgraded to confirmed non-Git!
+    fn snapshot_checkout_identity_strict_db(path_raw: &str) -> Option<(String, i64)> {
+        crate::config::snapshot_checkout_identity_strict(path_raw)
+            .ok()
+            .map(|(ck, is_git)| (ck, if is_git { 1 } else { 0 }))
+    }
+
+    /// Fallback snapshot strictly for legacy test fixtures using non-existent paths on `insert_spawned_session`.
+    #[cfg(test)]
+    fn snapshot_checkout_identity_lenient(path_raw: &str) -> std::result::Result<(String, i64), String> {
         let p = std::path::Path::new(path_raw);
-        match crate::config::resolve_git_toplevel_path(p) {
-            Some(root) => {
-                let root_s = root.to_string_lossy().into_owned();
-                let ck = crate::config::normalize_raw_dir_identity(&root_s);
-                let effective = if ck.is_empty() {
-                    crate::config::canonical_repo_key(path_raw)
-                } else {
-                    ck
-                };
-                (effective, 1)
+        match crate::config::inspect_git_checkout_state(p) {
+            crate::config::GitCheckoutState::MalformedGit => Err(format!(
+                "Metadados `.git` corrompidos ou worktree invalidado em `{path_raw}`."
+            )),
+            crate::config::GitCheckoutState::Missing => {
+                Ok((crate::config::canonical_repo_key(path_raw), 0))
             }
-            None => (crate::config::canonical_repo_key(path_raw), 0),
+            crate::config::GitCheckoutState::ValidGitRoot(_)
+            | crate::config::GitCheckoutState::ConfirmedNonGit => {
+                crate::config::snapshot_checkout_identity_strict(path_raw)
+                    .map(|(ck, is_git)| (ck, if is_git { 1 } else { 0 }))
+            }
         }
     }
 
@@ -3684,8 +3828,10 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let outcome_str = msg.session_outcome.map(|o| o.as_str());
         let (msg_ck, msg_rg) = if msg.project.contains('/') || msg.project.contains('\\') {
-            let (ck, rg) = Self::snapshot_checkout_identity(&msg.project);
-            (if ck.is_empty() { None } else { Some(ck) }, Some(rg))
+            match Self::snapshot_checkout_identity_strict_db(&msg.project) {
+                Some((ck, rg)) => (Some(ck), Some(rg)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -3792,81 +3938,279 @@ impl Db {
         Ok(rows)
     }
 
-    /// M31-06: Returns ALL unread messages inside the given eligibility window (`created_at >= since_iso`)
-    /// in deterministic chronological order without any pre-filter row cap so newer read messages
-    /// or unread ACK receipts can NEVER starve eligible actionable missions!
+    /// M31-06 + CL-L38-02: Returns ALL unread messages inside the given eligibility window
+    /// (`created_at >= since_iso`) in deterministic chronological order without swallowing row errors!
     pub fn list_unread_agent_messages_since(&self, since_iso: &str) -> Result<Vec<AgentMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
              FROM agent_messages
-             WHERE status = 'unread' AND created_at >= ?1
-             ORDER BY created_at ASC, id ASC",
+             WHERE status = 'unread'
+               AND (COALESCE(julianday(created_at), 0) >= julianday(?1) OR created_at >= ?1)
+             ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC",
         )?;
         let rows = stmt
             .query_map(params![since_iso], Self::row_to_agent_message)?
-            .filter_map(|x| x.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// M37-05 + H37-02: Unbounded unread message scan for background sweep returning persisted
-    /// `(checkout_canon_key, checkout_requires_git)` alongside each unread message so tasks behind
-    /// 120+ newer rows are NEVER invisible AND checkout-collapse protection matches immediate ack!
-    pub fn list_unread_agent_messages_for_sweep(
+    /// H38-01 + H38-03 + CL-L38-02: Returns ALL unread messages inside the watchdog eligibility
+    /// window WITH persisted `(checkout_canon_key, checkout_requires_git)` AND excluding any
+    /// message already claimed/completed in durable `message_deliveries` (surviving restarts!).
+    pub fn list_unread_agent_messages_for_watchdog(
         &self,
-    ) -> Result<Vec<(AgentMessage, Option<String>, Option<bool>)>> {
+        since_iso: &str,
+    ) -> Result<Vec<WatchdogCandidateMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind,
-                    session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
+            "SELECT m.id, m.from_provider, m.to_provider, m.project, m.subject, m.body,
+                    m.thread_id, m.kind, m.session_outcome, m.status, m.created_at,
+                    m.checkout_canon_key, m.checkout_requires_git
+             FROM agent_messages m
+             WHERE m.status = 'unread'
+               AND (COALESCE(julianday(m.created_at), 0) >= julianday(?1) OR m.created_at >= ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_deliveries md WHERE md.msg_id = m.id
+               )
+             ORDER BY COALESCE(julianday(m.created_at), 0) ASC, m.created_at ASC, m.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_iso], |r| {
+                let msg = Self::row_to_agent_message(r)?;
+                let ck: Option<String> = r.get(11)?;
+                let rg: Option<i64> = r.get(12)?;
+                Ok(WatchdogCandidateMessage {
+                    msg,
+                    checkout_canon_key: ck,
+                    checkout_requires_git: rg.map(|v| v != 0),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn row_to_sweep_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SweepMessageMeta> {
+        let raw_outcome: Option<String> = r.get(6)?;
+        let ck: Option<String> = r.get(8)?;
+        let rg: Option<i64> = r.get(9)?;
+        Ok(SweepMessageMeta {
+            id: r.get(0)?,
+            from_provider: r.get(1)?,
+            to_provider: r.get(2)?,
+            project: r.get(3)?,
+            subject: r.get(4)?,
+            thread_id: r.get(5)?,
+            session_outcome: raw_outcome.as_deref().and_then(AgentMessageOutcome::parse),
+            created_at: r.get(7)?,
+            checkout_canon_key: ck,
+            checkout_requires_git: rg.map(|v| v != 0),
+        })
+    }
+
+    /// M37-05 + H37-02 + M38-08 + CL-L38-01: Indexed, body-free unread metadata scan for
+    /// background sweep carrying persisted `(checkout_canon_key, checkout_requires_git)`.
+    pub fn list_unread_for_sweep(&self) -> Result<Vec<SweepMessageMeta>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_provider, to_provider, project, subject, thread_id,
+                    session_outcome, created_at, checkout_canon_key, checkout_requires_git
              FROM agent_messages
              WHERE status = 'unread'
              ORDER BY created_at ASC, id ASC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                let m = Self::row_to_agent_message(r)?;
-                let ck: Option<String> = r.get(11).unwrap_or(None);
-                let rg: Option<i64> = r.get(12).unwrap_or(None);
-                Ok((m, ck, rg.map(|v| v != 0)))
-            })?
-            .filter_map(|x| x.ok())
-            .collect();
+            .query_map([], Self::row_to_sweep_meta)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// M37-05: Fetches peer replies for background sweep without capping away unread tasks behind
-    /// 120 newer rows.
-    pub fn list_peer_replies_for_sweep(&self) -> Result<Vec<AgentMessage>> {
+    /// M38-08: Returns active `antigravity_queue` sessions' `(target_provider, requested_by, created_at)`
+    /// so background sweep ONLY scans reply pairs actually needed by unread messages or open relays!
+    pub fn list_active_relay_session_windows(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind,
-                    session_outcome, status, created_at
-             FROM agent_messages
-             ORDER BY created_at DESC, id DESC",
+            "SELECT target_provider, requested_by, created_at
+             FROM spawned_sessions
+             WHERE mode = 'antigravity_queue'
+               AND status IN ('queued', 'dispatched_to_app', 'running')",
         )?;
         let rows = stmt
-            .query_map([], Self::row_to_agent_message)?
-            .filter_map(|x| x.ok())
-            .collect();
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// H37-02: Checks whether a path-addressed message still belongs to its original checkout
-    /// (failing closed if a nested checkout collapsed into its parent!) and matches `reply_pk`!
+    fn peer_provider_sql_aliases(canon: &str) -> &'static [&'static str] {
+        match canon {
+            "claude" => &["claude"],
+            "codex" => &["codex", "openai"],
+            "gemini" => &["gemini", "antigravity", "google"],
+            "dashboard" => &["dashboard", "user", "operator", "human"],
+            _ => &[],
+        }
+    }
+
+    /// M38-08 + H38-04 + CL-L38-01: Indexed, body-free, targeted reply scan querying ONLY the
+    /// `(LOWER(from_provider), LOWER(to_provider))` pairs actually needed by current unread tasks
+    /// or active relay sessions, projecting persisted `(checkout_canon_key, checkout_requires_git)`
+    /// for BOTH-SIDES collapse protection without scanning unrelated message history or `body`!
+    pub fn list_targeted_peer_replies_for_sweep(
+        &self,
+        canonical_pairs: &[(String, String)],
+        min_created_at_utc: &str,
+    ) -> Result<Vec<SweepMessageMeta>> {
+        if canonical_pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_provider, to_provider, project, subject, thread_id,
+                    session_outcome, created_at, checkout_canon_key, checkout_requires_git
+             FROM agent_messages
+             WHERE LOWER(from_provider) = ?1
+               AND LOWER(to_provider) = ?2
+               AND julianday(created_at) IS NOT NULL
+               AND julianday(created_at) >= julianday(?3)
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let mut out = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_alias_pairs: std::collections::HashSet<(&str, &str)> =
+            std::collections::HashSet::new();
+        for (from_c, to_c) in canonical_pairs {
+            for &fa in Self::peer_provider_sql_aliases(from_c) {
+                for &ta in Self::peer_provider_sql_aliases(to_c) {
+                    if !seen_alias_pairs.insert((fa, ta)) {
+                        continue;
+                    }
+                    let rows = stmt
+                        .query_map(params![fa, ta, min_created_at_utc], Self::row_to_sweep_meta)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for row in rows {
+                        if seen_ids.insert(row.id.clone()) {
+                            out.push(row);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// M38-06 + H38-04: Checks whether a legacy path-addressed message/reply (without persisted
+    /// checkout columns) belongs to a valid, non-invalidated checkout in `known_checkouts`.
+    /// Propagates SQLite errors (FAIL CLOSED) instead of silently falling back!
+    fn legacy_path_checkout_intact_conn(
+        conn: &rusqlite::Connection,
+        path_raw: &str,
+    ) -> rusqlite::Result<bool> {
+        let p = std::path::Path::new(path_raw);
+        if !crate::config::validate_checkout_git_integrity(p) {
+            return Ok(false);
+        }
+        let raw_norm = crate::config::normalize_raw_dir_identity(path_raw);
+        if raw_norm.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT raw_norm, repo_path, had_own_git_root, checkout_canon_key FROM known_checkouts",
+        )?;
+        let rows: Vec<(String, String, i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (kn_raw, kn_rp, kn_own, kn_ck) in rows {
+            let same_or_desc = raw_norm == kn_raw
+                || raw_norm
+                    .strip_prefix(&kn_raw)
+                    .map(|rest| rest.starts_with('/'))
+                    .unwrap_or(false);
+            if !same_or_desc {
+                continue;
+            }
+            let kp = std::path::Path::new(&kn_rp);
+            let live_root = crate::config::resolve_git_toplevel_path(kp)
+                .map(|r| crate::config::normalize_raw_dir_identity(&r.to_string_lossy()));
+            let invalidated = if kn_own != 0 {
+                !kp.is_dir()
+                    || !crate::config::validate_checkout_git_integrity(kp)
+                    || live_root.as_deref() != Some(kn_raw.as_str())
+            } else {
+                // M38-05: Missing ordinary subdirectory only invalidates itself/descendants, NEVER
+                // a healthy parent root; check drift only when the subdir still exists or equals `raw_norm`.
+                let same_subdir_missing = !kp.is_dir() && raw_norm == kn_raw;
+                let subdir_drifted = kp.is_dir()
+                    && (!crate::config::validate_checkout_git_integrity(kp)
+                        || (!kn_ck.is_empty()
+                            && kn_ck != kn_raw
+                            && crate::config::canonical_repo_key(&kn_rp) != kn_ck));
+                same_subdir_missing || subdir_drifted
+            };
+            if invalidated {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// H38-04 + M38-06: Validates the REPLY side's persisted checkout identity before it can
+    /// authorize any acknowledgement or session completion — rejecting historical child replies
+    /// whose checkout later collapsed into a parent repo!
+    fn resolve_validated_reply_checkout_conn(
+        conn: &rusqlite::Connection,
+        reply_proj: &str,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
+    ) -> rusqlite::Result<Option<String>> {
+        let reply_is_path = reply_proj.contains('/') || reply_proj.contains('\\');
+        if !reply_is_path {
+            return Ok(canonical_reply_project_key(reply_proj));
+        }
+        if let Some(persisted_ck) = reply_ck_opt.filter(|s| !s.trim().is_empty()) {
+            if !crate::config::validate_persisted_session_checkout(
+                reply_proj,
+                Some(persisted_ck),
+                reply_rg_opt,
+            ) {
+                return Ok(None);
+            }
+            return Ok(Some(format!("path:{persisted_ck}")));
+        }
+        if !Self::legacy_path_checkout_intact_conn(conn, reply_proj)? {
+            return Ok(None);
+        }
+        Ok(canonical_reply_project_key(reply_proj))
+    }
+
+    pub fn resolve_validated_reply_pk(
+        &self,
+        reply_proj: &str,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(Self::resolve_validated_reply_checkout_conn(
+            &conn,
+            reply_proj,
+            reply_ck_opt,
+            reply_rg_opt,
+        )?)
+    }
+
+    /// H37-02 + M38-06: Checks whether a path-addressed target message still belongs to its
+    /// original checkout (failing closed on collapse OR SQLite errors!) and matches `reply_pk`!
     fn message_checkout_matches_reply_conn(
         conn: &rusqlite::Connection,
         msg_proj: &str,
         msg_ck_opt: Option<&str>,
         msg_rg_opt: Option<bool>,
         reply_pk: &str,
-    ) -> bool {
+    ) -> rusqlite::Result<bool> {
         let msg_is_path = msg_proj.contains('/') || msg_proj.contains('\\');
         if !msg_is_path {
-            return canonical_reply_project_key(msg_proj)
+            return Ok(canonical_reply_project_key(msg_proj)
                 .map(|mpk| mpk == reply_pk)
-                .unwrap_or(false);
+                .unwrap_or(false));
         }
         if let Some(persisted_ck) = msg_ck_opt.filter(|s| !s.trim().is_empty()) {
             if !crate::config::validate_persisted_session_checkout(
@@ -3874,65 +4218,68 @@ impl Db {
                 Some(persisted_ck),
                 msg_rg_opt,
             ) {
-                return false;
+                return Ok(false);
             }
-            return format!("path:{persisted_ck}") == reply_pk;
+            return Ok(format!("path:{persisted_ck}") == reply_pk);
         }
-        // Legacy message without persisted checkout columns: validate live integrity AND reject if
-        // `known_checkouts` knows this path (or an ancestor) was an invalidated historical root!
-        let p = std::path::Path::new(msg_proj);
-        if !crate::config::validate_checkout_git_integrity(p) {
-            return false;
+        if !Self::legacy_path_checkout_intact_conn(conn, msg_proj)? {
+            return Ok(false);
         }
-        let raw_norm = crate::config::normalize_raw_dir_identity(msg_proj);
-        if !raw_norm.is_empty() {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT raw_norm, repo_path, had_own_git_root, checkout_canon_key FROM known_checkouts",
-            ) {
-                let rows: Vec<(String, String, i64, String)> = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .ok()
-                    .map(|it| it.filter_map(|x| x.ok()).collect())
-                    .unwrap_or_default();
-                for (kn_raw, kn_rp, kn_own, kn_ck) in rows {
-                    let same_or_desc = raw_norm == kn_raw
-                        || raw_norm
-                            .strip_prefix(&kn_raw)
-                            .map(|rest| rest.starts_with('/'))
-                            .unwrap_or(false);
-                    if !same_or_desc {
-                        continue;
-                    }
-                    let kp = std::path::Path::new(&kn_rp);
-                    let live_root = crate::config::resolve_git_toplevel_path(kp)
-                        .map(|r| crate::config::normalize_raw_dir_identity(&r.to_string_lossy()));
-                    let invalidated = !kp.is_dir()
-                        || !crate::config::validate_checkout_git_integrity(kp)
-                        || (kn_own != 0 && live_root.as_deref() != Some(kn_raw.as_str()))
-                        || (kn_own == 0
-                            && !kn_ck.is_empty()
-                            && kn_ck != kn_raw
-                            && crate::config::canonical_repo_key(&kn_rp) != kn_ck);
-                    if invalidated {
-                        return false;
-                    }
-                }
-            }
-        }
-        canonical_reply_project_key(msg_proj)
+        Ok(canonical_reply_project_key(msg_proj)
             .map(|mpk| mpk == reply_pk)
-            .unwrap_or(false)
+            .unwrap_or(false))
     }
 
-    pub fn message_checkout_matches_reply_pk(
+    /// M38-08 + H37-02 + H38-04: Transactionally validates live `'unread'` status, non-synthetic
+    /// subject, and persisted target checkout identity inside ONE `BEGIN IMMEDIATE` transaction
+    /// before conditionally flipping `'unread' -> 'read'` — NEVER overwriting concurrent `'ack'`!
+    pub fn ack_unread_message_for_reply_atomic(
         &self,
-        msg_proj: &str,
-        msg_ck_opt: Option<&str>,
-        msg_rg_opt: Option<bool>,
+        msg_id: &str,
         reply_pk: &str,
-    ) -> bool {
-        let conn = self.conn.lock().unwrap();
-        Self::message_checkout_matches_reply_conn(&conn, msg_proj, msg_ck_opt, msg_rg_opt, reply_pk)
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row_opt: Option<(String, String, String, Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT status, project, subject, checkout_canon_key, checkout_requires_git
+                 FROM agent_messages WHERE id = ?1",
+                params![msg_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, proj, subject, msg_ck, msg_rg)) = row_opt else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        if status != "unread" || crate::master_relay::is_synthetic_dispatch_subject(&subject) {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        if !Self::message_checkout_matches_reply_conn(
+            &tx,
+            &proj,
+            msg_ck.as_deref(),
+            msg_rg.map(|v| v != 0),
+            reply_pk,
+        )? {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let updated = tx.execute(
+            "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
+            params![msg_id],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     pub fn mark_agent_message_status(&self, id: &str, status: &str) -> Result<bool> {
@@ -3943,17 +4290,36 @@ impl Db {
         )? > 0)
     }
 
-    /// M31-03 + M31-04: Unified session-scoped acknowledgement classifier shared by BOTH immediate
-    /// reply ack (`ack_replied_peer_messages_for_thread`) AND background sweep (`sweep_replied_peer_messages`),
-    /// guaranteeing identical checkout-validated semantics across both paths!
+    /// M31-03 + M31-04 + H38-04: Unified session-scoped acknowledgement classifier shared by BOTH
+    /// immediate reply ack AND background sweep, validating persisted checkout evidence on BOTH
+    /// the spawned session AND the authorizing reply!
+    #[cfg(test)]
     pub fn classify_session_ack_scope(
         &self,
         replier: &str,
         project: &str,
         thread_id: Option<&str>,
     ) -> SessionAckScope {
+        self.classify_session_ack_scope_with_checkout(replier, project, None, None, thread_id)
+    }
+
+    pub fn classify_session_ack_scope_with_checkout(
+        &self,
+        replier: &str,
+        project: &str,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
+        thread_id: Option<&str>,
+    ) -> SessionAckScope {
         let conn = self.conn.lock().unwrap();
-        Self::classify_session_ack_scope_conn(&conn, replier, project, thread_id)
+        Self::classify_session_ack_scope_conn(
+            &conn,
+            replier,
+            project,
+            reply_ck_opt,
+            reply_rg_opt,
+            thread_id,
+        )
     }
 
     /// H33-01: Byte-safe ASCII prefix check so arbitrary multi-byte Unicode thread IDs (e.g. `"ação"`,
@@ -3969,6 +4335,8 @@ impl Db {
         conn: &rusqlite::Connection,
         replier: &str,
         project: &str,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
         thread_id: Option<&str>,
     ) -> SessionAckScope {
         let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3988,19 +4356,16 @@ impl Db {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
-                        r.get::<_, Option<String>>(4).unwrap_or(None),
-                        r.get::<_, Option<i64>>(5).unwrap_or(None),
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional();
         let sess_info = match query_res {
-            // M32-03: Fail closed on SQLite lookup errors rather than falling back to project-wide ack!
             Err(_) => return SessionAckScope::SuppressFallback,
             Ok(Some(row)) => row,
             Ok(None) => {
-                // M32-03: Fail closed on unresolved session-shaped identifiers (`ses_*`, e.g. typo'd ID)
-                // so a mistyped session ID NEVER falls through and wipes undelivered overflow messages!
                 if Self::is_session_shaped_thread_id(tid) {
                     return SessionAckScope::SuppressFallback;
                 }
@@ -4009,13 +4374,9 @@ impl Db {
         };
         let (target_prov, sess_repo_path, ids_json, trusted_flag, persisted_ck, req_git_i) =
             sess_info;
-        // M32-02: Suppress unverified legacy Cycle 31 delivery metadata (`delivery_trusted == 0`)!
         if trusted_flag == 0 {
             return SessionAckScope::SuppressFallback;
         }
-        // H36-02 + M36-02: Validate live checkout integrity against the PERSISTED enqueue-time
-        // `checkout_canon_key` & `checkout_requires_git` so checkout collapse can NEVER authorize
-        // acknowledgements from a parent repository!
         let req_git_opt = req_git_i.map(|v| v != 0);
         if !crate::config::validate_persisted_session_checkout(
             &sess_repo_path,
@@ -4027,10 +4388,19 @@ impl Db {
         let expected_sess_canon = persisted_ck.as_deref().unwrap_or("");
         let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
         let reply_is_path = project.contains('/') || project.contains('\\');
-        let reply_canon = if reply_is_path {
-            crate::config::canonical_repo_key(project)
+        // H38-04: Validate BOTH session checkout AND reply persisted checkout!
+        let validated_reply_pk = if reply_is_path {
+            match Self::resolve_validated_reply_checkout_conn(
+                conn,
+                project,
+                reply_ck_opt,
+                reply_rg_opt,
+            ) {
+                Ok(pk) => pk,
+                Err(_) => return SessionAckScope::SuppressFallback,
+            }
         } else {
-            String::new()
+            None
         };
         let target_matches = match (
             canonical_peer_provider(&target_prov),
@@ -4039,13 +4409,12 @@ impl Db {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
-        let checkout_matches =
-            !expected_sess_canon.is_empty() && reply_is_path && reply_canon == expected_sess_canon;
+        let expected_path_pk = format!("path:{expected_sess_canon}");
+        let checkout_matches = !expected_sess_canon.is_empty()
+            && validated_reply_pk.as_deref() == Some(expected_path_pk.as_str());
         if target_matches && checkout_matches && !ids.is_empty() {
             SessionAckScope::DeliveredIds(ids)
         } else {
-            // M31-03 + M31-04: Fail closed whenever a reply references a spawned session with
-            // empty delivery metadata, mismatched provider direction, or mismatched checkout!
             SessionAckScope::SuppressFallback
         }
     }
@@ -4062,9 +4431,10 @@ impl Db {
         self.ack_replied_peer_messages_for_thread(replier, recipient, project, None)
     }
 
-    /// M35-02 + M35-04: Transactionally validates live trusted session authority AND canonical
-    /// provider identity inside ONE `BEGIN IMMEDIATE` transaction before marking `msg_id` read,
-    /// eliminating any TOCTOU window between sweep classification and session revocation!
+    /// M35-02 + M35-04 + H38-04: Transactionally validates live trusted session authority,
+    /// persisted checkout identity on BOTH reply and target message, AND canonical provider
+    /// identity inside ONE `BEGIN IMMEDIATE` transaction before marking `msg_id` read!
+    #[allow(clippy::too_many_arguments)]
     pub fn ack_message_if_session_still_trusted_atomic(
         &self,
         msg_id: &str,
@@ -4072,6 +4442,8 @@ impl Db {
         replier: &str,
         recipient: &str,
         reply_project: &str,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
     ) -> Result<bool> {
         let Some(r_from) = canonical_peer_provider(replier) else {
             return Ok(false);
@@ -4092,6 +4464,8 @@ impl Db {
             &tx,
             r_from,
             reply_project,
+            reply_ck_opt,
+            reply_rg_opt,
             Some(session_id),
         ) {
             SessionAckScope::DeliveredIds(ids) => ids.iter().any(|id| id == msg_id),
@@ -4101,19 +4475,55 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         }
-        let msg_meta: Option<(String, String)> = tx
+        let sess_ck: Option<String> = tx
             .query_row(
-                "SELECT from_provider, to_provider
-                 FROM agent_messages
-                 WHERE id = ?1 AND status = 'unread'",
-                params![msg_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                "SELECT checkout_canon_key FROM spawned_sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get::<_, Option<String>>(0),
             )
-            .optional()?;
-        let Some((msg_from, msg_to)) = msg_meta else {
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let Some(expected_sess_ck) = sess_ck else {
             tx.rollback()?;
             return Ok(false);
         };
+        let msg_meta: Option<(String, String, String, Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT from_provider, to_provider, project, checkout_canon_key, checkout_requires_git
+                 FROM agent_messages
+                 WHERE id = ?1 AND status = 'unread'",
+                params![msg_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((msg_from, msg_to, msg_proj, msg_ck, msg_rg)) = msg_meta else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        // H38-04: If the delivered message itself is path-addressed, verify its persisted checkout
+        // still matches the session checkout!
+        if msg_proj.contains('/') || msg_proj.contains('\\') {
+            let expected_pk = format!("path:{expected_sess_ck}");
+            if !Self::message_checkout_matches_reply_conn(
+                &tx,
+                &msg_proj,
+                msg_ck.as_deref(),
+                msg_rg.map(|v| v != 0),
+                &expected_pk,
+            )? {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
         if !peer_reply_matches_message(
             replier,
             recipient,
@@ -4136,9 +4546,9 @@ impl Db {
         Ok(updated > 0)
     }
 
-    /// M30-03 + M30-04 + M31-03 + M31-04 + M35-02 + M35-04 + M36-05 + H37-02 + M37-05:
-    /// Atomic thread-, provider-, checkout-, and timestamp-qualified acknowledgement inside ONE
-    /// `BEGIN IMMEDIATE` transaction.
+    /// M30-03 + M30-04 + M31-03 + M31-04 + M35-02 + M35-04 + M36-05 + H37-02 + M37-05 + H38-04:
+    /// Atomic thread-, provider-, both-sides-checkout-, and timestamp-qualified acknowledgement
+    /// inside ONE `BEGIN IMMEDIATE` transaction.
     #[cfg(test)]
     pub fn ack_replied_peer_messages_for_thread(
         &self,
@@ -4178,7 +4588,7 @@ impl Db {
         let reply_cutoff_dt = match reply_created_at {
             Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
                 Ok(dt) => Some(dt.with_timezone(&Utc)),
-                Err(_) => return Ok(0), // M37-05: Fail closed on malformed reply timestamp!
+                Err(_) => return Ok(0),
             },
             None => None,
         };
@@ -4186,13 +4596,55 @@ impl Db {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        match Self::classify_session_ack_scope_conn(&tx, r_from, project, thread_id) {
+        // H38-04: Look up persisted checkout identity of the authorizing reply message when present!
+        let (reply_ck_opt, reply_rg_opt): (Option<String>, Option<bool>) = if let Some(rid) =
+            reply_msg_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            tx.query_row(
+                "SELECT checkout_canon_key, checkout_requires_git FROM agent_messages WHERE id = ?1",
+                params![rid],
+                |r| {
+                    let ck: Option<String> = r.get(0)?;
+                    let rg: Option<i64> = r.get(1)?;
+                    Ok((ck, rg.map(|v| v != 0)))
+                },
+            )
+            .optional()?
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
+        match Self::classify_session_ack_scope_conn(
+            &tx,
+            r_from,
+            project,
+            reply_ck_opt.as_deref(),
+            reply_rg_opt,
+            thread_id,
+        ) {
             SessionAckScope::DeliveredIds(ids) => {
+                let expected_sess_ck: Option<String> = thread_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| {
+                        tx.query_row(
+                            "SELECT checkout_canon_key FROM spawned_sessions WHERE id = ?1",
+                            params![tid],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                    })
+                    .filter(|s| !s.trim().is_empty());
                 let mut updated = 0usize;
                 for mid in &ids {
-                    let row_opt: Option<(String, String, String)> = tx
+                    let row_opt: Option<(String, String, String, String, Option<String>, Option<i64>)> = tx
                         .query_row(
-                            "SELECT from_provider, to_provider, created_at
+                            "SELECT from_provider, to_provider, project, created_at,
+                                    checkout_canon_key, checkout_requires_git
                              FROM agent_messages
                              WHERE id = ?1 AND status = 'unread'",
                             params![mid],
@@ -4201,11 +4653,29 @@ impl Db {
                                     r.get::<_, String>(0)?,
                                     r.get::<_, String>(1)?,
                                     r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, Option<String>>(4)?,
+                                    r.get::<_, Option<i64>>(5)?,
                                 ))
                             },
                         )
                         .optional()?;
-                    if let Some((msg_from, msg_to, msg_created_at)) = row_opt {
+                    if let Some((msg_from, msg_to, msg_proj, msg_created_at, msg_ck, msg_rg)) = row_opt {
+                        if msg_proj.contains('/') || msg_proj.contains('\\') {
+                            let Some(ref exp_ck) = expected_sess_ck else {
+                                continue;
+                            };
+                            let exp_pk = format!("path:{exp_ck}");
+                            if !Self::message_checkout_matches_reply_conn(
+                                &tx,
+                                &msg_proj,
+                                msg_ck.as_deref(),
+                                msg_rg.map(|v| v != 0),
+                                &exp_pk,
+                            )? {
+                                continue;
+                            }
+                        }
                         let msg_dt = chrono::DateTime::parse_from_rfc3339(&msg_created_at)
                             .ok()
                             .map(|dt| dt.with_timezone(&Utc));
@@ -4237,10 +4707,14 @@ impl Db {
             SessionAckScope::ProjectFallback => {}
         }
 
-        // H37-02 + M37-05: Ordinary peer-to-peer fallback shares `canonical_reply_project_key`,
-        // `peer_reply_matches_message`, synthetic-subject exclusion, AND persisted checkout-collapse
-        // protection with background sweep!
-        let Some(reply_pk) = canonical_reply_project_key(project) else {
+        // H37-02 + H38-04 + M37-05: Validate persisted checkout identity on the REPLY side first!
+        let Some(reply_pk) = Self::resolve_validated_reply_checkout_conn(
+            &tx,
+            project,
+            reply_ck_opt.as_deref(),
+            reply_rg_opt,
+        )?
+        else {
             tx.rollback()?;
             return Ok(0);
         };
@@ -4269,12 +4743,11 @@ impl Db {
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6).unwrap_or(None),
-                        r.get::<_, Option<i64>>(7).unwrap_or(None),
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
                     ))
                 })?
-                .filter_map(|x| x.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
 
@@ -4282,7 +4755,6 @@ impl Db {
         for (mid, msg_from, msg_to, msg_proj, msg_subject, msg_created_at, msg_ck, msg_rg) in
             candidates
         {
-            // H37-02: Never let ordinary project-fallback replies ack synthetic `[Spawn ...]` notices!
             if crate::master_relay::is_synthetic_dispatch_subject(&msg_subject) {
                 continue;
             }
@@ -4308,7 +4780,7 @@ impl Db {
                 msg_ck.as_deref(),
                 msg_rg.map(|v| v != 0),
                 &reply_pk,
-            ) {
+            )? {
                 updated += tx.execute(
                     "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
                     params![mid],
@@ -4319,9 +4791,9 @@ impl Db {
         Ok(updated)
     }
 
-    /// L35-02 + L36-01 + L37-01 + CL-L37-01: Atomically retires ONLY the exact persisted
+    /// L35-02 + L36-01 + L37-01 + CL-L37-01 + L38-01: Atomically retires ONLY the exact persisted
     /// `spawn_notification_msg_id` row (zero LIKE `_` wildcard or case-folding!), with an exact
-    /// case-sensitive `SUBSTR` byte-prefix fallback ONLY for legacy pre-Cycle 38 rows!
+    /// case-sensitive single-row (`LIMIT 1`) `SUBSTR` prefix fallback ONLY for legacy pre-Cycle 38 rows!
     fn retire_spawn_notifications_tx(
         tx: &rusqlite::Transaction<'_>,
         session_id: &str,
@@ -4345,244 +4817,164 @@ impl Db {
         }
         let exact_prefix = format!("[Spawn {session_id}] ");
         let prefix_chars = exact_prefix.chars().count() as i64;
-        tx.execute(
-            "UPDATE agent_messages
-             SET status = 'read'
-             WHERE thread_id = ?1
-               AND status = 'unread'
-               AND SUBSTR(subject, 1, ?3) = ?2",
-            params![session_id, exact_prefix, prefix_chars],
-        )
+        let target_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM agent_messages
+                 WHERE thread_id = ?1
+                   AND status = 'unread'
+                   AND SUBSTR(subject, 1, ?3) = ?2
+                 ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC
+                 LIMIT 1",
+                params![session_id, exact_prefix, prefix_chars],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(tid) = target_id {
+            tx.execute(
+                "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
+                params![tid],
+            )
+        } else {
+            Ok(0)
+        }
     }
 
-    /// M37-06: Verifies inside `BEGIN IMMEDIATE` that every message in a trusted delivery batch
-    /// STILL exists with `status = 'unread'` before committing a new autonomous session!
-    fn all_delivered_messages_still_unread_tx(
+    /// M37-06 + H38-01 + H38-03 + CL-L38-03: Verifies inside `BEGIN IMMEDIATE` that EVERY message
+    /// in a delivery batch:
+    /// 1. Still exists with `status = 'unread'`
+    /// 2. Has NO active or completed row in durable `message_deliveries` (restart-proof dedup!)
+    /// 3. Matches the target session checkout (`target_canon_key`), validating persisted checkout
+    ///    identity for path-addressed AND previously bound alias-addressed messages!
+    fn all_delivered_messages_still_eligible_tx(
         tx: &rusqlite::Transaction<'_>,
         delivered_msg_ids: &[String],
+        session_repo_path: &str,
+        target_canon_key: &str,
     ) -> rusqlite::Result<bool> {
+        let target_pk = format!("path:{target_canon_key}");
         for mid in delivered_msg_ids {
-            let status_opt: Option<String> = tx
+            let row_opt: Option<(String, String, Option<String>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT status FROM agent_messages WHERE id = ?1",
+                    "SELECT status, project, checkout_canon_key, checkout_requires_git
+                     FROM agent_messages WHERE id = ?1",
+                    params![mid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((status, msg_proj, msg_ck, msg_rg)) = row_opt else {
+                return Ok(false);
+            };
+            if status != "unread" {
+                return Ok(false);
+            }
+            // H38-03: Reject duplicate delivery of any message already active or completed!
+            let already_delivered: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM message_deliveries WHERE msg_id = ?1",
                     params![mid],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if status_opt.as_deref() != Some("unread") {
+            if already_delivered.is_some() {
                 return Ok(false);
+            }
+            // H38-01: Enforce original message checkout evidence inside the dispatch transaction!
+            let msg_is_path = msg_proj.contains('/') || msg_proj.contains('\\');
+            if msg_is_path {
+                if !Self::message_checkout_matches_reply_conn(
+                    tx,
+                    &msg_proj,
+                    msg_ck.as_deref(),
+                    msg_rg.map(|v| v != 0),
+                    &target_pk,
+                )? {
+                    return Ok(false);
+                }
+            } else if let Some(bound_ck) = msg_ck.as_deref().filter(|s| !s.trim().is_empty()) {
+                if bound_ck != target_canon_key
+                    || !crate::config::validate_persisted_session_checkout(
+                        session_repo_path,
+                        Some(bound_ck),
+                        msg_rg.map(|v| v != 0),
+                    )
+                {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
     }
 
+    fn reserve_message_deliveries_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        delivered_msg_ids: &[String],
+        delivery_status: &str,
+        target_canon_key: &str,
+        requires_git: i64,
+        ts: &str,
+    ) -> rusqlite::Result<()> {
+        for mid in delivered_msg_ids {
+            if mid.trim().is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO message_deliveries (msg_id, session_id, status, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![mid, session_id, delivery_status, ts],
+            )?;
+            // H38-01: Bind retryable alias-addressed messages to their original authoritative checkout!
+            if !target_canon_key.is_empty() {
+                tx.execute(
+                    "UPDATE agent_messages
+                     SET checkout_canon_key = ?2, checkout_requires_git = ?3
+                     WHERE id = ?1 AND checkout_canon_key IS NULL",
+                    params![mid, target_canon_key, requires_git],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_message_deliveries_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        ts: &str,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "UPDATE message_deliveries SET status = 'completed', updated_at = ?2 WHERE session_id = ?1",
+            params![session_id, ts],
+        )?;
+        Ok(())
+    }
+
+    fn release_message_deliveries_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "DELETE FROM message_deliveries WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn insert_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let (checkout_ck, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
-        tx.execute(
-            "INSERT INTO spawned_sessions (
-                id, target_provider, requested_by, model, repo_path, project, title, prompt,
-                mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
-                state_updated_at, checkout_canon_key, checkout_requires_git, claim_token
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-            params![
-                s.id,
-                s.target_provider,
-                s.requested_by,
-                s.model,
-                s.repo_path,
-                s.project,
-                s.title,
-                s.prompt,
-                s.mode,
-                s.status,
-                s.external_session_id,
-                s.output_summary,
-                s.error,
-                s.created_at,
-                s.started_at,
-                s.finished_at,
-                delivered_json,
-                trusted,
-                state_ts,
-                checkout_ck,
-                requires_git,
-                s.claim_token
-            ],
-        )?;
-        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// L36-01 + M31-07 + M37-03 + M37-06 + M37-07 + L37-01: Atomically checks active conflicts
-    /// (unless `allow_parallel`), verifies every trusted delivered message STILL remains `'unread'`,
-    /// inserts the queued `spawned_sessions` row WITH exact `spawn_notification_msg_id`, inserts
-    /// its `[Spawn {sid}]` notification with persisted checkout identity, AND records durable
-    /// `known_checkouts` (propagating errors!) inside ONE `BEGIN IMMEDIATE` transaction!
-    pub fn insert_queued_session_with_notification_atomic(
-        &self,
-        s: &SpawnedSession,
-        target_canon_key: &str,
-        allow_parallel: bool,
-        spawn_msg: &AgentMessage,
-    ) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !allow_parallel {
-            let prov_lower = s.target_provider.trim().to_ascii_lowercase();
-            let existing_repos: Vec<(String, Option<String>)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT repo_path, checkout_canon_key
-                     FROM spawned_sessions
-                     WHERE status IN ('queued', 'running', 'dispatched_to_app')
-                       AND LOWER(target_provider) = ?1",
-                )?;
-                let rows = stmt
-                    .query_map(params![prov_lower], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1).unwrap_or(None)))
-                    })?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                rows
-            };
-            let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
-                let ck = stored_ck
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
-                !ck.is_empty() && ck == target_canon_key
-            });
-            if has_conflict {
-                tx.rollback()?;
-                return Ok(false);
-            }
-        }
-        if s.delivery_trusted
-            && !s.delivered_msg_ids.is_empty()
-            && !Self::all_delivered_messages_still_unread_tx(&tx, &s.delivered_msg_ids)?
-        {
-            tx.rollback()?;
-            return Ok(false);
-        }
-        let delivered_json =
-            serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
-        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
-        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let (_, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
-        tx.execute(
-            "INSERT INTO spawned_sessions (
-                id, target_provider, requested_by, model, repo_path, project, title, prompt,
-                mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
-                state_updated_at, checkout_canon_key, checkout_requires_git, spawn_notification_msg_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-            params![
-                s.id,
-                s.target_provider,
-                s.requested_by,
-                s.model,
-                s.repo_path,
-                s.project,
-                s.title,
-                s.prompt,
-                s.mode,
-                s.status,
-                s.external_session_id,
-                s.output_summary,
-                s.error,
-                s.created_at,
-                s.started_at,
-                s.finished_at,
-                delivered_json,
-                trusted,
-                state_ts,
-                target_canon_key,
-                requires_git,
-                spawn_msg.id
-            ],
-        )?;
-        let outcome_str = spawn_msg.session_outcome.map(|o| o.as_str());
-        tx.execute(
-            "INSERT INTO agent_messages (
-                id, from_provider, to_provider, project, subject, body, thread_id,
-                kind, session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                spawn_msg.id,
-                spawn_msg.from_provider,
-                spawn_msg.to_provider,
-                spawn_msg.project,
-                spawn_msg.subject,
-                spawn_msg.body,
-                spawn_msg.thread_id,
-                spawn_msg.kind.as_str(),
-                outcome_str,
-                spawn_msg.status,
-                spawn_msg.created_at,
-                target_canon_key,
-                requires_git
-            ],
-        )?;
-        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
-        tx.commit()?;
-        Ok(true)
-    }
-
-    /// M31-07 + M37-03 + M37-06 + M37-07: Atomically checks active conflicts, verifies every
-    /// trusted delivered message STILL remains `'unread'`, inserts `s`, AND durably records
-    /// `known_checkouts` inside ONE `BEGIN IMMEDIATE` transaction!
-    pub fn insert_spawned_session_if_no_active_conflict(
-        &self,
-        s: &SpawnedSession,
-        target_canon_key: &str,
-    ) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let prov_lower = s.target_provider.trim().to_ascii_lowercase();
-        let existing_repos: Vec<(String, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT repo_path, checkout_canon_key
-                 FROM spawned_sessions
-                 WHERE status IN ('queued', 'running', 'dispatched_to_app')
-                   AND LOWER(target_provider) = ?1",
-            )?;
-            let rows = stmt
-                .query_map(params![prov_lower], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1).unwrap_or(None)))
-                })?
-                .filter_map(|x| x.ok())
-                .collect();
-            rows
-        };
-        let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
-            let ck = stored_ck
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
-            !ck.is_empty() && ck == target_canon_key
-        });
-        if has_conflict {
-            tx.rollback()?;
-            return Ok(false);
-        }
-        if !s.delivered_msg_ids.is_empty()
-            && !Self::all_delivered_messages_still_unread_tx(&tx, &s.delivered_msg_ids)?
-        {
-            tx.rollback()?;
-            return Ok(false);
-        }
-        let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
-        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
-        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let (_, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
+        let (checkout_ck, requires_git) = Self::snapshot_checkout_identity_lenient(&s.repo_path)
+            .map_err(|e| anyhow!("{e}"))?;
         tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
@@ -4610,13 +5002,292 @@ impl Db {
                 delivered_json,
                 trusted,
                 state_ts,
-                target_canon_key,
+                checkout_ck,
+                requires_git
+            ],
+        )?;
+        if s.delivery_trusted && !s.delivered_msg_ids.is_empty() {
+            let d_status = if matches!(s.status.as_str(), "succeeded" | "failed") {
+                "completed"
+            } else {
+                "active"
+            };
+            Self::reserve_message_deliveries_tx(
+                &tx,
+                &s.id,
+                &s.delivered_msg_ids,
+                d_status,
+                &checkout_ck,
+                requires_git,
+                state_ts,
+            )?;
+        }
+        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// L36-01 + M31-07 + M37-03 + M37-06 + M37-07 + L37-01 + H38-01 + H38-03 + M38-04 + CL-L38-03:
+    /// Atomically verifies single-snapshot checkout identity (`live_ck == target_canon_key`), checks
+    /// active conflicts (unless `allow_parallel`), verifies every delivered message is still unread,
+    /// undelivered in `message_deliveries`, and checkout-matched, inserts `spawned_sessions` +
+    /// `message_deliveries` + exact `spawn_notification_msg_id` notification + `known_checkouts`
+    /// inside ONE `BEGIN IMMEDIATE` transaction!
+    pub fn insert_queued_session_with_notification_atomic(
+        &self,
+        s: &SpawnedSession,
+        target_canon_key: &str,
+        allow_parallel: bool,
+        spawn_msg: &AgentMessage,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // M38-04: Derive & verify BOTH canonical key and Git requirement from ONE consistent snapshot!
+        let (live_ck, is_git) = crate::config::snapshot_checkout_identity_strict(&s.repo_path)
+            .map_err(|e| anyhow!("{e}"))?;
+        if live_ck != target_canon_key {
+            tx.rollback()?;
+            return Err(anyhow!(
+                "Identidade do checkout `{}` mudou durante a persistência (`{live_ck}` != `{target_canon_key}`).",
+                s.repo_path
+            ));
+        }
+        let requires_git: i64 = if is_git { 1 } else { 0 };
+        if !allow_parallel {
+            let prov_lower = s.target_provider.trim().to_ascii_lowercase();
+            let existing_repos: Vec<(String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT repo_path, checkout_canon_key
+                     FROM spawned_sessions
+                     WHERE status IN ('queued', 'running', 'dispatched_to_app')
+                       AND LOWER(target_provider) = ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![prov_lower], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
+                let ck = stored_ck
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
+                !ck.is_empty() && ck == live_ck
+            });
+            if has_conflict {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
+        if !s.delivered_msg_ids.is_empty()
+            && !Self::all_delivered_messages_still_eligible_tx(
+                &tx,
+                &s.delivered_msg_ids,
+                &s.repo_path,
+                &live_ck,
+            )?
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let delivered_json =
+            serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
+        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
+        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
+        tx.execute(
+            "INSERT INTO spawned_sessions (
+                id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                mode, status, external_session_id, output_summary, error,
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
+                state_updated_at, checkout_canon_key, checkout_requires_git, spawn_notification_msg_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            params![
+                s.id,
+                s.target_provider,
+                s.requested_by,
+                s.model,
+                s.repo_path,
+                s.project,
+                s.title,
+                s.prompt,
+                s.mode,
+                s.status,
+                s.external_session_id,
+                s.output_summary,
+                s.error,
+                s.created_at,
+                s.started_at,
+                s.finished_at,
+                delivered_json,
+                trusted,
+                state_ts,
+                live_ck,
+                requires_git,
+                spawn_msg.id
+            ],
+        )?;
+        if !s.delivered_msg_ids.is_empty() {
+            Self::reserve_message_deliveries_tx(
+                &tx,
+                &s.id,
+                &s.delivered_msg_ids,
+                "active",
+                &live_ck,
+                requires_git,
+                state_ts,
+            )?;
+        }
+        let outcome_str = spawn_msg.session_outcome.map(|o| o.as_str());
+        tx.execute(
+            "INSERT INTO agent_messages (
+                id, from_provider, to_provider, project, subject, body, thread_id,
+                kind, session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                spawn_msg.id,
+                spawn_msg.from_provider,
+                spawn_msg.to_provider,
+                spawn_msg.project,
+                spawn_msg.subject,
+                spawn_msg.body,
+                spawn_msg.thread_id,
+                spawn_msg.kind.as_str(),
+                outcome_str,
+                spawn_msg.status,
+                spawn_msg.created_at,
+                live_ck,
                 requires_git
             ],
         )?;
         Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// M31-07 + M37-03 + M37-06 + M37-07 + H38-01 + H38-03 + M38-04 + CL-L38-03:
+    /// Atomically verifies single-snapshot checkout identity (`live_ck == target_canon_key`),
+    /// checks active conflicts (unless `allow_parallel`), verifies every delivered message is still
+    /// unread, undelivered in `message_deliveries`, and checkout-matched, inserts `s` +
+    /// `message_deliveries` + `known_checkouts` inside ONE `BEGIN IMMEDIATE` transaction!
+    pub fn insert_spawned_session_validated(
+        &self,
+        s: &SpawnedSession,
+        target_canon_key: &str,
+        allow_parallel: bool,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // M38-04: Derive & verify BOTH canonical key and Git requirement from ONE consistent snapshot!
+        let (live_ck, is_git) = crate::config::snapshot_checkout_identity_strict(&s.repo_path)
+            .map_err(|e| anyhow!("{e}"))?;
+        if live_ck != target_canon_key {
+            tx.rollback()?;
+            return Err(anyhow!(
+                "Identidade do checkout `{}` mudou durante a persistência (`{live_ck}` != `{target_canon_key}`).",
+                s.repo_path
+            ));
+        }
+        let requires_git: i64 = if is_git { 1 } else { 0 };
+        if !allow_parallel {
+            let prov_lower = s.target_provider.trim().to_ascii_lowercase();
+            let existing_repos: Vec<(String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT repo_path, checkout_canon_key
+                     FROM spawned_sessions
+                     WHERE status IN ('queued', 'running', 'dispatched_to_app')
+                       AND LOWER(target_provider) = ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![prov_lower], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
+                let ck = stored_ck
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
+                !ck.is_empty() && ck == live_ck
+            });
+            if has_conflict {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
+        if !s.delivered_msg_ids.is_empty()
+            && !Self::all_delivered_messages_still_eligible_tx(
+                &tx,
+                &s.delivered_msg_ids,
+                &s.repo_path,
+                &live_ck,
+            )?
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
+        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
+        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
+        tx.execute(
+            "INSERT INTO spawned_sessions (
+                id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                mode, status, external_session_id, output_summary, error,
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
+                state_updated_at, checkout_canon_key, checkout_requires_git
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            params![
+                s.id,
+                s.target_provider,
+                s.requested_by,
+                s.model,
+                s.repo_path,
+                s.project,
+                s.title,
+                s.prompt,
+                s.mode,
+                s.status,
+                s.external_session_id,
+                s.output_summary,
+                s.error,
+                s.created_at,
+                s.started_at,
+                s.finished_at,
+                delivered_json,
+                trusted,
+                state_ts,
+                live_ck,
+                requires_git
+            ],
+        )?;
+        if !s.delivered_msg_ids.is_empty() {
+            Self::reserve_message_deliveries_tx(
+                &tx,
+                &s.id,
+                &s.delivered_msg_ids,
+                "active",
+                &live_ck,
+                requires_git,
+                state_ts,
+            )?;
+        }
+        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn insert_spawned_session_if_no_active_conflict(
+        &self,
+        s: &SpawnedSession,
+        target_canon_key: &str,
+    ) -> Result<bool> {
+        self.insert_spawned_session_validated(s, target_canon_key, false)
     }
 
     #[cfg(test)]
@@ -4666,9 +5337,10 @@ impl Db {
         Ok(rows > 0)
     }
 
-    /// M33-01: Atomically marks a confirmed pre-launch failure as terminal `failed` AND revokes
-    /// delivery authority (`delivery_trusted = 0`, `delivered_msg_ids = '[]'`) inside one
-    /// `BEGIN IMMEDIATE` transaction so undelivered messages can NEVER be acknowledged via that ID!
+    /// M33-01 + H38-03: Atomically marks a confirmed pre-launch failure as terminal `failed`,
+    /// revokes delivery authority (`delivery_trusted = 0`, `delivered_msg_ids = '[]'`), AND
+    /// deletes `message_deliveries` rows inside ONE `BEGIN IMMEDIATE` transaction so undelivered
+    /// messages cleanly regain retry eligibility!
     pub fn fail_prelaunch_session_atomic(
         &self,
         id: &str,
@@ -4683,7 +5355,7 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token
+                        COALESCE(delivery_trusted, 0)
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 Self::row_to_spawned_session,
@@ -4718,22 +5390,50 @@ impl Db {
              WHERE id = ?1",
             params![cur.id, cur.output_summary, cur.error, cur.finished_at],
         )?;
+        Self::release_message_deliveries_tx(&tx, &cur.id)?;
         let _ = Self::retire_spawn_notifications_tx(&tx, &cur.id)?;
         tx.commit()?;
         Ok(cur)
     }
 
-    /// M33-03 + M34-01 + M34-04: Completes an active `antigravity_queue` session (`queued` /
-    /// `dispatched_to_app` / `running`) ONLY when a verified canonical peer provider sends a
-    /// checkout-matched non-synthetic reply carrying an EXPLICIT terminal `session_outcome`
-    /// (`Succeeded` -> `'succeeded'`, `Failed` -> `'failed'`).
-    /// Progress, blocked, and untagged replies (`None` | `Progress` | `Blocked`) NEVER prematurely
-    /// release the reservation!
+    /// M33-03 + M34-01 + M34-04 + H38-04 + H38-03: Completes an active `antigravity_queue` session
+    /// ONLY when a verified canonical peer provider sends a BOTH-SIDES checkout-validated
+    /// non-synthetic reply carrying an EXPLICIT terminal `session_outcome` (`Succeeded` | `Failed`).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_relay_session_on_verified_reply(
         &self,
         replier: &str,
         recipient: &str,
         project: &str,
+        thread_id: &str,
+        session_outcome: Option<AgentMessageOutcome>,
+        summary: &str,
+        reply_at_iso: &str,
+    ) -> Result<bool> {
+        self.complete_relay_session_on_verified_reply_with_checkout(
+            replier,
+            recipient,
+            project,
+            None,
+            None,
+            None,
+            thread_id,
+            session_outcome,
+            summary,
+            reply_at_iso,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_relay_session_on_verified_reply_with_checkout(
+        &self,
+        replier: &str,
+        recipient: &str,
+        project: &str,
+        reply_msg_id: Option<&str>,
+        reply_ck_opt: Option<&str>,
+        reply_rg_opt: Option<bool>,
         thread_id: &str,
         session_outcome: Option<AgentMessageOutcome>,
         summary: &str,
@@ -4750,7 +5450,6 @@ impl Db {
         if tid.is_empty() || !Self::is_session_shaped_thread_id(tid) {
             return Ok(false);
         }
-        // M34-04: Exact canonical provider allowlist (NO substring matching!).
         let Some(r_from) = canonical_peer_provider(replier) else {
             return Ok(false);
         };
@@ -4767,26 +5466,52 @@ impl Db {
         if !reply_is_path {
             return Ok(false);
         }
-        let reply_canon = crate::config::canonical_repo_key(project);
-        if reply_canon.is_empty() {
-            return Ok(false);
-        }
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // H38-04: Resolve persisted checkout evidence of the reply message (explicit or from DB)!
+        let (eff_reply_ck, eff_reply_rg): (Option<String>, Option<bool>) =
+            if reply_ck_opt.is_some() || reply_rg_opt.is_some() {
+                (reply_ck_opt.map(String::from), reply_rg_opt)
+            } else if let Some(rid) = reply_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+                tx.query_row(
+                    "SELECT checkout_canon_key, checkout_requires_git FROM agent_messages WHERE id = ?1",
+                    params![rid],
+                    |r| {
+                        let ck: Option<String> = r.get(0)?;
+                        let rg: Option<i64> = r.get(1)?;
+                        Ok((ck, rg.map(|v| v != 0)))
+                    },
+                )
+                .optional()?
+                .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+        let Some(validated_reply_pk) = Self::resolve_validated_reply_checkout_conn(
+            &tx,
+            project,
+            eff_reply_ck.as_deref(),
+            eff_reply_rg,
+        )?
+        else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+
         let Some((cur, persisted_ck, req_git_i)) = tx
             .query_row(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token,
+                        COALESCE(delivery_trusted, 0),
                         checkout_canon_key, checkout_requires_git
                  FROM spawned_sessions WHERE id = ?1",
                 params![tid],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(19).unwrap_or(None);
-                    let rg: Option<i64> = r.get(20).unwrap_or(None);
+                    let ck: Option<String> = r.get(18)?;
+                    let rg: Option<i64> = r.get(19)?;
                     Ok((s, ck, rg))
                 },
             )
@@ -4802,8 +5527,6 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         }
-        // H36-02 + M36-02: Validate live checkout integrity against the persisted enqueue-time
-        // checkout identity so checkout collapse NEVER authorizes completion from the parent repo!
         if !crate::config::validate_persisted_session_checkout(
             &cur.repo_path,
             persisted_ck.as_deref(),
@@ -4816,7 +5539,9 @@ impl Db {
         let requester_matches = cur.requested_by.trim().is_empty()
             || canonical_peer_provider(&cur.requested_by) == Some(r_to);
         let expected_sess_canon = persisted_ck.as_deref().unwrap_or("");
-        let checkout_matches = !expected_sess_canon.is_empty() && reply_canon == expected_sess_canon;
+        let expected_path_pk = format!("path:{expected_sess_canon}");
+        let checkout_matches =
+            !expected_sess_canon.is_empty() && validated_reply_pk == expected_path_pk;
         let reply_not_older = match (
             chrono::DateTime::parse_from_rfc3339(reply_at_iso),
             chrono::DateTime::parse_from_rfc3339(&cur.created_at),
@@ -4851,15 +5576,16 @@ impl Db {
              WHERE id = ?1",
             params![cur.id, terminal_status, out_summary, err_val, reply_at_iso],
         )?;
+        Self::complete_message_deliveries_tx(&tx, &cur.id, reply_at_iso)?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// M34-02 + M34-03: Evaluates stale timeout eligibility AND applies terminal `failed` transition
-    /// inside ONE SQLite `BEGIN IMMEDIATE` transaction using live state & state-specific timestamps
-    /// (`state_updated_at`). If the session was still uncollected (`queued`), atomically revokes
-    /// `delivery_trusted = 0` and clears `delivered_msg_ids = '[]'`, returning the revoked IDs so
-    /// the watchdog restores full retry eligibility!
+    /// M34-02 + M34-03 + M38-03 + H38-03: Evaluates stale timeout eligibility AND applies terminal
+    /// `failed` transition inside ONE SQLite `BEGIN IMMEDIATE` transaction while:
+    /// - Protecting `queued` rows that hold an ACTIVE UNEXPIRED collector claim (`claim_expires_at > now_utc`)!
+    /// - Deleting `message_deliveries` on uncollected `queued` expiry (restoring retry eligibility)
+    /// - Marking `message_deliveries = 'completed'` on post-dispatch (`dispatched_to_app`/`running`) expiry!
     pub fn expire_stale_spawned_session_atomic(
         &self,
         id: &str,
@@ -4868,10 +5594,23 @@ impl Db {
         let now_iso = now_utc.to_rfc3339();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row_opt: Option<(String, String, String, String, String, Option<String>, Option<String>, String, Option<String>)> = tx
+        let row_opt: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = tx
             .query_row(
                 "SELECT mode, status, target_provider, repo_path, created_at, started_at,
-                        state_updated_at, COALESCE(delivered_msg_ids, '[]'), checkout_canon_key
+                        state_updated_at, COALESCE(delivered_msg_ids, '[]'), checkout_canon_key,
+                        claim_token, claim_expires_at
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
@@ -4884,17 +5623,47 @@ impl Db {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
-                        r.get::<_, Option<String>>(8).unwrap_or(None),
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((mode, live_status, target_provider, _repo_path, created_at, started_at, state_updated_at, delivered_raw, persisted_ck)) =
-            row_opt
+        let Some((
+            mode,
+            live_status,
+            target_provider,
+            _repo_path,
+            created_at,
+            started_at,
+            state_updated_at,
+            delivered_raw,
+            persisted_ck,
+            claim_tok_opt,
+            claim_exp_opt,
+        )) = row_opt
         else {
             tx.rollback()?;
             return Ok(None);
         };
+
+        // M38-03: Never expire a `queued` row that currently holds an active unexpired collector claim!
+        if live_status == "queued" {
+            let has_active_claim = claim_tok_opt
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+                && claim_exp_opt
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|exp| exp.with_timezone(&Utc) > now_utc)
+                    .unwrap_or(false);
+            if has_active_claim {
+                tx.rollback()?;
+                return Ok(None);
+            }
+        }
 
         let (max_age_secs, ref_ts, timeout_msg) = match live_status.as_str() {
             "running" => (
@@ -4947,6 +5716,7 @@ impl Db {
                  WHERE id = ?1",
                 params![id, timeout_msg, now_iso],
             )?;
+            Self::release_message_deliveries_tx(&tx, id)?;
             let _ = Self::retire_spawn_notifications_tx(&tx, id)?;
         } else {
             tx.execute(
@@ -4956,9 +5726,9 @@ impl Db {
                  WHERE id = ?1",
                 params![id, timeout_msg, now_iso],
             )?;
+            Self::complete_message_deliveries_tx(&tx, id, &now_iso)?;
         }
         tx.commit()?;
-        // M37-07: Preserve verbatim persisted key; NEVER recompute from potentially collapsed path!
         let effective_ck = persisted_ck
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_default();
@@ -4972,16 +5742,10 @@ impl Db {
         }))
     }
 
-    /// M36-01 + M36-02 + M36-03 + H37-03 + M37-07: Collection-specific transactional claim &
-    /// validation requiring LIVE `status == 'queued'` inside `BEGIN IMMEDIATE`!
-    /// - If concurrently transitioned (`dispatched_to_app`, `running`, `succeeded`, `failed`),
-    ///   returns `NoLongerQueued` without touching it!
-    /// - If actively claimed by another Relay collector (`claim_expires_at > now_iso`), returns
-    ///   `AlreadyClaimed` so concurrent collectors NEVER execute the same mission twice!
-    /// - If checkout integrity or persisted identity fails, atomically invalidates
-    ///   `WHERE id = ?1 AND status = 'queued'`, revokes trust & IDs, retires exact notification,
-    ///   and returns `Invalidated` with the verbatim persisted key (empty if legacy NULL)!
-    /// - If valid & claimable, atomically mints a unique `claim_token` with 90s lease expiry!
+    /// M36-01 + M36-02 + M36-03 + H37-03 + M37-07 + H38-02 + H38-03 + CL-L38-05:
+    /// Collection-specific transactional claim & validation returning collector-only `ClaimedDispatch`
+    /// with a full 128-bit UUID `claim_token` (`clm_{32 hex}`), while keeping public `SpawnedSession`
+    /// completely credential-free!
     pub fn collect_or_invalidate_queued_dispatch_atomic(
         &self,
         id: &str,
@@ -4994,20 +5758,21 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token,
-                        checkout_canon_key, checkout_requires_git, claim_expires_at
+                        COALESCE(delivery_trusted, 0),
+                        claim_token, checkout_canon_key, checkout_requires_git, claim_expires_at
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(19).unwrap_or(None);
-                    let rg: Option<i64> = r.get(20).unwrap_or(None);
-                    let exp: Option<String> = r.get(21).unwrap_or(None);
-                    Ok((s, ck, rg, exp))
+                    let tok: Option<String> = r.get(18)?;
+                    let ck: Option<String> = r.get(19)?;
+                    let rg: Option<i64> = r.get(20)?;
+                    let exp: Option<String> = r.get(21)?;
+                    Ok((s, tok, ck, rg, exp))
                 },
             )
             .optional()?;
-        let Some((mut cur, persisted_ck, req_git_i, claim_exp_opt)) = row_opt else {
+        let Some((mut cur, cur_tok, persisted_ck, req_git_i, claim_exp_opt)) = row_opt else {
             tx.rollback()?;
             return Ok(QueuedDispatchCheckResult::NoLongerQueued);
         };
@@ -5018,7 +5783,7 @@ impl Db {
         let now_dt = chrono::DateTime::parse_from_rfc3339(now_iso)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
-        let actively_claimed = cur.claim_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
+        let actively_claimed = cur_tok.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
             && claim_exp_opt
                 .as_deref()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
@@ -5035,7 +5800,8 @@ impl Db {
             req_git_i.map(|v| v != 0),
         );
         if valid {
-            let new_token = format!("clm_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            // CL-L38-05: Full 128-bit UUID entropy for collector ownership token!
+            let new_token = format!("clm_{}", Uuid::new_v4().simple());
             let exp_iso = (now_dt + chrono::Duration::seconds(90)).to_rfc3339();
             let claimed = tx.execute(
                 "UPDATE spawned_sessions
@@ -5047,9 +5813,11 @@ impl Db {
                 tx.rollback()?;
                 return Ok(QueuedDispatchCheckResult::NoLongerQueued);
             }
-            cur.claim_token = Some(new_token);
             tx.commit()?;
-            return Ok(QueuedDispatchCheckResult::Valid(cur));
+            return Ok(QueuedDispatchCheckResult::Valid(ClaimedDispatch {
+                session: cur,
+                claim_token: new_token,
+            }));
         }
 
         let revoked_msg_ids = cur.delivered_msg_ids.clone();
@@ -5061,7 +5829,6 @@ impl Db {
         cur.finished_at = Some(now_iso.to_string());
         cur.delivered_msg_ids.clear();
         cur.delivery_trusted = false;
-        cur.claim_token = None;
 
         let changed = tx.execute(
             "UPDATE spawned_sessions
@@ -5075,6 +5842,7 @@ impl Db {
             tx.rollback()?;
             return Ok(QueuedDispatchCheckResult::NoLongerQueued);
         }
+        Self::release_message_deliveries_tx(&tx, &cur.id)?;
         let _ = Self::retire_spawn_notifications_tx(&tx, &cur.id)?;
         tx.commit()?;
         let effective_ck = persisted_ck
@@ -5087,10 +5855,12 @@ impl Db {
         })
     }
 
-    /// M32-05 + M33-02 + M34-02 + M34-03 + M36-03 + H37-02 + H37-03 + M37-07:
-    /// Atomically validates execution ownership, exclusive Relay `claim_token`, persisted checkout
-    /// identity for positive external transitions, immutable `external_session_id`, monotonic
-    /// forward-only transitions, and exact notification retirement!
+    /// M32-05 + M33-02 + M34-02 + M34-03 + M36-03 + H37-02 + H37-03 + M37-07 + M38-01 + M38-02 + H38-03:
+    /// Atomically validates execution ownership, exclusive Relay `claim_token` across ALL
+    /// post-dispatch transitions (including `failed`!), single-normalized immutable
+    /// `external_session_id` across ALL transitions, idempotent terminal retries, legacy pre-Cycle 38
+    /// active-session reconciliation, persisted checkout identity, durable `message_deliveries`
+    /// completion/revocation, and exact notification retirement!
     #[allow(clippy::too_many_arguments)]
     pub fn transition_spawned_session_with_revoked(
         &self,
@@ -5112,10 +5882,19 @@ impl Db {
                 next_status_raw.to_string(),
             ));
         }
+        // M38-01: Normalize optional `external_session_id` ONCE so whitespace-only values NEVER
+        // clear or overwrite an already-established external conversation ID!
+        let norm_ext_id: Option<String> = external_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (mut cur, persisted_ck, req_git_i, claim_exp_opt): (
+        let (mut cur, cur_claim_tok, persisted_ck, req_git_i, claim_exp_opt): (
             SpawnedSession,
+            Option<String>,
             Option<String>,
             Option<i64>,
             Option<String>,
@@ -5124,16 +5903,17 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token,
-                        checkout_canon_key, checkout_requires_git, claim_expires_at
+                        COALESCE(delivery_trusted, 0),
+                        claim_token, checkout_canon_key, checkout_requires_git, claim_expires_at
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(19).unwrap_or(None);
-                    let rg: Option<i64> = r.get(20).unwrap_or(None);
-                    let exp: Option<String> = r.get(21).unwrap_or(None);
-                    Ok((s, ck, rg, exp))
+                    let tok: Option<String> = r.get(18)?;
+                    let ck: Option<String> = r.get(19)?;
+                    let rg: Option<i64> = r.get(20)?;
+                    let exp: Option<String> = r.get(21)?;
+                    Ok((s, tok, ck, rg, exp))
                 },
             )
             .optional()?
@@ -5144,6 +5924,54 @@ impl Db {
             return Err(SessionTransitionError::ExternallyUnmanaged {
                 id: id.to_string(),
                 mode: cur.mode,
+            });
+        }
+
+        let effective_ck = persisted_ck
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("")
+            .to_string();
+        let cur_tok = cur_claim_tok.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let provided_tok = claim_token.map(str::trim).filter(|t| !t.is_empty());
+
+        // M38-01: Immutable `external_session_id` check applies uniformly across ALL transitions
+        // (including `failed` and idempotent terminal retries!).
+        if actor == SessionTransitionActor::ExternalRelay {
+            if let (Some(existing), Some(attempted)) = (
+                cur.external_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                norm_ext_id.as_deref(),
+            ) {
+                if existing != attempted {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::ExternalSessionConflict {
+                        id: id.to_string(),
+                        existing: existing.to_string(),
+                        attempted: attempted.to_string(),
+                    });
+                }
+            }
+        }
+
+        // M38-01: Idempotent terminal ACK retry after HTTP response loss — ONLY when the SAME
+        // owning collector (`claim_token` matches retained terminal token!) replays the exact SAME
+        // terminal status without conflicting `external_session_id`!
+        if actor == SessionTransitionActor::ExternalRelay
+            && matches!(cur.status.as_str(), "succeeded" | "failed")
+            && cur.status == next_status
+        {
+            if cur_tok.is_some() && provided_tok == cur_tok {
+                tx.rollback()?;
+                return Ok((cur, Vec::new(), effective_ck));
+            }
+            tx.rollback()?;
+            return Err(SessionTransitionError::IllegalTransition {
+                id: id.to_string(),
+                from: cur.status,
+                to: next_status,
             });
         }
 
@@ -5165,7 +5993,6 @@ impl Db {
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                 .map(|exp| exp.with_timezone(&Utc) > now_dt)
                 .unwrap_or(false);
-            let provided_tok = claim_token.filter(|t| !t.trim().is_empty());
 
             if next_status != "failed" {
                 // H37-02: Positive external Relay transitions MUST verify persisted checkout identity!
@@ -5180,60 +6007,75 @@ impl Db {
                         repo_path: cur.repo_path,
                     });
                 }
-                // H37-03: Require exclusive ownership (`claim_token`) before positive execution!
-                let Some(expected_tok) = cur.claim_token.as_deref().filter(|t| !t.trim().is_empty())
-                else {
-                    tx.rollback()?;
-                    return Err(SessionTransitionError::ClaimConflict {
-                        id: id.to_string(),
-                        detail: "Sessão não foi coletada/reivindicada via dispatch-queue antes do ACK.".into(),
-                    });
-                };
-                if provided_tok != Some(expected_tok) {
-                    tx.rollback()?;
-                    return Err(SessionTransitionError::ClaimConflict {
-                        id: id.to_string(),
-                        detail: "claim_token ausente ou divergente do coletor detentor da posse.".into(),
-                    });
+            }
+
+            // M38-01 + M38-02: Consistent collector ownership rules across ALL states & transitions:
+            match cur.status.as_str() {
+                "queued" => {
+                    if next_status != "failed" {
+                        let Some(expected_tok) = cur_tok else {
+                            tx.rollback()?;
+                            return Err(SessionTransitionError::ClaimConflict {
+                                id: id.to_string(),
+                                detail: "Sessão não foi coletada/reivindicada via dispatch-queue antes do ACK.".into(),
+                            });
+                        };
+                        if provided_tok != Some(expected_tok) {
+                            tx.rollback()?;
+                            return Err(SessionTransitionError::ClaimConflict {
+                                id: id.to_string(),
+                                detail: "claim_token ausente ou divergente do coletor detentor da posse.".into(),
+                            });
+                        }
+                        if !claim_unexpired {
+                            tx.rollback()?;
+                            return Err(SessionTransitionError::ClaimConflict {
+                                id: id.to_string(),
+                                detail: "claim_token expirado — colete novamente via dispatch-queue.".into(),
+                            });
+                        }
+                    } else if let Some(expected_tok) = cur_tok {
+                        // M38-01: Once a queued row has a collector claim, failing it requires the
+                        // matching token (never skipping ownership comparison!).
+                        if provided_tok != Some(expected_tok) {
+                            tx.rollback()?;
+                            return Err(SessionTransitionError::ClaimConflict {
+                                id: id.to_string(),
+                                detail: "claim_token ausente ou divergente do coletor detentor da posse.".into(),
+                            });
+                        }
+                    }
                 }
-                if cur.status == "queued" && !claim_unexpired {
-                    tx.rollback()?;
-                    return Err(SessionTransitionError::ClaimConflict {
-                        id: id.to_string(),
-                        detail: "claim_token expirado — colete novamente via dispatch-queue.".into(),
-                    });
-                }
-                // H37-03: Reject overwriting an already-established external conversation ID!
-                if let (Some(ref existing), Some(ref attempted)) = (
-                    cur.external_session_id.as_deref().filter(|s| !s.trim().is_empty()),
-                    external_session_id.as_deref().filter(|s| !s.trim().is_empty()),
-                ) {
-                    if existing != attempted {
+                "dispatched_to_app" | "running" => {
+                    if let Some(expected_tok) = cur_tok {
+                        // M38-01: After dispatch, the 90s pickup TTL is retired and the owning
+                        // collector's `claim_token` is required uniformly for BOTH positive AND
+                        // `failed` transitions!
+                        if provided_tok != Some(expected_tok) {
+                            tx.rollback()?;
+                            return Err(SessionTransitionError::ClaimConflict {
+                                id: id.to_string(),
+                                detail: "claim_token ausente ou divergente do coletor detentor desta sessão ativa.".into(),
+                            });
+                        }
+                    } else if provided_tok.is_some() {
+                        // M38-02: Legacy pre-Cycle 38 active row (`claim_token IS NULL`): allow
+                        // controlled completion/reconciliation without a token, rejecting bogus tokens!
                         tx.rollback()?;
-                        return Err(SessionTransitionError::ExternalSessionConflict {
+                        return Err(SessionTransitionError::ClaimConflict {
                             id: id.to_string(),
-                            existing: (*existing).to_string(),
-                            attempted: (*attempted).to_string(),
+                            detail: "Sessão legada pré-claim não aceita claim_token arbitrário.".into(),
                         });
                     }
                 }
-            } else if let Some(expected_tok) =
-                cur.claim_token.as_deref().filter(|t| !t.trim().is_empty())
-            {
-                // Preserve reporting failure against invalidated/unclaimed checkouts, while blocking
-                // an unrelated collector from failing another collector's active unexpired claim!
-                if claim_unexpired && provided_tok != Some(expected_tok) {
-                    tx.rollback()?;
-                    return Err(SessionTransitionError::ClaimConflict {
-                        id: id.to_string(),
-                        detail: "Sessão possui claim ativo de outro coletor.".into(),
-                    });
-                }
+                _ => {}
             }
         }
 
         let status_changed = cur.status != next_status;
         let failed_before_collection = cur.status == "queued" && next_status == "failed";
+        let leaving_queued_positively = cur.status == "queued"
+            && matches!(next_status.as_str(), "dispatched_to_app" | "running");
         let is_terminal = matches!(next_status.as_str(), "succeeded" | "failed");
         let revoked_ids = if failed_before_collection {
             let ids = cur.delivered_msg_ids.clone();
@@ -5245,7 +6087,7 @@ impl Db {
         };
 
         cur.status = next_status;
-        if let Some(ext) = external_session_id {
+        if let Some(ext) = norm_ext_id {
             cur.external_session_id = Some(ext);
         }
         if let Some(out) = output_summary {
@@ -5256,7 +6098,6 @@ impl Db {
         }
         if is_terminal {
             cur.finished_at = Some(now_iso.to_string());
-            cur.claim_token = None;
         } else if matches!(cur.status.as_str(), "running" | "dispatched_to_app")
             && cur.started_at.is_none()
         {
@@ -5264,12 +6105,19 @@ impl Db {
         }
 
         if failed_before_collection {
+            // Retain `claim_token` on ExternalRelay pre-collection failure ONLY for idempotent
+            // retry by the same owner (clearing `claim_expires_at` and revoking deliveries!).
+            let retained_tok = if actor == SessionTransitionActor::ExternalRelay {
+                cur_tok.map(String::from)
+            } else {
+                None
+            };
             tx.execute(
                 "UPDATE spawned_sessions
                  SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
                      started_at = ?6, finished_at = ?7,
                      delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?8,
-                     claim_token = NULL, claim_expires_at = NULL
+                     claim_token = ?9, claim_expires_at = NULL
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -5279,16 +6127,48 @@ impl Db {
                     cur.error,
                     cur.started_at,
                     cur.finished_at,
-                    now_iso
+                    now_iso,
+                    retained_tok
                 ],
             )?;
+            Self::release_message_deliveries_tx(&tx, &cur.id)?;
             let _ = Self::retire_spawn_notifications_tx(&tx, &cur.id)?;
         } else if is_terminal {
+            // M38-01 + H38-03: Retain owning `claim_token` on ExternalRelay terminal rows (clearing
+            // `claim_expires_at`) to support exact idempotent retries after response loss, and mark
+            // `message_deliveries = 'completed'` for restart-proof deduplication!
+            let retained_tok = if actor == SessionTransitionActor::ExternalRelay {
+                cur_tok.map(String::from)
+            } else {
+                None
+            };
             tx.execute(
                 "UPDATE spawned_sessions
                  SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
                      started_at = ?6, finished_at = ?7, state_updated_at = ?8,
-                     claim_token = NULL, claim_expires_at = NULL
+                     claim_token = ?9, claim_expires_at = NULL
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.status,
+                    cur.external_session_id,
+                    cur.output_summary,
+                    cur.error,
+                    cur.started_at,
+                    cur.finished_at,
+                    now_iso,
+                    retained_tok
+                ],
+            )?;
+            Self::complete_message_deliveries_tx(&tx, &cur.id, now_iso)?;
+        } else if leaving_queued_positively {
+            // M38-01: Clear 90s pickup lease (`claim_expires_at`) upon accepting dispatch while
+            // keeping durable ownership `claim_token`!
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                     started_at = ?6, finished_at = ?7, state_updated_at = ?8,
+                     claim_expires_at = NULL
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -5336,10 +6216,6 @@ impl Db {
             )?;
         }
         tx.commit()?;
-        // M37-07: Preserve verbatim persisted key; NEVER recompute from potentially collapsed path!
-        let effective_ck = persisted_ck
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_default();
         Ok((cur, revoked_ids, effective_ck))
     }
 
@@ -5367,10 +6243,9 @@ impl Db {
     }
 
     fn row_to_spawned_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpawnedSession> {
-        let delivered_raw: String = r.get(16).unwrap_or_else(|_| "[]".into());
+        let delivered_raw: String = r.get(16)?;
         let delivered_msg_ids: Vec<String> = serde_json::from_str(&delivered_raw).unwrap_or_default();
-        let trusted_i: i64 = r.get(17).unwrap_or(0);
-        let claim_token: Option<String> = r.get(18).unwrap_or(None);
+        let trusted_i: i64 = r.get(17)?;
         Ok(SpawnedSession {
             id: r.get(0)?,
             target_provider: r.get(1)?,
@@ -5390,62 +6265,63 @@ impl Db {
             finished_at: r.get(15)?,
             delivered_msg_ids,
             delivery_trusted: trusted_i != 0,
-            claim_token,
         })
     }
 
+    /// H38-02: Credential-free public session lookup (NEVER projects or serializes `claim_token`).
     pub fn get_spawned_session(&self, id: &str) -> Result<Option<SpawnedSession>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0), claim_token
+                    COALESCE(delivery_trusted, 0)
              FROM spawned_sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], Self::row_to_spawned_session)?;
         Ok(rows.next().transpose()?)
     }
 
+    /// H38-02 + CL-L38-02: Credential-free recent session listing propagating row errors cleanly.
     pub fn list_spawned_sessions(&self, limit: usize) -> Result<Vec<SpawnedSession>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0), claim_token
-             FROM spawned_sessions ORDER BY created_at DESC LIMIT ?1",
+                    COALESCE(delivery_trusted, 0)
+             FROM spawned_sessions
+             ORDER BY COALESCE(julianday(created_at), 0) DESC, created_at DESC, id DESC
+             LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit as i64], Self::row_to_spawned_session)?
-            .filter_map(|x| x.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// M30-06: Queries ALL active (`queued` | `running` | `dispatched_to_app`) spawned sessions
-    /// directly via SQLite index without applying any completed-history row cap!
+    /// M30-06 + H38-02 + CL-L38-02: Queries ALL active (`queued` | `running` | `dispatched_to_app`)
+    /// spawned sessions credential-free directly via SQLite index without completed-history caps!
     pub fn list_active_spawned_sessions(&self) -> Result<Vec<SpawnedSession>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0), claim_token
+                    COALESCE(delivery_trusted, 0)
              FROM spawned_sessions
              WHERE status IN ('queued', 'running', 'dispatched_to_app')
-             ORDER BY created_at DESC",
+             ORDER BY COALESCE(julianday(created_at), 0) DESC, created_at DESC, id DESC",
         )?;
         let rows = stmt
             .query_map([], Self::row_to_spawned_session)?
-            .filter_map(|x| x.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// M35-07 + H37-03: Lists claimable queued dispatches in strict FIFO order (`created_at ASC,
-    /// id ASC`) so sustained newer arrivals can NEVER starve older queued sessions, filtering out
-    /// rows currently held by an unexpired collector claim!
+    /// M35-07 + H37-03 + H38-02: Lists claimable queued dispatches in strict UTC-normalized FIFO
+    /// order (`julianday(created_at) ASC, created_at ASC, id ASC`), recovering malformed non-NULL
+    /// `claim_expires_at` values and filtering out rows held by an unexpired collector claim!
     pub fn list_queued_dispatches_with_expected_keys(
         &self,
         provider: Option<&str>,
@@ -5463,7 +6339,7 @@ impl Db {
             });
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(SpawnedSession, Option<String>)> {
             let sess = Self::row_to_spawned_session(r)?;
-            let ck: Option<String> = r.get(19).unwrap_or(None);
+            let ck: Option<String> = r.get(18)?;
             Ok((sess, ck))
         };
         let rows: Vec<(SpawnedSession, Option<String>)> = if let Some(p) = pf {
@@ -5471,32 +6347,88 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token, checkout_canon_key
+                        COALESCE(delivery_trusted, 0), checkout_canon_key
                  FROM spawned_sessions
                  WHERE status = 'queued'
                    AND LOWER(target_provider) = ?1
-                   AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?2)
-                 ORDER BY created_at ASC, id ASC
+                   AND (
+                       claim_token IS NULL
+                       OR TRIM(claim_token) = ''
+                       OR claim_expires_at IS NULL
+                       OR julianday(claim_expires_at) IS NULL
+                       OR julianday(claim_expires_at) <= julianday(?2)
+                   )
+                 ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC
                  LIMIT ?3",
             )?;
             stmt.query_map(params![p, now_iso, limit as i64], map_row)?
-                .filter_map(|x| x.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), claim_token, checkout_canon_key
+                        COALESCE(delivery_trusted, 0), checkout_canon_key
                  FROM spawned_sessions
                  WHERE status = 'queued'
-                   AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?1)
-                 ORDER BY created_at ASC, id ASC
+                   AND (
+                       claim_token IS NULL
+                       OR TRIM(claim_token) = ''
+                       OR claim_expires_at IS NULL
+                       OR julianday(claim_expires_at) IS NULL
+                       OR julianday(claim_expires_at) <= julianday(?1)
+                   )
+                 ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC
                  LIMIT ?2",
             )?;
             stmt.query_map(params![now_iso, limit as i64], map_row)?
-                .filter_map(|x| x.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    /// H38-02 + Operational non-claiming peek: Read-only observational view of queued dispatches
+    /// returning credential-free `SpawnedSession` rows WITHOUT acquiring or mutating claims!
+    pub fn list_queued_dispatches_peek(
+        &self,
+        provider: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SpawnedSession>> {
+        let conn = self.conn.lock().unwrap();
+        let pf = provider
+            .and_then(canonical_peer_provider)
+            .map(String::from)
+            .or_else(|| {
+                provider
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "all")
+            });
+        let rows: Vec<SpawnedSession> = if let Some(p) = pf {
+            let mut stmt = conn.prepare(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
+                 FROM spawned_sessions
+                 WHERE status = 'queued' AND LOWER(target_provider) = ?1
+                 ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![p, limit as i64], Self::row_to_spawned_session)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
+                 FROM spawned_sessions
+                 WHERE status = 'queued'
+                 ORDER BY COALESCE(julianday(created_at), 0) ASC, created_at ASC, id ASC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit as i64], Self::row_to_spawned_session)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
     }

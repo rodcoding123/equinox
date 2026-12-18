@@ -468,10 +468,13 @@ pub fn send_agent_message(
         // reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`) from a
         // verified canonical peer provider on the matching checkout!
         if db
-            .complete_relay_session_on_verified_reply(
+            .complete_relay_session_on_verified_reply_with_checkout(
                 &msg.from_provider,
                 &msg.to_provider,
                 &msg.project,
+                Some(&msg.id),
+                None,
+                None,
                 &msg.thread_id,
                 msg.session_outcome,
                 &format!("Concluído via resposta inbox: {}", msg.subject),

@@ -1261,264 +1261,22 @@ pub fn normalize_raw_dir_identity(raw: &str) -> String {
     }
 }
 
-/// H36-02 + M36-02 + CL-L36-01: Validates a persisted session checkout against its enqueue-time
-/// `expected_canon_key` and `requires_git` expectation:
-/// - Conservatively rejects missing/unverifiable `expected_canon_key` (`None` or empty) or missing
-///   `requires_git` (`None` on legacy unmigrated rows)
-/// - Rejects missing/non-directory/invalidated worktree checkouts (`validate_checkout_git_integrity`)
-/// - When `requires_git == true`, requires an intact live Git root (`resolve_git_toplevel_path().is_some()`,
-///   catching top-level `.git` deletion AND broken `gitdir:` pointers!)
-/// - Requires live `canonical_repo_key(repo_path) == expected_canon_key` (catching nested collapse!)
-pub fn validate_persisted_session_checkout(
-    repo_path: &str,
-    expected_canon_key: Option<&str>,
-    requires_git: Option<bool>,
-) -> bool {
-    // M37-07: Use `.trim()` exclusively for emptiness checks — preserve verbatim POSIX path bytes!
-    let Some(exp_ck) = expected_canon_key.filter(|s| !s.trim().is_empty()) else {
-        return false;
-    };
-    let Some(req_git) = requires_git else {
-        return false;
-    };
-    let p = Path::new(repo_path);
-    if !validate_checkout_git_integrity(p) {
-        return false;
-    }
-    if req_git && resolve_git_toplevel_path(p).is_none() {
-        return false;
-    }
-    canonical_repo_key(repo_path) == exp_ck
+/// M38-04: Explicit tri-state (+ Missing) outcome separating healthy Git roots, confirmed non-Git
+/// directories, and malformed/corrupt `.git` metadata or invalidated worktree containers so corrupt
+/// Git metadata can NEVER be silently downgraded into an ordinary non-Git directory!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitCheckoutState {
+    ValidGitRoot(PathBuf),
+    ConfirmedNonGit,
+    MalformedGit,
+    Missing,
 }
 
-/// M37-01: Validates that `git_dir` contains real Git administrative structure:
-/// - Must be an existing directory with a `HEAD` file
-/// - Either a main/submodule Git dir (`objects/` directory present) OR a linked worktree Git dir
-///   whose `commondir` file resolves to an existing directory containing `objects/`!
-fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
-    if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
-        return false;
-    }
-    if git_dir.join("objects").is_dir() {
-        return true;
-    }
-    let commondir_file = git_dir.join("commondir");
-    if commondir_file.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
-            if let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                let common_p = Path::new(first);
-                let resolved_common = if common_p.is_absolute() {
-                    common_p.to_path_buf()
-                } else {
-                    git_dir.join(common_p)
-                };
-                if resolved_common.join("objects").is_dir() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// M37-01: Validates a `.git` gitdir pointer file AND ensures linked-worktree metadata belongs
-/// specifically to `worktree_root` (verifying `commondir` + `gitdir` back-pointer ownership!).
-fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(dot_git_file) else {
-        return false;
-    };
-    let Some(first) = raw.lines().next().map(str::trim) else {
-        return false;
-    };
-    let Some(target) = first.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let target_path = Path::new(target);
-    let resolved = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        worktree_root.join(target_path)
-    };
-    if !is_valid_git_admin_dir(&resolved) {
-        return false;
-    }
-    // Linked worktrees carry a `commondir` file and a `gitdir` back-pointer referencing THIS
-    // checkout's `.git` file (rejects metadata belonging to a different checkout!).
-    let back_ptr_file = resolved.join("gitdir");
-    if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
-        let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
-            return false;
-        };
-        let Some(back_first) = back_raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let bp = Path::new(back_first);
-        let resolved_back = if bp.is_absolute() {
-            bp.to_path_buf()
-        } else {
-            resolved.join(bp)
-        };
-        let (Ok(expected_canon), Ok(actual_canon)) = (
-            std::fs::canonicalize(dot_git_file),
-            std::fs::canonicalize(&resolved_back),
-        ) else {
-            return false;
-        };
-        if actual_canon != expected_canon {
-            return false;
-        }
-    }
-    true
-}
-
-/// H34-01: Distinguishes invalidated worktrees (inside a worktree container whose `.git` marker
-/// disappeared) from ordinary non-Git directories! Returns `true` ONLY when `path` is an existing
-/// absolute directory AND, if inside a worktree container, still has an intact Git root inside
-/// that container.
-pub fn validate_checkout_git_integrity(path: &Path) -> bool {
-    if !path.is_absolute() || !path.is_dir() {
-        return false;
-    }
-    if is_inside_worktree_container(path) {
-        return resolve_git_toplevel_path(path).is_some();
-    }
-    true
-}
-
-/// H17-05 + H32-01 + H33-02: Fast, subprocess-free checkout root resolver (supports both main
-/// `.git` directories and linked worktree `.git` gitdir pointer files) so two subdirectories of
-/// one existing checkout resolve to the exact same Git root while separate linked worktrees keep
-/// their distinct roots — AND a missing, deleted, or half-deleted nested worktree NEVER walks
-/// upward past a worktree container boundary or after disappearance into a parent Git repo!
-pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
-    if !path.exists() {
-        return None;
-    }
-    let start_dir = if path.is_file() {
-        path.parent()?.to_path_buf()
-    } else {
-        path.to_path_buf()
-    };
-    let mut cur = start_dir.clone();
-    for step in 0..32 {
-        if step > 0 && is_worktree_container_dir(&cur) {
-            return None;
-        }
-        let dot_git = cur.join(".git");
-        if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
-            // M37-01: When a `.git` entry exists, validate real Git administrative metadata AND
-            // linked-worktree ownership — reject corrupt/empty/mismatched `.git` immediately
-            // instead of silently walking upward into a parent repository!
-            let valid_marker = if dot_git.is_dir() {
-                is_valid_git_admin_dir(&dot_git)
-            } else if dot_git.is_file() {
-                validate_linked_gitdir_file(&cur, &dot_git)
-            } else {
-                false
-            };
-            if !valid_marker {
-                return None;
-            }
-            // H33-02: Re-verify the original requested path still exists before accepting any
-            // ancestor substitution so concurrent deletion during traversal cannot redirect to parent!
-            if step > 0 && !path.exists() {
-                return None;
-            }
-            return Some(cur);
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn toggle_ascii_case(s: &str) -> Option<String> {
-    let mut has_ascii_alpha = false;
-    let toggled: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() {
-                has_ascii_alpha = true;
-                c.to_ascii_uppercase()
-            } else if c.is_ascii_uppercase() {
-                has_ascii_alpha = true;
-                c.to_ascii_lowercase()
-            } else {
-                c
-            }
-        })
-        .collect();
-    if has_ascii_alpha { Some(toggled) } else { None }
-}
-
-/// L22-02 + L23-02: Zero-write probe checking whether `path` resides on a case-insensitive
-/// filesystem. Probes `.git` vs `.GIT` first, then the directory's own toggled-case basename
-/// inside its parent (handles case-sensitive APFS on macOS and per-dir case-sensitive NTFS on
-/// Windows!), falling back to OS default (`Windows`/`macOS` => true, Unix => false).
-pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
-    let mut cur = if path.is_file() {
-        path.parent().unwrap_or(path).to_path_buf()
-    } else {
-        path.to_path_buf()
-    };
-    for _ in 0..8 {
-        if cur.is_dir() {
-            break;
-        }
-        if !cur.pop() {
-            return cfg!(any(windows, target_os = "macos"));
-        }
-    }
-    if !cur.is_dir() {
-        return cfg!(any(windows, target_os = "macos"));
-    }
-    let root = resolve_git_toplevel_path(&cur).unwrap_or_else(|| cur.clone());
-    let dot_git = root.join(".git");
-    if dot_git.exists() {
-        let upper = root.join(".GIT");
-        if !upper.exists() {
-            return false;
-        }
-        if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&dot_git), std::fs::canonicalize(&upper)) {
-            return c1 == c2;
-        }
-    }
-    if let (Some(parent), Some(fname)) = (cur.parent(), cur.file_name().and_then(|s| s.to_str())) {
-        if let Some(alt_name) = toggle_ascii_case(fname) {
-            let alt_path = parent.join(&alt_name);
-            if !alt_path.exists() {
-                return false;
-            }
-            if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&cur), std::fs::canonicalize(&alt_path)) {
-                return c1 == c2;
-            }
-        }
-    }
-    cfg!(any(windows, target_os = "macos"))
-}
-
-/// H16-04 + H17-05 + L23-02 + M29-02 + M30-01: Canonical checkout identity preserving exact case
-/// on case-sensitive filesystems while folding ASCII case on case-insensitive filesystems, AND
-/// preserving native POSIX bytes (both literal backslashes AND leading/trailing spaces!) so
-/// distinct checkouts (`/repos/global`, `/repos/global `, and `/repos\global`) NEVER collide!
-pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let is_posix_abs = raw.starts_with('/') && !raw.starts_with("//?/");
-    let canon_path = if is_posix_abs && cfg!(windows) {
-        PathBuf::from(raw)
-    } else {
-        std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw))
-    };
-    let checkout_root = if is_posix_abs && cfg!(windows) {
-        canon_path
-    } else {
-        resolve_git_toplevel_path(&canon_path)
-            .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
-            .unwrap_or(canon_path)
-    };
+fn format_resolved_checkout_path(
+    checkout_root: &Path,
+    is_posix_abs: bool,
+    case_insensitive: bool,
+) -> String {
     let resolved = checkout_root.to_string_lossy().into_owned();
     let is_win_style = resolved.starts_with(r"\\?\")
         || resolved.starts_with("//?/")
@@ -1553,6 +1311,406 @@ pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String
     } else {
         clean
     }
+}
+
+/// M38-04: Single-observation strict checkout identity snapshot returning
+/// `(canonical_checkout_key, is_valid_git_repo)` from ONE `inspect_git_checkout_state` walk!
+/// Rejects missing paths, relative paths, non-directories, malformed `.git` metadata, and
+/// invalidated worktrees instead of splitting canonical-key computation from Git detection.
+pub fn snapshot_checkout_identity_strict(path_raw: &str) -> std::result::Result<(String, bool), String> {
+    if path_raw.trim().is_empty() {
+        return Err("Caminho de checkout vazio.".into());
+    }
+    let p = Path::new(path_raw);
+    if !p.is_absolute() || !p.is_dir() {
+        return Err(format!("Checkout ausente, relativo ou não é diretório (`{path_raw}`)."));
+    }
+    let is_posix_abs = path_raw.starts_with('/') && !path_raw.starts_with("//?/");
+    let canon_p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match inspect_git_checkout_state(&canon_p) {
+        GitCheckoutState::ValidGitRoot(root) => {
+            let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+            let ci = path_is_case_insensitive_with_root(&canon_p, Some(&root_canon));
+            let key = format_resolved_checkout_path(&root_canon, is_posix_abs, ci);
+            if key.is_empty() {
+                Err(format!("Chave canônica vazia para `{path_raw}`."))
+            } else {
+                Ok((key, true))
+            }
+        }
+        GitCheckoutState::ConfirmedNonGit => {
+            let ci = path_is_case_insensitive_with_root(&canon_p, None);
+            let key = format_resolved_checkout_path(&canon_p, is_posix_abs, ci);
+            if key.is_empty() {
+                Err(format!("Chave canônica vazia para `{path_raw}`."))
+            } else {
+                Ok((key, false))
+            }
+        }
+        GitCheckoutState::MalformedGit => Err(format!(
+            "Metadados `.git` corrompidos, inválidos ou worktree invalidado em `{path_raw}`."
+        )),
+        GitCheckoutState::Missing => Err(format!("Diretório de checkout ausente (`{path_raw}`).")),
+    }
+}
+
+/// H36-02 + M36-02 + CL-L36-01 + M38-04: Validates a persisted session checkout against its
+/// enqueue-time `expected_canon_key` and `requires_git` expectation using ONE single-snapshot
+/// `snapshot_checkout_identity_strict` observation:
+/// - Conservatively rejects missing/unverifiable `expected_canon_key` (`None` or empty) or missing
+///   `requires_git` (`None` on legacy unmigrated rows)
+/// - Rejects missing/non-directory/malformed-Git/invalidated-worktree checkouts
+/// - When `requires_git == true`, requires an intact live Git root
+/// - Requires live single-snapshot `canonical_key == expected_canon_key` (catching nested collapse!)
+pub fn validate_persisted_session_checkout(
+    repo_path: &str,
+    expected_canon_key: Option<&str>,
+    requires_git: Option<bool>,
+) -> bool {
+    // M37-07: Use `.trim()` exclusively for emptiness checks — preserve verbatim POSIX path bytes!
+    let Some(exp_ck) = expected_canon_key.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some(req_git) = requires_git else {
+        return false;
+    };
+    let Ok((live_ck, live_is_git)) = snapshot_checkout_identity_strict(repo_path) else {
+        return false;
+    };
+    if req_git && !live_is_git {
+        return false;
+    }
+    live_ck == exp_ck
+}
+
+/// M38-04: Validates real Git `HEAD` syntax — either a symbolic ref (`ref: refs/...`) or a valid
+/// 40-char (SHA-1) / 64-char (SHA-256) hexadecimal object ID.
+fn is_valid_git_head_content(raw: &str) -> bool {
+    let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(target) = first.strip_prefix("ref:") {
+        let r = target.trim();
+        return r.starts_with("refs/")
+            && r.len() > 5
+            && !r.ends_with('/')
+            && !r.ends_with('.')
+            && !r.contains("..")
+            && !r.chars().any(|c| c.is_whitespace() || c.is_control());
+    }
+    (first.len() == 40 || first.len() == 64) && first.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// M38-04 + CL-L38-04: Parses `worktree = <path>` inside the `[core]` section of a Git `config`
+/// file so genuine submodule/separate-git-dir `.git` pointers prove checkout ownership while
+/// unowned hijacked main `.git` directories are rejected!
+fn parse_git_config_core_worktree(git_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut in_core = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let section = t[1..t.len() - 1].trim();
+            in_core = section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("worktree") {
+                let val = v.trim().trim_matches('"');
+                if !val.is_empty() {
+                    let wp = Path::new(val);
+                    return Some(if wp.is_absolute() {
+                        wp.to_path_buf()
+                    } else {
+                        git_dir.join(wp)
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// M37-01 + M38-04: Validates that `git_dir` contains real Git administrative structure:
+/// - Must be an existing directory with a syntactically valid `HEAD` file (`ref: refs/...` or SHA)
+/// - Either a main/submodule Git dir (`objects/` directory present) OR a linked worktree Git dir
+///   whose `commondir` file resolves to an existing directory containing `objects/`!
+fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
+    if !git_dir.is_dir() {
+        return false;
+    }
+    let head_file = git_dir.join("HEAD");
+    if !head_file.is_file() {
+        return false;
+    }
+    let Ok(head_raw) = std::fs::read_to_string(&head_file) else {
+        return false;
+    };
+    if !is_valid_git_head_content(&head_raw) {
+        return false;
+    }
+    if git_dir.join("objects").is_dir() {
+        return true;
+    }
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
+            if let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                let common_p = Path::new(first);
+                let resolved_common = if common_p.is_absolute() {
+                    common_p.to_path_buf()
+                } else {
+                    git_dir.join(common_p)
+                };
+                if resolved_common.join("objects").is_dir() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// M37-01 + M38-04 + CL-L38-04: Validates a `.git` gitdir pointer file AND enforces checkout
+/// ownership for BOTH linked worktrees (`commondir` + `gitdir` back-pointer referencing THIS
+/// checkout's `.git` file) AND submodule / separate-git-dir pointers (matching `core.worktree`
+/// in `<git_dir>/config`, rejecting pointers hijacking another checkout's main `.git` dir!).
+fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dot_git_file) else {
+        return false;
+    };
+    let Some(first) = raw.lines().next().map(str::trim) else {
+        return false;
+    };
+    let Some(target) = first.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        worktree_root.join(target_path)
+    };
+    if !is_valid_git_admin_dir(&resolved) {
+        return false;
+    }
+    // Case A: Linked worktree admin dir (`commondir` or `gitdir` back-pointer must reference THIS
+    // checkout's `.git` file!).
+    let back_ptr_file = resolved.join("gitdir");
+    if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
+        let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
+            return false;
+        };
+        let Some(back_first) = back_raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let bp = Path::new(back_first);
+        let resolved_back = if bp.is_absolute() {
+            bp.to_path_buf()
+        } else {
+            resolved.join(bp)
+        };
+        let (Ok(expected_canon), Ok(actual_canon)) = (
+            std::fs::canonicalize(dot_git_file),
+            std::fs::canonicalize(&resolved_back),
+        ) else {
+            return false;
+        };
+        return actual_canon == expected_canon;
+    }
+    // Case B (M38-04 + CL-L38-04): Submodule or separate-git-dir `.git` pointer MUST prove
+    // ownership via `[core] worktree = ...` resolving back to `worktree_root` — rejecting arbitrary
+    // `.git` files pointing at an unrelated checkout's main `.git` directory!
+    let Some(cfg_wt) = parse_git_config_core_worktree(&resolved) else {
+        return false;
+    };
+    let (Ok(expected_wt), Ok(actual_wt)) = (
+        std::fs::canonicalize(worktree_root),
+        std::fs::canonicalize(&cfg_wt),
+    ) else {
+        return false;
+    };
+    actual_wt == expected_wt
+}
+
+/// H34-01 + M38-04: Distinguishes healthy Git checkouts & confirmed non-Git directories from
+/// missing paths, malformed `.git` metadata anywhere on disk, and invalidated worktrees!
+pub fn validate_checkout_git_integrity(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_dir() {
+        return false;
+    }
+    matches!(
+        inspect_git_checkout_state(path),
+        GitCheckoutState::ValidGitRoot(_) | GitCheckoutState::ConfirmedNonGit
+    )
+}
+
+/// H17-05 + H32-01 + H33-02 + M38-04: Fast, subprocess-free tri-state checkout classifier
+/// returning `ValidGitRoot(root)`, `ConfirmedNonGit`, `MalformedGit`, or `Missing` without ever
+/// walking upward past a corrupt `.git` marker or worktree container boundary into a parent repo!
+pub fn inspect_git_checkout_state(path: &Path) -> GitCheckoutState {
+    if !path.exists() {
+        return GitCheckoutState::Missing;
+    }
+    let start_dir = if path.is_file() {
+        match path.parent() {
+            Some(p) => p.to_path_buf(),
+            None => return GitCheckoutState::Missing,
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let mut cur = start_dir;
+    for step in 0..32 {
+        if step > 0 && is_worktree_container_dir(&cur) {
+            return GitCheckoutState::MalformedGit;
+        }
+        let dot_git = cur.join(".git");
+        if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
+            // M37-01 + M38-04: Validate real Git admin metadata + ownership; report `MalformedGit`
+            // explicitly instead of downgrading to non-Git or walking upward into a parent repo!
+            let valid_marker = if dot_git.is_dir() {
+                is_valid_git_admin_dir(&dot_git)
+            } else if dot_git.is_file() {
+                validate_linked_gitdir_file(&cur, &dot_git)
+            } else {
+                false
+            };
+            if !valid_marker {
+                return GitCheckoutState::MalformedGit;
+            }
+            // H33-02: Re-verify the original requested path still exists before accepting any
+            // ancestor substitution so concurrent deletion during traversal cannot redirect!
+            if step > 0 && !path.exists() {
+                return GitCheckoutState::MalformedGit;
+            }
+            return GitCheckoutState::ValidGitRoot(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    if is_inside_worktree_container(path) {
+        return GitCheckoutState::MalformedGit;
+    }
+    GitCheckoutState::ConfirmedNonGit
+}
+
+/// H17-05 + H32-01 + H33-02 + M38-04: Returns the intact Git root directory ONLY when
+/// `inspect_git_checkout_state(path)` yields `ValidGitRoot(root)`.
+pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
+    match inspect_git_checkout_state(path) {
+        GitCheckoutState::ValidGitRoot(root) => Some(root),
+        GitCheckoutState::ConfirmedNonGit
+        | GitCheckoutState::MalformedGit
+        | GitCheckoutState::Missing => None,
+    }
+}
+
+fn toggle_ascii_case(s: &str) -> Option<String> {
+    let mut has_ascii_alpha = false;
+    let toggled: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                has_ascii_alpha = true;
+                c.to_ascii_uppercase()
+            } else if c.is_ascii_uppercase() {
+                has_ascii_alpha = true;
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    if has_ascii_alpha { Some(toggled) } else { None }
+}
+
+fn path_is_case_insensitive_with_root(path: &Path, known_git_root: Option<&Path>) -> bool {
+    let mut cur = if path.is_file() {
+        path.parent().unwrap_or(path).to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    for _ in 0..8 {
+        if cur.is_dir() {
+            break;
+        }
+        if !cur.pop() {
+            return cfg!(any(windows, target_os = "macos"));
+        }
+    }
+    if !cur.is_dir() {
+        return cfg!(any(windows, target_os = "macos"));
+    }
+    let root_owned;
+    let root = match known_git_root {
+        Some(r) => r,
+        None => {
+            root_owned = resolve_git_toplevel_path(&cur).unwrap_or_else(|| cur.clone());
+            &root_owned
+        }
+    };
+    let dot_git = root.join(".git");
+    if dot_git.exists() {
+        let upper = root.join(".GIT");
+        if !upper.exists() {
+            return false;
+        }
+        if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&dot_git), std::fs::canonicalize(&upper)) {
+            return c1 == c2;
+        }
+    }
+    if let (Some(parent), Some(fname)) = (cur.parent(), cur.file_name().and_then(|s| s.to_str())) {
+        if let Some(alt_name) = toggle_ascii_case(fname) {
+            let alt_path = parent.join(&alt_name);
+            if !alt_path.exists() {
+                return false;
+            }
+            if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&cur), std::fs::canonicalize(&alt_path)) {
+                return c1 == c2;
+            }
+        }
+    }
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// L22-02 + L23-02: Zero-write probe checking whether `path` resides on a case-insensitive
+/// filesystem. Probes `.git` vs `.GIT` first, then the directory's own toggled-case basename
+/// inside its parent (handles case-sensitive APFS on macOS and per-dir case-sensitive NTFS on
+/// Windows!), falling back to OS default (`Windows`/`macOS` => true, Unix => false).
+pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
+    path_is_case_insensitive_with_root(path, None)
+}
+
+/// H16-04 + H17-05 + L23-02 + M29-02 + M30-01: Canonical checkout identity preserving exact case
+/// on case-sensitive filesystems while folding ASCII case on case-insensitive filesystems, AND
+/// preserving native POSIX bytes (both literal backslashes AND leading/trailing spaces!) so
+/// distinct checkouts (`/repos/global`, `/repos/global `, and `/repos\global`) NEVER collide!
+pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let is_posix_abs = raw.starts_with('/') && !raw.starts_with("//?/");
+    let canon_path = if is_posix_abs && cfg!(windows) {
+        PathBuf::from(raw)
+    } else {
+        std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw))
+    };
+    let checkout_root = if is_posix_abs && cfg!(windows) {
+        canon_path
+    } else {
+        resolve_git_toplevel_path(&canon_path)
+            .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
+            .unwrap_or(canon_path)
+    };
+    format_resolved_checkout_path(&checkout_root, is_posix_abs, case_insensitive)
 }
 
 /// H16-04 + H17-05 + L23-02 + M30-01: Single canonical checkout identity shared across collision

@@ -15,19 +15,27 @@ async function check(path, validate) {
 }
 
 async function main() {
-  await check('/api/orchestrator/master', (d) =>
-    typeof d.auto_wake_enabled === 'boolean' && d.channels
+  await check('/api/orchestrator/master', (d) => {
+    const leakedToken =
+      Array.isArray(d.recent_sessions) &&
+      d.recent_sessions.some((s) => s && typeof s.claim_token === 'string' && s.claim_token.length > 0);
+    if (leakedToken) return false;
+    return typeof d.auto_wake_enabled === 'boolean' && d.channels
       ? `auto_wake=${d.auto_wake_enabled}, relay_online=${d.channels.antigravity_relay_online}, urgent=${d.urgent_unread_peer_messages}`
-      : false
-  );
+      : false;
+  });
   await check('/api/orchestrator/topology', (d) =>
     d.local_gpu && d.hub
       ? `gpu=${d.local_gpu.model}, busy=${d.local_gpu.busy}, queue=${d.local_gpu.queued_count}`
       : false
   );
-  await check('/api/orchestrator/dispatch-queue?provider=gemini', (d) =>
-    Array.isArray(d.items) ? `queued=${d.items.length}` : false
-  );
+  await check('/api/orchestrator/dispatch-queue?provider=gemini&peek=true', (d) => {
+    const leakedToken =
+      Array.isArray(d.items) &&
+      d.items.some((s) => s && typeof s.claim_token === 'string' && s.claim_token.length > 0);
+    if (leakedToken) return false;
+    return Array.isArray(d.items) && d.peek === true ? `queued=${d.items.length} (non-claiming peek)` : false;
+  });
   await check('/api/active-economy', (d) =>
     typeof d.enabled === 'boolean' && typeof d.shadow_copilot_enabled === 'boolean'
       ? `enabled=${d.enabled}, shadow=${d.shadow_copilot_enabled}, runs=${d.total_shadow_runs ?? 0}`

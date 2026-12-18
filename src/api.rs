@@ -2167,12 +2167,22 @@ async fn spawn_master_session(
 #[derive(Deserialize, Default)]
 struct DispatchQueueQuery {
     provider: Option<String>,
+    /// H38-02 + Operational non-claiming peek: when `true`, returns credential-free observational
+    /// queued items without acquiring collector claims or mutating Relay heartbeat!
+    peek: Option<bool>,
 }
 
 async fn get_master_dispatch_queue(
     State(state): State<AppState>,
     Query(q): Query<DispatchQueueQuery>,
 ) -> impl IntoResponse {
+    if q.peek == Some(true) {
+        let items = state
+            .db
+            .list_queued_dispatches_peek(q.provider.as_deref(), 20)
+            .unwrap_or_default();
+        return Json(json!({ "items": items, "count": items.len(), "peek": true }));
+    }
     if q.provider
         .as_deref()
         .map(|p| p.eq_ignore_ascii_case("gemini") || p.eq_ignore_ascii_case("antigravity"))

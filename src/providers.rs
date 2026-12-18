@@ -703,27 +703,27 @@ async fn run_claude_arena_prompt(
 
     let (ok, stdout, stderr) = res?;
     let wall_ms = t0.elapsed().as_millis().max(1) as u64;
-    if !ok && stdout.is_empty() {
+    // M38-07: Benchmark Claude runner MUST reject nonzero exit status even when stdout contains a
+    // parseable result object!
+    if !ok {
+        let detail = parse_claude_json_output(&stdout, wall_ms)
+            .map(|r| r.content)
+            .unwrap_or_else(|e| {
+                if !stderr.trim().is_empty() {
+                    stderr.clone()
+                } else if !stdout.trim().is_empty() {
+                    format!("{e}; {stdout}")
+                } else {
+                    e.to_string()
+                }
+            });
         return Err(anyhow!(
-            "Claude CLI falhou: {}",
-            stderr.chars().take(240).collect::<String>()
+            "Claude CLI falhou (exit != 0): {}",
+            detail.chars().take(240).collect::<String>()
         ));
     }
 
     parse_claude_json_output(&stdout, wall_ms)
-        .or_else(|e| {
-            if !ok {
-                Err(anyhow!(
-                    "Claude CLI erro: {}",
-                    if !stderr.is_empty() { stderr } else { stdout }
-                        .chars()
-                        .take(240)
-                        .collect::<String>()
-                ))
-            } else {
-                Err(e)
-            }
-        })
 }
 
 fn push_json_objects_recursive(val: serde_json::Value, out: &mut Vec<serde_json::Value>) {
@@ -799,11 +799,25 @@ fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
     None
 }
 
-/// M35-05 + M36-06 + M37-04 + CL-L37-04: Single-pass strict Claude `--output-format json` parser:
-/// - Parses top-level complete JSON values strictly ONCE (no double parsing, no nested-brace skipping)
+/// M38-07: Identifies whether a Claude JSON object is an eligible terminal result envelope:
+/// - Explicitly typed `"type": "result"`, OR
+/// - Legacy untyped single-envelope JSON carrying `"result"` without a `"type"` field.
+/// Non-result event objects (e.g. `"type": "assistant"`, `"type": "tool_result"`, `"type": 123`)
+/// are NEVER accepted as terminal results even if they contain a `"result"` property!
+fn is_claude_result_envelope(v: &serde_json::Value) -> bool {
+    match v.get("type") {
+        Some(t) => t.as_str() == Some("result"),
+        None => v.get("result").is_some(),
+    }
+}
+
+/// M35-05 + M36-06 + M37-04 + CL-L37-04 + M38-07: Single-pass strict Claude `--output-format json`
+/// parser:
+/// - Parses top-level complete JSON values strictly ONCE (no double parsing, no nested-brace skip)
 /// - Rejects explicit error envelopes AND malformed non-boolean `is_error` fields
-/// - Symmetrically rejects ANY object carrying `"result"` or `"type":"result"` whose `"result"` is
-///   null, non-string, or empty/whitespace-only
+/// - Accepts ONLY genuine terminal result envelopes (`type == "result"` or untyped legacy object),
+///   ignoring non-result event types even when they carry a textual `"result"` property
+/// - Symmetrically rejects ANY result envelope whose `"result"` is null, non-string, or empty
 /// - Extracts BOTH `content` and `session_id` strictly from the SAME validated result envelope!
 fn parse_claude_structured_envelope(
     stdout: &str,
@@ -814,9 +828,7 @@ fn parse_claude_structured_envelope(
         return Err(anyhow!("{err_msg}"));
     }
     for v in &objs {
-        let declares_result = v.get("result").is_some()
-            || v.get("type").and_then(|t| t.as_str()) == Some("result");
-        if declares_result {
+        if is_claude_result_envelope(v) {
             let valid_str = v
                 .get("result")
                 .and_then(|r| r.as_str())
@@ -833,12 +845,13 @@ fn parse_claude_structured_envelope(
         .iter()
         .rev()
         .find(|v| {
-            v.get("result")
-                .and_then(|r| r.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
+            is_claude_result_envelope(v)
+                && v.get("result")
+                    .and_then(|r| r.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
         })
-        .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` textual válido"))?;
+        .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` terminal válido"))?;
 
     let content = val
         .get("result")
@@ -947,46 +960,125 @@ async fn run_codex_arena_prompt(
     let file_msg = std::fs::read_to_string(&out_tmp).ok();
     let _ = std::fs::remove_file(&out_tmp);
 
-    let parsed = parse_codex_jsonl_output(&stdout, file_msg.as_deref(), model, wall_ms);
-    if !ok && parsed.content.trim().is_empty() {
+    // M38-07: Benchmark Codex runner rejects nonzero exit status AND malformed/incomplete JSONL!
+    if !ok {
         return Err(anyhow!(
-            "Codex CLI falhou: {}",
-            stderr.chars().take(240).collect::<String>()
+            "Codex CLI falhou (exit != 0): {}",
+            if !stderr.trim().is_empty() { stderr } else { stdout }
+                .chars()
+                .take(240)
+                .collect::<String>()
         ));
     }
-    Ok(parsed)
+    parse_codex_jsonl_output(&stdout, file_msg.as_deref(), model, wall_ms)
 }
 
-pub fn parse_codex_jsonl_output(
+#[derive(Debug, Clone)]
+struct ParsedCodexJsonl {
+    content: String,
+    thread_id: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+/// M37-04 + M38-07: Single strict Codex `--json` JSONL parser shared by BOTH autonomous execution
+/// AND benchmark runs:
+/// - Rejects ANY malformed or non-object JSONL line (zero silent skipping!)
+/// - Rejects explicit stream errors (`error` | `turn.failed`)
+/// - Rejects conflicting/mixed `thread_id` values across lines (or non-string `thread_id`)
+/// - Enforces final-turn terminal completion (`turn.completed` MUST close the final turn — an
+///   `agent_message` without `turn.completed`, OR a completed turn followed by an unfinished turn,
+///   is strictly rejected!)
+fn parse_codex_structured_jsonl(
     stdout: &str,
     last_msg_file: Option<&str>,
-    model: &str,
-    wall_ms: u64,
-) -> CloudPromptResult {
-    let mut msg_from_stream = String::new();
+) -> Result<ParsedCodexJsonl> {
+    let mut thread_id: Option<String> = None;
+    let mut saw_any_turn_completed = false;
+    let mut last_turn_completed = false;
+    let mut current_turn_msg: Option<String> = None;
+    let mut completed_turn_msg = String::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
 
-    for line in stdout.lines() {
-        let t = line.trim();
-        if !t.starts_with('{') {
+    for raw_line in stdout.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
-            continue;
+        let val: serde_json::Value = match serde_json::from_str::<serde_json::Value>(t) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                return Err(anyhow!("Linha JSONL não-objeto na saída do Codex CLI"));
+            }
+            Err(e) => {
+                return Err(anyhow!("Linha JSONL malformada do Codex CLI: {e}"));
+            }
         };
-        match v.get("type").and_then(|s| s.as_str()) {
+        if let Some(tid_val) = val.get("thread_id") {
+            if !tid_val.is_null() {
+                let Some(tid_str) = tid_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(anyhow!(
+                        "Campo `thread_id` inválido no stream JSONL do Codex CLI: {tid_val}"
+                    ));
+                };
+                match thread_id.as_deref() {
+                    None => thread_id = Some(tid_str.to_string()),
+                    Some(existing) if existing == tid_str => {}
+                    Some(existing) => {
+                        return Err(anyhow!(
+                            "Conflito de `thread_id` no stream JSONL do Codex CLI: `{existing}` vs `{tid_str}`"
+                        ));
+                    }
+                }
+            }
+        }
+        match val.get("type").and_then(|s| s.as_str()) {
+            Some("error") | Some("turn.failed") => {
+                let typ = val.get("type").and_then(|s| s.as_str()).unwrap_or("error");
+                let msg = val
+                    .get("message")
+                    .or_else(|| val.pointer("/error/message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or(typ);
+                return Err(anyhow!("{msg}"));
+            }
+            Some("thread.started") => {
+                if saw_any_turn_completed {
+                    last_turn_completed = false;
+                }
+            }
+            Some("turn.started") => {
+                last_turn_completed = false;
+                current_turn_msg = None;
+            }
+            Some("item.started") => {
+                last_turn_completed = false;
+            }
             Some("item.completed") => {
-                if v.get("item").and_then(|i| i.get("type")).and_then(|s| s.as_str())
+                last_turn_completed = false;
+                if val
+                    .get("item")
+                    .and_then(|i| i.get("type"))
+                    .and_then(|s| s.as_str())
                     == Some("agent_message")
                 {
-                    if let Some(txt) = v.get("item").and_then(|i| i.get("text")).and_then(|s| s.as_str()) {
-                        msg_from_stream = txt.to_string();
+                    if let Some(txt) = val
+                        .get("item")
+                        .and_then(|i| i.get("text"))
+                        .and_then(|s| s.as_str())
+                    {
+                        current_turn_msg = Some(txt.to_string());
                     }
                 }
             }
             Some("turn.completed") => {
-                if let Some(u) = v.get("usage") {
+                saw_any_turn_completed = true;
+                last_turn_completed = true;
+                if let Some(m) = current_turn_msg.take() {
+                    completed_turn_msg = m;
+                }
+                if let Some(u) = val.get("usage") {
                     input_tokens += u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                     output_tokens += u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                 }
@@ -995,14 +1087,39 @@ pub fn parse_codex_jsonl_output(
         }
     }
 
+    if !saw_any_turn_completed || !last_turn_completed {
+        return Err(anyhow!(
+            "Codex encerrou sem evidência terminal `turn.completed` no turno final"
+        ));
+    }
+
     let content = last_msg_file
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or(msg_from_stream);
-    if output_tokens == 0 {
-        output_tokens = (content.len() as u64 / 4).max(1);
-    }
+        .unwrap_or(completed_turn_msg);
+
+    Ok(ParsedCodexJsonl {
+        content,
+        thread_id,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+pub fn parse_codex_jsonl_output(
+    stdout: &str,
+    last_msg_file: Option<&str>,
+    model: &str,
+    wall_ms: u64,
+) -> Result<CloudPromptResult> {
+    let parsed = parse_codex_structured_jsonl(stdout, last_msg_file)?;
+    let input_tokens = parsed.input_tokens;
+    let output_tokens = if parsed.output_tokens == 0 {
+        (parsed.content.len() as u64 / 4).max(1)
+    } else {
+        parsed.output_tokens
+    };
 
     // Honest API-equivalent list pricing estimate (mini vs flagship)
     let is_mini = model.to_ascii_lowercase().contains("mini");
@@ -1011,15 +1128,15 @@ pub fn parse_codex_jsonl_output(
         (input_tokens as f64 / 1_000_000.0) * in_rate + (output_tokens as f64 / 1_000_000.0) * out_rate;
     let tps = (output_tokens as f64 / (wall_ms as f64 / 1000.0).max(0.05)) as f32;
 
-    CloudPromptResult {
-        content,
+    Ok(CloudPromptResult {
+        content: parsed.content,
         duration_ms: wall_ms,
         tokens_per_sec: tps,
         input_tokens,
         output_tokens,
         est_cost_usd,
         resolved_model: if model.is_empty() { None } else { Some(model.to_string()) },
-    }
+    })
 }
 
 async fn run_gemini_arena_prompt(
@@ -1310,97 +1427,22 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     format_diag(stdout)
                 ));
             }
-            // M37-04 + L34-02: Strictly parse EVERY non-empty JSONL line without silently skipping
-            // malformed JSON lines, surface explicit stream errors (`error` | `turn.failed`), and
-            // require positive terminal completion evidence (`turn.completed` or non-empty message)!
-            let mut tid: Option<String> = None;
-            let mut explicit_stream_err: Option<String> = None;
-            let mut saw_turn_completed = false;
-            let mut stream_agent_msg = String::new();
-            let mut malformed_line: Option<String> = None;
-            for raw_line in stdout.lines() {
-                let t = raw_line.trim();
-                if t.is_empty() {
-                    continue;
+            // M37-04 + M38-07: Share strict final-turn JSONL parser (`parse_codex_structured_jsonl`)
+            // across autonomous & benchmark consumers — rejecting malformed lines, conflicting
+            // `thread_id`s, explicit errors, and missing/unfinished final `turn.completed`!
+            match parse_codex_structured_jsonl(stdout, file_msg) {
+                Ok(parsed) => {
+                    if !ok {
+                        return Err(anyhow!("Codex falhou ({})", format_diag(&parsed.content)));
+                    }
+                    let _ = model_clean;
+                    Ok((parsed.content, parsed.thread_id))
                 }
-                let val: serde_json::Value = match serde_json::from_str::<serde_json::Value>(t) {
-                    Ok(v) if v.is_object() => v,
-                    Ok(_) => {
-                        malformed_line = Some("Linha JSONL não-objeto na saída do Codex CLI".into());
-                        break;
-                    }
-                    Err(e) => {
-                        malformed_line = Some(format!("Linha JSONL malformada do Codex CLI: {e}"));
-                        break;
-                    }
-                };
-                if tid.is_none() {
-                    tid = val
-                        .get("thread_id")
-                        .and_then(|s| s.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(String::from);
-                }
-                match val.get("type").and_then(|s| s.as_str()) {
-                    Some("error") | Some("turn.failed") => {
-                        let typ = val.get("type").and_then(|s| s.as_str()).unwrap_or("error");
-                        let msg = val
-                            .get("message")
-                            .or_else(|| val.pointer("/error/message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or(typ);
-                        explicit_stream_err = Some(msg.to_string());
-                    }
-                    Some("turn.completed") => {
-                        saw_turn_completed = true;
-                    }
-                    Some("item.completed") => {
-                        if val
-                            .get("item")
-                            .and_then(|i| i.get("type"))
-                            .and_then(|s| s.as_str())
-                            == Some("agent_message")
-                        {
-                            if let Some(txt) = val
-                                .get("item")
-                                .and_then(|i| i.get("text"))
-                                .and_then(|s| s.as_str())
-                            {
-                                stream_agent_msg = txt.to_string();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let file_text = file_msg
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let content = file_text.unwrap_or(stream_agent_msg);
-            if let Some(stream_err) = explicit_stream_err {
-                return Err(anyhow!(
-                    "Codex falhou ({stream_err}; {})",
-                    format_diag(&content)
-                ));
-            }
-            if let Some(bad) = malformed_line {
-                return Err(anyhow!(
-                    "Codex retornou JSONL inválido ({bad}; {})",
+                Err(parse_err) => Err(anyhow!(
+                    "Codex retornou JSONL inválido ou incompleto ({parse_err}; {})",
                     format_diag(stdout)
-                ));
+                )),
             }
-            if !ok {
-                return Err(anyhow!("Codex falhou ({})", format_diag(&content)));
-            }
-            if !saw_turn_completed && content.trim().is_empty() {
-                return Err(anyhow!(
-                    "Codex encerrou sem evidência estruturada de conclusão (`turn.completed`/resposta; {})",
-                    format_diag(stdout)
-                ));
-            }
-            let _ = model_clean;
-            Ok((content, tid))
         }
         "gemini" => {
             if !ok || stdin_err.is_some() {
@@ -1525,11 +1567,63 @@ mod tests {
         assert!(c.est_cost_usd > 0.0);
 
         let codex_raw = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"HELLO\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":40}}";
-        let x = parse_codex_jsonl_output(codex_raw, None, "gpt-6.3-astra", 4000);
+        let x = parse_codex_jsonl_output(codex_raw, None, "gpt-6.3-astra", 4000).unwrap();
         assert_eq!(x.content, "HELLO");
         assert_eq!(x.input_tokens, 5000);
         assert_eq!(x.output_tokens, 40);
         assert!(x.est_cost_usd > 0.0);
+
+        // M38-07: Non-result Claude event carrying textual `result`, Codex missing `turn.completed`,
+        // Codex completed turn followed by unfinished turn, mixed Codex `thread_id`s, and malformed
+        // benchmark Codex JSONL MUST all be rejected!
+        assert!(
+            parse_claude_json_output(r#"{"type":"assistant","result":"not terminal"}"#, 100).is_err(),
+            "Claude non-result event carrying textual `result` MUST be rejected!"
+        );
+        assert!(
+            parse_claude_json_output(r#"{"type":123,"result":"bad type"}"#, 100).is_err(),
+            "Claude non-string `type` carrying `result` MUST be rejected!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"unclosed"}}"#,
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "Codex agent_message without turn.completed MUST be rejected!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                "{\"type\":\"turn.started\",\"thread_id\":\"t1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n{\"type\":\"turn.completed\"}\n{\"type\":\"turn.started\",\"thread_id\":\"t1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"partial\"}}",
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "Codex completed turn followed by unfinished turn MUST be rejected!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n{\"type\":\"item.completed\",\"thread_id\":\"t2\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n{\"type\":\"turn.completed\",\"thread_id\":\"t2\"}",
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "Codex mixed thread_id across stream MUST be rejected!"
+        );
+        assert!(
+            parse_codex_jsonl_output(
+                "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n{truncated\n{\"type\":\"turn.completed\"}",
+                None,
+                "gpt-6.3-astra",
+                100,
+            )
+            .is_err(),
+            "Benchmark Codex malformed JSONL MUST be rejected!"
+        );
     }
 
     #[test]
