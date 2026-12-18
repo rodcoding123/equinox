@@ -59,13 +59,15 @@ export function StudioSettingsModal({
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const memSeqRef = useRef(0);
 
-  // P0/P1 + M-11 Magnitude & Dual-Lane inline settings state (supports ALL backends + dirty-draft guard)
+  // P0/P1 + M-11 + M-07 Magnitude & Dual-Lane inline settings state (supports ALL backends, inherited routing, remote opt-in & dirty-draft guard)
   type CoderBackendChoice = 'same' | 'ollama' | 'magnitude' | 'llama-server' | 'lm-studio' | 'custom';
   const [dualOpen, setDualOpen] = useState(false);
   const [coderBackend, setCoderBackend] = useState<CoderBackendChoice>('same');
   const [coderModelInput, setCoderModelInput] = useState('');
   const [coderEndpointInput, setCoderEndpointInput] = useState('');
+  const [allowRemoteEndpoint, setAllowRemoteEndpoint] = useState(false);
   const [dualDirty, setDualDirty] = useState(false);
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const installRunning = setup?.install_job?.state === 'running';
   const dualMutating = busy === 'dual_lane' || installRunning;
@@ -74,28 +76,64 @@ export function StudioSettingsModal({
     setTab(initialTab);
   }, [initialTab]);
 
+  function isLoopbackEndpointUrl(raw: string): boolean {
+    const tRaw = raw.trim();
+    if (!tRaw) return true;
+    try {
+      const u = new URL(tRaw);
+      const h = u.hostname.toLowerCase();
+      return h === 'localhost' || h === '::1' || h === '[::1]' || h.startsWith('127.');
+    } catch {
+      return false;
+    }
+  }
+
+  function classifyEndpointToBackend(epRaw?: string | null): CoderBackendChoice | null {
+    const ep = epRaw?.trim().toLowerCase() ?? '';
+    if (!ep) return null;
+    try {
+      const u = new URL(ep);
+      const port = u.port;
+      if (port === '11434') return 'ollama';
+      if (port === '8080') return 'llama-server';
+      if (port === '1234') return 'lm-studio';
+      if (port === '10100' || u.pathname.replace(/\/+$/, '').endsWith('/inference/v1')) return 'magnitude';
+      return 'custom';
+    } catch {
+      if (ep.includes(':11434')) return 'ollama';
+      if (ep.includes(':8080')) return 'llama-server';
+      if (ep.includes(':1234')) return 'lm-studio';
+      if (ep.includes(':10100') || ep.endsWith('/inference/v1')) return 'magnitude';
+      return 'custom';
+    }
+  }
+
   function deriveBackendFromSetup(s: SetupStatus): CoderBackendChoice {
     const b = s.coder_backend?.trim().toLowerCase();
     if (b === 'magnitude' || b === 'ollama' || b === 'llama-server' || b === 'lm-studio' || b === 'custom') {
       return b;
     }
-    const ep = s.coder_endpoint?.trim().toLowerCase() ?? '';
-    if (ep.includes(':10100') || ep.endsWith('/inference/v1')) return 'magnitude';
-    if (ep.includes(':11434')) return 'ollama';
-    if (ep.includes(':8080')) return 'llama-server';
-    if (ep.includes(':1234')) return 'lm-studio';
-    if (ep) return 'custom';
-    if (s.coder_model) return 'ollama';
+    const fromCoderEp = classifyEndpointToBackend(s.coder_endpoint);
+    if (fromCoderEp) return fromCoderEp;
+    // M-07: Model-only coder configurations inherit the primary engine endpoint instead of forcing Ollama!
+    if (s.coder_model) {
+      return classifyEndpointToBackend(s.active_local_endpoint) ?? 'ollama';
+    }
     return 'same';
   }
 
-  // M-11: Never overwrite unsaved user edits on background setup refresh!
+  // M-11 + M-07: Never overwrite unsaved user edits on background setup refresh, and preserve inherited primary endpoints!
   useEffect(() => {
     if (!setup || dualDirty) return;
-    setCoderBackend(deriveBackendFromSetup(setup));
+    const derivedBackend = deriveBackendFromSetup(setup);
+    const effectiveEp =
+      setup.coder_endpoint?.trim() ||
+      (setup.coder_model ? setup.active_local_endpoint?.trim() || '' : '');
+    setCoderBackend(derivedBackend);
     setCoderModelInput(setup.coder_model ?? '');
-    setCoderEndpointInput(setup.coder_endpoint ?? '');
-  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model, dualDirty]);
+    setCoderEndpointInput(effectiveEp);
+    setAllowRemoteEndpoint(Boolean(effectiveEp) && !isLoopbackEndpointUrl(effectiveEp));
+  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model, setup?.active_local_endpoint, dualDirty]);
 
   function defaultEndpointForBackend(b: CoderBackendChoice): string {
     switch (b) {
@@ -146,6 +184,7 @@ export function StudioSettingsModal({
     const defaultEp = defaultEndpointForBackend(next);
     if (changed) {
       setCoderEndpointInput(defaultEp);
+      setAllowRemoteEndpoint(false);
     } else if (!coderEndpointInput.trim() && defaultEp) {
       setCoderEndpointInput(defaultEp);
     }
@@ -182,11 +221,21 @@ export function StudioSettingsModal({
     if (dualMutating) return;
     const defaultEp = defaultEndpointForBackend(coderBackend);
     const chosenEp = coderEndpointInput.trim() || defaultEp;
+    const isRemoteEp = Boolean(chosenEp) && !isLoopbackEndpointUrl(chosenEp);
     if (coderBackend === 'custom' && !chosenEp) {
       onToast(
         t(
           'Informe um endpoint HTTP/HTTPS válido para o backend Custom.',
           'Enter a valid HTTP/HTTPS endpoint for the Custom backend.'
+        )
+      );
+      return;
+    }
+    if (coderBackend === 'custom' && isRemoteEp && !allowRemoteEndpoint) {
+      onToast(
+        t(
+          'Marque a confirmação de endpoint HTTPS remoto antes de salvar.',
+          'Confirm the remote HTTPS endpoint opt-in before saving.'
         )
       );
       return;
@@ -201,18 +250,21 @@ export function StudioSettingsModal({
           coderModelInput.trim() ||
           setup?.magnitude_models?.[0] ||
           'qwen3-coder-30b-a3b';
-        // C2-M09: Preserve loaded/edited endpoint instead of overwriting with hardcoded default!
-        await api.setupDualLane({
+        // C2-M09 + L-04: Preserve loaded/edited endpoint & derive live readiness from the returned status!
+        const res = await api.setupDualLane({
           coder_backend: 'magnitude',
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        // C2-L03: Distinguish saved configuration from live readiness!
+        const savedEp = (res.local_engine.coder_endpoint || chosenEp).toLowerCase();
+        const isOnlineNow = (res.status?.discovered_backends ?? []).some(
+          (b) => b.online && b.endpoint.toLowerCase() === savedEp
+        );
         onToast(
-          setup?.magnitude_online
+          isOnlineNow
             ? t(
-                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} · proteção WDDM ativa).`,
-                `Coder lane configuration saved (Magnitude · ${chosenModel} · WDDM protection enabled).`
+                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} · online · proteção WDDM ativa).`,
+                `Coder lane configuration saved (Magnitude · ${chosenModel} · online · WDDM protection enabled).`
               )
             : t(
                 `Configuração da faixa Coder salva (Magnitude · ${chosenModel} — offline até rodar magnitude serve).`,
@@ -221,7 +273,6 @@ export function StudioSettingsModal({
         );
       } else if (coderBackend === 'ollama') {
         const chosenModel = coderModelInput.trim() || setup?.ollama_models?.[0] || '';
-        // C2-M09: Preserve non-default loopback/HTTPS Ollama endpoint!
         await api.setupDualLane({
           coder_backend: 'ollama',
           coder_endpoint: chosenEp,
@@ -238,6 +289,7 @@ export function StudioSettingsModal({
           coder_backend: coderBackend,
           coder_endpoint: chosenEp || undefined,
           coder_model: coderModelInput.trim() || undefined,
+          allow_remote_endpoint: coderBackend === 'custom' && isRemoteEp && allowRemoteEndpoint,
         });
         onToast(
           t(
@@ -703,28 +755,50 @@ equinox filter -- git status`
                         role="radiogroup"
                         aria-labelledby="equinox-coder-engine-lbl"
                       >
-                        {(
-                          [
+                        {(() => {
+                          const backendOpts: ReadonlyArray<readonly [CoderBackendChoice, string]> = [
                             ['same', t('Mesma', 'Same')],
                             ['ollama', 'Ollama'],
                             ['magnitude', 'Magnitude'],
                             ['llama-server', 'llama-server'],
                             ['lm-studio', 'LM Studio'],
                             ['custom', t('Custom', 'Custom')],
-                          ] as ReadonlyArray<readonly [CoderBackendChoice, string]>
-                        ).map(([id, lbl]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            role="radio"
-                            aria-checked={coderBackend === id}
-                            disabled={dualMutating}
-                            className={`eq-seg-btn ${coderBackend === id ? 'active' : ''}`}
-                            onClick={() => handleSelectCoderBackend(id)}
-                          >
-                            {lbl}
-                          </button>
-                        ))}
+                          ];
+                          return backendOpts.map(([id, lbl], idx) => (
+                            <button
+                              key={id}
+                              ref={(el) => {
+                                radioRefs.current[idx] = el;
+                              }}
+                              type="button"
+                              role="radio"
+                              aria-checked={coderBackend === id}
+                              tabIndex={coderBackend === id ? 0 : -1}
+                              disabled={dualMutating}
+                              className={`eq-seg-btn ${coderBackend === id ? 'active' : ''}`}
+                              onClick={() => handleSelectCoderBackend(id)}
+                              onKeyDown={(e) => {
+                                let nextIdx = -1;
+                                if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                                  nextIdx = (idx + 1) % backendOpts.length;
+                                } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                                  nextIdx = (idx - 1 + backendOpts.length) % backendOpts.length;
+                                } else if (e.key === 'Home') {
+                                  nextIdx = 0;
+                                } else if (e.key === 'End') {
+                                  nextIdx = backendOpts.length - 1;
+                                }
+                                if (nextIdx >= 0) {
+                                  e.preventDefault();
+                                  handleSelectCoderBackend(backendOpts[nextIdx][0]);
+                                  radioRefs.current[nextIdx]?.focus();
+                                }
+                              }}
+                            >
+                              {lbl}
+                            </button>
+                          ));
+                        })()}
                       </div>
                     </div>
 
@@ -777,6 +851,29 @@ equinox filter -- git status`
                             }}
                           />
                         </div>
+                        {coderBackend === 'custom' && Boolean(coderEndpointInput.trim()) && !isLoopbackEndpointUrl(coderEndpointInput) && (
+                          <label
+                            htmlFor="equinox-coder-remote-optin"
+                            style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--eq-ink-2)', cursor: 'pointer' }}
+                          >
+                            <input
+                              id="equinox-coder-remote-optin"
+                              type="checkbox"
+                              checked={allowRemoteEndpoint}
+                              disabled={dualMutating}
+                              onChange={(e) => {
+                                setAllowRemoteEndpoint(e.target.checked);
+                                setDualDirty(true);
+                              }}
+                            />
+                            <span>
+                              {t(
+                                'Confirmar envio da faixa Coder para este endpoint HTTPS remoto',
+                                'Confirm routing the Coder lane to this remote HTTPS endpoint'
+                              )}
+                            </span>
+                          </label>
+                        )}
                         <datalist id="equinox-coder-models">
                           {(coderBackend === 'magnitude'
                             ? [...(setup?.magnitude_models ?? []), 'qwen3-coder-30b-a3b', 'qwen3-next-80b-a3b']

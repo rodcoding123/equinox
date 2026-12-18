@@ -609,6 +609,28 @@ pub struct LocalEngineConfig {
     pub extra_args: Vec<String>,
 }
 
+/// L-01 + H-01: Dedicated public API response DTO for `LocalEngineConfig` that structurally omits
+/// confidential `api_key` and `coder_api_key` fields so credentials can NEVER serialize into HTTP responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicLocalEngineConfig {
+    pub mode: String,
+    pub endpoint: String,
+    pub model: String,
+    pub coder_model: Option<String>,
+    pub coder_endpoint: Option<String>,
+    pub coder_backend: Option<String>,
+    pub idle_unload_secs: u64,
+    pub llama_server_bin: Option<String>,
+    pub model_path: Option<String>,
+    pub ple_path: Option<String>,
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    pub kv_cache_type: String,
+    pub spec_mtp: bool,
+    pub lazy_mode: String,
+    pub extra_args: Vec<String>,
+}
+
 impl LocalEngineConfig {
     /// Canonical model name actually executing local coding Work Orders (`coder_model` when set,
     /// otherwise `self.model`), preventing AIMD/hook/economics misattribution between fast and coder lanes!
@@ -622,12 +644,26 @@ impl LocalEngineConfig {
         self.model.trim()
     }
 
-    /// H-01: Returns a redacted copy safe for HTTP API responses (never serializes `api_key` / `coder_api_key`).
-    pub fn redacted_for_api(&self) -> Self {
-        let mut c = self.clone();
-        c.api_key = None;
-        c.coder_api_key = None;
-        c
+    /// H-01 + L-01: Returns a dedicated redacted DTO safe for HTTP API responses (structurally excludes `api_key` & `coder_api_key`).
+    pub fn redacted_for_api(&self) -> PublicLocalEngineConfig {
+        PublicLocalEngineConfig {
+            mode: self.mode.clone(),
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            coder_model: self.coder_model.clone(),
+            coder_endpoint: self.coder_endpoint.clone(),
+            coder_backend: self.coder_backend.clone(),
+            idle_unload_secs: self.idle_unload_secs,
+            llama_server_bin: self.llama_server_bin.clone(),
+            model_path: self.model_path.clone(),
+            ple_path: self.ple_path.clone(),
+            ctx_size: self.ctx_size,
+            gpu_layers: self.gpu_layers,
+            kv_cache_type: self.kv_cache_type.clone(),
+            spec_mtp: self.spec_mtp,
+            lazy_mode: self.lazy_mode.clone(),
+            extra_args: self.extra_args.clone(),
+        }
     }
 
     /// Parses an HTTP(S) URL rejecting embedded credentials, queries, and fragments.
@@ -1263,14 +1299,31 @@ impl EquinoxConfig {
         format!("http://{}:{}", self.server.host, self.server.port)
     }
 
-    /// P2: Heuristic parameter-count weight footprint (in MiB, Q4/IQ4 + KV overhead) for external
+    /// P2 + H-05: Catalog-first + parameter-count weight footprint (in MiB, weights + KV overhead) for external
     /// models (Ollama / Magnitude / LM Studio) where local GGUF file metadata is not directly owned.
+    /// Ensures large catalog models without a `<num>b` suffix (e.g. `qwen4:latest` = 34.4 GB) get accurate spill!
     pub fn estimate_external_model_footprint_mb(model_name: &str) -> Option<u64> {
         let lower = model_name.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
         }
-        // Extract largest `<num>b` token (e.g. `30b`, `32b`, `70b`, `120b`, `235b`, `8b`, `14b`, `20b`, `3.8b`).
+        // 1. Check curated catalog FIRST (exact id, source_ref, or tagless base name like `qwen4:latest` -> `qwen4` = 34.4 GB!)
+        let base_no_tag = lower.split(':').next().unwrap_or(&lower);
+        let mut catalog_match_gb: Option<f64> = None;
+        for spec in crate::catalog::all_models() {
+            let id_l = spec.id.to_ascii_lowercase();
+            let ref_l = spec.source_ref.to_ascii_lowercase();
+            let ref_base = ref_l.split(':').next().unwrap_or(&ref_l);
+            if lower == id_l || lower == ref_l || base_no_tag == id_l || base_no_tag == ref_base {
+                let total_gb = (spec.size_gb as f64) + (spec.kv_cache_gb as f64).min(2.5);
+                // Conservative: take largest matching variant when tagless (e.g. `qwen4:latest` -> full 34.4 GB)
+                catalog_match_gb = Some(catalog_match_gb.map_or(total_gb, |cur| cur.max(total_gb)));
+            }
+        }
+        if let Some(gb) = catalog_match_gb {
+            return Some((gb * 1024.0).round() as u64);
+        }
+        // 2. Extract largest `<num>b` token (e.g. `30b`, `32b`, `70b`, `120b`, `235b`, `8b`, `14b`, `20b`, `3.8b`).
         let bytes = lower.as_bytes();
         let mut best_b: Option<f64> = None;
         let mut i = 0usize;
@@ -1412,11 +1465,16 @@ impl EquinoxConfig {
                 }
             }
             None if is_magnitude => {
-                // Conservative fail-safe floor (4 GiB spill) for unrecognized Magnitude models so
+                // Conservative fail-safe floor (6 GiB spill) for unrecognized Magnitude models so
                 // RAM guard NEVER treats an unknown MoE as pure-VRAM!
-                4096
+                6144
             }
-            None => 0,
+            None => {
+                // H-05: Conservative fail-safe spill estimate for unrecognized non-catalog models without
+                // a parameter suffix — assumes a 20 GiB mid-large footprint so unknown large weights NEVER
+                // receive zero estimated spill on <= 16 GiB GPUs!
+                20_480u64.saturating_sub(usable_vram_mb)
+            }
         }
     }
 
@@ -1442,21 +1500,50 @@ static MAGNITUDE_HW_CACHE: std::sync::OnceLock<
 static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
-fn kill_process_tree_and_reap(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let pid = child.id();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .status();
-    }
+/// M-01: Non-blocking bounded process-tree termination — immediately signals `child.kill()` on the
+/// caller thread and offloads Windows `taskkill /F /T /PID` + `child.wait()` reaping to a detached
+/// cleanup thread so a stalled `taskkill` or hung descendant can NEVER push the caller past deadline!
+fn kill_process_tree_and_reap(mut child: std::process::Child) {
+    let pid = child.id();
     let _ = child.kill();
-    let _ = child.wait();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            if let Ok(mut tk) = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000)
+                .spawn()
+            {
+                let tk_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                loop {
+                    match tk.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if std::time::Instant::now() >= tk_deadline => {
+                            let _ = tk.kill();
+                            let _ = tk.wait();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = pid;
+        let _ = child.kill();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= wait_deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    });
 }
 
 fn run_readonly_cli_json_bounded(
@@ -1502,8 +1589,8 @@ fn run_readonly_cli_json_bounded(
         if reader_result.is_none() {
             if let Ok(res) = rx.try_recv() {
                 if res.is_none() {
-                    // Stdout overflowed 256 KiB cap — terminate process tree & return immediately!
-                    kill_process_tree_and_reap(&mut child);
+                    // Stdout overflowed 256 KiB cap — terminate process tree off-deadline & return immediately!
+                    kill_process_tree_and_reap(child);
                     return None;
                 }
                 reader_result = Some(res);
@@ -1513,13 +1600,13 @@ fn run_readonly_cli_json_bounded(
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    kill_process_tree_and_reap(&mut child);
+                    kill_process_tree_and_reap(child);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(_) => {
-                kill_process_tree_and_reap(&mut child);
+                kill_process_tree_and_reap(child);
                 return None;
             }
         }
@@ -1540,7 +1627,7 @@ fn run_readonly_cli_json_bounded(
             match rx.recv_timeout(rem) {
                 Ok(Some(b)) => b,
                 _ => {
-                    kill_process_tree_and_reap(&mut child);
+                    kill_process_tree_and_reap(child);
                     return None;
                 }
             }
@@ -1790,6 +1877,14 @@ fn static_cpu_info() -> &'static (String, usize) {
 fn hw_cache() -> &'static Mutex<Option<(Instant, HardwareProfile)>> {
     static HW: OnceLock<Mutex<Option<(Instant, HardwareProfile)>>> = OnceLock::new();
     HW.get_or_init(|| Mutex::new(None))
+}
+
+/// H-05: Fresh, uncached available host RAM reading (in MiB, <0.5ms) for cold-load admission checks
+/// so sudden memory pressure from parallel IDEs/tests is NEVER masked by the 15s `detect_hardware()` cache!
+pub fn fresh_ram_available_mb() -> u64 {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    sys.available_memory() / (1024 * 1024)
 }
 
 /// Fast, ultra-lean hardware probe cached for 15s in RAM (drops `~850ms -> <0.02ms` and avoids
@@ -4237,11 +4332,11 @@ mod tests {
         );
         cfg.local_engine.coder_model = Some("qwen3-next-80b-a3b".into());
         assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::VramRamNvme);
-        // Unrecognized Magnitude model MUST stay conservative (Unknown + 4 GiB spill floor)!
+        // Unrecognized Magnitude model MUST stay conservative (Unknown + 6 GiB spill floor)!
         cfg.local_engine.coder_model = Some("mystery-frontier-moe".into());
         assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::Unknown);
-        assert_eq!(cfg.estimated_ram_spill_mb(Some(16_384)), 4096);
-        assert!(cfg.effective_min_free_ram_mb(Some(16_384)) >= 6144);
+        assert_eq!(cfg.estimated_ram_spill_mb(Some(16_384)), 6144);
+        assert!(cfg.effective_min_free_ram_mb(Some(16_384)) >= 8192);
 
         // Compact 8B model on 16 GB VRAM -> VramOnly & 0 spill!
         cfg.local_engine.coder_model = Some("rnj-1:latest".into());
@@ -4293,8 +4388,38 @@ mod tests {
         cred_cfg.coder_api_key = Some("sk-coder-only".into());
         assert_eq!(cred_cfg.for_coder_role().api_key.as_deref(), Some("sk-coder-only"));
         let redacted = cred_cfg.redacted_for_api();
-        assert_eq!(redacted.api_key, None);
-        assert_eq!(redacted.coder_api_key, None);
+        let red_json = serde_json::to_value(&redacted).unwrap();
+        assert!(
+            red_json.get("api_key").is_none() && red_json.get("coder_api_key").is_none(),
+            "L-01 + H-01: PublicLocalEngineConfig DTO MUST structurally omit api_key & coder_api_key! json={red_json}"
+        );
+        assert!(
+            red_json.get("coder_model").is_some()
+                && red_json.get("coder_endpoint").is_some()
+                && red_json.get("coder_backend").is_some(),
+            "L-01: PublicLocalEngineConfig DTO MUST serialize all Dual-Lane coder fields! json={red_json}"
+        );
+
+        // H-05 (Cycle 4): Catalog-aware footprint MUST estimate `qwen4:latest` (~34.4 GB) & conservative unknown models!
+        let mut q4_cfg = EquinoxConfig::default();
+        q4_cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        q4_cfg.local_engine.model = "qwen4:latest".into();
+        assert!(
+            q4_cfg.estimated_ram_spill_mb(Some(16_384)) >= 18_000,
+            "H-05: qwen4:latest (34.4 GB) MUST produce heavy RAM spill on 16 GiB GPU! got={}",
+            q4_cfg.estimated_ram_spill_mb(Some(16_384))
+        );
+        assert!(
+            q4_cfg.effective_min_free_ram_mb(Some(16_384)) >= 20_000,
+            "H-05: qwen4:latest cold load MUST NOT pass with 8 GiB free RAM!"
+        );
+        let mut unk_cfg = EquinoxConfig::default();
+        unk_cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        unk_cfg.local_engine.model = "mystery-custom-checkpoint:latest".into();
+        assert!(
+            unk_cfg.estimated_ram_spill_mb(Some(16_384)) > 0,
+            "H-05: Unrecognized non-catalog model MUST get conservative positive spill on 16 GiB GPU!"
+        );
         // llama-server backend default route (`M-06`)
         cred_cfg.coder_endpoint = None;
         cred_cfg.coder_backend = Some("llama-server".into());

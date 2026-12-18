@@ -1077,13 +1077,7 @@ async fn connect_provider_oneclick(
 async fn activate_ollama_oneclick(State(state): State<AppState>) -> impl IntoResponse {
     match setup::activate_ollama_quick(&state.cfg, &state.engine, &state.db, &state.tx).await {
         Ok(val) => {
-            EquinoxConfig::invalidate_quota_caches();
-            warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup");
-            warm_cache::evict_prefix("topology");
-            warm_cache::evict_prefix("adaptive");
-            warm_cache::evict_prefix("overview");
-            warm_cache::evict_prefix("profile:");
+            warm_cache::evict_local_engine_caches();
             (StatusCode::OK, Json(val)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1131,13 +1125,7 @@ async fn install_model_oneclick(
     .await
     {
         Ok(job) => {
-            EquinoxConfig::invalidate_quota_caches();
-            warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup");
-            warm_cache::evict_prefix("topology");
-            warm_cache::evict_prefix("adaptive");
-            warm_cache::evict_prefix("overview");
-            warm_cache::evict_prefix("profile:");
+            warm_cache::evict_local_engine_caches();
             (StatusCode::ACCEPTED, Json(job)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1151,6 +1139,7 @@ async fn uninstall_model_oneclick(
     match setup::uninstall_model_with_backend(
         &body.model_id,
         body.backend.as_deref(),
+        body.endpoint.as_deref(),
         state.cfg.clone(),
         state.engine.clone(),
         state.db.clone(),
@@ -1159,13 +1148,7 @@ async fn uninstall_model_oneclick(
     .await
     {
         Ok(res) => {
-            EquinoxConfig::invalidate_quota_caches();
-            warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup");
-            warm_cache::evict_prefix("topology");
-            warm_cache::evict_prefix("adaptive");
-            warm_cache::evict_prefix("overview");
-            warm_cache::evict_prefix("profile:");
+            warm_cache::evict_local_engine_caches();
             (StatusCode::OK, Json(res)).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1406,37 +1389,44 @@ async fn update_local_engine_config(
     }
     new_le.coder_backend = norm_coder_backend.clone();
 
-    if let Some(ref cep) = new_le.coder_endpoint {
-        let t = cep.trim();
-        if t.is_empty() {
-            new_le.coder_endpoint = None;
-        } else {
-            let coder_require_loopback = norm_coder_backend.as_deref() != Some("custom");
-            let norm = match LocalEngineConfig::parse_and_validate_endpoint(
-                t,
-                "external",
-                coder_require_loopback,
-            ) {
-                Ok(ep) => ep,
-                Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
-            };
-            if let Some(ref b) = norm_coder_backend {
-                if let Err(e) = setup::validate_backend_endpoint_consistency(b, &norm) {
-                    return err_json(StatusCode::BAD_REQUEST, e.to_string());
-                }
+    // M-03: Normalize empty/whitespace-only `coder_endpoint` BEFORE validating `coder_backend`
+    // so `{"coder_backend": "custom", "coder_endpoint": "   "}` NEVER bypasses the explicit-endpoint check!
+    let trimmed_coder_ep = new_le
+        .coder_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref t) = trimmed_coder_ep {
+        let coder_require_loopback = norm_coder_backend.as_deref() != Some("custom");
+        let norm = match LocalEngineConfig::parse_and_validate_endpoint(
+            t,
+            "external",
+            coder_require_loopback,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        if let Some(ref b) = norm_coder_backend {
+            if let Err(e) = setup::validate_backend_endpoint_consistency(b, &norm) {
+                return err_json(StatusCode::BAD_REQUEST, e.to_string());
             }
-            new_le.coder_endpoint = Some(norm);
         }
+        new_le.coder_endpoint = Some(norm);
     } else if let Some(ref b) = norm_coder_backend {
         if let Some(def) = LocalEngineConfig::default_endpoint_for_backend(b) {
             new_le.coder_endpoint = Some(def.to_string());
         } else if b == "custom" {
-            // C2-M04: Match POST /api/setup/dual-lane — `custom` requires an explicit endpoint!
             return err_json(
                 StatusCode::BAD_REQUEST,
                 "Backend `custom` exige informar um `coder_endpoint` explícito.".to_string(),
             );
+        } else {
+            new_le.coder_endpoint = None;
         }
+    } else {
+        new_le.coder_endpoint = None;
     }
 
     let saved_le = {
@@ -1467,11 +1457,7 @@ async fn update_local_engine_config(
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
-    EquinoxConfig::invalidate_quota_caches();
-    warm_cache::evict_prefix("setup");
-    warm_cache::evict_prefix("topology");
-    warm_cache::evict_prefix("adaptive");
-    warm_cache::evict_prefix("models:");
+    warm_cache::evict_local_engine_caches();
     let st = state.engine.status(&saved_le).await;
     (
         StatusCode::OK,
@@ -1486,13 +1472,7 @@ async fn configure_dual_lane_api(
 ) -> impl IntoResponse {
     match setup::configure_dual_lane(&state.cfg, &state.engine, &state.tx, req).await {
         Ok(saved_le) => {
-            EquinoxConfig::invalidate_quota_caches();
-            warm_cache::evict_prefix("models:");
-            warm_cache::evict_prefix("setup");
-            warm_cache::evict_prefix("topology");
-            warm_cache::evict_prefix("adaptive");
-            warm_cache::evict_prefix("overview");
-            warm_cache::evict_prefix("profile:");
+            warm_cache::evict_local_engine_caches();
             let st = state.engine.status(&saved_le).await;
             (
                 StatusCode::OK,

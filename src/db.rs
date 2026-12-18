@@ -5017,7 +5017,7 @@ impl Db {
                      FROM agent_messages
                      WHERE status = 'unread'
                        AND (LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all')
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2 OFFSET ?3",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
                 )?;
                 stmt.query_map(params![target, limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
@@ -5027,7 +5027,7 @@ impl Db {
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE status = 'unread'
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1 OFFSET ?2",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 stmt.query_map(params![limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
@@ -5037,7 +5037,7 @@ impl Db {
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all'
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2 OFFSET ?3",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
                 )?;
                 stmt.query_map(params![target, limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
@@ -5046,7 +5046,7 @@ impl Db {
                 let mut stmt = conn.prepare(
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
-                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1 OFFSET ?2",
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 stmt.query_map(params![limit as i64, offset as i64], Self::row_to_agent_message)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
@@ -5070,9 +5070,10 @@ impl Db {
         }
         let conn = self.conn.lock().unwrap();
         let queries = [
-            "SELECT DISTINCT repo_path FROM file_leases",
+            "SELECT DISTINCT repo_path FROM agent_file_leases",
             "SELECT DISTINCT repo_path FROM work_orders",
             "SELECT DISTINCT repo_path FROM known_checkouts",
+            "SELECT DISTINCT project FROM agent_messages WHERE project LIKE '%/%' OR project LIKE '%\\%' OR project LIKE '%:%'",
         ];
         for sql in queries {
             let Ok(mut stmt) = conn.prepare(sql) else {

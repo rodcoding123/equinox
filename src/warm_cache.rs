@@ -146,6 +146,23 @@ pub fn evict_prefix(prefix: &str) {
     }
 }
 
+/// M-08: Centralized invalidation for EVERY local-engine / Dual-Lane / model install/uninstall
+/// mutation so setup, catalog, topology, adaptive, overview, and advisor caches stay coherent!
+pub fn evict_local_engine_caches() {
+    EquinoxConfig::invalidate_quota_caches();
+    if let Ok(mut g) = store().lock() {
+        g.epoch = g.epoch.saturating_add(1);
+        g.entries.retain(|k, _| {
+            !(k.starts_with("models:")
+                || k.starts_with("setup")
+                || k.starts_with("topology")
+                || k.starts_with("adaptive")
+                || k.starts_with("overview")
+                || k.starts_with("profile:"))
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemPerfStats {
     pub equinox_rss_mb: f64,
@@ -288,7 +305,7 @@ pub fn spawn_background_prewarmer(
                 .await;
                 if let Ok(v) = serde_json::to_value(&topo) {
                     EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
-                        put("topology", v, 15);
+                        put_if_epoch("topology", v, 15, warm_epoch);
                     });
                 }
 
@@ -328,7 +345,7 @@ pub fn spawn_background_prewarmer(
                     );
                     if let Ok(v) = serde_json::to_value(&ad) {
                         EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
-                            put("adaptive", v, 25);
+                            put_if_epoch("adaptive", v, 25, warm_epoch);
                         });
                     }
                 })
@@ -337,7 +354,7 @@ pub fn spawn_background_prewarmer(
                 // 5. Warm Local Model Catalog (default "Para você" profile view — uses 6h HF/Aider/EvalPlus cache!)
                 let cat = setup::recommend_catalog(&db, &cfg, &engine, "for_you", false).await;
                 if let Ok(v) = serde_json::to_value(&cat) {
-                    put("models:for_you", v, 120);
+                    put_if_epoch("models:for_you", v, 120, warm_epoch);
                 }
                 if let Some(prof) = cat.profile.clone() {
                     let rep = crate::profile_advisor::build_profile_advisor_report(
@@ -346,7 +363,7 @@ pub fn spawn_background_prewarmer(
                         cat.usable_vram_gb,
                     );
                     if let Ok(v) = serde_json::to_value(&rep) {
-                        put("profile:advisor", v, 90);
+                        put_if_epoch("profile:advisor", v, 90, warm_epoch);
                     }
                 }
 

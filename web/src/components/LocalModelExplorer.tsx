@@ -439,30 +439,57 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   const duo = catalog?.local_duo ?? null;
   const squad = catalog?.ai_squad ?? [];
 
-  // C2-M03 + C2-L03: Shared localized fit formatter that NEVER claims "Fits VRAM" on CPU-only/RAM-only hardware!
-  const localizedFit = (fitLabel: string, placement?: string) => {
+  // M-02 + C2-M03 + C2-L03: Structured hardware-fit formatter evaluating `fit === 'too_heavy'` FIRST
+  // so incompatible models on CPU-only or smaller GPUs NEVER display "Fits RAM (CPU)" or "VRAM + RAM"!
+  const localizedFit = (fit: string | undefined, fitLabel: string, placement?: string) => {
     const lower = fitLabel.toLowerCase();
+    const isTooHeavy =
+      fit === 'too_heavy' ||
+      lower.includes('exige') ||
+      lower.includes('acima') ||
+      lower.includes('excede') ||
+      lower.includes('pesado');
+    if (isTooHeavy) {
+      if (lower.includes('gpu dedicada')) return t(fitLabel, 'Requires dedicated GPU');
+      if (lower.includes('vram/ram') || lower.includes('ram')) return t(fitLabel, 'Exceeds GPU/RAM');
+      return t(fitLabel, 'Exceeds GPU');
+    }
     const isCpuOnly =
+      (catalog?.effective_vram_gb ?? 0) <= 0 ||
       lower.includes('cpu') ||
-      (lower.includes('ram') && !lower.includes('vram')) ||
-      (catalog?.effective_vram_gb ?? 0) <= 0;
-    if (isCpuOnly) return t(fitLabel, 'Fits RAM (CPU)');
-    if (lower.includes('tier') || lower.includes('nvme') || placement === 'vram_ram_nvme') {
+      (lower.includes('ram') && !lower.includes('vram'));
+    if (isCpuOnly) {
+      return fit === 'tight'
+        ? t(fitLabel, 'Tight RAM fit (CPU)')
+        : t(fitLabel, 'Fits RAM (CPU)');
+    }
+    if (placement === 'vram_ram_nvme' || lower.includes('tier') || lower.includes('nvme')) {
       return t(fitLabel, 'VRAM + RAM/NVMe');
     }
-    if (lower.includes('híbrido') || lower.includes('ram') || placement === 'vram_ram') {
+    if (placement === 'vram_ram' || lower.includes('híbrido') || lower.includes('ram')) {
       return t(fitLabel, 'VRAM + RAM');
     }
-    if (lower.includes('excede') || lower.includes('pesado')) {
-      return t(fitLabel, 'Exceeds VRAM');
-    }
-    if (lower.includes('justo') || lower.includes('tight')) {
+    if (fit === 'tight' || lower.includes('justo') || lower.includes('tight')) {
       return t(fitLabel, 'Tight fit');
     }
-    if (lower.includes('ideal') || lower.includes('bom') || placement === 'vram_only') {
+    if (fit === 'ideal' || fit === 'good' || placement === 'vram_only') {
       return t(fitLabel, 'Fits VRAM');
     }
     return t(fitLabel, 'Compatible');
+  };
+
+  const localizedFitDetail = (m: ModelRecommendation) => {
+    if (locale !== 'en') return m.fit_detail_pt;
+    if (m.fit === 'too_heavy') {
+      return `Needs ~${m.total_vram_needed_gb.toFixed(1)} GB total memory — exceeds your current hardware budget.`;
+    }
+    if ((catalog?.effective_vram_gb ?? 0) <= 0) {
+      return `Runs on system RAM (CPU-only, ~${m.total_vram_needed_gb.toFixed(1)} GB weights + context).`;
+    }
+    if (m.ram_spill_gb > 0) {
+      return `~${m.size_gb.toFixed(1)} GB weights + ${m.kv_cache_gb.toFixed(1)} GB KV (~${m.ram_spill_gb.toFixed(1)} GB RAM spillover).`;
+    }
+    return `Fits in GPU VRAM (~${m.total_vram_needed_gb.toFixed(1)} GB weights + KV cache, 0 RAM spill).`;
   };
 
   return (
@@ -658,22 +685,32 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               </div>
             )}
 
-            {/* AutoResearch Local Tournament Winner (`M-10` backend-qualified activation!) */}
+            {/* AutoResearch Local Tournament Winner (`M-10` + `L-02` responsive long-identifier wrapping!) */}
             {autoRun && autoRun.winner_model && (
-              <div className="st-row" style={{ background: 'var(--eq-green-bg)', borderTop: '1px solid var(--eq-line)' }}>
-                <div style={{ minWidth: 0 }}>
+              <div
+                className="st-row"
+                style={{
+                  background: 'var(--eq-green-bg)',
+                  borderTop: '1px solid var(--eq-line)',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ minWidth: 0, flex: '1 1 220px', overflowWrap: 'anywhere' }}>
                   <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span>
+                    <span style={{ overflowWrap: 'anywhere' }}>
                       {t('Vencedor no torneio real da sua GPU:', 'Winner in your GPU shootout:')}{' '}
-                      <span className="mono">{autoRun.winner_model}</span>
+                      <span className="mono" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                        {autoRun.winner_model}
+                      </span>
                     </span>
                     {autoRun.winner_backend && (
-                      <span className="eq-pill blue" style={{ fontSize: 10 }}>
+                      <span className="eq-pill blue" style={{ fontSize: 10, flexShrink: 0 }}>
                         {autoRun.winner_backend}
                       </span>
                     )}
                   </div>
-                  <div className="st-row-sub">
+                  <div className="st-row-sub" style={{ overflowWrap: 'anywhere' }}>
                     {t(
                       autoRun.summary_pt,
                       `Empirical multi-backend winner: ${autoRun.winner_model}${autoRun.winner_backend ? ` via ${autoRun.winner_backend}` : ''} across ${autoRun.tasks_count} coding & JSON tasks.`
@@ -683,6 +720,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 <button
                   type="button"
                   className="eq-btn primary sm"
+                  style={{ flexShrink: 0 }}
                   disabled={busy === `inst_${autoRun.winner_model}` || job?.state === 'running'}
                   onClick={() =>
                     handleInstall(autoRun.winner_model, autoRun.winner_model, {
@@ -877,7 +915,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                          {pick.size_gb.toFixed(1)} GB · {localizedFit(pick.fit_label, pick.placement)}
+                          {pick.size_gb.toFixed(1)} GB · {localizedFit(pick.fit, pick.fit_label, pick.placement)}
                         </span>
                         {pick.active ? (
                           <span className="eq-pill green">{t('Ativo agora', 'Active now')}</span>
@@ -1042,7 +1080,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               }}
                             >
                               <span className={`eq-pill ${fitTone(m.fit)}`} style={{ fontSize: 10.5, padding: '1px 7px' }}>
-                                {localizedFit(m.fit_label, m.placement)}
+                                {localizedFit(m.fit, m.fit_label, m.placement)}
                               </span>
                               {m.recommended_backend === 'magnitude' && (
                                 <span className="eq-pill blue" style={{ fontSize: 10.5, padding: '1px 7px' }}>
@@ -1194,7 +1232,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               {/* Visual VRAM Budget Bar */}
                               <div style={{ marginTop: 10 }}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
-                                  <span>Memória estimada (pesos + contexto)</span>
+                                  <span>{t('Memória estimada (pesos + contexto)', 'Estimated memory (weights + context)')}</span>
                                   <span className="mono">{m.total_vram_needed_gb.toFixed(1)} GB</span>
                                 </div>
                                 <div style={{ display: 'flex', height: 6, borderRadius: 99, background: 'rgba(0,0,0,0.08)', overflow: 'hidden', gap: 1 }}>
@@ -1202,7 +1240,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                   {kvPct > 0 && <div style={{ width: `${kvPct}%`, background: '#0066ff' }} />}
                                 </div>
                                 <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 3 }}>
-                                  {m.fit_detail_pt}
+                                  {localizedFitDetail(m)}
                                 </div>
                               </div>
                             </div>
@@ -1279,7 +1317,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                   fontWeight: 500,
                                 }}
                               >
-                                Ver no Hugging Face <ExternalLink size={11} />
+                                {t('Ver no Hugging Face', 'View on Hugging Face')} <ExternalLink size={11} />
                               </a>
                             )}
                           </div>
@@ -1303,13 +1341,16 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   <input
                     className="eq-input"
                     style={{ paddingLeft: 30, width: '100%' }}
-                    placeholder="Buscar qualquer GGUF no Hugging Face (ex: bonsai, seed-coder, qwen3.8, mimo, glm)…"
+                    placeholder={t(
+                      'Buscar qualquer GGUF no Hugging Face (ex: bonsai, seed-coder, qwen3.8, mimo, glm)…',
+                      'Search any GGUF on Hugging Face (e.g. bonsai, seed-coder, qwen3.8, mimo, glm)…'
+                    )}
                     value={hfQuery}
                     onChange={(e) => setHfQuery(e.target.value)}
                   />
                 </div>
                 <button type="submit" className="eq-btn primary sm" disabled={searchingHf}>
-                  {searchingHf ? 'Buscando…' : 'Buscar HF'}
+                  {searchingHf ? t('Buscando…', 'Searching…') : t('Buscar HF', 'Search HF')}
                 </button>
                 {hfSearchResults && (
                   <button
@@ -1340,7 +1381,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               <div className="st-panel">
                 {gemsToDisplay.length === 0 ? (
                   <div className="eq-empty" style={{ padding: 24 }}>
-                    Nenhum GGUF retornado agora — clique em <strong>Scores</strong> acima para sincronizar ao vivo.
+                    {t(
+                      'Nenhum GGUF retornado agora — clique em Scores acima para sincronizar ao vivo.',
+                      'No GGUFs returned right now — click Scores above to sync live.'
+                    )}
                   </div>
                 ) : (
                   gemsToDisplay.map((g) => (
@@ -1350,15 +1394,15 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           <span className="st-row-title">{g.display_name}</span>
                           <span
                             className="eq-pill"
-                            style={{ background: 'rgba(109, 40, 217, 0.08)', color: '#6d28d9' }}
+                            style={{ background: 'rgba(109, 40, 217, 0.08)', color: 'var(--eq-accent-purple)' }}
                           >
                             Gem {g.gem_score}
                           </span>
-                          <span className={`eq-pill ${fitTone(g.fit)}`}>{g.fit_label}</span>
-                          {g.active && <span className="eq-pill green">Ativo</span>}
+                          <span className={`eq-pill ${fitTone(g.fit)}`}>{localizedFit(g.fit, g.fit_label)}</span>
+                          {g.active && <span className="eq-pill green">{t('Ativo', 'Active')}</span>}
                         </div>
                         <div className="st-row-sub" style={{ marginTop: 2 }}>
-                          {g.why_gem_pt}
+                          {t(g.why_gem_pt, `Community GGUF · Gem Score ${g.gem_score} · ${fmtCompact(g.downloads)} downloads.`)}
                         </div>
                         <div
                           style={{
@@ -1389,7 +1433,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             disabled={busy === `inst_${g.ollama_pull_ref}` || job?.state === 'running'}
                             onClick={() => handleInstall(g.ollama_pull_ref, g.display_name)}
                           >
-                            <Download size={12} /> {g.already_installed ? 'Usar' : 'Baixar'}
+                            <Download size={12} /> {g.already_installed ? t('Usar', 'Use') : t('Baixar', 'Download')}
                           </button>
                         )}
                       </div>

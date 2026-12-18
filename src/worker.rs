@@ -207,13 +207,13 @@ pub async fn check_candidate_cold_load_admission(
 ) -> std::result::Result<(), String> {
     let coder_cfg = cfg.local_engine.for_coder_role();
     let resident = engine.is_model_resident(&coder_cfg).await;
-    let hw = crate::config::detect_hardware();
-    let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
-    match evaluate_cold_load_ram_admission(cfg, resident, hw.ram_available_mb, vram_total) {
+    let fresh_ram = crate::config::fresh_ram_available_mb();
+    let vram_total = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
+    match evaluate_cold_load_ram_admission(cfg, resident, fresh_ram, vram_total) {
         Ok(()) => Ok(()),
         Err((min_ram, spill_mb)) => Err(format!(
             "RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB · spill ~{:.1} GB) para carregar `{}`",
-            hw.ram_available_mb as f64 / 1024.0,
+            fresh_ram as f64 / 1024.0,
             min_ram as f64 / 1024.0,
             spill_mb as f64 / 1024.0,
             coder_cfg.model
@@ -406,13 +406,13 @@ async fn acquire_local_queue_slot(
     if !already_loaded {
         let mut waited_checks = 0u8;
         loop {
-            let hw = crate::config::detect_hardware();
-            let vram_total = hw.gpu.as_ref().map(|g| g.vram_total_mb);
-            let Err((min_ram, spill_mb)) = evaluate_cold_load_ram_admission(cfg, false, hw.ram_available_mb, vram_total) else {
+            let fresh_ram = crate::config::fresh_ram_available_mb();
+            let vram_total = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
+            let Err((min_ram, spill_mb)) = evaluate_cold_load_ram_admission(cfg, false, fresh_ram, vram_total) else {
                 break;
             };
             // Fail fast when RAM deficit is large (> 2 GB short) so agents never stall for 25s+ and PC never freezes!
-            let deficit_mb = min_ram.saturating_sub(hw.ram_available_mb);
+            let deficit_mb = min_ram.saturating_sub(fresh_ram);
             if deficit_mb > 2048 || waited_checks >= 6 {
                 let advice = if spill_mb > 0 {
                     format!(
@@ -426,7 +426,7 @@ async fn acquire_local_queue_slot(
                 };
                 return Err(anyhow!(
                     "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB) para carregar o modelo local sem travar o PC. {advice}",
-                    hw.ram_available_mb as f64 / 1024.0,
+                    fresh_ram as f64 / 1024.0,
                     min_ram as f64 / 1024.0
                 ));
             }
@@ -436,7 +436,7 @@ async fn acquire_local_queue_slot(
                     0,
                     "guard",
                     Some("memory_guard"),
-                    &format!("RAM livre justa ({:.1} GB < {:.1} GB)", hw.ram_available_mb as f64 / 1024.0, min_ram as f64 / 1024.0),
+                    &format!("RAM livre justa ({:.1} GB < {:.1} GB)", fresh_ram as f64 / 1024.0, min_ram as f64 / 1024.0),
                     "Aguardando até 15s por folga de memória antes de subir o modelo local (proteção anti-crash).",
                     0,
                 );

@@ -1023,15 +1023,14 @@ export interface TaskRun {
   finished_at: string | null;
 }
 
+/** L-01 + H-01: Redacted public API response DTO (mirrors Rust `PublicLocalEngineConfig` — zero credentials!). */
 export interface LocalEngineConfig {
   mode: string;
   endpoint: string;
   model: string;
-  coder_model?: string | null;
-  coder_endpoint?: string | null;
-  coder_backend?: string | null;
-  /** Always redacted (`null`) in public HTTP API responses (`H-01`). */
-  api_key?: string | null;
+  coder_model: string | null;
+  coder_endpoint: string | null;
+  coder_backend: string | null;
   idle_unload_secs: number;
   llama_server_bin: string | null;
   model_path: string | null;
@@ -1042,6 +1041,12 @@ export interface LocalEngineConfig {
   spec_mtp: boolean;
   lazy_mode: string;
   extra_args: string[];
+}
+
+/** Credential-bearing update payload used exclusively for PUT `/api/config/local-engine`. */
+export interface LocalEngineConfigUpdate extends LocalEngineConfig {
+  api_key?: string | null;
+  coder_api_key?: string | null;
 }
 
 export interface McpSetupSnippets {
@@ -1226,6 +1231,7 @@ export interface LocalDuoPick {
   name: string;
   role_label_pt: string;
   size_gb: number;
+  fit?: string;
   fit_label: string;
   profile_match: number;
   why_pt: string;
@@ -2200,6 +2206,7 @@ export interface SuggestedRival {
   id: string;
   name: string;
   size_gb: number;
+  fit?: string;
   fit_label: string;
   tier: string;
   tagline: string;
@@ -2538,7 +2545,7 @@ export const api = {
     req<EngineRuntimeStatus>('/api/local-engine/start', { method: 'POST', body: '{}' }),
   localUnload: () =>
     req<{ unloaded: boolean }>('/api/local-engine/unload', { method: 'POST', body: '{}' }),
-  updateLocalConfig: (cfg: LocalEngineConfig) =>
+  updateLocalConfig: (cfg: LocalEngineConfigUpdate) =>
     req<{ local_engine: LocalEngineConfig; status: EngineRuntimeStatus }>(
       '/api/config/local-engine',
       { method: 'PUT', body: JSON.stringify(cfg) }

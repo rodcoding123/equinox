@@ -2568,13 +2568,13 @@ pub async fn start_arena_run(
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
                 // C2-H03: Participate in the unified GPU residency coordinator during Arena warmup!
                 if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(&ollama_base, model).await {
-                    let was_pre = gpu_guard.was_preloaded_externally;
+                    let preload_st = gpu_guard.preload_state;
                     let warm_ok = run_single_ollama_prompt(&client, &ollama_base, model, "Responda OK.", 8)
                         .await
                         .is_ok();
                     drop(gpu_guard);
                     if warm_ok {
-                        engine.record_ollama_load_succeeded(&ollama_base, model, was_pre).await;
+                        engine.record_ollama_load_succeeded(&ollama_base, model, preload_st).await;
                     }
                 }
                 Some(ctx)
@@ -2668,11 +2668,11 @@ pub async fn start_arena_run(
                     // C2-H03: Hold shared GPU residency read guard across every Arena local benchmark prompt!
                     let arena_res = match engine.acquire_external_ollama_guard(&ollama_base, model).await {
                         Ok(gpu_guard) => {
-                            let was_pre = gpu_guard.was_preloaded_externally;
+                            let preload_st = gpu_guard.preload_state;
                             let r = run_single_ollama_prompt(&client, &ollama_base, model, &task.prompt, max_tok).await;
                             drop(gpu_guard);
                             if r.is_ok() {
-                                engine.record_ollama_load_succeeded(&ollama_base, model, was_pre).await;
+                                engine.record_ollama_load_succeeded(&ollama_base, model, preload_st).await;
                             }
                             r
                         }

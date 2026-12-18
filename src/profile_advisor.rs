@@ -58,6 +58,8 @@ pub struct LocalDuoPick {
     pub name: String,
     pub role_label_pt: String,
     pub size_gb: f32,
+    #[serde(default)]
+    pub fit: String,
     pub fit_label: String,
     pub profile_match: u8,
     pub why_pt: String,
@@ -1004,6 +1006,7 @@ pub fn build_local_duo(
             format!("⚡ Rápido · {}", daily.placement.label_pt())
         },
         size_gb: daily.size_gb,
+        fit: daily.fit.clone(),
         fit_label: daily.fit_label.clone(),
         profile_match: daily.profile_match,
         why_pt: if daily_is_pure_vram {
@@ -1035,6 +1038,7 @@ pub fn build_local_duo(
             "⚖️ Equilibrado · Código/Agentes".into()
         },
         size_gb: h.size_gb,
+        fit: h.fit.clone(),
         fit_label: h.fit_label.clone(),
         profile_match: h.profile_match,
         why_pt: h.tagline.clone(),
@@ -1055,6 +1059,7 @@ pub fn build_local_duo(
             "🧠 Capacidade Máxima".into()
         },
         size_gb: mc.size_gb,
+        fit: mc.fit.clone(),
         fit_label: mc.fit_label.clone(),
         profile_match: mc.profile_match,
         why_pt: mc.tagline.clone(),

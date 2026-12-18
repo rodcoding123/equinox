@@ -8,10 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::{RwLock, broadcast};
+
+static NEXT_INSTALL_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_install_job_id() -> u64 {
+    NEXT_INSTALL_JOB_ID.fetch_add(1, Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallJobState {
@@ -19,6 +26,8 @@ pub struct InstallJobState {
     pub percent: u8,
     pub step: String,
     pub message: String,
+    #[serde(default)]
+    pub job_id: u64,
 }
 
 impl Default for InstallJobState {
@@ -28,6 +37,7 @@ impl Default for InstallJobState {
             percent: 0,
             step: String::new(),
             message: String::new(),
+            job_id: 0,
         }
     }
 }
@@ -107,13 +117,22 @@ pub const MAGNITUDE_PRIVACY_NOTE_EN: &str =
     "Transparency: Magnitude sends an hourly install-ID & hardware check. For 100% offline zero-telemetry inference, keep Ollama or llama-server.";
 
 /// M-06 + C2-M04: Ensures an explicit `coder_backend` hint agrees with the SINGLE canonical
-/// endpoint classification (`backend_kind_for_endpoint`) — zero contradictory combinations!
+/// endpoint classification (`backend_kind_for_endpoint`) — rejecting contradictory well-known
+/// presets (`:11434/inference/v1` vs `magnitude`, `:10100` vs `ollama`, etc.) while still permitting
+/// custom loopback ports for Ollama / llama-server / LM Studio (`M-06`)!
 pub fn validate_backend_endpoint_consistency(backend: &str, endpoint: &str) -> Result<()> {
     let want = backend.trim().to_ascii_lowercase();
     let classified = config::LocalEngineConfig::backend_kind_for_endpoint(endpoint, "external");
     match want.as_str() {
-        "magnitude" | "ollama" | "llama-server" | "lm-studio" => {
-            if classified != want {
+        "magnitude" => {
+            if classified != "magnitude" {
+                return Err(anyhow!(
+                    "Inconsistência Dual-Lane: backend `magnitude` não corresponde ao endpoint `{endpoint}` (classificado como `{classified}` — use `:10100` ou `/inference/v1`)."
+                ));
+            }
+        }
+        "ollama" | "llama-server" | "lm-studio" => {
+            if classified != want && classified != "custom" {
                 return Err(anyhow!(
                     "Inconsistência Dual-Lane: backend `{want}` não corresponde ao endpoint `{endpoint}` (classificado como `{classified}`)."
                 ));
@@ -202,16 +221,29 @@ pub async fn configure_dual_lane(
                     let t = cm.trim();
                     c.local_engine.coder_model = if t.is_empty() { None } else { Some(t.to_string()) };
                 }
-                // M-06: Changing `coder_backend` without an explicit `coder_endpoint` ALWAYS updates
-                // to the new backend's canonical endpoint instead of preserving a stale endpoint!
+                // M-06 + M-03: Changing `coder_backend` without an explicit `coder_endpoint` ALWAYS updates
+                // to the new backend's canonical endpoint. Switching to `"custom"` without an explicit endpoint
+                // ONLY preserves an existing endpoint if the lane was ALREADY `"custom"`!
                 if let Some(ref cep) = norm_coder_ep {
                     c.local_engine.coder_endpoint = Some(cep.clone());
                 } else if let Some(ref b) = norm_coder_backend {
                     if let Some(default_ep) = config::LocalEngineConfig::default_endpoint_for_backend(b) {
                         c.local_engine.coder_endpoint = Some(default_ep.to_string());
                     } else if b == "custom" {
-                        // Keep existing custom endpoint ONLY if one is already set; otherwise require explicit URL!
-                        if c.local_engine.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                        let already_custom = c
+                            .local_engine
+                            .coder_backend
+                            .as_deref()
+                            .map(|cb| cb.eq_ignore_ascii_case("custom"))
+                            .unwrap_or(false);
+                        let has_ep = c
+                            .local_engine
+                            .coder_endpoint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some();
+                        if !already_custom || !has_ep {
                             return Err(anyhow!(
                                 "Backend `custom` exige informar um `coder_endpoint` explícito."
                             ));
@@ -832,6 +864,7 @@ pub async fn install_or_activate_model_with_backend(
             percent: 100,
             step,
             message: msg,
+            job_id: 0,
         };
         publish_instant_activation_result(&job, &tx, &done).await;
         let _ = db.log_event(
@@ -845,7 +878,7 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // Validate optional explicit Ollama endpoint override (`C2-M08`, strictly loopback!)
+    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06`, strictly loopback!)
     let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => {
             let norm = validate_local_http_endpoint(ep, true)?;
@@ -854,6 +887,9 @@ pub async fn install_or_activate_model_with_backend(
         }
         None => "http://127.0.0.1:11434/v1".to_string(),
     };
+    let target_ollama_origin = crate::llm::endpoint_origin_base(&target_ollama_ep)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let is_default_ollama_origin = target_ollama_origin.eq_ignore_ascii_case("http://127.0.0.1:11434");
     let should_reconcile_coder_to_ollama = norm_hint.as_deref() == Some("ollama");
 
     let spec = if let Some(found) = catalog_spec {
@@ -863,11 +899,13 @@ pub async fn install_or_activate_model_with_backend(
         if !safe_ref {
             return Err(anyhow!("Identificador de modelo inválido: `{model_id}`."));
         }
-        let bin = which_binary("ollama").ok_or_else(|| {
-            anyhow!("Modelo `{model_id}` não encontrado no catálogo e Ollama não está instalado.")
-        })?;
-        ensure_ollama_running(&bin).await?;
-        let existing = detect_ollama_models().await;
+        if is_default_ollama_origin {
+            let bin = which_binary("ollama").ok_or_else(|| {
+                anyhow!("Modelo `{model_id}` não encontrado no catálogo e Ollama não está instalado.")
+            })?;
+            ensure_ollama_running(&bin).await?;
+        }
+        let existing = detect_ollama_models_at(&target_ollama_origin).await;
         if let Some(matched) = existing.iter().find(|im| {
             im.eq_ignore_ascii_case(trimmed)
                 || im.to_ascii_lowercase().starts_with(&format!("{}:", trimmed.to_ascii_lowercase()))
@@ -876,7 +914,7 @@ pub async fn install_or_activate_model_with_backend(
             {
                 let mut cfg = cfg_lock.write().await;
                 cfg.mutate_locked(|c| {
-                    // C2-H01 + C2-M08: Central origin-safe endpoint setter + honor shootout Ollama endpoint & coder lane!
+                    // C2-H01 + C2-M08 + M-06: Central origin-safe endpoint setter + honor shootout Ollama endpoint & coder lane!
                     c.local_engine.set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
                     c.local_engine.model = matched.clone();
                     if should_reconcile_coder_to_ollama {
@@ -885,14 +923,13 @@ pub async fn install_or_activate_model_with_backend(
                     Ok(())
                 })?;
             }
-            EquinoxConfig::invalidate_quota_caches();
-            crate::warm_cache::evict_prefix("setup");
-            crate::warm_cache::evict_prefix("models:");
+            crate::warm_cache::evict_local_engine_caches();
             let done = InstallJobState {
                 state: "done".to_string(),
                 percent: 100,
                 step: "Ativado!".to_string(),
                 message: format!("{matched} agora é sua IA local ativa (via Ollama em {target_ollama_ep})."),
+                job_id: 0,
             };
             publish_instant_activation_result(&job, &tx, &done).await;
             let _ = db.log_event("engine", "local", &format!("Modelo ativo: {matched}"), &target_ollama_ep, 0, 0);
@@ -960,8 +997,11 @@ pub async fn install_or_activate_model_with_backend(
                     {
                         let mut cfg = cfg_lock.write().await;
                         cfg.mutate_locked(|c| {
-                            c.local_engine.mode = "managed_llama_server".to_string();
-                            c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                            // H-01: Route managed endpoint change through credential-clearing setter!
+                            c.local_engine.set_primary_endpoint(
+                                "http://127.0.0.1:8080/v1".to_string(),
+                                Some("managed_llama_server"),
+                            );
                             c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
                             c.local_engine.llama_server_bin =
                                 Some(llama_bin.to_string_lossy().replace('\\', "/"));
@@ -973,15 +1013,17 @@ pub async fn install_or_activate_model_with_backend(
                             Ok(())
                         })?;
                     }
+                    crate::warm_cache::evict_local_engine_caches();
                     let done = InstallJobState {
                         state: "done".to_string(),
                         percent: 100,
                         step: "Ativado!".to_string(),
                         message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda na GPU).".to_string(),
+                        job_id: 0,
                     };
-                    *job.write().await = done.clone();
+                    // M-09: Never overwrite an unrelated active download job!
+                    publish_instant_activation_result(&job, &tx, &done).await;
                     let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server CUDA", 0, 0);
-                    let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
                     return Ok(done);
                 }
             }
@@ -989,22 +1031,23 @@ pub async fn install_or_activate_model_with_backend(
         return start_qwen4_install(cfg_lock, engine, job, db, tx).await;
     }
 
-    // Ollama model path
-    let bin = which_binary("ollama").ok_or_else(|| {
-        anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
-    })?;
+    // Ollama model path (`M-06`: strictly target `target_ollama_origin`!)
+    if is_default_ollama_origin {
+        let bin = which_binary("ollama").ok_or_else(|| {
+            anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
+        })?;
+        ensure_ollama_running(&bin).await?;
+    }
 
-    ensure_ollama_running(&bin).await?;
-
-    // Check if already installed -> activate instantaneously!
-    let existing = detect_ollama_models().await;
+    // Check if already installed on target origin -> activate instantaneously!
+    let existing = detect_ollama_models_at(&target_ollama_origin).await;
     if let Some(matched) = existing.iter().find(|im| {
         im.as_str() == spec.source_ref || im.starts_with(&format!("{}:", spec.source_ref))
     }) {
         {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                // C2-H01 + C2-M08: Clear stale primary credentials on origin change & reconcile coder lane when Ollama explicitly selected!
+                // C2-H01 + C2-M08 + M-06: Clear stale primary credentials on origin change & reconcile coder lane when Ollama explicitly selected!
                 c.local_engine.set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
                 c.local_engine.model = matched.clone();
                 if should_reconcile_coder_to_ollama {
@@ -1013,26 +1056,27 @@ pub async fn install_or_activate_model_with_backend(
                 Ok(())
             })?;
         }
-        EquinoxConfig::invalidate_quota_caches();
-        crate::warm_cache::evict_prefix("setup");
-        crate::warm_cache::evict_prefix("models:");
+        crate::warm_cache::evict_local_engine_caches();
         let done = InstallJobState {
             state: "done".to_string(),
             percent: 100,
             step: "Ativado!".to_string(),
             message: format!("{} já estava baixado e agora é sua IA local ativa.", spec.name),
+            job_id: 0,
         };
         publish_instant_activation_result(&job, &tx, &done).await;
         let _ = db.log_event("engine", "local", &format!("Modelo ativo: {}", spec.name), matched, 0, 0);
         return Ok(done);
     }
 
-    // C2-M11: Reserve installation state atomically under a SINGLE write lock so concurrent pulls never race!
+    // C2-M11 + M-09: Reserve installation state atomically under a SINGLE write lock with unique `job_id`!
+    let my_job_id = next_install_job_id();
     let initial = InstallJobState {
         state: "running".to_string(),
         percent: 2,
         step: format!("Iniciando download de {}…", spec.name),
         message: format!("Baixando via Ollama (~{:.0} GB). Você pode continuar usando o app.", spec.size_gb),
+        job_id: my_job_id,
     };
     {
         let mut cur = job.write().await;
@@ -1044,97 +1088,172 @@ pub async fn install_or_activate_model_with_backend(
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
     tokio::spawn(async move {
-        let client = reqwest::Client::builder().build().unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let pull_url = format!("{}/api/pull", target_ollama_origin.trim_end_matches('/'));
         let mut resp = match client
-            .post("http://127.0.0.1:11434/api/pull")
+            .post(&pull_url)
             .json(&json!({ "name": spec.source_ref, "stream": true }))
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                set_job_error(&job, &tx, format!("Ollama recusou o download (HTTP {}).", r.status())).await;
+                set_job_error_owned(&job, &tx, my_job_id, format!("Ollama recusou o download (HTTP {}).", r.status())).await;
                 return;
             }
             Err(e) => {
-                set_job_error(&job, &tx, format!("Falha ao conectar no Ollama: {e}")).await;
+                set_job_error_owned(&job, &tx, my_job_id, format!("Falha ao conectar no Ollama ({pull_url}): {e}")).await;
                 return;
             }
         };
 
         let mut buf = String::new();
         let mut last_emit = Instant::now();
+        let mut saw_success = false;
 
-        while let Ok(Some(bytes)) = resp.chunk().await {
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf = buf[nl + 1..].to_string();
-                if line.is_empty() {
-                    continue;
+        // M-10: Explicitly handle stream chunk errors & require a terminal `status == "success"` frame!
+        loop {
+            match resp.chunk().await {
+                Ok(Some(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(nl) = buf.find('\n') {
+                        let line = buf[..nl].trim().to_string();
+                        buf = buf[nl + 1..].to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                                set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+                                return;
+                            }
+                            let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("Baixando…");
+                            if status == "success" {
+                                saw_success = true;
+                            }
+                            let total = v.get("total").and_then(|n| n.as_u64()).unwrap_or(0);
+                            let completed = v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0);
+                            let pct = if total > 0 {
+                                ((completed as f64 / total as f64) * 95.0).clamp(3.0, 96.0) as u8
+                            } else if status == "success" {
+                                99
+                            } else {
+                                5
+                            };
+                            if last_emit.elapsed() > Duration::from_millis(650) || status == "success" {
+                                last_emit = Instant::now();
+                                let msg = if total > 0 {
+                                    format!(
+                                        "{:.1} GB de {:.1} GB — {}",
+                                        completed as f64 / 1e9,
+                                        total as f64 / 1e9,
+                                        status
+                                    )
+                                } else {
+                                    status.to_string()
+                                };
+                                set_job_progress_owned(&job, &tx, my_job_id, pct, &format!("Baixando {}…", spec.name), &msg).await;
+                            }
+                        }
+                    }
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                        set_job_error(&job, &tx, format!("Erro no Ollama: {err}")).await;
-                        return;
-                    }
-                    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("Baixando…");
-                    let total = v.get("total").and_then(|n| n.as_u64()).unwrap_or(0);
-                    let completed = v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0);
-                    let pct = if total > 0 {
-                        ((completed as f64 / total as f64) * 95.0).clamp(3.0, 96.0) as u8
-                    } else if status == "success" {
-                        99
-                    } else {
-                        5
-                    };
-                    if last_emit.elapsed() > Duration::from_millis(650) || status == "success" {
-                        last_emit = Instant::now();
-                        let msg = if total > 0 {
-                            format!(
-                                "{:.1} GB de {:.1} GB — {}",
-                                completed as f64 / 1e9,
-                                total as f64 / 1e9,
-                                status
-                            )
-                        } else {
-                            status.to_string()
-                        };
-                        set_job_progress(&job, &tx, pct, &format!("Baixando {}…", spec.name), &msg).await;
-                    }
+                Ok(None) => break,
+                Err(e) => {
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!("Download do Ollama interrompido durante a transferência: {e}"),
+                    )
+                    .await;
+                    return;
                 }
             }
         }
+        let trailing = buf.trim();
+        if !trailing.is_empty() {
+            if let Ok(v) = serde_json::from_str::<Value>(trailing) {
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+                    return;
+                }
+                if v.get("status").and_then(|s| s.as_str()) == Some("success") {
+                    saw_success = true;
+                }
+            }
+        }
+        if !saw_success {
+            set_job_error_owned(
+                &job,
+                &tx,
+                my_job_id,
+                format!(
+                    "Download de {} terminou sem confirmação `success` do Ollama em {target_ollama_origin} — ativação cancelada.",
+                    spec.name
+                ),
+            )
+            .await;
+            return;
+        }
 
-        // Activate freshly pulled model!
-        // M19-02: Propagate config persistence errors into InstallJobState instead of reporting false success!
+        // M-10 + M-06: Verify exact installed model on `target_ollama_origin` BEFORE activating!
+        let post_pull_models = detect_ollama_models_at(&target_ollama_origin).await;
+        let verified_tag = post_pull_models
+            .iter()
+            .find(|im| {
+                im.eq_ignore_ascii_case(&spec.source_ref)
+                    || (!spec.source_ref.contains(':')
+                        && im.eq_ignore_ascii_case(&format!("{}:latest", spec.source_ref)))
+            })
+            .cloned();
+        let Some(final_model_tag) = verified_tag else {
+            set_job_error_owned(
+                &job,
+                &tx,
+                my_job_id,
+                format!(
+                    "Download de {} não foi confirmado em {target_ollama_origin}/api/tags — ativação cancelada.",
+                    spec.source_ref
+                ),
+            )
+            .await;
+            return;
+        };
+
+        // Activate freshly pulled model on the EXACT winning origin & reconcile coder lane (`M-06`)!
         {
             let mut cfg = cfg_lock.write().await;
             if let Err(e) = cfg.mutate_locked(|c| {
                 c.local_engine
-                    .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
-                c.local_engine.model = spec.source_ref.clone();
+                    .set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
+                c.local_engine.model = final_model_tag.clone();
+                if should_reconcile_coder_to_ollama {
+                    c.local_engine.clear_coder_lane();
+                }
                 Ok(())
             }) {
-                let failed = InstallJobState {
-                    state: "error".to_string(),
-                    percent: 95,
-                    step: "Erro ao salvar configuração".to_string(),
-                    message: format!(
+                set_job_error_owned(
+                    &job,
+                    &tx,
+                    my_job_id,
+                    format!(
                         "{} foi baixado, mas falhou ao persistir a ativação em config.toml: {e}",
                         spec.name
                     ),
-                };
-                *job.write().await = failed.clone();
+                )
+                .await;
                 let _ = db.log_event(
                     "engine",
                     "local",
                     &format!("Falha ao ativar {}", spec.name),
-                    &failed.message,
+                    &format!("{e}"),
                     0,
                     0,
                 );
-                let _ = tx.send(json!({"type": "setup_updated", "data": failed}).to_string());
                 return;
             }
         }
@@ -1146,14 +1265,11 @@ pub async fn install_or_activate_model_with_backend(
             percent: 100,
             step: "Pronto!".to_string(),
             message: format!("{} instalado e ativado como sua IA local gratuita!", spec.name),
+            job_id: my_job_id,
         };
-        *job.write().await = done.clone();
-        crate::warm_cache::evict_prefix("setup:");
-        crate::warm_cache::evict_prefix("models:");
-        crate::warm_cache::evict_prefix("profile:");
-        crate::warm_cache::evict_prefix("topology");
-        let _ = db.log_event("engine", "local", &format!("{} instalado e ativo", spec.name), &spec.source_ref, 0, 0);
-        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+        set_job_done_owned(&job, &tx, my_job_id, done).await;
+        crate::warm_cache::evict_local_engine_caches();
+        let _ = db.log_event("engine", "local", &format!("{} instalado e ativo", spec.name), &final_model_tag, 0, 0);
         notify::send_desktop_notification(
             "Equinox — IA Local pronta!",
             &format!("{} instalado e pronto para uso gratuito.", spec.name),
@@ -1173,7 +1289,7 @@ pub async fn uninstall_model(
     db: Db,
     tx: broadcast::Sender<String>,
 ) -> Result<Value> {
-    uninstall_model_with_backend(model_id, None, cfg_lock, engine, db, tx).await
+    uninstall_model_with_backend(model_id, None, None, cfg_lock, engine, db, tx).await
 }
 
 /// C2-H07: Exhaustive allowlist of uninstallable backends — rejects Magnitude, LM Studio,
@@ -1241,14 +1357,16 @@ fn resolve_exact_ollama_uninstall_tag(
     ))
 }
 
-/// H-05 + C2-H07: Exhaustively validated, backend-qualified disk uninstaller:
+/// H-05 + C2-H07 + H-06: Exhaustively validated, backend- & origin-qualified disk uninstaller:
 /// - Rejects Magnitude and all non-allowlisted backends server-side.
+/// - Honors explicit loopback Ollama `endpoint_hint` (rejecting non-loopback or incompatible origins).
 /// - Permits managed Qwen4 directory removal ONLY for the exact managed catalog record (NO `fable-5` substring!).
-/// - Requires an exact unambiguous Ollama inventory match before deletion.
-/// - Reconciles BOTH primary AND coder configurations following deletion!
+/// - Requires an exact unambiguous Ollama inventory match on the exact target origin before deletion.
+/// - Reconciles ONLY lanes whose active backend + origin + model actually match the deleted target!
 pub async fn uninstall_model_with_backend(
     model_id: &str,
     backend_hint: Option<&str>,
+    endpoint_hint: Option<&str>,
     cfg_lock: Arc<RwLock<EquinoxConfig>>,
     engine: LocalEngineManager,
     db: Db,
@@ -1294,8 +1412,14 @@ pub async fn uninstall_model_with_backend(
     };
 
     let (removed_label, freed_gb) = if is_qwen4_managed {
+        if endpoint_hint.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            return Err(anyhow!(
+                "Remoção do modelo gerenciado Qwen4 não aceita endpoint personalizado."
+            ));
+        }
         let _ = engine.unload_managed().await;
         let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+        let models_dir_norm = models_dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         let bytes = dir_size_bytes(&models_dir);
         if models_dir.exists() {
             std::fs::remove_dir_all(&models_dir)
@@ -1304,41 +1428,87 @@ pub async fn uninstall_model_with_backend(
         {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                let was_active = c
-                    .local_engine
-                    .model_path
-                    .as_deref()
-                    .map(|p| p.to_ascii_lowercase().contains("qwen4-fable5"))
+                // H-06: Match ONLY exact managed Qwen4 paths/records — NEVER substring `contains("fable-5")`!
+                let path_in_removed_dir = |opt: Option<&str>| -> bool {
+                    opt.map(|p| {
+                        let norm = p.replace('\\', "/").to_ascii_lowercase();
+                        norm.starts_with(&models_dir_norm) || norm.contains("/models/qwen4-fable5/")
+                    })
                     .unwrap_or(false)
-                    || c.local_engine.model.to_ascii_lowercase().contains("fable-5");
-                c.local_engine.model_path = None;
-                c.local_engine.ple_path = None;
-                if was_active {
+                };
+                let model_path_matches = path_in_removed_dir(c.local_engine.model_path.as_deref());
+                let ple_path_matches = path_in_removed_dir(c.local_engine.ple_path.as_deref());
+                let primary_is_managed_qwen4 = c.local_engine.mode == "managed_llama_server"
+                    && (model_path_matches
+                        || c.local_engine
+                            .model
+                            .eq_ignore_ascii_case("Qwen4-35B-A3B-Fable-5-Coding-Distilled")
+                        || c.local_engine.model.eq_ignore_ascii_case("qwen4-fable5"));
+                if model_path_matches {
+                    c.local_engine.model_path = None;
+                }
+                if ple_path_matches {
+                    c.local_engine.ple_path = None;
+                }
+                if primary_is_managed_qwen4 {
                     c.local_engine
                         .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
                     c.local_engine.model.clear();
                 }
-                if c.local_engine
-                    .coder_model
+                let coder_is_managed_qwen4 = c
+                    .local_engine
+                    .coder_backend
                     .as_deref()
-                    .map(|m| m.eq_ignore_ascii_case("qwen4-fable5") || m.to_ascii_lowercase().contains("fable-5"))
+                    .map(|b| matches!(b.to_ascii_lowercase().as_str(), "llama-server" | "llama_server_qwen4"))
                     .unwrap_or(false)
-                {
+                    && c.local_engine
+                        .coder_model
+                        .as_deref()
+                        .map(|m| {
+                            m.eq_ignore_ascii_case("Qwen4-35B-A3B-Fable-5-Coding-Distilled")
+                                || m.eq_ignore_ascii_case("qwen4-fable5")
+                        })
+                        .unwrap_or(false);
+                if coder_is_managed_qwen4 {
                     c.local_engine.clear_coder_lane();
                 }
                 Ok(())
             })?;
         }
+        crate::warm_cache::evict_local_engine_caches();
         (
             "Qwen4 35B Coding (Fable-5)".to_string(),
             (bytes as f64 / 1e9 * 10.0).round() / 10.0,
         )
     } else {
-        let bin = which_binary("ollama")
-            .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
-        ensure_ollama_running(&bin).await?;
+        // H-06: Honor explicit loopback Ollama endpoint or reject incompatible endpoint-qualified deletion!
+        let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ep) => {
+                let norm = validate_local_http_endpoint(ep, true)?;
+                let kind = config::LocalEngineConfig::backend_kind_for_endpoint(&norm, "external");
+                if kind == "magnitude" || kind == "llama-server" || kind == "lm-studio" {
+                    return Err(anyhow!(
+                        "Remoção via Ollama bloqueada para o endpoint `{norm}` (classificado como `{kind}`)."
+                    ));
+                }
+                norm
+            }
+            None => "http://127.0.0.1:11434/v1".to_string(),
+        };
+        let target_ollama_origin = crate::llm::endpoint_origin_base(&target_ollama_ep)
+            .ok_or_else(|| anyhow!("Endpoint Ollama inválido para desinstalação: `{target_ollama_ep}`."))?;
+        let is_default_ollama = target_ollama_origin.eq_ignore_ascii_case("http://127.0.0.1:11434");
 
-        let existing = detect_ollama_models().await;
+        let bin = if is_default_ollama {
+            let b = which_binary("ollama")
+                .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
+            ensure_ollama_running(&b).await?;
+            Some(b)
+        } else {
+            None
+        };
+
+        let existing = detect_ollama_models_at(&target_ollama_origin).await;
         let target_ref = ollama_spec
             .as_ref()
             .map(|s| s.source_ref.as_str())
@@ -1350,24 +1520,31 @@ pub async fn uninstall_model_with_backend(
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
+        let del_url = format!("{}/api/delete", target_ollama_origin.trim_end_matches('/'));
         let del_resp = client
-            .delete("http://127.0.0.1:11434/api/delete")
+            .delete(&del_url)
             .json(&json!({ "name": exact_tag }))
             .send()
             .await;
 
         let api_ok = del_resp.as_ref().map(|r| r.status().is_success()).unwrap_or(false);
         if !api_ok {
-            let out = Command::new(&bin)
-                .args(["rm", &exact_tag])
-                .output()
-                .await
-                .context("Falha ao executar `ollama rm`")?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(ref b) = bin {
+                let out = Command::new(b)
+                    .args(["rm", &exact_tag])
+                    .output()
+                    .await
+                    .context("Falha ao executar `ollama rm`")?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(anyhow!(
+                        "Não foi possível desinstalar `{exact_tag}` no Ollama: {}",
+                        stderr.trim()
+                    ));
+                }
+            } else {
                 return Err(anyhow!(
-                    "Não foi possível desinstalar `{exact_tag}` no Ollama: {}",
-                    stderr.trim()
+                    "Não foi possível desinstalar `{exact_tag}` em `{del_url}`."
                 ));
             }
         }
@@ -1381,26 +1558,35 @@ pub async fn uninstall_model_with_backend(
         {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                let was_active = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
+                // H-06: Reconcile primary ONLY if primary's active origin + backend ACTUALLY match the deleted Ollama target!
+                let primary_origin = crate::llm::endpoint_origin_base(&c.local_engine.endpoint);
+                let primary_is_target_ollama = c.local_engine.mode != "managed_llama_server"
+                    && primary_origin
+                        .as_deref()
+                        .map(|o| o.eq_ignore_ascii_case(&target_ollama_origin))
+                        .unwrap_or(false);
+                let primary_model_matches = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
                     || c.local_engine.model.eq_ignore_ascii_case(trimmed)
                     || c.local_engine.model.eq_ignore_ascii_case(target_ref);
-                if was_active {
+                if primary_is_target_ollama && primary_model_matches {
                     c.local_engine.model.clear();
                 }
-                // C2-H07: Reconcile coder lane as well if the deleted Ollama model was configured as coder!
-                let coder_was_ollama = c
-                    .local_engine
-                    .coder_backend
-                    .as_deref()
-                    .map(|b| b.eq_ignore_ascii_case("ollama"))
-                    .unwrap_or_else(|| {
-                        c.local_engine
-                            .coder_endpoint
-                            .as_deref()
-                            .map(config::LocalEngineConfig::is_ollama_endpoint)
-                            .unwrap_or(true)
-                    });
-                let coder_matched = coder_was_ollama
+
+                // H-06: Reconcile coder lane ONLY if the effective coder lane resolves to the exact deleted Ollama origin!
+                let effective_coder = c.local_engine.for_coder_role();
+                let coder_origin = crate::llm::endpoint_origin_base(&effective_coder.endpoint);
+                let coder_is_target_ollama = c.local_engine.coder_model.is_some()
+                    && effective_coder.mode != "managed_llama_server"
+                    && coder_origin
+                        .as_deref()
+                        .map(|o| o.eq_ignore_ascii_case(&target_ollama_origin))
+                        .unwrap_or(false)
+                    && c.local_engine
+                        .coder_backend
+                        .as_deref()
+                        .map(|b| b.eq_ignore_ascii_case("ollama"))
+                        .unwrap_or(primary_is_target_ollama);
+                let coder_matched = coder_is_target_ollama
                     && c.local_engine
                         .coder_model
                         .as_deref()
@@ -1416,11 +1602,11 @@ pub async fn uninstall_model_with_backend(
                 Ok(())
             })?;
         }
-        EquinoxConfig::invalidate_quota_caches();
+        crate::warm_cache::evict_local_engine_caches();
         (friendly, (est_gb * 10.0).round() / 10.0)
     };
 
-    // If active model was cleared, fall back smoothly to the best remaining installed model
+    // If active model was cleared, fall back smoothly to the best remaining installed model (`H-01`: origin-safe setter!)
     let remaining_ollama = if which_binary("ollama").is_some() {
         detect_ollama_models().await
     } else {
@@ -1432,12 +1618,14 @@ pub async fn uninstall_model_with_backend(
             cfg.mutate_locked(|c| {
                 if c.local_engine.model.trim().is_empty() {
                     if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
-                        c.local_engine.mode = "auto".to_string();
-                        c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                        c.local_engine
+                            .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
                         c.local_engine.model = best;
                     } else if has_qwen4_fable_files() {
-                        c.local_engine.mode = "managed_llama_server".to_string();
-                        c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                        c.local_engine.set_primary_endpoint(
+                            "http://127.0.0.1:8080/v1".to_string(),
+                            Some("managed_llama_server"),
+                        );
                         c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
                     }
                 }
@@ -1527,24 +1715,26 @@ pub async fn start_qwen4_install(
     db: Db,
     tx: broadcast::Sender<String>,
 ) -> Result<InstallJobState> {
-    {
-        let cur = job.read().await;
-        if cur.state == "running" {
-            return Ok(cur.clone());
-        }
-    }
-
     let uvx = which_binary("uvx").or_else(|| which_binary("hf")).ok_or_else(|| {
         anyhow!("Não encontrei `uvx` nem `hf` para baixar do Hugging Face. Instale `uv` ou escolha Qwen 4 via Ollama.")
     })?;
 
+    // M-09: Reserve installation job atomically under a SINGLE write lock with unique `job_id`!
+    let my_job_id = next_install_job_id();
     let initial = InstallJobState {
         state: "running".to_string(),
         percent: 5,
         step: "Preparando motor CUDA e modelo Qwen4-35B…".to_string(),
         message: "Tudo será instalado dentro de ~/.equinox sem alterar seu sistema.".to_string(),
+        job_id: my_job_id,
     };
-    *job.write().await = initial.clone();
+    {
+        let mut cur = job.write().await;
+        if cur.state == "running" {
+            return Ok(cur.clone());
+        }
+        *cur = initial.clone();
+    }
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
     tokio::spawn(async move {
@@ -1554,9 +1744,10 @@ pub async fn start_qwen4_install(
         // Step 1: Ensure llama-server binary exists (auto-download official release if missing!)
         let mut llama_bin = find_llama_server_bin(&cfg_snapshot);
         if llama_bin.is_none() {
-            set_job_progress(
+            set_job_progress_owned(
                 &job,
                 &tx,
+                my_job_id,
                 12,
                 "Baixando motor oficial llama-server (CUDA)…",
                 "Obtendo última versão oficial de ggml-org/llama.cpp para sua placa de vídeo.",
@@ -1565,9 +1756,10 @@ pub async fn start_qwen4_install(
             match auto_install_llama_server(&hw).await {
                 Ok(p) => llama_bin = Some(p),
                 Err(e) => {
-                    set_job_error(
+                    set_job_error_owned(
                         &job,
                         &tx,
+                        my_job_id,
                         format!("Falha ao baixar llama-server automático: {e}. Dica: use o Qwen 4 via Ollama (1 clique)!"),
                     )
                     .await;
@@ -1578,7 +1770,7 @@ pub async fn start_qwen4_install(
 
         let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
         if let Err(e) = std::fs::create_dir_all(&models_dir) {
-            set_job_error(&job, &tx, format!("Erro ao criar pasta: {e}")).await;
+            set_job_error_owned(&job, &tx, my_job_id, format!("Erro ao criar pasta: {e}")).await;
             return;
         }
         let dir_str = models_dir.to_string_lossy().to_string();
@@ -1589,9 +1781,10 @@ pub async fn start_qwen4_install(
             .unwrap_or(false);
 
         // Step 2: Fine-tune GGUF
-        set_job_progress(
+        set_job_progress_owned(
             &job,
             &tx,
+            my_job_id,
             30,
             "Baixando Qwen4-35B Coding (Fable-5 IQ4_XS)…",
             "Arquivo principal (~14 GB). Você pode minimizar ou continuar usando o Equinox.",
@@ -1614,16 +1807,17 @@ pub async fn start_qwen4_install(
             Ok(out) if out.status.success() => {}
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr);
-                set_job_error(
+                set_job_error_owned(
                     &job,
                     &tx,
+                    my_job_id,
                     format!("Falha ao baixar Qwen4 GGUF: {}", err.chars().take(260).collect::<String>()),
                 )
                 .await;
                 return;
             }
             Err(e) => {
-                set_job_error(&job, &tx, format!("Erro ao executar downloader: {e}")).await;
+                set_job_error_owned(&job, &tx, my_job_id, format!("Erro ao executar downloader: {e}")).await;
                 return;
             }
         }
@@ -1634,9 +1828,10 @@ pub async fn start_qwen4_install(
         } else {
             "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
         };
-        set_job_progress(
+        set_job_progress_owned(
             &job,
             &tx,
+            my_job_id,
             65,
             "Baixando tabela Engram/PLE do Qwen4…",
             &format!("Baixando {engram_rel} (fica na RAM/SSD para poupar VRAM)."),
@@ -1689,8 +1884,11 @@ pub async fn start_qwen4_install(
             {
                 let mut cfg = cfg_lock.write().await;
                 if let Err(e) = cfg.mutate_locked(|c| {
-                    c.local_engine.mode = "managed_llama_server".to_string();
-                    c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                    // H-01: Clear stale primary credentials when switching to managed llama-server!
+                    c.local_engine.set_primary_endpoint(
+                        "http://127.0.0.1:8080/v1".to_string(),
+                        Some("managed_llama_server"),
+                    );
                     c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
                     c.local_engine.llama_server_bin =
                         llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
@@ -1701,57 +1899,87 @@ pub async fn start_qwen4_install(
                     c.local_engine.extra_args = vec![];
                     Ok(())
                 }) {
-                    let failed = InstallJobState {
-                        state: "error".to_string(),
-                        percent: 90,
-                        step: "Erro ao salvar configuração".to_string(),
-                        message: format!(
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!(
                             "Qwen4-35B foi baixado, mas falhou ao persistir a configuração em config.toml: {e}"
                         ),
-                    };
-                    *job.write().await = failed.clone();
+                    )
+                    .await;
                     let _ = db.log_event(
                         "engine",
                         "local",
                         "Falha ao ativar Qwen4-35B Coding (Fable-5)",
-                        &failed.message,
+                        &format!("{e}"),
                         0,
                         0,
                     );
-                    let _ = tx.send(json!({"type": "setup_updated", "data": failed}).to_string());
                     return;
                 }
             }
+            crate::warm_cache::evict_local_engine_caches();
 
-            set_job_progress(
+            set_job_progress_owned(
                 &job,
                 &tx,
+                my_job_id,
                 92,
                 "Iniciando Qwen4-35B na sua placa de vídeo…",
                 "Carregando pesos na GPU com tabela PLE na RAM.",
             )
             .await;
 
+            // M-11: Propagate managed startup failures & verify `status == "ready"` before claiming it is running!
             let cfg_now = cfg_lock.read().await.clone();
-            let _ = engine.start_managed(&cfg_now.local_engine).await;
-
-            let done = InstallJobState {
-                state: "done".to_string(),
-                percent: 100,
-                step: "Pronto!".to_string(),
-                message: "Qwen4-35B Coding (Fable-5) instalado e rodando na sua GPU!".to_string(),
-            };
-            *job.write().await = done.clone();
-            let _ = db.log_event("engine", "local", "Qwen4-35B Coding (Fable-5) pronto", &done.message, 0, 0);
-            let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
-            notify::send_desktop_notification(
-                "Equinox — Qwen4-35B pronto!",
-                "Qwen4-35B Coding (Fable-5) instalado e pronto na sua GPU.",
-            );
+            match engine.start_managed(&cfg_now.local_engine).await {
+                Ok(st) if st.status == "ready" => {
+                    let done = InstallJobState {
+                        state: "done".to_string(),
+                        percent: 100,
+                        step: "Pronto!".to_string(),
+                        message: "Qwen4-35B Coding (Fable-5) instalado e rodando na sua GPU!".to_string(),
+                        job_id: my_job_id,
+                    };
+                    set_job_done_owned(&job, &tx, my_job_id, done.clone()).await;
+                    let _ = db.log_event("engine", "local", "Qwen4-35B Coding (Fable-5) pronto", &done.message, 0, 0);
+                    notify::send_desktop_notification(
+                        "Equinox — Qwen4-35B pronto!",
+                        "Qwen4-35B Coding (Fable-5) instalado e pronto na sua GPU.",
+                    );
+                }
+                Ok(st) => {
+                    let reason = st
+                        .last_error
+                        .unwrap_or_else(|| format!("status atual: {}", st.status));
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!(
+                            "Qwen4-35B foi baixado e configurado, mas o motor gerenciado não ficou pronto ({reason})."
+                        ),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!(
+                            "Qwen4-35B foi baixado e configurado, mas falhou ao iniciar na GPU: {e}"
+                        ),
+                    )
+                    .await;
+                }
+            }
         } else {
-            set_job_error(
+            set_job_error_owned(
                 &job,
                 &tx,
+                my_job_id,
                 "Download concluído, mas nenhum arquivo .gguf foi encontrado na pasta.".to_string(),
             )
             .await;
@@ -1947,30 +2175,40 @@ pub async fn test_local_engine(
 }
 
 pub(crate) async fn detect_ollama_models() -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
+    detect_ollama_models_at("http://127.0.0.1:11434").await
+}
 
-    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests/registry.ollama.ai/library/<name>/<tag>
-    // Works reliably even when `ollama serve` is not currently running.
-    if let Some(home) = dirs::home_dir() {
-        let lib_dir = home
-            .join(".ollama")
-            .join("models")
-            .join("manifests")
-            .join("registry.ollama.ai")
-            .join("library");
-        if let Ok(models) = std::fs::read_dir(&lib_dir) {
-            for model_entry in models.flatten() {
-                if !model_entry.path().is_dir() {
-                    continue;
-                }
-                let model_name = model_entry.file_name().to_string_lossy().to_string();
-                if let Ok(tags) = std::fs::read_dir(model_entry.path()) {
-                    for tag_entry in tags.flatten() {
-                        if tag_entry.path().is_file() {
-                            let tag = tag_entry.file_name().to_string_lossy().to_string();
-                            let full = format!("{model_name}:{tag}");
-                            if !found.contains(&full) {
-                                found.push(full);
+/// M-06 + H-06: Origin-qualified Ollama inventory lookup using redirect-disabled, proxy-disabled
+/// loopback HTTP `/api/tags`. Falls back to local `~/.ollama/models/manifests` ONLY when targeting
+/// the default `http://127.0.0.1:11434` daemon!
+pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let base = origin_base.trim_end_matches('/');
+    let is_default = base.eq_ignore_ascii_case("http://127.0.0.1:11434");
+
+    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests ONLY for default local Ollama
+    if is_default {
+        if let Some(home) = dirs::home_dir() {
+            let lib_dir = home
+                .join(".ollama")
+                .join("models")
+                .join("manifests")
+                .join("registry.ollama.ai")
+                .join("library");
+            if let Ok(models) = std::fs::read_dir(&lib_dir) {
+                for model_entry in models.flatten() {
+                    if !model_entry.path().is_dir() {
+                        continue;
+                    }
+                    let model_name = model_entry.file_name().to_string_lossy().to_string();
+                    if let Ok(tags) = std::fs::read_dir(model_entry.path()) {
+                        for tag_entry in tags.flatten() {
+                            if tag_entry.path().is_file() {
+                                let tag = tag_entry.file_name().to_string_lossy().to_string();
+                                let full = format!("{model_name}:{tag}");
+                                if !found.contains(&full) {
+                                    found.push(full);
+                                }
                             }
                         }
                     }
@@ -1979,19 +2217,28 @@ pub(crate) async fn detect_ollama_models() -> Vec<String> {
         }
     }
 
-    // 2. Also merge live Ollama HTTP /api/tags if daemon is running (catches custom OLLAMA_MODELS paths)
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(600))
-        .build();
-    if let Ok(c) = client {
-        if let Ok(resp) = c.get("http://127.0.0.1:11434/api/tags").send().await {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
-                    for m in arr {
-                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                            let s = name.to_string();
-                            if !found.contains(&s) {
-                                found.push(s);
+    // 2. Query live Ollama HTTP /api/tags at the exact `origin_base` (hermetic in tests for default `:11434`)
+    if !(cfg!(test) && is_default) {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(800))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build();
+        if let Ok(c) = client {
+            let url = format!("{base}/api/tags");
+            if let Ok(resp) = c.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = crate::llm::read_response_bytes_bounded(resp, 2 * 1024 * 1024).await {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                                for m in arr {
+                                    if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                                        let s = name.to_string();
+                                        if !found.contains(&s) {
+                                            found.push(s);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3516,9 +3763,10 @@ pub fn set_autostart(enabled: bool) -> Result<String> {
     }
 }
 
-async fn set_job_progress(
+async fn set_job_progress_owned(
     job: &Arc<RwLock<InstallJobState>>,
     tx: &broadcast::Sender<String>,
+    owner_job_id: u64,
     percent: u8,
     step: &str,
     message: &str,
@@ -3528,14 +3776,20 @@ async fn set_job_progress(
         percent,
         step: step.to_string(),
         message: message.to_string(),
+        job_id: owner_job_id,
     };
-    *job.write().await = st.clone();
-    let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+    let mut cur = job.write().await;
+    if cur.job_id == owner_job_id {
+        *cur = st.clone();
+        drop(cur);
+        let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+    }
 }
 
-async fn set_job_error(
+async fn set_job_error_owned(
     job: &Arc<RwLock<InstallJobState>>,
     tx: &broadcast::Sender<String>,
+    owner_job_id: u64,
     message: String,
 ) {
     let st = InstallJobState {
@@ -3543,9 +3797,28 @@ async fn set_job_error(
         percent: 0,
         step: "Erro na instalação".to_string(),
         message,
+        job_id: owner_job_id,
     };
-    *job.write().await = st.clone();
-    let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+    let mut cur = job.write().await;
+    if cur.job_id == owner_job_id {
+        *cur = st.clone();
+        drop(cur);
+        let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+    }
+}
+
+async fn set_job_done_owned(
+    job: &Arc<RwLock<InstallJobState>>,
+    tx: &broadcast::Sender<String>,
+    owner_job_id: u64,
+    done: InstallJobState,
+) {
+    let mut cur = job.write().await;
+    if cur.job_id == owner_job_id {
+        *cur = done.clone();
+        drop(cur);
+        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+    }
 }
 
 fn create_windows_silent_launcher(exe: &str, open_browser: bool) -> Result<PathBuf> {
@@ -4346,7 +4619,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved_mag.coder_endpoint.as_deref(), Some("http://127.0.0.1:10100/inference/v1"));
-        assert_eq!(saved_mag.redacted_for_api().api_key, None);
+        let red_mag_json = serde_json::to_value(saved_mag.redacted_for_api()).unwrap();
+        assert!(
+            red_mag_json.get("api_key").is_none() && red_mag_json.get("coder_api_key").is_none(),
+            "H-01 + L-01: PublicLocalEngineConfig MUST structurally omit credentials!"
+        );
         assert_eq!(saved_mag.for_coder_role().api_key, None, "H-01: primary secret must not cross to Magnitude!");
 
         let saved_llama = configure_dual_lane(
@@ -4375,6 +4652,7 @@ mod tests {
         let err_uninst1 = uninstall_model_with_backend(
             "qwen3-coder-30b-a3b",
             Some("magnitude"),
+            None,
             cfg_lock.clone(),
             engine.clone(),
             db.clone(),
@@ -4388,6 +4666,7 @@ mod tests {
         let err_uninst2 = uninstall_model_with_backend(
             "qwen3-coder-30b-a3b-magnitude",
             None,
+            None,
             cfg_lock.clone(),
             engine.clone(),
             db.clone(),
@@ -4398,6 +4677,29 @@ mod tests {
         .to_string();
         assert!(err_uninst2.contains("Magnitude"), "H-05: catalog Magnitude model MUST be blocked from Ollama delete, got {err_uninst2}");
 
+        // M-03: Switching from a preset (`llama-server`) to `custom` without an explicit `coder_endpoint` MUST fail!
+        let err_custom_inherit = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some("custom-m".into()),
+                coder_endpoint: None,
+                coder_backend: Some("custom".into()),
+                clear_coder_lane: false,
+                allow_remote_endpoint: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_custom_inherit.contains("coder_endpoint"),
+            "M-03: switching preset -> custom without explicit endpoint MUST fail, got: {err_custom_inherit}"
+        );
+
         // C2-H06: Studio Magnitude catalog activation with `qwen3-coder-30b-a3b-magnitude` + `backend="magnitude"`
         // MUST resolve and persist runtime `source_ref` (`qwen3-coder-30b-a3b`), NEVER the catalog ID suffix!
         let job_lock = Arc::new(RwLock::new(InstallJobState {
@@ -4405,6 +4707,7 @@ mod tests {
             percent: 42,
             step: "Baixando outro modelo…".into(),
             message: "Download em andamento".into(),
+            job_id: 999,
         }));
         let act_res = install_or_activate_model_with_backend(
             "qwen3-coder-30b-a3b-magnitude",
@@ -4515,6 +4818,147 @@ mod tests {
         );
         // C2-M04: Contradictory port+path (`:11434/inference/v1`) with `backend="magnitude"` MUST be rejected!
         assert!(validate_backend_endpoint_consistency("magnitude", "http://127.0.0.1:11434/inference/v1").is_err());
+
+        // H-06 (Cycle 4): Uninstalling an Ollama model on a specific loopback origin MUST delete on that
+        // exact origin and MUST NOT clear an unrelated external primary sharing the same model name!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let del_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let del_addr = del_listener.local_addr().unwrap();
+            let deleted_model = Arc::new(std::sync::Mutex::new(String::new()));
+            let del_c = deleted_model.clone();
+            let del_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = del_listener.accept().await else {
+                        break;
+                    };
+                    let dc = del_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let body = if req.starts_with("GET /api/tags") {
+                            r#"{"models":[{"name":"shared-model:latest"}]}"#
+                        } else if req.starts_with("DELETE /api/delete") {
+                            *dc.lock().unwrap() = req.clone();
+                            r#"{"status":"ok"}"#
+                        } else {
+                            r#"{}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let mut ext_cfg = EquinoxConfig::default();
+            ext_cfg.local_engine.mode = "external".into();
+            ext_cfg.local_engine.endpoint = "https://external-host.example/v1".into();
+            ext_cfg.local_engine.model = "shared-model:latest".into();
+            ext_cfg.local_engine.api_key = Some("sk-ext-keep".into());
+            let ext_cfg_lock = Arc::new(RwLock::new(ext_cfg));
+            let mock_ollama_ep = format!("http://{}/v1", del_addr);
+            let res = uninstall_model_with_backend(
+                "shared-model:latest",
+                Some("ollama"),
+                Some(&mock_ollama_ep),
+                ext_cfg_lock.clone(),
+                engine.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["ok"], json!(true));
+            assert!(
+                deleted_model.lock().unwrap().contains("shared-model:latest"),
+                "H-06: DELETE MUST target exact submitted Ollama origin!"
+            );
+            let after = ext_cfg_lock.read().await;
+            assert_eq!(
+                after.local_engine.model, "shared-model:latest",
+                "H-06: Uninstalling an Ollama model MUST NOT clear an unrelated external primary sharing the same model name!"
+            );
+            assert_eq!(after.local_engine.endpoint, "https://external-host.example/v1");
+            assert_eq!(after.local_engine.api_key.as_deref(), Some("sk-ext-keep"));
+            del_srv.abort();
+        }
+
+        // M-10 (Cycle 4): Interrupted Ollama NDJSON pull stream (progress frame without `status: "success"`)
+        // MUST fail with `state == "error"` and NEVER activate the incomplete model!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let pull_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pull_addr = pull_listener.local_addr().unwrap();
+            let pull_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = pull_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /api/tags") {
+                            let body = r#"{"models":[]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("POST /api/pull") {
+                            let body = "{\"status\":\"downloading\",\"total\":100,\"completed\":40}\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let mut pull_cfg = EquinoxConfig::default();
+            pull_cfg.local_engine.endpoint = format!("http://{}/v1", pull_addr);
+            pull_cfg.local_engine.model = "original-model:latest".into();
+            let pull_cfg_lock = Arc::new(RwLock::new(pull_cfg));
+            let pull_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let pull_ep = format!("http://{}/v1", pull_addr);
+            let started = install_or_activate_model_with_backend(
+                "incomplete-pull-model:7b",
+                Some("ollama"),
+                Some(&pull_ep),
+                pull_cfg_lock.clone(),
+                engine.clone(),
+                pull_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(started.state, "running");
+            for _ in 0..40 {
+                if pull_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(
+                pull_job.read().await.state,
+                "error",
+                "M-10: Pull ending without `status == success` MUST fail closed!"
+            );
+            assert_eq!(
+                pull_cfg_lock.read().await.local_engine.model,
+                "original-model:latest",
+                "M-10: Incomplete pull MUST NOT activate the model!"
+            );
+            pull_srv.abort();
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

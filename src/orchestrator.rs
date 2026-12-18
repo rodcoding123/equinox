@@ -1259,11 +1259,13 @@ pub fn build_orchestrator_context_snippet_for_repo(
         let ci = repo_is_case_insensitive(Some(Path::new(rf)));
         let ambiguous = db.has_distinct_repos_with_basename(f_base, &f_norm, ci);
         let is_local = caller_provider.eq_ignore_ascii_case("local");
+        const MAX_SCAN: usize = 2048;
         let page_size = 64usize;
         let mut offset = 0usize;
-        loop {
+        while offset < MAX_SCAN && unread.len() < 4 {
+            let page_limit = (MAX_SCAN - offset).min(page_size);
             let page = db
-                .list_agent_messages_paged(Some(caller_provider), true, page_size, offset)
+                .list_agent_messages_paged(Some(caller_provider), true, page_limit, offset)
                 .unwrap_or_default();
             if page.is_empty() {
                 break;
@@ -1277,10 +1279,10 @@ pub fn build_orchestrator_context_snippet_for_repo(
                     }
                 }
             }
-            if unread.len() >= 4 || page_len < page_size || offset >= 2048 {
+            if page_len < page_limit {
                 break;
             }
-            offset += page_size;
+            offset += page_len;
         }
     } else {
         unread = db
@@ -1474,6 +1476,45 @@ mod tests {
         assert!(
             !eq_snip_after_noise.contains("Noise #139"),
             "H-02: Unrelated project mail MUST be excluded!"
+        );
+
+        // H-02 (Cycle 4): Path-qualified mail-only repo `D:/MailOnlyB/SoloRepo` (with ZERO leases,
+        // work orders, or known_checkouts!) MUST STILL mark bare alias `"SoloRepo"` ambiguous for `D:/MailOnlyA/SoloRepo`!
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "local".into(),
+                project: Some("D:/MailOnlyB/SoloRepo".into()),
+                subject: "MAIL_ONLY_B_DIRECTIVE".into(),
+                body: "Path-qualified directive for B".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "local".into(),
+                project: Some("SoloRepo".into()),
+                subject: "BARE_SOLO_ALIAS_LEAK".into(),
+                body: "Ambiguous bare alias when MailOnlyB exists in agent_messages".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        let mail_only_snip =
+            build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/MailOnlyA/SoloRepo"));
+        assert!(
+            !mail_only_snip.contains("BARE_SOLO_ALIAS_LEAK"),
+            "H-02: Path-qualified mail in agent_messages MUST block ambiguous bare alias!"
         );
 
         assert_eq!(r2.conflicts.len(), 1);
