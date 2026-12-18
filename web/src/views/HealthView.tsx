@@ -1,12 +1,15 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
+  Check,
   ChevronRight,
   ExternalLink,
   FileSpreadsheet,
   FlaskConical,
   Layers,
   Play,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Terminal,
@@ -26,6 +29,7 @@ import {
   fmtMoney,
   fmtTokens,
   GatewayOverview,
+  GranularUsageReport,
   InsightsOverviewPayload,
   KaizenDashboard,
   LiveTopologySnapshot,
@@ -33,7 +37,7 @@ import {
   SetupStatus,
 } from '../api';
 import type { ShowToastFn } from '../App';
-import { fetchCached, getCached } from '../cache';
+import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
 import { nextAi, providerName, savedUsd } from '../selectors';
@@ -57,10 +61,20 @@ const AdaptivePanel = lazy(() =>
   import('../components/AdaptivePanel').then((m) => ({ default: m.AdaptivePanel }))
 );
 
-export type HealthDrawer = 'gateway' | 'filter' | 'waterfall' | 'kaizen' | 'report' | 'economics' | 'adaptive' | null;
+export type HealthDrawer =
+  | 'gateway'
+  | 'filter'
+  | 'waterfall'
+  | 'granular'
+  | 'kaizen'
+  | 'report'
+  | 'economics'
+  | 'adaptive'
+  | null;
 
 interface Props {
   refreshTick: number;
+  setup?: SetupStatus | null;
   requestedDrawer: HealthDrawer;
   onClearRequestedDrawer: () => void;
   onToast: ShowToastFn;
@@ -99,12 +113,39 @@ function mapResetWeekday(labelPt: string | undefined, en: boolean): string {
 
 function mapDataSourceWord(src: string | undefined, en: boolean): string {
   if (src === 'live_telemetry') return en ? 'measured' : 'medido';
-  if (src === 'mcp_report' || src === 'user_calibrated') return en ? 'reported' : 'informado';
+  if (src === 'mcp_report' || src === 'user_calibrated') return en ? 'synced' : 'calibrado';
   return en ? 'estimate' : 'estimativa';
+}
+
+function parseResetInput(raw: string): { reset_in_hours?: number; reset_weekday?: number } {
+  const s = raw.trim().toLowerCase();
+  if (!s) return {};
+  // Parse "5d 12h", "4d 22h", "12h", "3d"
+  const dh = s.match(/^(?:(\d+(?:\.\d+)?)\s*d)?\s*(?:(\d+(?:\.\d+)?)\s*h)?$/);
+  if (dh && (dh[1] || dh[2])) {
+    const daysN = dh[1] ? parseFloat(dh[1]) : 0;
+    const hrsN = dh[2] ? parseFloat(dh[2]) : 0;
+    const total = daysN * 24 + hrsN;
+    if (total > 0 && total <= 192) return { reset_in_hours: total };
+  }
+  const dayMap: Array<[RegExp, number]> = [
+    [/^(mon|seg)/, 0],
+    [/^(tue|ter)/, 1],
+    [/^(wed|qua)/, 2],
+    [/^(thu|qui)/, 3],
+    [/^(fri|sex)/, 4],
+    [/^(sat|sáb|sab)/, 5],
+    [/^(sun|dom)/, 6],
+  ];
+  for (const [re, wd] of dayMap) {
+    if (re.test(s)) return { reset_weekday: wd };
+  }
+  return {};
 }
 
 export function HealthView({
   refreshTick,
+  setup: setupProp,
   requestedDrawer,
   onClearRequestedDrawer,
   onToast,
@@ -133,8 +174,21 @@ export function HealthView({
   const [economics, setEconomics] = useState<EconomicsReport | null>(() => getCached(`economics:${30}`));
   const [adaptive, setAdaptive] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
   const [topology, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
-  const [setup] = useState<SetupStatus | null>(() => getCached('setup:status'));
-  const [agora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
+  const [setupCached] = useState<SetupStatus | null>(() => getCached('setup:status'));
+  const setup = setupProp ?? setupCached;
+  const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
+
+  // Granular usage breakdown state (MCP tools, all tools, work types, models)
+  const [granular, setGranular] = useState<GranularUsageReport | null>(() => getCached(`granular:${30}`));
+  const [granularTab, setGranularTab] = useState<'mcp' | 'tools' | 'work' | 'models'>('mcp');
+  const [loadingGranular, setLoadingGranular] = useState(false);
+
+  // Inline quota calibration strip inside Health > Limits
+  const [syncProv, setSyncProv] = useState<string | null>(null);
+  const [syncMode, setSyncMode] = useState<'left' | 'used'>('left');
+  const [syncPct, setSyncPct] = useState('');
+  const [syncReset, setSyncReset] = useState('');
+  const [savingSync, setSavingSync] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -225,13 +279,15 @@ export function HealthView({
       if (e) setEconomics(e);
       if (a) setAdaptive(a);
     } else if (healthMode === 'limits') {
-      const [a, topo] = await Promise.all([
+      const [a, topo, ag] = await Promise.all([
         fetchCached('adaptive', () => api.adaptiveDashboard(), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 20_000, force }).catch(() => null),
+        fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 25_000, force }).catch(() => null),
       ]);
       if (loadGenRef.current !== gen) return;
       if (a) setAdaptive(a);
       if (topo) setTopology(topo);
+      if (ag) setAgora(ag);
     }
   }
 
@@ -244,8 +300,16 @@ export function HealthView({
       fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000 }).then(setKaizen).catch(() => {});
     } else if (drawer === 'report') {
       fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000 }).then(setInsights).catch(() => {});
+    } else if (drawer === 'granular') {
+      const cached = getCached<GranularUsageReport>(`granular:${days}`);
+      if (cached) setGranular(cached);
+      else setLoadingGranular(true);
+      fetchCached(`granular:${days}`, () => api.granularUsage(days), { maxAgeMs: 45_000 })
+        .then((rep) => setGranular(rep))
+        .catch(() => {})
+        .finally(() => setLoadingGranular(false));
     }
-  }, [drawer]);
+  }, [drawer, days]);
 
   const lastRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
@@ -383,6 +447,42 @@ export function HealthView({
     }
   }
 
+  async function handleSaveQuotaSync(e: React.FormEvent, provider: string) {
+    e.preventDefault();
+    const num = parseFloat(syncPct.replace(',', '.'));
+    if (!Number.isFinite(num) || num < 0 || num > 100) {
+      onToast(t('Informe um percentual entre 0 e 100.', 'Enter a percentage between 0 and 100.'));
+      return;
+    }
+    setSavingSync(true);
+    try {
+      const resetParsed = parseResetInput(syncReset);
+      await api.adaptiveReportQuota({
+        provider,
+        ...(syncMode === 'left' ? { remaining_pct: num } : { weekly_used_pct: num }),
+        ...resetParsed,
+        source: 'user_calibrated',
+      });
+      invalidateCachedPrefix('adaptive');
+      invalidateCachedPrefix('topology');
+      invalidateCachedPrefix('agora');
+      setSyncProv(null);
+      setSyncPct('');
+      setSyncReset('');
+      await loadAll(true);
+      onToast(
+        t(
+          `Limite de ${providerName(provider, 'pt')} calibrado com sucesso.`,
+          `${providerName(provider, 'en')} weekly limit synced.`
+        )
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao calibrar limite.', 'Failed to sync limit.'));
+    } finally {
+      setSavingSync(false);
+    }
+  }
+
   const avgQuality = bench ? Math.round(bench.summary.ecosystem_quality_score) : 0;
   const totalTasks = bench?.summary.total_tasks ?? 0;
   const totalTasksFmt = totalTasks.toLocaleString(numLocale);
@@ -390,11 +490,11 @@ export function HealthView({
   const totalSaved = bench ? bench.summary.total_tokens_saved : 0;
   const obeseCount = diet?.obese_sessions.length ?? 0;
 
-  // Reconciled savings & shared next-AI selector (100% consistent with Now & Savings drawer — M12-03 + M12-04 + M12-10!)
-  const reconciled = useMemo(() => savedUsd(economics, adaptive, days), [economics, adaptive, days]);
-  const nextRec = useMemo(() => nextAi(topology, setup, agora, adaptive), [topology, setup, agora, adaptive]);
+  // Reconciled savings & shared next-AI selector (100% consistent with Now & Savings drawer — M12-03 + M12-04 + M13-05 + M13-06!)
   const cur = (economics?.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
   const fx = economics?.usd_to_brl ?? 5.8;
+  const reconciled = useMemo(() => savedUsd(economics, adaptive, days, cur, fx), [economics, adaptive, days, cur, fx]);
+  const nextRec = useMemo(() => nextAi(topology, setup, agora, adaptive), [topology, setup, agora, adaptive]);
 
   // Weekly quota rows for Limits tab (uses adaptive.weekly_coordinator when loaded, falls back to topology)
   const weeklyBars = useMemo(() => {
@@ -404,7 +504,11 @@ export function HealthView({
         provider: p.provider,
         name: providerName(p.provider, locale),
         pct: Math.min(100, Math.max(0, Math.round(p.weekly_used_pct))),
-        resetDay: mapResetWeekday(p.reset_day_label_pt, isEn),
+        resetDay: p.reset_exact_label_pt
+          ? `${mapResetWeekday(p.reset_day_label_pt, isEn)} ${p.reset_exact_label_pt.split(' ')[1] ?? ''}`.trim()
+          : mapResetWeekday(p.reset_day_label_pt, isEn),
+        resetCountdown: p.reset_countdown_pt || '',
+        dataSource: p.data_source || 'estimated_api',
         sourceWord: mapDataSourceWord(p.data_source, isEn),
       }));
     }
@@ -415,7 +519,9 @@ export function HealthView({
         name: providerName(p.provider, locale),
         pct: Math.min(100, Math.max(0, Math.round(p.weekly_used_pct ?? 0))),
         resetDay: mapResetWeekday(p.reset_day_label_pt, isEn),
-        sourceWord: isEn ? 'estimate' : 'estimativa',
+        resetCountdown: p.reset_countdown_pt || '',
+        dataSource: p.weekly_data_source || 'estimated_api',
+        sourceWord: mapDataSourceWord(p.weekly_data_source, isEn),
       }));
   }, [adaptive, topology, locale, isEn]);
 
@@ -730,6 +836,42 @@ export function HealthView({
                 className="st-row clickable"
                 role="button"
                 tabIndex={0}
+                onClick={() => setDrawer('granular')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setDrawer('granular');
+                  }
+                }}
+              >
+                <div className="st-row-left">
+                  <div className="st-row-icon">
+                    <BarChart3 size={15} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="st-row-title">
+                      {t('Uso por ferramenta, MCP e tipo de tarefa', 'Tool, MCP & work-type breakdown')}
+                    </div>
+                    <div className="st-row-sub">
+                      {t(
+                        'Veja quais ferramentas MCP, comandos, tipos de trabalho e modelos consomem mais tokens.',
+                        'See which MCP tools, built-in tools, work types, and models use the most tokens.'
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="st-row-right">
+                  {granular && granular.total_mcp_calls > 0 && (
+                    <span className="eq-pill gray">{granular.total_mcp_calls.toLocaleString(numLocale)} MCP</span>
+                  )}
+                  <ChevronRight size={15} color="var(--eq-ink-4)" aria-hidden="true" />
+                </div>
+              </div>
+
+              <div
+                className="st-row clickable"
+                role="button"
+                tabIndex={0}
                 onClick={() => setDrawer('waterfall')}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -851,7 +993,7 @@ export function HealthView({
                           : 'var(--eq-ink-1)',
                   }}
                 >
-                  {fmtMoney(reconciled.totalSavedUsd, cur, fx, { decimals: 2 })}
+                  {fmtMoney(reconciled.displayTotal, cur, 1, { decimals: 2 })}
                 </div>
               </div>
               <span style={{ fontSize: 11, color: 'var(--eq-ink-4)' }}>{t('estimativa', 'estimate')}</span>
@@ -861,7 +1003,7 @@ export function HealthView({
                 {t('Pequenas tarefas feitas na sua GPU', 'Small jobs done on your own GPU')}
               </span>
               <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                {fmtMoney(reconciled.localGrossUsd, cur, fx, { decimals: 2 })}
+                {fmtMoney(reconciled.displayLocalGross, cur, 1, { decimals: 2 })}
               </span>
             </div>
             <div className="st-row">
@@ -869,16 +1011,16 @@ export function HealthView({
                 {t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}
               </span>
               <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                {fmtMoney(reconciled.cliFilterUsd, cur, fx, { decimals: 2 })}
+                {fmtMoney(reconciled.displayCliFilter, cur, 1, { decimals: 2 })}
               </span>
             </div>
-            {reconciled.reviewReworkUsd > 0 && (
+            {reconciled.displayReviewRework > 0 && (
               <div className="st-row">
                 <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>
                   {t('Revisão e retrabalho descontados', 'Review and rework deducted')}
                 </span>
                 <span className="mono" style={{ fontSize: 13, color: 'var(--eq-ink-3)' }}>
-                  −{fmtMoney(reconciled.reviewReworkUsd, cur, fx, { decimals: 2 })}
+                  −{fmtMoney(reconciled.displayReviewRework, cur, 1, { decimals: 2 })}
                 </span>
               </div>
             )}
@@ -887,7 +1029,7 @@ export function HealthView({
                 {t('Energia que sua GPU gastou', 'Electricity your GPU used')}
               </span>
               <span className="mono" style={{ fontSize: 13, color: 'var(--eq-ink-3)' }}>
-                −{fmtMoney(reconciled.powerUsd, cur, fx, { decimals: 2 })}
+                −{fmtMoney(reconciled.displayPower, cur, 1, { decimals: 2 })}
               </span>
             </div>
             {economics && (
@@ -941,22 +1083,61 @@ export function HealthView({
               <div className="eq-empty">{t('Calculando cotas semanais…', 'Calculating weekly limits…')}</div>
             ) : (
               weeklyBars.map((bar) => {
-                const fillColor =
-                  bar.pct >= 100 ? 'var(--eq-fail)' : bar.pct >= 80 ? 'var(--eq-need)' : 'var(--eq-ink-2)';
+                const isEst = bar.dataSource === 'estimated_api';
+                const fillColor = isEst
+                  ? 'var(--eq-ink-4)'
+                  : bar.pct >= 95
+                    ? 'var(--eq-fail)'
+                    : bar.pct >= 80
+                      ? 'var(--eq-need)'
+                      : 'var(--eq-ink-2)';
+                const isSyncingThis = syncProv === bar.provider;
                 return (
                   <div
                     key={bar.provider}
                     className="st-row"
                     style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 }}>
-                      <span style={{ fontSize: 14, fontWeight: 600 }}>{bar.name}</span>
-                      <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', fontVariantNumeric: 'tabular-nums' }}>
-                        {t(
-                          `${bar.pct}% da semana usado · renova ${bar.resetDay} · ${bar.sourceWord}`,
-                          `${bar.pct}% of this week used · resets ${bar.resetDay} · ${bar.sourceWord}`
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 14, fontWeight: 600 }}>{bar.name}</span>
+                        {bar.dataSource === 'live_telemetry' && (
+                          <span className="eq-pill green" style={{ fontSize: 10, padding: '1px 6px' }}>
+                            {t('ao vivo', 'live')}
+                          </span>
                         )}
-                      </span>
+                        {bar.dataSource === 'user_calibrated' && (
+                          <span className="eq-pill blue" style={{ fontSize: 10, padding: '1px 6px' }}>
+                            {t('calibrado', 'synced')}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', fontVariantNumeric: 'tabular-nums' }}>
+                          {t(
+                            `${bar.pct}% usado (${100 - bar.pct}% livre) · renova ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''} · ${bar.sourceWord}`,
+                            `${bar.pct}% used (${100 - bar.pct}% left) · resets ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''} · ${bar.sourceWord}`
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className={`eq-btn ${isEst ? 'soft' : 'ghost'} sm`}
+                          style={{ padding: '3px 9px', fontSize: 11.5 }}
+                          onClick={() => {
+                            if (isSyncingThis) {
+                              setSyncProv(null);
+                            } else {
+                              setSyncProv(bar.provider);
+                              setSyncMode(bar.provider === 'claude' ? 'used' : 'left');
+                              setSyncPct(String(bar.provider === 'claude' ? bar.pct : 100 - bar.pct));
+                              setSyncReset(bar.resetCountdown || '');
+                            }
+                          }}
+                        >
+                          <RefreshCw size={11} aria-hidden="true" />
+                          {isSyncingThis ? t('Fechar', 'Close') : t('Sincronizar', 'Sync')}
+                        </button>
+                      </div>
                     </div>
                     <div
                       style={{
@@ -977,6 +1158,63 @@ export function HealthView({
                         }}
                       />
                     </div>
+                    {isSyncingThis && (
+                      <form
+                        onSubmit={(e) => handleSaveQuotaSync(e, bar.provider)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          paddingTop: 6,
+                          borderTop: '1px solid var(--eq-line)',
+                        }}
+                      >
+                        <div className="eq-seg" role="group" aria-label={t('Modo de percentual', 'Percentage mode')}>
+                          <button
+                            type="button"
+                            className={`eq-seg-btn ${syncMode === 'left' ? 'active' : ''}`}
+                            style={{ padding: '4px 8px', fontSize: 11.5 }}
+                            onClick={() => setSyncMode('left')}
+                          >
+                            {t('% livre', '% left')}
+                          </button>
+                          <button
+                            type="button"
+                            className={`eq-seg-btn ${syncMode === 'used' ? 'active' : ''}`}
+                            style={{ padding: '4px 8px', fontSize: 11.5 }}
+                            onClick={() => setSyncMode('used')}
+                          >
+                            {t('% usado', '% used')}
+                          </button>
+                        </div>
+                        <input
+                          className="eq-input mono"
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          required
+                          style={{ width: 78, padding: '5px 8px', fontSize: 12.5 }}
+                          placeholder={syncMode === 'left' ? '73' : '66'}
+                          value={syncPct}
+                          onChange={(e) => setSyncPct(e.target.value)}
+                          aria-label={syncMode === 'left' ? t('Percentual livre', 'Percent remaining') : t('Percentual usado', 'Percent used')}
+                        />
+                        <input
+                          className="eq-input"
+                          style={{ width: 160, padding: '5px 8px', fontSize: 12.5 }}
+                          placeholder={t('Renova em (ex: 5d 12h ou Sex)', 'Resets in (e.g. 5d 12h or Fri)')}
+                          value={syncReset}
+                          onChange={(e) => setSyncReset(e.target.value)}
+                          aria-label={t('Quando renova', 'Reset timing')}
+                        />
+                        <button type="submit" className="eq-btn primary sm" disabled={savingSync}>
+                          <Check size={12} aria-hidden="true" />
+                          {savingSync ? t('Salvando…', 'Saving…') : t('Salvar', 'Save')}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 );
               })
@@ -1442,6 +1680,262 @@ export function HealthView({
                 'Click "Generate on local GPU" to create your first report.'
               )}
             </div>
+          )}
+        </div>
+      </Overlay>
+
+      {/* DRAWER 6: Granular Tool, MCP, Work-Type & Model Breakdown */}
+      <Overlay
+        open={drawer === 'granular'}
+        onClose={() => setDrawer(null)}
+        variant="drawer"
+        ariaLabel={t('Uso por ferramenta, MCP e tipo de tarefa', 'Tool, MCP & work-type breakdown')}
+      >
+        <div className="st-drawer-head">
+          <div>
+            <h3 className="st-drawer-title">
+              {t('Uso por ferramenta, MCP e tipo de tarefa', 'Tool, MCP & work-type breakdown')}
+            </h3>
+            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+              {t(
+                `Últimos ${days} dias · análise direta dos logs locais do Claude, Codex e Antigravity.`,
+                `Last ${days} days · parsed locally from Claude, Codex, and Antigravity transcripts.`
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="st-icon-btn"
+            aria-label={t('Fechar', 'Close')}
+            onClick={() => setDrawer(null)}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {loadingGranular && !granular ? (
+            <div className="eq-empty">{t('Analisando chamadas de ferramentas e MCP…', 'Scanning tool & MCP transcripts…')}</div>
+          ) : !granular ? (
+            <div className="eq-empty">{t('Sem dados de sessões no período.', 'No session transcripts found in this range.')}</div>
+          ) : (
+            <>
+              {/* 3 compact KPIs */}
+              <div className="st-strip" style={{ marginBottom: 0 }}>
+                <div className="st-strip-cell">
+                  <div className="st-cell-meta">{t('Chamadas MCP', 'MCP calls')}</div>
+                  <div className="st-hero-num" style={{ fontSize: 20, marginTop: 4 }}>
+                    {granular.total_mcp_calls.toLocaleString(numLocale)}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                    ~{fmtTokens(granular.total_mcp_tokens)} tok
+                  </div>
+                </div>
+                <div className="st-strip-cell">
+                  <div className="st-cell-meta">{t('Todas as ferramentas', 'All tool calls')}</div>
+                  <div className="st-hero-num" style={{ fontSize: 20, marginTop: 4 }}>
+                    {granular.total_tool_calls.toLocaleString(numLocale)}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                    ~{fmtTokens(granular.total_tool_tokens)} tok
+                  </div>
+                </div>
+                <div className="st-strip-cell">
+                  <div className="st-cell-meta">{t('Sessões lidas', 'Sessions read')}</div>
+                  <div className="st-hero-num" style={{ fontSize: 20, marginTop: 4 }}>
+                    {granular.sessions_scanned.toLocaleString(numLocale)}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                    {fmtTokens(granular.total_billable_tokens)} {t('faturáveis', 'billable')}
+                  </div>
+                </div>
+              </div>
+
+              {/* Top sinks callouts */}
+              {granular.top_sinks.length > 0 && (
+                <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 6, background: 'var(--eq-canvas)' }}>
+                  <div className="st-section-label">{t('Onde seus tokens estão indo', 'Biggest token sinks')}</div>
+                  {granular.top_sinks.map((s, idx) => (
+                    <div key={idx} style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+                      <strong>{t(s.title_pt, s.title_en)}:</strong>{' '}
+                      <span style={{ color: 'var(--eq-ink-2)' }}>{t(s.detail_pt, s.detail_en)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Sub-tabs: MCP Tools · All Tools · Work Types · Models */}
+              <div className="eq-seg" role="tablist" aria-label={t('Dimensão do relatório', 'Breakdown dimension')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={granularTab === 'mcp'}
+                  className={`eq-seg-btn ${granularTab === 'mcp' ? 'active' : ''}`}
+                  onClick={() => setGranularTab('mcp')}
+                >
+                  {t('MCP', 'MCP Tools')} ({granular.mcp_tools.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={granularTab === 'tools'}
+                  className={`eq-seg-btn ${granularTab === 'tools' ? 'active' : ''}`}
+                  onClick={() => setGranularTab('tools')}
+                >
+                  {t('Ferramentas', 'All Tools')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={granularTab === 'work'}
+                  className={`eq-seg-btn ${granularTab === 'work' ? 'active' : ''}`}
+                  onClick={() => setGranularTab('work')}
+                >
+                  {t('Tipo de trabalho', 'Work Types')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={granularTab === 'models'}
+                  className={`eq-seg-btn ${granularTab === 'models' ? 'active' : ''}`}
+                  onClick={() => setGranularTab('models')}
+                >
+                  {t('Modelos', 'Models')}
+                </button>
+              </div>
+
+              {/* SUB-TAB 1: MCP Tools */}
+              {granularTab === 'mcp' && (
+                <div className="st-panel">
+                  {granular.mcp_tools.length === 0 ? (
+                    <div className="eq-empty">{t('Nenhuma chamada MCP registrada neste período.', 'No MCP tool calls recorded in this window.')}</div>
+                  ) : (
+                    granular.mcp_tools.map((row) => (
+                      <div key={row.qualified} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>{row.tool}</span>
+                            <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginLeft: 6 }}>
+                              {row.server} · {row.providers.map((p) => providerName(p, locale)).join(', ')}
+                            </span>
+                          </div>
+                          <span className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
+                            ~{fmtTokens(row.est_tokens)} ({row.share_pct}%)
+                          </span>
+                        </div>
+                        <div style={{ height: 4, borderRadius: 999, background: 'var(--eq-subtle)', overflow: 'hidden' }} aria-hidden="true">
+                          <div style={{ width: `${Math.min(100, Math.max(3, row.share_pct))}%`, height: '100%', background: 'var(--eq-ink-2)' }} />
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', display: 'flex', gap: 10 }}>
+                          <span>{tn(row.calls, ['chamada', 'chamadas'], ['call', 'calls'])}</span>
+                          <span>~{fmtTokens(row.avg_tokens_per_call)}/{t('chamada', 'call')}</span>
+                          {row.errors > 0 && <span style={{ color: 'var(--eq-fail)' }}>{tn(row.errors, ['erro', 'erros'], ['error', 'errors'])}</span>}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* SUB-TAB 2: Built-in + Category Tools */}
+              {granularTab === 'tools' && (
+                <>
+                  <div className="st-panel">
+                    {granular.tool_categories.map((cat) => (
+                      <div key={cat.category} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>{t(cat.label_pt, cat.label_en)}</span>
+                          <span className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                            ~{fmtTokens(cat.est_tokens)} · {cat.share_pct}%
+                          </span>
+                        </div>
+                        <div style={{ height: 4, borderRadius: 999, background: 'var(--eq-subtle)', overflow: 'hidden' }} aria-hidden="true">
+                          <div style={{ width: `${Math.min(100, Math.max(2, cat.share_pct))}%`, height: '100%', background: 'var(--eq-ink-2)' }} />
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {tn(cat.calls, ['chamada', 'chamadas'], ['call', 'calls'])} · ~{fmtTokens(cat.avg_tokens_per_call)}/{t('chamada', 'call')}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="st-section-label">{t('Principais ferramentas individuais', 'Top individual tools')}</div>
+                  <div className="st-panel">
+                    {granular.tools.slice(0, 15).map((tl) => (
+                      <div key={tl.tool_name} className="st-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="mono" style={{ fontSize: 12.5, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {tl.tool_name}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                            {t(tl.label_pt, tl.label_en)} · {tn(tl.calls, ['chamada', 'chamadas'], ['call', 'calls'])}
+                          </div>
+                        </div>
+                        <span className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
+                          ~{fmtTokens(tl.est_tokens)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* SUB-TAB 3: Work Types */}
+              {granularTab === 'work' && (
+                <div className="st-panel">
+                  {granular.work_types.length === 0 ? (
+                    <div className="eq-empty">{t('Sem sessões classificadas neste período.', 'No classified sessions in this window.')}</div>
+                  ) : (
+                    granular.work_types.map((wt) => (
+                      <div key={wt.kind} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t(wt.label_pt, wt.label_en)}</span>
+                          <span className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                            {fmtTokens(wt.billable_tokens)} ({wt.share_pct}%)
+                          </span>
+                        </div>
+                        <div style={{ height: 4, borderRadius: 999, background: 'var(--eq-subtle)', overflow: 'hidden' }} aria-hidden="true">
+                          <div style={{ width: `${Math.min(100, Math.max(2, wt.share_pct))}%`, height: '100%', background: 'var(--eq-ink-2)' }} />
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {tn(wt.sessions, ['sessão', 'sessões'], ['session', 'sessions'])} · ~{fmtMoney(wt.est_usd, cur, fx, { decimals: 0 })} API · {t('principal', 'top')}: {providerName(wt.top_provider, locale)}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* SUB-TAB 4: Models */}
+              {granularTab === 'models' && (
+                <div className="st-panel">
+                  {granular.models.length === 0 ? (
+                    <div className="eq-empty">{t('Sem uso de modelos registrado.', 'No model usage recorded.')}</div>
+                  ) : (
+                    granular.models.map((m) => (
+                      <div key={`${m.provider}:${m.model}`} className="st-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>{m.model}</span>
+                            <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', marginLeft: 6 }}>
+                              {providerName(m.provider, locale)}
+                            </span>
+                          </div>
+                          <span className="mono" style={{ fontSize: 12, color: 'var(--eq-ink-2)', flexShrink: 0 }}>
+                            {fmtTokens(m.billable_tokens)} ({m.share_pct}%)
+                          </span>
+                        </div>
+                        <div style={{ height: 4, borderRadius: 999, background: 'var(--eq-subtle)', overflow: 'hidden' }} aria-hidden="true">
+                          <div style={{ width: `${Math.min(100, Math.max(2, m.share_pct))}%`, height: '100%', background: 'var(--eq-ink-2)' }} />
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {tn(m.sessions, ['sessão', 'sessões'], ['session', 'sessions'])} · {fmtTokens(m.output_tokens)} out · {fmtTokens(m.cache_read_tokens)} cache · ~{fmtMoney(m.est_usd, cur, fx, { decimals: 0 })} API
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </>
           )}
         </div>
       </Overlay>

@@ -130,6 +130,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp-gateway/restore", post(restore_mcp_gateway))
         .route("/api/quota-radar", get(get_quota_radar))
         .route("/api/insights/session-waterfall", get(get_session_waterfall))
+        .route("/api/insights/granular", get(get_granular_usage))
         // Equinox v3.0: Kaizen PDCA Engine, Correction Distiller, Brain Hygiene & AutoResearch
         .route("/api/kaizen", get(get_kaizen_dashboard))
         .route("/api/kaizen/experiments", post(create_kaizen_experiment))
@@ -820,12 +821,11 @@ async fn list_work_orders(
     State(state): State<AppState>,
     Query(q): Query<WorkOrdersPageQuery>,
 ) -> impl IntoResponse {
-    // L12-05: Server-side offset pagination with explicit `total` and `has_more` (unbounded history!).
+    // L12-05 / L13-03: Consistent single-lock server-side offset pagination with `id DESC` tie-breaker.
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0);
-    let total = state.db.count_work_orders().unwrap_or(0);
-    match state.db.list_work_orders_paged(limit, offset) {
-        Ok(items) => {
+    match state.db.list_work_orders_paged_with_total(limit, offset) {
+        Ok((items, total)) => {
             let has_more = offset.saturating_add(items.len()) < total;
             (
                 StatusCode::OK,
@@ -1884,6 +1884,46 @@ async fn get_session_waterfall(Query(q): Query<WaterfallQuery>) -> impl IntoResp
     {
         Ok(Ok(rep)) => (StatusCode::OK, Json(rep)).into_response(),
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct GranularQuery {
+    days: Option<u32>,
+}
+
+async fn get_granular_usage(Query(q): Query<GranularQuery>) -> impl IntoResponse {
+    let days = q.days.unwrap_or(30).clamp(1, 90);
+    let cache_key = format!("granular:{days}");
+    if let Some(hit) = warm_cache::get(&cache_key) {
+        if hit.stale && warm_cache::try_begin_refresh(&cache_key) {
+            let key_c = cache_key.clone();
+            tokio::spawn(async move {
+                if let Ok(rep) = tokio::task::spawn_blocking(move || {
+                    telemetry::compute_granular_usage_report(days)
+                })
+                .await
+                {
+                    if let Ok(v) = serde_json::to_value(&rep) {
+                        warm_cache::put(&key_c, v, 45);
+                        return;
+                    }
+                }
+                warm_cache::end_refresh(&key_c);
+            });
+        }
+        return (StatusCode::OK, Json(hit.value)).into_response();
+    }
+    warm_cache::record_miss();
+    match tokio::task::spawn_blocking(move || telemetry::compute_granular_usage_report(days)).await {
+        Ok(rep) => {
+            if let Ok(v) = serde_json::to_value(&rep) {
+                warm_cache::put(&cache_key, v.clone(), 45);
+                return (StatusCode::OK, Json(v)).into_response();
+            }
+            (StatusCode::OK, Json(rep)).into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

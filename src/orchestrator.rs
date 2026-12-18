@@ -1212,6 +1212,8 @@ pub struct TopologyProviderNode {
     #[serde(default)]
     pub weekly_status_label_pt: String,
     #[serde(default)]
+    pub weekly_data_source: String,
+    #[serde(default)]
     pub adaptive_level: u8,
     #[serde(default)]
     pub adaptive_probe_level: Option<u8>,
@@ -1752,6 +1754,9 @@ pub async fn build_live_topology_snapshot(
             reset_countdown_pt: wp.map(|w| w.reset_countdown_pt.clone()).unwrap_or_default(),
             weekly_status: wp.map(|w| w.status.clone()).unwrap_or_else(|| "on_pace".into()),
             weekly_status_label_pt: wp.map(|w| w.status_label_pt.clone()).unwrap_or_default(),
+            weekly_data_source: wp
+                .map(|w| w.data_source.clone())
+                .unwrap_or_else(|| "estimated_api".into()),
             adaptive_level: allow.effective_level,
             adaptive_probe_level: allow.probe_level,
         });

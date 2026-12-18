@@ -377,18 +377,21 @@ fn redact_hunk_multiline_credentials(diff: &str) -> String {
 
 /// C11-01 / H12-02: Quote- and escape-aware forward lexical state reconstruction from line 1
 /// up to each unified-diff hunk boundary (evaluated INDEPENDENTLY for new-side and old-side).
-/// Tracks `'...'`, `"..."`, `` `...` `` with backslash escapes + `//` + `/* ... */` block comments.
+/// Tracks `'...'`, `"..."`, `` `...` `` (with `${...}` template interpolation) with backslash escapes
+/// + `//` + `/* ... */` block comments, and skips Rust lifetime/label tokens (`&'static`, `'a`) when `is_rust`.
 /// Returns `(pending_decl, in_block_comment, ambiguous_lex)`.
 fn scan_pending_decl_forward(
     lines: &[String],
     stop_exclusive: usize,
     re: &RedactRegexes,
+    is_rust: bool,
 ) -> (Option<String>, bool, bool) {
     let limit = stop_exclusive.min(lines.len());
     let mut in_block_comment = false;
     let mut in_sq = false;
     let mut in_dq = false;
     let mut in_bt = false;
+    let mut bt_expr_depth: usize = 0;
     let mut ambiguous_lex = false;
     let mut pending_decl: Option<String> = None;
 
@@ -435,10 +438,16 @@ fn scan_pending_decl_forward(
                 i += 1;
                 continue;
             }
-            if in_bt {
+            if in_bt && bt_expr_depth == 0 {
                 code_parts.push(b as char);
                 if b == b'\\' && i + 1 < bytes.len() {
                     code_parts.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    code_parts.push('{');
+                    bt_expr_depth = 1;
                     i += 2;
                     continue;
                 }
@@ -447,6 +456,21 @@ fn scan_pending_decl_forward(
                 }
                 i += 1;
                 continue;
+            }
+
+            if bt_expr_depth > 0 {
+                if b == b'{' {
+                    bt_expr_depth += 1;
+                    code_parts.push('{');
+                    i += 1;
+                    continue;
+                }
+                if b == b'}' {
+                    bt_expr_depth -= 1;
+                    code_parts.push('}');
+                    i += 1;
+                    continue;
+                }
             }
 
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
@@ -464,6 +488,24 @@ fn scan_pending_decl_forward(
                 continue;
             }
             if b == b'\'' {
+                // M13-01: In Rust files, `'static` / `'a` / `'outer:` are lifetimes/labels, NOT single-quoted strings!
+                // A Rust char literal is either `'\\...'` or `'<single-char>'` (closed immediately after 1 UTF-8 char).
+                if is_rust && i + 1 < bytes.len() && bytes[i + 1] != b'\\' {
+                    let tail = &raw_line[i + 1..];
+                    let is_char_lit = tail
+                        .chars()
+                        .next()
+                        .map(|ch| {
+                            let next_idx = ch.len_utf8();
+                            tail.as_bytes().get(next_idx) == Some(&b'\'')
+                        })
+                        .unwrap_or(false);
+                    if !is_char_lit {
+                        code_parts.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                }
                 in_sq = true;
                 code_parts.push('\'');
                 i += 1;
@@ -502,7 +544,7 @@ fn scan_pending_decl_forward(
             pending_decl = None;
         }
     }
-    if in_bt {
+    if in_bt || bt_expr_depth > 0 {
         ambiguous_lex = true;
     }
     (pending_decl, in_block_comment, ambiguous_lex)
@@ -621,7 +663,9 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
                                 if new_start - 1 > lines.len() {
                                     context_unverified = true;
                                 } else {
-                                    let (decl, in_blk, ambig) = scan_pending_decl_forward(&lines, new_start - 1, re);
+                                    let is_rust = rel.to_ascii_lowercase().ends_with(".rs");
+                                    let (decl, in_blk, ambig) =
+                                        scan_pending_decl_forward(&lines, new_start - 1, re, is_rust);
                                     if ambig {
                                         context_unverified = true;
                                     }
@@ -643,7 +687,9 @@ fn enrich_diff_with_out_of_hunk_secret_decls(
                                 if old_start - 1 > lines.len() {
                                     context_unverified = true;
                                 } else {
-                                    let (decl, in_blk, ambig) = scan_pending_decl_forward(&lines, old_start - 1, re);
+                                    let is_rust = rel.to_ascii_lowercase().ends_with(".rs");
+                                    let (decl, in_blk, ambig) =
+                                        scan_pending_decl_forward(&lines, old_start - 1, re, is_rust);
                                     if ambig {
                                         context_unverified = true;
                                     }
@@ -994,7 +1040,7 @@ fn extract_diff(
         let wo = db
             .get_work_order(wo_id)?
             .ok_or_else(|| anyhow!("Work Order `{wo_id}` não encontrado."))?;
-        let d = wo.git_diff.unwrap_or_default();
+        let d = wo.git_diff.clone().unwrap_or_default();
         if d.trim().is_empty() {
             return Err(anyhow!(
                 "Work Order `{wo_id}` não possui diff gravado para revisão — nada pode ser aprovado."
@@ -1013,13 +1059,31 @@ fn extract_diff(
         if has_wo_binary {
             omitted.push("work_order_binary_diff".to_string());
         }
-        let wo_ctx_root = wo
-            .worktree_path
-            .as_deref()
-            .filter(|p| Path::new(p).is_dir())
-            .unwrap_or(&wo.repo_path);
-        let (enriched_wo_diff, wo_ctx_unverified) =
-            enrich_diff_with_out_of_hunk_secret_decls(wo_ctx_root, &d, false);
+        // H13-02: Never fall back to main `wo.repo_path` when an isolated worktree disappeared or diverged,
+        // and mark truncated/missing/mismatched work-order snapshots as `context_unverified = true` so ALL
+        // review paths (ordinary, council, audit) force local-only!
+        let (wo_ctx_root, snapshot_mismatch) = if wo.use_worktree {
+            match wo.worktree_path.as_deref().filter(|p| Path::new(p).is_dir()) {
+                Some(wt) => {
+                    let wt_matches = crate::worker::worktree_matches_work_order_snapshot(&wo, Path::new(wt));
+                    if wt_matches {
+                        (wt.to_string(), false)
+                    } else {
+                        (String::new(), true)
+                    }
+                }
+                None => (String::new(), true),
+            }
+        } else {
+            // In-place stored work-order diff may be stale relative to current repo files -> fail closed for external send
+            (wo.repo_path.clone(), true)
+        };
+        let (enriched_wo_diff, wo_ctx_unverified) = if !wo_ctx_root.is_empty() {
+            enrich_diff_with_out_of_hunk_secret_decls(&wo_ctx_root, &d, false)
+        } else {
+            (d.clone(), true)
+        };
+        let context_unverified = wo_ctx_unverified || snapshot_mismatch || has_wo_trunc || has_wo_binary;
         return Ok(ExtractedDiff {
             source_kind: "work_order".to_string(),
             source_ref: format!("wo:{}:{}", wo.id, &fp[..10]),
@@ -1033,7 +1097,7 @@ fn extract_diff(
             untracked_files: vec![],
             omitted_files: omitted,
             has_omitted_content: has_wo_trunc || has_wo_binary,
-            context_unverified: wo_ctx_unverified,
+            context_unverified,
             fingerprint: fp,
         });
     }
@@ -2882,8 +2946,6 @@ fn is_comment_only_line(trimmed: &str) -> bool {
 
 struct RiskRegexes {
     sql_start: Regex,
-    sql_from: Regex,
-    sql_set: Regex,
     sql_where: Regex,
     sql_drop: Regex,
     test_skip_focus: Regex,
@@ -2894,9 +2956,8 @@ struct RiskRegexes {
 fn risk_regexes() -> &'static RiskRegexes {
     static RE: OnceLock<RiskRegexes> = OnceLock::new();
     RE.get_or_init(|| RiskRegexes {
-        sql_start: Regex::new(r#"(?i)\b(?:delete\b|update\s+[A-Za-z0-9_."`]+)"#).expect("sql_start"),
-        sql_from: Regex::new(r"(?i)\bdelete\s+from\b").expect("sql_from"),
-        sql_set: Regex::new(r"(?i)\bset\b").expect("sql_set"),
+        // H13-05: Match standalone `DELETE` or `UPDATE` even when table name appears on the next line!
+        sql_start: Regex::new(r#"(?i)\b(?:delete|update)\b"#).expect("sql_start"),
         sql_where: Regex::new(r"(?i)\bwhere\b").expect("sql_where"),
         sql_drop: Regex::new(r"(?i)\b(?:drop|truncate)\s+table\b").expect("sql_drop"),
         test_skip_focus: Regex::new(
@@ -2914,6 +2975,59 @@ fn risk_regexes() -> &'static RiskRegexes {
     })
 }
 
+/// H13-05: Token- and parenthesis-depth-aware SQL DML predicate checker.
+/// Input `stmt` is already stripped of comments, string literals, quoted identifiers, and dollar-quoted blocks
+/// by `SqlLexState::lex_line`. Catches:
+/// - multiline `UPDATE\n  inventory\nSET enabled = false;`
+/// - `DELETE FROM inventory RETURNING (SELECT count(*) FROM archive WHERE archived = true);` (nested WHERE at depth > 0!)
+fn sql_statement_is_unsafe_dml(stmt: &str) -> bool {
+    let mut depth: usize = 0;
+    let mut saw_top_delete = false;
+    let mut saw_top_delete_from = false;
+    let mut saw_top_update = false;
+    let mut saw_top_update_set = false;
+    let mut saw_top_where = false;
+
+    let bytes = stmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if depth == 0 {
+                let word = &stmt[start..i];
+                if word.eq_ignore_ascii_case("DELETE") {
+                    saw_top_delete = true;
+                } else if word.eq_ignore_ascii_case("FROM") && saw_top_delete {
+                    saw_top_delete_from = true;
+                } else if word.eq_ignore_ascii_case("UPDATE") {
+                    saw_top_update = true;
+                } else if word.eq_ignore_ascii_case("SET") && saw_top_update {
+                    saw_top_update_set = true;
+                } else if word.eq_ignore_ascii_case("WHERE") && (saw_top_delete_from || saw_top_update_set) {
+                    saw_top_where = true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (saw_top_delete_from || saw_top_update_set) && !saw_top_where
+}
+
 pub fn static_risk_scan(diff: &str) -> Vec<String> {
     let re = risk_regexes();
     let mut risks = Vec::new();
@@ -2924,21 +3038,15 @@ pub fn static_risk_scan(diff: &str) -> Vec<String> {
     let mut has_agent_cheating = false;
     let mut has_secret_hint = false;
 
-    // H12-08: Reconstruct COMPLETE new-side SQL statements from BOTH unchanged context (` `) and added (`+`) lines,
-    // tracking `sql_stmt_touched` per statement so removing a WHERE from statement A can NEVER be masked by an
-    // unrelated WHERE in statement B, while untouched context statements never false-positive!
+    // H12-08 / H13-05: Reconstruct COMPLETE new-side SQL statements from BOTH unchanged context (` `) and added (`+`) lines,
+    // checking top-level (depth == 0) DML verbs & WHERE clauses via `sql_statement_is_unsafe_dml`!
     let flush_sql = |buf: &mut String, touched: &mut bool, unsafe_flag: &mut bool| {
         if buf.is_empty() {
             *touched = false;
             return;
         }
-        if *touched {
-            let is_delete = re.sql_from.is_match(buf);
-            let is_update = buf.to_ascii_lowercase().contains("update ") && re.sql_set.is_match(buf);
-            let has_where = re.sql_where.is_match(buf);
-            if (is_delete || is_update) && !has_where {
-                *unsafe_flag = true;
-            }
+        if *touched && sql_statement_is_unsafe_dml(buf) {
+            *unsafe_flag = true;
         }
         buf.clear();
         *touched = false;
@@ -3651,5 +3759,36 @@ mod tests {
                     .is_empty(),
             "Context-opened SQL string state must propagate into added lines"
         );
+        // H13-05: Multiline UPDATE verb/table split AND nested RETURNING (SELECT ... WHERE ...) MUST be caught!
+        assert!(
+            static_risk_scan("+++ b/a.sql\n+UPDATE\n+  inventory\n+SET enabled = false;\n")
+                .iter()
+                .any(|r| r.contains("SQL destrutiva")),
+            "Multiline UPDATE without WHERE must be detected"
+        );
+        assert!(
+            static_risk_scan(
+                "+++ b/a.sql\n+DELETE FROM inventory\n+RETURNING (SELECT count(*) FROM archive WHERE archived = true);\n"
+            )
+            .iter()
+            .any(|r| r.contains("SQL destrutiva")),
+            "Nested subquery WHERE inside RETURNING must NOT satisfy outer DELETE WHERE"
+        );
+        assert!(
+            !static_risk_scan(
+                "+++ b/a.sql\n+DELETE FROM inventory\n+WHERE id = 42\n+RETURNING (SELECT count(*) FROM archive WHERE archived = true);\n"
+            )
+            .iter()
+            .any(|r| r.contains("SQL destrutiva")),
+            "DELETE with top-level WHERE AND nested WHERE must be safe"
+        );
+        // M13-01: Rust lifetime `&'static str` above hunk must NOT trigger false unclosed-quote ambiguity!
+        let tmp_rs = std::env::temp_dir().join(format!("eq_m1301_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_rs).unwrap();
+        std::fs::write(tmp_rs.join("lib.rs"), "pub const NAME: &'static str = \"ok\";\npub fn hi() {}\n").unwrap();
+        let rs_hunk = "diff --git a/lib.rs b/lib.rs\n--- /dev/null\n+++ b/lib.rs\n@@ -0,0 +2,1 @@\n+pub fn hi() {}\n";
+        let (_, rs_unv) = enrich_diff_with_out_of_hunk_secret_decls(tmp_rs.to_str().unwrap(), rs_hunk, false);
+        let _ = std::fs::remove_dir_all(&tmp_rs);
+        assert!(!rs_unv, "Rust &'static lifetime above hunk must not trigger false unverified context");
     }
 }

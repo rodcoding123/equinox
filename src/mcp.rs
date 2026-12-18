@@ -1121,15 +1121,17 @@ async fn dispatch_tool_call(
                 .get("provider")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing `provider` (claude|codex|gemini)".to_string()))?;
-            let weekly_used_pct = args
-                .get("weekly_used_pct")
-                .and_then(|v| v.as_f64())
-                .ok_or((-32602, "Missing `weekly_used_pct` (0..100)".to_string()))?
-                as f32;
+            let weekly_used_pct = args.get("weekly_used_pct").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let remaining_pct = args.get("remaining_pct").and_then(|v| v.as_f64()).map(|v| v as f32);
+            if weekly_used_pct.is_none() && remaining_pct.is_none() {
+                return Err((-32602, "Missing `weekly_used_pct` or `remaining_pct` (0..100)".to_string()));
+            }
             let req = crate::portfolio::ReportQuotaReq {
                 provider: provider.to_string(),
                 weekly_used_pct,
+                remaining_pct,
                 reset_at: args.get("reset_at").and_then(|v| v.as_str()).map(String::from),
+                reset_in_hours: args.get("reset_in_hours").and_then(|v| v.as_f64()),
                 reset_weekday: args.get("reset_weekday").and_then(|v| v.as_u64()).map(|v| v as u8),
                 plan_tier: args.get("plan_tier").and_then(|v| v.as_str()).map(String::from),
                 monthly_usd: args.get("monthly_usd").and_then(|v| v.as_f64()),
@@ -1629,11 +1631,13 @@ fn mcp_tool_definitions() -> Value {
             "description": "Report a provider's live weekly quota usage percentage and reset timestamp/weekday back to Equinox (e.g. from /usage, quota UI, or a rate-limit banner) so the Weekly Relay and Smart Plan Optimizer stay 100% calibrated on real data.",
             "inputSchema": {
                 "type": "object",
-                "required": ["provider", "weekly_used_pct"],
+                "required": ["provider"],
                 "properties": {
                     "provider": { "type": "string", "enum": ["claude", "codex", "gemini"] },
                     "weekly_used_pct": { "type": "number", "description": "Current weekly quota used percentage (0 to 100)" },
+                    "remaining_pct": { "type": "number", "description": "Alternative to weekly_used_pct: remaining weekly quota percentage (0 to 100)" },
                     "reset_at": { "type": "string", "description": "Optional exact reset ISO-8601 timestamp or Unix epoch seconds" },
+                    "reset_in_hours": { "type": "number", "description": "Optional hours until weekly reset (e.g. 132 for 5d 12h)" },
                     "reset_weekday": { "type": "integer", "description": "Optional weekly reset weekday (0=Mon .. 6=Sun)" },
                     "plan_tier": { "type": "string", "description": "Optional tier (e.g. pro, max_5x, max_20x, plus, ultra)" },
                     "monthly_usd": { "type": "number", "description": "Optional monthly plan price in USD" },

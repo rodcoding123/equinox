@@ -807,6 +807,10 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
         wo.verify_passed,
         wo.frontier_tokens_saved,
     );
+    // M13-07: Use the exact canonical rework line resolver everywhere so outcome re-recording
+    // NEVER overwrites observed rework size with the original work-order diff size!
+    let observed_rework_lines = extract_rework_lines_from_reason(rework_reason.as_deref())
+        .unwrap_or(diff_lines as usize);
     let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
         provider,
         realized_tokens,
@@ -815,7 +819,7 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
         wo.duration_ms,
         verified_ok,
         already_rework,
-        diff_lines as usize,
+        observed_rework_lines,
         cfg.economics.electricity_kwh_usd,
     );
 
@@ -1482,12 +1486,18 @@ fn compute_weekly_coordinator_inner(
                         let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
                         (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
                     }
-                } else if let Some(rep_next) = reported
+                } else if let Some(mut rep_next) = reported
                     .and_then(|r| r.reset_at_iso.as_deref())
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc))
-                    .filter(|dt| *dt > now_utc && (*dt - now_utc).num_days() <= 8)
                 {
+                    // Preserve exact reset weekday + hour across weekly rollovers by stepping forward in 7-day increments!
+                    while rep_next <= now_utc {
+                        rep_next = rep_next + ChronoDuration::days(7);
+                    }
+                    while (rep_next - now_utc).num_days() > 7 {
+                        rep_next = rep_next - ChronoDuration::days(7);
+                    }
                     let last_dt = rep_next - ChronoDuration::days(7);
                     let h_left = (rep_next - now_utc).num_hours().max(0);
                     let el_secs = (now_utc - last_dt).num_seconds().clamp(0, 7 * 86_400);
@@ -1523,6 +1533,12 @@ fn compute_weekly_coordinator_inner(
             api_usd_used = (api_usd_used * 100.0).round() / 100.0;
 
             let mut weekly_api_cap_usd = tier_spec.weekly_api_capacity_usd.max(5.0);
+            // Carry over empirical weekly API-$ budget across week rollovers once calibrated!
+            if let Some(cal) = reported.and_then(|r| r.calibrated_weekly_api_usd) {
+                if cal >= 5.0 {
+                    weekly_api_cap_usd = cal;
+                }
+            }
             let (used_pct, data_source, data_source_label_pt, reported_at) =
                 if *prov == "codex" && codex_live.is_some() {
                     let live = codex_live.as_ref().unwrap();
@@ -1565,7 +1581,16 @@ fn compute_weekly_coordinator_inner(
 
             let pacing_delta = used_pct as i16 - elapsed_pct as i16;
 
-            let (status, status_label_pt) = if used_pct >= 88 && data_source != "estimated_api" {
+            // Uncalibrated API-$ estimates NEVER trigger urgent critical/hot alarms!
+            let (status, status_label_pt) = if data_source == "estimated_api" {
+                if used_pct >= 74 {
+                    ("uncalibrated", "Estimado · sincronize")
+                } else if used_pct <= 25 {
+                    ("surplus", "Com folga")
+                } else {
+                    ("on_pace", "No ritmo")
+                }
+            } else if used_pct >= 88 {
                 ("critical", "Cota crítica")
             } else if used_pct >= 74 || (pacing_delta >= 24 && hours_left >= 36) {
                 ("hot", "Poupe cota")
@@ -1617,6 +1642,7 @@ fn compute_weekly_coordinator_inner(
         .max_by(|(_, a), (_, b)| {
             let score = |r: &ProviderWeeklyQuota| -> i64 {
                 let free_pct = 100i64 - r.weekly_used_pct as i64;
+                let measured_bonus = if r.data_source != "estimated_api" { 35 } else { 0 };
                 let urgency_bonus = if r.status == "use_or_lose" {
                     200 + (48 - r.hours_until_reset.min(48)) * 3
                 } else if r.status == "surplus" {
@@ -1625,10 +1651,12 @@ fn compute_weekly_coordinator_inner(
                     -200
                 } else if r.status == "hot" {
                     -100
+                } else if r.status == "uncalibrated" {
+                    -40
                 } else {
                     0
                 };
-                free_pct + urgency_bonus
+                free_pct + urgency_bonus + measured_bonus
             };
             score(a).cmp(&score(b))
         })
@@ -1696,6 +1724,10 @@ fn compute_weekly_coordinator_inner(
                     rows[i].reset_countdown_pt, rows[i].reset_day_label_pt
                 )
             }
+            "uncalibrated" => format!(
+                "Estimativa local ({}% estimado · reset {}) — clique em Sincronizar para informar a % real do seu painel e calibrar este plano.",
+                rows[i].weekly_used_pct, rows[i].reset_day_label_pt
+            ),
             "surplus" => {
                 let free = 100u8.saturating_sub(rows[i].weekly_used_pct);
                 format!(

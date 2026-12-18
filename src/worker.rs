@@ -989,9 +989,38 @@ Rules:
         .clone()
         .unwrap_or_else(|| "None specified".to_string());
 
+    // Cycle 14: Preload small target `files_hint` (<=2 existing regular files, <=280 lines each) directly
+    // into the initial prompt with 1-based line numbers so the local coder can invoke `replace_lines` on Step 1
+    // without burning an extra round-trip on `read_file`!
+    let mut preloaded_files_block = String::new();
+    if !wo.files_hint.is_empty() && wo.files_hint.len() <= 2 {
+        for hint in &wo.files_hint {
+            if let Ok(path) = resolve_safe_path_with_repo(&workspace_dir, Some(&effective_repo_root), hint, false) {
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_file() && !is_symlink_or_reparse(&meta) && meta.len() <= 28_000 {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            let line_count = text.lines().count();
+                            if line_count > 0 && line_count <= 280 {
+                                let numbered: String = text
+                                    .lines()
+                                    .enumerate()
+                                    .map(|(i, l)| format!("{}: {l}", i + 1))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                preloaded_files_block.push_str(&format!(
+                                    "\n\n### Preloaded File `{hint}` ({line_count} lines — ready for `replace_lines`)\n```\n{numbered}\n```"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let user_prompt = format!(
-        "## Work Order: {}\n\n### Specification\n{}\n\n### Target Files Hint\n{}\n\n### Verification Command\n{}\n\nExecute this specification inside the workspace now.",
-        wo.title, wo.spec, files_hint_str, verify_hint
+        "## Work Order: {}\n\n### Specification\n{}\n\n### Target Files Hint\n{}\n\n### Verification Command\n{}{}\n\nExecute this specification inside the workspace now. If the target file is already preloaded above, call `replace_lines`/`patch_file`/`write_file` directly on your first step.",
+        wo.title, wo.spec, files_hint_str, verify_hint, preloaded_files_block
     );
 
     let mut messages = vec![
@@ -1024,6 +1053,15 @@ Rules:
     for step in 1..=wo.max_steps {
         let elapsed_secs = wo_started_at.elapsed().as_secs();
         if elapsed_secs >= LOCAL_HARD_SLA_SECS {
+            // Cycle 14: If the patch ALREADY passed official verification and was not edited afterwards,
+            // preserve the verified passing result instead of throwing it away on a prose-only `finish` turn!
+            if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
+                finished_summary = Some(format!(
+                    "Verified edits completed cleanly ({} steps).",
+                    wo.steps_taken
+                ));
+                break;
+            }
             wo.error = Some(format!(
                 "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
                 wo.steps_taken
@@ -1040,6 +1078,20 @@ Rules:
             );
             break;
         }
+        // Cycle 14: Compact older large tool outputs (e.g. previous `read_file` dumps) once history grows
+        // past 6 messages so KV cache & prompt tokens stay small (~3k instead of 30k)!
+        if messages.len() > 6 {
+            let keep_from = messages.len().saturating_sub(4);
+            for m in &mut messages[2..keep_from] {
+                if m.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                    if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+                        if c.len() > 1200 {
+                            m["content"] = json!("[earlier file/tool output compacted to keep context fast — re-read if needed]");
+                        }
+                    }
+                }
+            }
+        }
         let remaining_sla = Duration::from_secs((LOCAL_HARD_SLA_SECS - elapsed_secs).max(15));
         let t0 = Instant::now();
         let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
@@ -1049,12 +1101,19 @@ Rules:
         };
         let resp = match tokio::time::timeout(
             remaining_sla,
-            engine.chat(&coder_engine_cfg, &messages, Some(&tools), step_temp, 6144),
+            engine.chat(&coder_engine_cfg, &messages, Some(&tools), step_temp, 3072),
         )
         .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
+                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
+                    finished_summary = Some(format!(
+                        "Verified edits completed cleanly ({} steps).",
+                        wo.steps_taken
+                    ));
+                    break;
+                }
                 wo.error = Some(e.to_string());
                 wo.status = "failed".to_string();
                 let _ = db.add_work_order_step(
@@ -1069,6 +1128,13 @@ Rules:
                 break;
             }
             Err(_) => {
+                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
+                    finished_summary = Some(format!(
+                        "Verified edits completed cleanly ({} steps).",
+                        wo.steps_taken
+                    ));
+                    break;
+                }
                 let msg = format!(
                     "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
                 );
@@ -1343,6 +1409,18 @@ Rules:
                     last_verify_output = Some(output.clone());
                     last_verified_patch_sha = if ok { official_verify_sha } else { None };
                     edited_since_verify = false;
+                } else if req_verify.is_none() && !touched_files.is_empty() {
+                    // Cycle 14 fast-finish: if no verify_cmd was configured and target files are already edited,
+                    // auto-complete cleanly instead of wasting an extra LLM round-trip just to call `finish`!
+                    let (missing_all, missing_tests) =
+                        missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                    if missing_all.is_empty() && missing_tests.is_empty() {
+                        finished_summary = Some(format!(
+                            "Edited {} cleanly (no verify_cmd configured).",
+                            touched_files.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                        stop_loop = true;
+                    }
                 }
             }
             if tc.name == "finish" {
@@ -2222,16 +2300,22 @@ pub async fn escalate_work_order(
             Ok(wo)
         }
         Err(e) => {
-            // H12-06: Always persist terminal `failed` state on escalation error so work orders
-            // are NEVER stranded permanently in `running`, while keeping verification invalidated!
+            // H12-06 / M13-02: Persist terminal `failed` state on escalation error BEFORE broadcasting SSE,
+            // logging explicitly if DB storage itself fails (never silently swallowing persistence errors!).
             let err_msg = format!("Escalation to {target_provider} failed: {e}");
             wo.status = "failed".to_string();
             wo.error = Some(truncate(&err_msg, 1200));
             wo.finished_at = Some(Utc::now().to_rfc3339());
             wo.verified_patch_sha256 = None;
             wo.verify_passed = None;
-            let _ = db.update_work_order(&wo);
-            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            if let Err(db_err) = db.update_work_order(&wo) {
+                tracing::error!(
+                    work_order_id = %wo.id,
+                    "Failed to persist failed escalation state: {db_err}"
+                );
+            } else {
+                emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            }
             Err(anyhow!("{err_msg}"))
         }
     }
@@ -2547,24 +2631,18 @@ pub async fn audit_work_order_diff(
         _ => "local".to_string(),
     };
 
-    // C11-02 / H12-03: Bind outbound diff preparation to the VALIDATED worktree directory (when isolated)
-    // instead of the main repository, and force loopback-only if worktree snapshot identity cannot be
-    // verified OR if the stored diff preview was truncated!
+    // C11-02 / H12-03 / H13-02: Bind outbound diff preparation to the VALIDATED worktree matching the recorded
+    // snapshot (using read-only diff capture!) and force loopback-only if worktree snapshot identity cannot be
+    // verified, is in-place/mutable, OR if the stored diff preview was truncated!
     let diff_was_truncated = diff.ends_with("\n…[truncated]");
     let context_root = if wo.use_worktree {
         match wo.worktree_path.as_deref() {
-            Some(wt) => match validate_registered_git_worktree(
-                Path::new(&wo.repo_path),
-                Path::new(wt),
-                wo.branch_name.as_deref(),
-            ) {
-                Ok(canon) => canon.to_string_lossy().to_string(),
-                Err(_) => String::new(),
-            },
-            None => String::new(),
+            Some(wt) if worktree_matches_work_order_snapshot(&wo, Path::new(wt)) => wt.to_string(),
+            _ => String::new(),
         }
     } else {
-        wo.repo_path.clone()
+        // In-place stored diffs cannot guarantee current working-tree files match the stored snapshot!
+        String::new()
     };
 
     let (redacted_diff, redacted_extras, prep_must_stay_local) =
@@ -2575,6 +2653,9 @@ pub async fn audit_work_order_diff(
     if must_stay_local {
         reviewer_clean = "local".to_string();
     }
+    let total_diff_chars = redacted_diff.chars().count();
+    let clipped_diff = truncate(&redacted_diff, 7500);
+    let diff_clipped_for_prompt = total_diff_chars > 7500 || diff_was_truncated;
 
     let prompt = format!(
         r#"You are a strict, pragmatic senior engineer performing a ONE-ROUND code diff audit.
@@ -2594,7 +2675,7 @@ Unified Diff:
         safe_title,
         truncate(safe_spec, 1200),
         wo.verify_passed,
-        truncate(&redacted_diff, 7500)
+        clipped_diff
     );
 
     let t0 = Instant::now();
@@ -2621,13 +2702,34 @@ Unified Diff:
         })
     });
 
+    // M13-03: Never return an unconditional `clean` verdict when the diff was truncated or clipped at 7,500 chars!
+    let raw_verdict = parsed.get("verdict").and_then(|v| v.as_str()).unwrap_or("warnings");
+    let effective_verdict = if diff_clipped_for_prompt && raw_verdict == "clean" {
+        "warnings"
+    } else {
+        raw_verdict
+    };
+    let raw_summary = parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("Auditoria concluída.");
+    let effective_summary = if diff_clipped_for_prompt {
+        format!(
+            "Cobertura parcial ({}/{} chars analisados) — {raw_summary}",
+            clipped_diff.chars().count(),
+            total_diff_chars
+        )
+    } else {
+        raw_summary.to_string()
+    };
+
     let report = json!({
         "reviewer": reviewer_clean,
         "reviewer_model": if reviewer_clean == "local" { cfg.local_engine.model.clone() } else { reviewer_clean.clone() },
         "audited_at": Utc::now().to_rfc3339(),
         "duration_ms": t0.elapsed().as_millis() as u64,
-        "verdict": parsed.get("verdict").and_then(|v| v.as_str()).unwrap_or("warnings"),
-        "summary": parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("Auditoria concluída."),
+        "verdict": effective_verdict,
+        "summary": effective_summary,
+        "partial_coverage": diff_clipped_for_prompt,
+        "diff_chars_covered": clipped_diff.chars().count(),
+        "diff_chars_total": total_diff_chars,
         "findings": parsed.get("findings").cloned().unwrap_or_else(|| json!([]))
     });
 
@@ -3264,6 +3366,12 @@ fn resolve_safe_path_with_repo(
         match comp {
             std::path::Component::CurDir => continue,
             std::path::Component::Normal(seg) => {
+                if is_windows_reserved_name(seg) {
+                    return Err(anyhow!(
+                        "Reserved device filename `{}` is forbidden inside worker sandbox",
+                        seg.to_string_lossy()
+                    ));
+                }
                 cur.push(seg);
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => {
@@ -3306,6 +3414,41 @@ fn resolve_safe_path_with_repo(
     Ok(cur)
 }
 
+fn is_windows_reserved_name(seg: &std::ffi::OsStr) -> bool {
+    let raw = seg.to_string_lossy();
+    let base = raw
+        .trim_end_matches(['.', ' '])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -3321,9 +3464,10 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-/// H12-04: Containment-preserving write that creates missing directories component-by-component,
-/// rejects symlinks/reparse points (including dangling links) immediately prior to opening,
-/// verifies canonical parent containment, and uses `O_NOFOLLOW` on Unix.
+/// H12-04 / H13-03: Containment-preserving write that creates missing directories component-by-component,
+/// rejects symlinks/reparse points and Windows reserved names, opens WITHOUT truncating first (`truncate(false)`),
+/// validates BOTH the opened file handle's metadata (`file.metadata()`) AND canonical path containment BEFORE
+/// calling `file.set_len(0)` and writing! Uses `O_NOFOLLOW` on Unix.
 fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Result<()> {
     let canon_root = std::fs::canonicalize(workspace)?;
     let rel = target
@@ -3338,6 +3482,9 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
         let std::path::Component::Normal(seg) = comp else {
             return Err(anyhow!("Invalid directory component in target path"));
         };
+        if is_windows_reserved_name(seg) {
+            return Err(anyhow!("Reserved device name `{}` forbidden", seg.to_string_lossy()));
+        }
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
@@ -3358,6 +3505,9 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
     let std::path::Component::Normal(file_seg) = comps[comps.len() - 1] else {
         return Err(anyhow!("Invalid filename component"));
     };
+    if is_windows_reserved_name(file_seg) {
+        return Err(anyhow!("Reserved device filename `{}` forbidden", file_seg.to_string_lossy()));
+    }
     cur.push(file_seg);
     if let Ok(meta) = std::fs::symlink_metadata(&cur) {
         if is_symlink_or_reparse(&meta) {
@@ -3365,14 +3515,18 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
         }
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // H13-03: NEVER truncate during open() — validate opened handle & containment FIRST, then set_len(0)!
+    opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(&cur)?;
-    // Final post-open canonical containment check on path metadata
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() || is_symlink_or_reparse(&handle_meta) {
+        return Err(anyhow!("Opened handle for `{}` is not a regular file", cur.display()));
+    }
     let post_meta = std::fs::symlink_metadata(&cur)?;
     if is_symlink_or_reparse(&post_meta) {
         return Err(anyhow!("Detected symlink race on `{}`", cur.display()));
@@ -3381,13 +3535,42 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
     if !canon_file.starts_with(&canon_root) {
         return Err(anyhow!("Opened file `{}` escaped workspace sandbox", cur.display()));
     }
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(content.as_bytes())?;
     file.sync_data()?;
     Ok(())
 }
 
-/// M12-08: Read full untruncated diff for a Work Order (bound to its verified SHA-256 when worktree is live).
+/// H13-02: Read-only snapshot identity verifier shared by `review::extract_diff` and `worker::audit_work_order_diff`.
+/// Validates that `wt_path` is a registered git worktree for `wo` AND that its current read-only diff matches
+/// the recorded `verified_patch_sha256` (or exact stored non-truncated diff when uncertified).
+pub fn worktree_matches_work_order_snapshot(wo: &WorkOrder, wt_path: &Path) -> bool {
+    let Ok(canon_wt) = validate_registered_git_worktree(
+        Path::new(&wo.repo_path),
+        wt_path,
+        wo.branch_name.as_deref(),
+    ) else {
+        return false;
+    };
+    let Ok(bytes) = capture_worktree_diff_bytes_readonly(&canon_wt) else {
+        return false;
+    };
+    if let Some(expected_sha) = wo.verified_patch_sha256.as_deref().filter(|s| !s.is_empty()) {
+        return sha256_bytes(&bytes) == expected_sha;
+    }
+    if let Some(stored) = wo.git_diff.as_deref() {
+        if stored.ends_with("\n…[truncated]") {
+            return false;
+        }
+        return String::from_utf8_lossy(&bytes) == stored;
+    }
+    false
+}
+
+/// M12-08 / H13-04: Read full untruncated diff for a Work Order using STRICTLY READ-ONLY diff capture
+/// (isolated temporary `GIT_INDEX_FILE` — NEVER mutates the worktree's real `.git/index`!).
 pub fn read_full_work_order_diff(db: &Db, wo_id: &str) -> Result<Value> {
     let wo = db
         .get_work_order(wo_id)?
@@ -3401,7 +3584,7 @@ pub fn read_full_work_order_diff(db: &Db, wo_id: &str) -> Result<Value> {
                 Path::new(wt),
                 wo.branch_name.as_deref(),
             ) {
-                if let Ok(bytes) = capture_full_worktree_diff_bytes(&canon_wt) {
+                if let Ok(bytes) = capture_worktree_diff_bytes_readonly(&canon_wt) {
                     let live_sha = sha256_bytes(&bytes);
                     let hash_matches = wo
                         .verified_patch_sha256
@@ -3424,7 +3607,7 @@ pub fn read_full_work_order_diff(db: &Db, wo_id: &str) -> Result<Value> {
     }
     Ok(json!({
         "work_order_id": wo.id,
-        "source": "stored",
+        "source": if wo.use_worktree { "stored_worktree" } else { "stored_inplace" },
         "full_diff": stored,
         "total_bytes": stored.len(),
         "truncated_preview": stored_truncated,
@@ -3652,6 +3835,85 @@ fn sha256_bytes(input: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(input);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// H13-04: Strictly READ-ONLY worktree diff capture using an isolated temporary `GIT_INDEX_FILE` copy,
+/// so `GET /api/work-orders/{id}/diff` and audit verification NEVER mutate the worktree's real `.git/index`!
+fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .context("Failed resolving HEAD in isolated worktree")?;
+    if !head_out.status.success() {
+        let stderr = String::from_utf8_lossy(&head_out.stderr);
+        return Err(anyhow!("HEAD inválido na worktree isolada: {stderr}"));
+    }
+    let idx_path_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--git-path", "index"])
+        .output()
+        .context("Failed resolving git index path")?;
+    if !idx_path_out.status.success() {
+        return Err(anyhow!("Não foi possível localizar o índice Git da worktree"));
+    }
+    let rel_idx = String::from_utf8_lossy(&idx_path_out.stdout).trim().to_string();
+    let real_idx = if Path::new(&rel_idx).is_absolute() {
+        PathBuf::from(&rel_idx)
+    } else {
+        dir.join(&rel_idx)
+    };
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "eqx_ro_idx_{}_{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    if real_idx.is_file() {
+        std::fs::copy(&real_idx, &tmp_idx)
+            .context("Failed copying worktree index to temporary read-only index")?;
+    }
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = TempFileGuard(tmp_idx.clone());
+
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .args(["add", "-N", "."])
+        .output()
+        .context("Failed executing read-only git add -N . on temp index")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        return Err(anyhow!("Read-only git add -N . failed: {stderr}"));
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--binary",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+        ])
+        .output()
+        .context("Failed executing read-only git diff in worktree")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("Read-only git diff failed in worktree: {stderr}"));
+    }
+    Ok(out.stdout)
 }
 
 /// Captures exact, untruncated raw patch bytes of a worktree against HEAD (includes staged + unstaged + untracked),
@@ -4231,5 +4493,40 @@ mod cycle7_verify_tests {
         let (ok, out) = execute_worker_tool(&tmp, &tmp, "run_verify", &args, Some("cargo test"));
         assert!(!ok, "Worker override must NOT pass when verify_cmd is configured");
         assert!(out.contains("Override rejected"), "Expected explicit override rejection, got: {out}");
+    }
+
+    #[test]
+    fn cycle14_windows_reserved_names_and_readonly_worktree_diff() {
+        let tmp = std::env::temp_dir().join(format!("eq_c14_sec_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(
+            resolve_safe_path_with_repo(&tmp, Some(&tmp), "NUL", true).is_err(),
+            "NUL must be rejected"
+        );
+        assert!(
+            resolve_safe_path_with_repo(&tmp, Some(&tmp), "sub/CON.txt", true).is_err(),
+            "CON.txt must be rejected"
+        );
+        assert!(
+            resolve_safe_path_with_repo(&tmp, Some(&tmp), "COM1.log", true).is_err(),
+            "COM1.log must be rejected"
+        );
+
+        // H13-04: Read-only worktree diff MUST capture untracked files WITHOUT mutating `.git/index`!
+        let _ = Command::new("git").args(["-C", tmp.to_str().unwrap(), "init"]).output();
+        let _ = Command::new("git").args(["-C", tmp.to_str().unwrap(), "config", "user.email", "t@eq.local"]).output();
+        let _ = Command::new("git").args(["-C", tmp.to_str().unwrap(), "config", "user.name", "Eq Test"]).output();
+        std::fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        let _ = Command::new("git").args(["-C", tmp.to_str().unwrap(), "add", "a.txt"]).output();
+        let _ = Command::new("git").args(["-C", tmp.to_str().unwrap(), "commit", "-m", "init"]).output();
+        std::fs::write(tmp.join("new_untracked.txt"), "brand new\n").unwrap();
+
+        let idx_before = std::fs::read(tmp.join(".git").join("index")).unwrap();
+        let diff_bytes = capture_worktree_diff_bytes_readonly(&tmp).unwrap();
+        let idx_after = std::fs::read(tmp.join(".git").join("index")).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(idx_before, idx_after, "Read-only diff capture MUST NOT mutate .git/index!");
+        let diff_str = String::from_utf8_lossy(&diff_bytes);
+        assert!(diff_str.contains("new_untracked.txt") && diff_str.contains("+brand new"), "Read-only diff should include untracked file:\n{diff_str}");
     }
 }

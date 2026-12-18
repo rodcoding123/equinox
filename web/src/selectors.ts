@@ -96,12 +96,14 @@ export function nextAi(
     };
   }
   const provenanceFor = (prov: 'claude' | 'codex' | 'gemini') => {
-    const src = adaptive?.weekly_coordinator?.providers.find((p) => p.provider === prov)?.data_source;
+    const src =
+      adaptive?.weekly_coordinator?.providers.find((p) => p.provider === prov)?.data_source ??
+      topology?.providers.find((p) => p.provider === prov)?.weekly_data_source;
     if (src === 'live_telemetry') {
       return { isEstimate: false, sourceWordPt: 'medido', sourceWordEn: 'measured' };
     }
     if (src === 'mcp_report' || src === 'user_calibrated') {
-      return { isEstimate: false, sourceWordPt: 'informado', sourceWordEn: 'reported' };
+      return { isEstimate: false, sourceWordPt: 'calibrado', sourceWordEn: 'synced' };
     }
     return { isEstimate: true, sourceWordPt: 'estimativa', sourceWordEn: 'estimate' };
   };
@@ -112,9 +114,14 @@ export function nextAi(
       typeof p.weekly_used_pct === 'number'
   );
   if (weekly.length > 0) {
-    const best = weekly.reduce((a, b) =>
-      (a.weekly_used_pct ?? 100) <= (b.weekly_used_pct ?? 100) ? a : b
-    );
+    // Prefer calibrated/measured providers when an uncalibrated estimate is unreliable; otherwise pick lowest weekly_used_pct
+    const scoreOf = (p: (typeof weekly)[number]) => {
+      const prov = normalizeProviderId(p.provider) as 'claude' | 'codex' | 'gemini';
+      const provInfo = provenanceFor(prov);
+      const free = 100 - (p.weekly_used_pct ?? 100);
+      return free + (provInfo.isEstimate ? 0 : 25);
+    };
+    const best = weekly.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
     const prov = normalizeProviderId(best.provider) as 'claude' | 'codex' | 'gemini';
     const name = providerName(prov);
     const p = provenanceFor(prov);
@@ -161,67 +168,110 @@ export interface ReconciledSavings {
   powerUsd: number;
   cliFilterUsd: number;
   localNetLedgerUsd: number;
+  /** M13-06: Minor-unit reconciled values ALREADY scaled to display currency (pass usdToBrl=1 to fmtMoney). */
+  displayTotal: number;
+  displayLocalGross: number;
+  displayReviewRework: number;
+  displayPower: number;
+  displayCliFilter: number;
   isReconciled: boolean;
   windowDays: number;
 }
 
 /**
- * M12-03 + M12-04: Single cent-exact, time-windowed reconciled savings selector shared by Now,
- * the Savings drawer, and Health > Costs.
- * - Reads matching windowed adaptive totals (`summary_totals_7d` / `summary_totals_30d`) so 7d/30d never mixes lifetime runs!
- * - Reconciles displayed integer cents so `localGross + cliFilter - reviewRework - power === totalSaved` to $0.00!
- * - Preserves honest negative net savings instead of clamping them to $0.
+ * M12-03 + M12-04 + M13-05 + M13-06: Single cent-exact, time-windowed reconciled savings selector
+ * shared by Now, the Savings drawer, and Health > Costs.
+ * - Requires `economics?.window_days === windowDays` before mixing CLI savings into the selected window!
+ * - Reconciles integer minor units AFTER FX multiplication so BOTH USD and BRL sum to 0.00 diff!
+ * - Preserves honest negative net savings instead of clamping them to 0.
  */
 export function savedUsd(
   economics: EconomicsReport | null | undefined,
   adaptive: AdaptiveDashboard | null | undefined,
-  windowDays: 7 | 30 = 30
+  windowDays: 7 | 30 = 30,
+  currency: string = 'USD',
+  usdToBrl: number = 5.8
 ): ReconciledSavings {
-  const cliC = Math.round((economics?.savings.cli_and_context_savings_usd ?? 0) * 100);
+  const fx = currency.toUpperCase() === 'BRL' && Number.isFinite(usdToBrl) && usdToBrl > 0 ? usdToBrl : 1;
+  const econMatchesWindow = !economics || economics.window_days === windowDays;
+  const cliUsdRaw = econMatchesWindow ? economics?.savings.cli_and_context_savings_usd ?? 0 : 0;
+  const cliC = Math.round(cliUsdRaw * 100);
+  const cliDispC = Math.round(cliUsdRaw * fx * 100);
+
+  const reconcileCents = (grossRaw: number, revRaw: number, pwrRaw: number, netRaw: number, mult: number) => {
+    let gC = Math.round(grossRaw * mult * 100);
+    let rC = Math.round(revRaw * mult * 100);
+    const pC = Math.round(pwrRaw * mult * 100);
+    const nC = Math.round(netRaw * mult * 100);
+    const diff = nC - (gC - rC - pC);
+    if (diff !== 0) {
+      if (gC >= rC && gC + diff >= 0) {
+        gC += diff;
+      } else if (rC - diff >= 0) {
+        rC -= diff;
+      } else {
+        gC += diff;
+      }
+    }
+    return { gC, rC, pC, nC };
+  };
+
   const totals =
     windowDays === 7
       ? adaptive?.summary_totals_7d ?? adaptive?.summary_totals
       : adaptive?.summary_totals_30d ?? adaptive?.summary_totals;
 
   if (totals) {
-    let grossC = Math.round(totals.total_gross_usd * 100);
-    let revC = Math.round(totals.total_review_rework_usd * 100);
-    const pwrC = Math.round(totals.total_energy_usd * 100);
-    const netLedgerC = Math.round(totals.total_net_roi_usd * 100);
-    // Absorb at most ±1¢ display rounding drift across components so displayed lines ALWAYS sum exact to netLedgerC!
-    const diffC = netLedgerC - (grossC - revC - pwrC);
-    if (diffC !== 0) {
-      if (grossC >= revC && grossC + diffC >= 0) {
-        grossC += diffC;
-      } else if (revC - diffC >= 0) {
-        revC -= diffC;
-      } else {
-        grossC += diffC;
-      }
-    }
-    const totalC = netLedgerC + cliC;
+    const u = reconcileCents(
+      totals.total_gross_usd,
+      totals.total_review_rework_usd,
+      totals.total_energy_usd,
+      totals.total_net_roi_usd,
+      1
+    );
+    const d = reconcileCents(
+      totals.total_gross_usd,
+      totals.total_review_rework_usd,
+      totals.total_energy_usd,
+      totals.total_net_roi_usd,
+      fx
+    );
     return {
-      totalSavedUsd: totalC / 100,
-      localGrossUsd: grossC / 100,
-      reviewReworkUsd: revC / 100,
-      powerUsd: pwrC / 100,
+      totalSavedUsd: (u.nC + cliC) / 100,
+      localGrossUsd: u.gC / 100,
+      reviewReworkUsd: u.rC / 100,
+      powerUsd: u.pC / 100,
       cliFilterUsd: cliC / 100,
-      localNetLedgerUsd: netLedgerC / 100,
+      localNetLedgerUsd: u.nC / 100,
+      displayTotal: (d.nC + cliDispC) / 100,
+      displayLocalGross: d.gC / 100,
+      displayReviewRework: d.rC / 100,
+      displayPower: d.pC / 100,
+      displayCliFilter: cliDispC / 100,
       isReconciled: true,
       windowDays,
     };
   }
-  const grossC = Math.round((economics?.savings.local_gpu_savings_usd ?? 0) * 100);
-  const pwrC = Math.round((economics?.savings.local_gpu_power_usd ?? 0) * 100);
+  const grossUsdRaw = econMatchesWindow ? economics?.savings.local_gpu_savings_usd ?? 0 : 0;
+  const pwrUsdRaw = econMatchesWindow ? economics?.savings.local_gpu_power_usd ?? 0 : 0;
+  const grossC = Math.round(grossUsdRaw * 100);
+  const pwrC = Math.round(pwrUsdRaw * 100);
   const netLocalC = grossC - pwrC;
-  const totalC = netLocalC + cliC;
+  const grossDC = Math.round(grossUsdRaw * fx * 100);
+  const pwrDC = Math.round(pwrUsdRaw * fx * 100);
+  const netLocalDC = grossDC - pwrDC;
   return {
-    totalSavedUsd: totalC / 100,
+    totalSavedUsd: (netLocalC + cliC) / 100,
     localGrossUsd: grossC / 100,
     reviewReworkUsd: 0,
     powerUsd: pwrC / 100,
     cliFilterUsd: cliC / 100,
     localNetLedgerUsd: netLocalC / 100,
+    displayTotal: (netLocalDC + cliDispC) / 100,
+    displayLocalGross: grossDC / 100,
+    displayReviewRework: 0,
+    displayPower: pwrDC / 100,
+    displayCliFilter: cliDispC / 100,
     isReconciled: false,
     windowDays,
   };
@@ -236,7 +286,7 @@ export interface NeedCard {
   kicker: string;
   title: string;
   actionLabel: string;
-  actionKind: 'summary' | 'review' | 'protect' | 'handoff';
+  actionKind: 'summary' | 'review' | 'protect' | 'coordinate' | 'handoff';
   project?: ProjectPulse;
   blocker?: AgoraBlocker;
   targetProvider?: 'claude' | 'codex' | 'gemini';
@@ -252,7 +302,8 @@ export function buildNeeds(
   agora: AgoraSnapshot | null | undefined,
   topology: LiveTopologySnapshot | null | undefined,
   nextRec: NextAiRecommendation,
-  locale: Locale
+  locale: Locale,
+  adaptive?: AdaptiveDashboard | null
 ): { all: NeedCard[]; top: NeedCard[]; overflowCount: number; urgentCount: number } {
   if (!agora) return { all: [], top: [], overflowCount: 0, urgentCount: 0 };
   const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
@@ -316,11 +367,11 @@ export function buildNeeds(
           projectKey: pKey,
           kicker: pName,
           title: t(
-            `${aName} e ${bName} estão mexendo em ${pName} ao mesmo tempo.`,
-            `${aName} and ${bName} are editing ${pName} at the same time.`
+            `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
+            `${aName} and ${bName} are editing ${pName} without file leases.`
           ),
-          actionLabel: t(`Reservar para ${aName} · 20 min`, `Lock for ${aName} · 20 min`),
-          actionKind: 'protect',
+          actionLabel: t('Coordenar no Fluxo', 'Coordinate in Flow'),
+          actionKind: 'coordinate',
           project: p,
           blocker: b,
           detailPaths: locale === 'en' ? b.detail_en || b.detail_pt : b.detail_pt,
@@ -375,64 +426,77 @@ export function buildNeeds(
     }
   }
 
-  // Rank 4: Weekly use >= 90% on an AI currently working
-  for (const pn of topology?.providers ?? []) {
-    if (pn.provider !== 'claude' && pn.provider !== 'codex' && pn.provider !== 'gemini') continue;
-    const pct = Math.round(pn.weekly_used_pct ?? 0);
-    if (pct >= 90 && pn.active_count > 0 && pn.provider !== nextRec.provider) {
-      const aiLabel = providerName(pn.provider, locale);
-      const id = `quota:${pn.provider}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const resetTxt = pn.reset_countdown_pt || pn.reset_day_label_pt || t('esta semana', 'this week');
-      const matchedProj = pn.current_project ? byName.get(pn.current_project.toLowerCase()) : undefined;
-      cards.push({
-        id,
-        rank: 4,
-        tone: 'plain',
-        urgent: false,
-        projectKey: matchedProj?.project_key ?? null,
-        kicker: aiLabel,
-        title: t(
-          `${aiLabel} já usou ${pct}% da semana (estimativa). Renova em ${resetTxt}.`,
-          `${aiLabel} has used ${pct}% of this week (estimate). Resets in ${resetTxt}.`
-        ),
-        actionLabel: t(`Passar para ${nextRec.name}…`, `Hand off to ${nextRec.name}…`),
-        actionKind: 'handoff',
-        project: matchedProj,
-        sourceProvider: pn.provider,
-        targetProvider: nextRec.provider,
-      });
+  // Rank 4: Weekly use >= 90% on an AI currently working (ONLY when measured or user-synced — NEVER on uncalibrated estimates!)
+  if (!nextRec.unavailable) {
+    for (const pn of topology?.providers ?? []) {
+      if (pn.provider !== 'claude' && pn.provider !== 'codex' && pn.provider !== 'gemini') continue;
+      const src =
+        adaptive?.weekly_coordinator?.providers.find((x) => x.provider === pn.provider)?.data_source ??
+        pn.weekly_data_source ??
+        'estimated_api';
+      if (src === 'estimated_api') continue;
+      const pct = Math.round(pn.weekly_used_pct ?? 0);
+      if (pct >= 90 && pn.active_count > 0 && pn.provider !== nextRec.provider) {
+        const aiLabel = providerName(pn.provider, locale);
+        const id = `quota:${pn.provider}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const resetTxt = pn.reset_countdown_pt || pn.reset_day_label_pt || t('esta semana', 'this week');
+        const srcWord =
+          src === 'live_telemetry'
+            ? t('medido', 'measured')
+            : t('calibrado', 'synced');
+        const matchedProj = pn.current_project ? byName.get(pn.current_project.toLowerCase()) : undefined;
+        cards.push({
+          id,
+          rank: 4,
+          tone: 'plain',
+          urgent: false,
+          projectKey: matchedProj?.project_key ?? null,
+          kicker: aiLabel,
+          title: t(
+            `${aiLabel} já usou ${pct}% da semana (${srcWord}). Renova em ${resetTxt}.`,
+            `${aiLabel} has used ${pct}% of this week (${srcWord}). Resets in ${resetTxt}.`
+          ),
+          actionLabel: t(`Passar para ${nextRec.name}…`, `Hand off to ${nextRec.name}…`),
+          actionKind: 'handoff',
+          project: matchedProj,
+          sourceProvider: pn.provider,
+          targetProvider: nextRec.provider,
+        });
+      }
     }
   }
 
   // Rank 5: Long conversation (obese session or >= 200k tokens)
-  for (const p of agora.projects) {
-    if (p.has_obese_session || (p.peak_session_tokens ?? 0) >= 200_000) {
-      const id = `long:${p.project_key ?? p.project}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const lane = p.provider_lanes?.find((l) => l.provider !== 'local' && l.session_count > 0);
-      const aiLabel = providerName(lane?.provider ?? 'claude', locale);
-      const srcProv = normalizeProviderId(lane?.provider ?? 'claude');
-      const targetProv = srcProv === nextRec.provider ? (srcProv === 'codex' ? 'claude' : 'codex') : nextRec.provider;
-      cards.push({
-        id,
-        rank: 5,
-        tone: 'plain',
-        urgent: false,
-        projectKey: p.project_key ?? null,
-        kicker: p.project,
-        title: t(
-          `A conversa de ${aiLabel} em ${p.project} está ficando longa.`,
-          `${aiLabel}'s conversation in ${p.project} is getting long.`
-        ),
-        actionLabel: t(`Passar para ${providerName(targetProv, locale)}…`, `Hand off to ${providerName(targetProv, locale)}…`),
-        actionKind: 'handoff',
-        project: p,
-        sourceProvider: srcProv === 'local' ? 'claude' : srcProv,
-        targetProvider: targetProv,
-      });
+  if (!nextRec.unavailable) {
+    for (const p of agora.projects) {
+      if (p.has_obese_session || (p.peak_session_tokens ?? 0) >= 200_000) {
+        const id = `long:${p.project_key ?? p.project}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const lane = p.provider_lanes?.find((l) => l.provider !== 'local' && l.session_count > 0);
+        const aiLabel = providerName(lane?.provider ?? 'claude', locale);
+        const srcProv = normalizeProviderId(lane?.provider ?? 'claude');
+        const targetProv = srcProv === nextRec.provider ? (srcProv === 'codex' ? 'claude' : 'codex') : nextRec.provider;
+        cards.push({
+          id,
+          rank: 5,
+          tone: 'plain',
+          urgent: false,
+          projectKey: p.project_key ?? null,
+          kicker: p.project,
+          title: t(
+            `A conversa de ${aiLabel} em ${p.project} está ficando longa.`,
+            `${aiLabel}'s conversation in ${p.project} is getting long.`
+          ),
+          actionLabel: t(`Passar para ${providerName(targetProv, locale)}…`, `Hand off to ${providerName(targetProv, locale)}…`),
+          actionKind: 'handoff',
+          project: p,
+          sourceProvider: srcProv === 'local' ? 'claude' : srcProv,
+          targetProvider: targetProv,
+        });
+      }
     }
   }
 
@@ -490,10 +554,64 @@ export function laneView(
 export type VerifyStrengthKind = 'tests' | 'build' | 'lint' | 'whitespace' | 'custom' | 'none';
 
 /**
- * Codex M11-05 + M12-06: Conservative verification strength classifier.
- * - Never overstates `git diff --check`, `echo pytest`, or `cargo test --no-run` as full test execution!
- * - Splits compound `&&`/`||`/`;` pipelines and takes the strongest genuine command.
+ * Codex M11-05 + M12-06 + M13-04: Quote-aware, shell-safe verification strength classifier.
+ * - Never splits on `;`, `&&`, or `||` inside single/double quotes (so `echo "a; pytest"` stays `custom`).
+ * - Rejects `--help`, `-h`, `--version`, `-V`, `--dry-run`, `--list`, `--collect-only`.
+ * - Rejects masked `||` error swallowers (`pytest || true`, `true || pytest`, `pytest || echo ok`).
  */
+function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string | null }> {
+  const out: Array<{ seg: string; opBefore: string | null }> = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let opBefore: string | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        cur += ch + raw[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      cur += ch + raw[++i];
+      continue;
+    }
+    const two = raw.slice(i, i + 2);
+    if (two === '&&' || two === '||') {
+      if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+      cur = '';
+      opBefore = two;
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+      cur = '';
+      opBefore = ';';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+  return out;
+}
+
+function isAlwaysTrueNoop(seg: string): boolean {
+  const s = seg
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
+  return /^(?:true|:|echo\b|printf\b|exit\s+0(?:\s|$))/.test(s);
+}
+
 function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
   const s = seg
     .trim()
@@ -501,6 +619,7 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
     .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
   if (!s) return 'none';
   if (/^(?:echo|printf|true|:|exit|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
+  if (/(?:^|\s)(?:--help|-h|--version|-v|--dry-run|--list|--collect-only)(?:\s|$)/.test(s)) return 'custom';
   if (/^git\s+diff\b.*--check\b/.test(s)) return 'whitespace';
   if (/^cargo\s+test\b/.test(s)) {
     if (/(?:^|\s)(?:--no-run|--list)\b/.test(s)) return 'build';
@@ -512,7 +631,6 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
     /^(?:(?:python3?|py|uv\s+run)\s+(?:-m\s+)?)?pytest\b/.test(s) ||
     /^(?:go\s+test|node\s+--test|phpunit|rspec|dotnet\s+test)\b/.test(s)
   ) {
-    if (/(?:^|\s)(?:--dry-run|--list|--collect-only|--help)\b/.test(s)) return 'custom';
     return 'tests';
   }
   if (
@@ -534,7 +652,7 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
 export function verifyStrength(verifyCmd: string | null | undefined): VerifyStrengthKind {
   const raw = (verifyCmd || '').trim();
   if (!raw) return 'none';
-  const segments = raw.split(/\s*(?:&&|\|\||;)\s*/).filter(Boolean);
+  const tokens = splitShellCommands(raw);
   const rank: Record<VerifyStrengthKind, number> = {
     tests: 5,
     build: 4,
@@ -544,7 +662,18 @@ export function verifyStrength(verifyCmd: string | null | undefined): VerifyStre
     none: 0,
   };
   let best: VerifyStrengthKind = 'none';
-  for (const seg of segments) {
+  for (let i = 0; i < tokens.length; i++) {
+    const { seg, opBefore } = tokens[i];
+    // `true || pytest` never executes the right-hand side!
+    if (opBefore === '||' && i > 0 && isAlwaysTrueNoop(tokens[i - 1].seg)) {
+      continue;
+    }
+    // `pytest || true` / `pytest || echo ok` masks test failures -> downgrade to custom!
+    const nextTok = tokens[i + 1];
+    if (nextTok && nextTok.opBefore === '||' && isAlwaysTrueNoop(nextTok.seg)) {
+      if (rank.custom > rank[best]) best = 'custom';
+      continue;
+    }
     const kind = classifySingleVerifySegment(seg);
     if (rank[kind] > rank[best]) best = kind;
   }

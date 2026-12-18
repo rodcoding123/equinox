@@ -87,6 +87,10 @@
           settled = true;
           mo.disconnect();
           setCopyStatus('Clipboard blocked — select and copy the prompt below.');
+          const tabPrompt = document.getElementById('tab-prompt');
+          if (tabPrompt && !tabPrompt.classList.contains('active')) {
+            tabPrompt.click();
+          }
           const cmdEl = document.getElementById('hero-cmd');
           if (cmdEl && window.getSelection) {
             const range = document.createRange();
@@ -106,7 +110,7 @@
         if (!settled) {
           mo.disconnect();
         }
-      }, 1200);
+      }, 3500);
     });
   });
 

@@ -36,17 +36,30 @@ pub struct CodexLiveTelemetry {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReportQuotaReq {
     pub provider: String,
-    /// 0.0..=100.0 real weekly quota utilization percentage
-    pub weekly_used_pct: f32,
+    /// 0.0..=100.0 real weekly quota utilization percentage (optional if `remaining_pct` is supplied)
+    #[serde(default)]
+    pub weekly_used_pct: Option<f32>,
+    /// Optional 0.0..=100.0 remaining weekly quota percentage (converted as `100 - remaining_pct`)
+    #[serde(default)]
+    pub remaining_pct: Option<f32>,
     /// Optional exact ISO-8601 or Unix epoch reset timestamp
+    #[serde(default)]
     pub reset_at: Option<String>,
+    /// Optional hours until weekly reset (e.g. `132.0` for "5d 12h")
+    #[serde(default)]
+    pub reset_in_hours: Option<f64>,
     /// Optional weekday 0=Mon..6=Sun if exact timestamp isn't known
+    #[serde(default)]
     pub reset_weekday: Option<u8>,
     /// Optional tier id (e.g. "claude_max_20x", "codex_pro", "gemini_ultra") or plan name
+    #[serde(default)]
     pub plan_tier: Option<String>,
+    #[serde(default)]
     pub monthly_usd: Option<f64>,
     /// "mcp_report" | "user_calibrated" | "codex_telemetry"
+    #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
     pub note: Option<String>,
 }
 
@@ -139,8 +152,8 @@ pub fn all_plan_tiers() -> Vec<PlanTierSpec> {
             provider: "claude".into(),
             name: "Max 20× ($200)".into(),
             monthly_usd: 200.0,
-            monthly_api_capacity_usd: 9200.0,
-            weekly_api_capacity_usd: 2300.0,
+            monthly_api_capacity_usd: 12800.0,
+            weekly_api_capacity_usd: 3200.0,
             note_pt: "Heavy user — múltiplas sessões Opus/Sonnet paralelas".into(),
         },
         // Codex / ChatGPT
@@ -195,8 +208,8 @@ pub fn all_plan_tiers() -> Vec<PlanTierSpec> {
             provider: "gemini".into(),
             name: "AI Ultra ($200)".into(),
             monthly_usd: 200.0,
-            monthly_api_capacity_usd: 5200.0,
-            weekly_api_capacity_usd: 1300.0,
+            monthly_api_capacity_usd: 18000.0,
+            weekly_api_capacity_usd: 4500.0,
             note_pt: "Cota pesada p/ Antigravity + subagentes diários".into(),
         },
         PlanTierSpec {
@@ -204,8 +217,8 @@ pub fn all_plan_tiers() -> Vec<PlanTierSpec> {
             provider: "gemini".into(),
             name: "AI Ultra ($250)".into(),
             monthly_usd: 250.0,
-            monthly_api_capacity_usd: 6400.0,
-            weekly_api_capacity_usd: 1600.0,
+            monthly_api_capacity_usd: 20800.0,
+            weekly_api_capacity_usd: 5200.0,
             note_pt: "Preço cheio Ultra sem desconto promocional".into(),
         },
     ]
@@ -357,7 +370,11 @@ pub fn report_provider_quota(
     req: ReportQuotaReq,
 ) -> ReportedQuotaSnapshot {
     let prov = crate::adaptive::normalize_provider(&req.provider).to_string();
-    let pct = req.weekly_used_pct.clamp(0.0, 100.0);
+    let pct = req
+        .weekly_used_pct
+        .or_else(|| req.remaining_pct.map(|rem| 100.0 - rem))
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0);
 
     // Optional plan tier / monthly price update
     if let Some(ref tid) = req.plan_tier {
@@ -391,7 +408,7 @@ pub fn report_provider_quota(
         }
     }
 
-    // Parse reset timestamp or weekday
+    // Parse reset timestamp, relative reset_in_hours, or weekday
     let mut reset_iso: Option<String> = None;
     if let Some(ref raw_r) = req.reset_at {
         let trimmed = raw_r.trim();
@@ -407,6 +424,11 @@ pub fn report_provider_quota(
             let wd = utc.with_timezone(&Local).weekday().num_days_from_monday() as u8;
             set_provider_reset_wd(cfg, &prov, wd);
         }
+    } else if let Some(hrs) = req.reset_in_hours.filter(|h| h.is_finite() && *h > 0.0 && *h <= 192.0) {
+        let dt = Utc::now() + ChronoDuration::seconds((hrs * 3600.0).round() as i64);
+        reset_iso = Some(dt.to_rfc3339());
+        let wd = dt.with_timezone(&Local).weekday().num_days_from_monday() as u8;
+        set_provider_reset_wd(cfg, &prov, wd);
     } else if let Some(wd) = req.reset_weekday {
         set_provider_reset_wd(cfg, &prov, wd % 7);
     }
@@ -439,6 +461,8 @@ pub fn report_provider_quota(
     crate::warm_cache::evict_prefix("adaptive");
     crate::warm_cache::evict_prefix("weekly_coordinator");
     crate::warm_cache::evict_prefix("economics:");
+    crate::warm_cache::evict_prefix("topology");
+    crate::warm_cache::evict_prefix("agora");
     snap
 }
 
@@ -511,8 +535,10 @@ pub fn ask_providers_for_quota(
             cfg,
             ReportQuotaReq {
                 provider: "codex".into(),
-                weekly_used_pct: live.used_percent,
+                weekly_used_pct: Some(live.used_percent),
+                remaining_pct: None,
                 reset_at: Some(live.resets_at_iso.clone()),
+                reset_in_hours: None,
                 reset_weekday: None,
                 plan_tier: tier,
                 monthly_usd: None,
@@ -895,6 +921,32 @@ mod tests {
         assert_eq!(parsed.window_minutes, 10080);
         assert_eq!(parsed.resets_at_epoch, 1797979808);
         assert_eq!(parsed.plan_type.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn report_quota_supports_remaining_pct_and_reset_in_hours() {
+        let dir = std::env::temp_dir().join(format!("equinox_port_rem_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        let snap = report_provider_quota(
+            &db,
+            &mut cfg,
+            ReportQuotaReq {
+                provider: "gemini".into(),
+                weekly_used_pct: None,
+                remaining_pct: Some(73.0),
+                reset_at: None,
+                reset_in_hours: Some(132.0),
+                reset_weekday: None,
+                plan_tier: Some("gemini_ultra".into()),
+                monthly_usd: None,
+                source: Some("user_calibrated".into()),
+                note: None,
+            },
+        );
+        assert!((snap.used_pct - 27.0).abs() < 0.01);
+        assert!(snap.reset_at_iso.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

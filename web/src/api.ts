@@ -517,6 +517,79 @@ export interface SessionWaterfallReport {
   turns: WaterfallTurn[];
 }
 
+export interface McpToolUsageRow {
+  server: string;
+  tool: string;
+  qualified: string;
+  providers: string[];
+  calls: number;
+  est_tokens: number;
+  avg_tokens_per_call: number;
+  share_pct: number;
+  errors: number;
+}
+
+export interface ToolUsageRow {
+  category: string;
+  label_pt: string;
+  label_en: string;
+  tool_name: string;
+  is_mcp: boolean;
+  providers: string[];
+  calls: number;
+  est_tokens: number;
+  avg_tokens_per_call: number;
+  share_pct: number;
+  errors: number;
+}
+
+export interface WorkTypeUsageRow {
+  kind: string;
+  label_pt: string;
+  label_en: string;
+  sessions: number;
+  billable_tokens: number;
+  share_pct: number;
+  est_usd: number;
+  top_provider: string;
+}
+
+export interface ModelUsageRow {
+  model: string;
+  provider: string;
+  sessions: number;
+  billable_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  share_pct: number;
+  est_usd: number;
+}
+
+export interface GranularSinkCallout {
+  title_pt: string;
+  title_en: string;
+  detail_pt: string;
+  detail_en: string;
+  tokens: number;
+}
+
+export interface GranularUsageReport {
+  window_days: number;
+  updated_at: string;
+  sessions_scanned: number;
+  total_tool_calls: number;
+  total_tool_tokens: number;
+  total_mcp_calls: number;
+  total_mcp_tokens: number;
+  total_billable_tokens: number;
+  mcp_tools: McpToolUsageRow[];
+  tools: ToolUsageRow[];
+  tool_categories: ToolUsageRow[];
+  work_types: WorkTypeUsageRow[];
+  models: ModelUsageRow[];
+  top_sinks: GranularSinkCallout[];
+}
+
 export interface KaizenWeekPoint {
   week_label: string;
   tasks: number;
@@ -695,6 +768,7 @@ export interface TopologyProviderNode {
   reset_countdown_pt?: string;
   weekly_status?: string;
   weekly_status_label_pt?: string;
+  weekly_data_source?: 'live_telemetry' | 'mcp_report' | 'user_calibrated' | 'estimated_api' | string;
   adaptive_level?: number;
   adaptive_probe_level?: number | null;
 }
@@ -1451,6 +1525,7 @@ export interface ProjectPulse {
   summarized_by_gpu: boolean;
   dirty_files_count: number;
   has_collision: boolean;
+  coordinated_by_equinox?: boolean;
   has_obese_session: boolean;
   context_health_pct?: number;
   peak_session_tokens?: number;
@@ -2749,7 +2824,10 @@ export const api = {
     ),
   adaptiveReportQuota: (body: {
     provider: string;
-    weekly_used_pct: number;
+    weekly_used_pct?: number;
+    remaining_pct?: number;
+    reset_at?: string;
+    reset_in_hours?: number;
     reset_weekday?: number;
     plan_tier?: string;
     source?: string;
@@ -2759,6 +2837,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  granularUsage: (days = 30) =>
+    req<GranularUsageReport>(`/api/insights/granular?days=${days}`),
   // v5.9.0: Economia Ativa (Proactive Work Solicitation + Autonomous Shadow Copilot)
   activeEconomyStatus: () => req<ActiveEconomyStatus>('/api/active-economy'),
   // v5.14.0: Master Cross-Provider Orchestrator & Proactive Watchdog

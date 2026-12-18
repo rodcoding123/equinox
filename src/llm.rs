@@ -67,11 +67,11 @@ impl Drop for InFlightGuard {
 impl LocalEngineManager {
     pub fn new(cfg: &LocalEngineConfig) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(65))
+            .timeout(Duration::from_secs(48))
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(65))
+            .timeout(Duration::from_secs(48))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -736,8 +736,13 @@ impl LocalEngineManager {
                 cfg.ctx_size.clamp(8192, 16384)
             };
             let is_coding_agent = tools.map(|t| !t.is_empty()).unwrap_or(false);
-            let capped_predict = if is_coding_agent && is_heavy_model {
-                max_tokens.min(3072)
+            // Keep per-turn generation tightly bounded so small local coders never burn 65s in runaway loops
+            let capped_predict = if is_coding_agent {
+                if is_heavy_model {
+                    max_tokens.min(2048)
+                } else {
+                    max_tokens.min(3072)
+                }
             } else {
                 max_tokens
             };
@@ -745,20 +750,21 @@ impl LocalEngineManager {
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
                 "stream": false,
+                "keep_alive": "10m",
                 "options": {
                     "num_ctx": num_ctx,
                     "temperature": temperature,
                     "num_predict": capped_predict,
+                    "repeat_penalty": 1.08,
                 }
             });
-            if !is_coding_agent {
-                if model_lower.contains("gpt-oss") {
-                    p["think"] = json!("low");
-                } else {
-                    p["think"] = json!(false);
-                }
-            } else if model_lower.contains("gpt-oss") {
+            // Cycle 14 fix: ALWAYS disable unbounded hidden `<think>` chains on Ollama reasoning models
+            // (qwen3.5:9b, qwen3, cogito) even during coding tool-calls — leaving `think` unset caused
+            // 70-85s hidden thinking stalls per tool step and 150s SLA timeouts!
+            if model_lower.contains("gpt-oss") {
                 p["think"] = json!("low");
+            } else {
+                p["think"] = json!(false);
             }
             if let Some(t) = tools {
                 if !t.is_empty() {
@@ -946,12 +952,14 @@ fn is_false_safety_refusal(content: &str, tool_calls_empty: bool) -> bool {
 
 fn pick_fast_vram_fallback(available: &[String], failed_model: &str) -> Option<String> {
     let failed_lower = failed_model.to_ascii_lowercase();
-    // Prefer strong compact coding models that fit 100% in VRAM without spilling
+    // Prefer fast non-thinking compact coding models first to avoid VRAM thrashing & 150s SLA timeouts
     let preferred_patterns = [
+        "rnj-1",
+        "granite4:tiny-h",
+        "qwen2.5-coder:7b",
         "qwen3.5:9b",
         "qwen3-coder",
         "qwen2.5-coder:14b",
-        "qwen2.5-coder:7b",
         "qwen3.5",
         "qwen3:",
         "devstral",

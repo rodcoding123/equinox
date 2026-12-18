@@ -246,6 +246,8 @@ pub struct AttentionRadar {
     pub ready_count: usize,
     pub active_work_orders: usize,
     pub collisions: Vec<RepoCollisionAlert>,
+    #[serde(default)]
+    pub coordinated_repos: Vec<String>,
     pub agents: Vec<AttentionAgentItem>,
 }
 
@@ -1908,6 +1910,75 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     let mut agents = Vec::new();
     let mut by_repo: HashMap<String, Vec<&telemetry::LiveSession>> = HashMap::new();
 
+    fn norm_repo_key(raw: &str) -> String {
+        raw.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    }
+
+    fn is_read_only_audit_session(s: &telemetry::LiveSession) -> bool {
+        let hay = format!(
+            "{} {} {}",
+            s.title, s.recent_user_goal, s.last_summary
+        )
+        .to_ascii_lowercase();
+        let markers = [
+            "read-only",
+            "read only",
+            "somente leitura",
+            "adversarial",
+            "code quality audit",
+            "independent audit",
+            "council review",
+            "revisão adversarial",
+            "second opinion",
+            "do not edit",
+            "não edite",
+            "without modifying",
+        ];
+        markers.iter().any(|m| hay.contains(m))
+    }
+
+    // Repos already actively coordinated by Equinox (leases, active missions, or recent peer-to-peer messages)
+    let mut coordinated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut coordinated_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(leases) = db.list_active_leases(None) {
+        for l in leases {
+            let k = norm_repo_key(&l.repo_path);
+            if !k.is_empty() {
+                if let Some(base) = k.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    coordinated_names.insert(base.to_string());
+                }
+                coordinated_keys.insert(k);
+            }
+        }
+    }
+    if let Ok(missions) = db.list_missions(30) {
+        for m in missions {
+            if !matches!(m.status.as_str(), "completed" | "cancelled" | "failed") {
+                let k = norm_repo_key(&m.repo_path);
+                if !k.is_empty() {
+                    if let Some(base) = k.rsplit('/').next().filter(|s| !s.is_empty()) {
+                        coordinated_names.insert(base.to_string());
+                    }
+                    coordinated_keys.insert(k);
+                }
+            }
+        }
+    }
+    let msg_cutoff = (now - Duration::minutes(60)).to_rfc3339();
+    if let Ok(msgs) = db.list_agent_messages(None, false, 40) {
+        for m in msgs {
+            if m.created_at >= msg_cutoff
+                && !m.from_provider.eq_ignore_ascii_case("equinox")
+                && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
+            {
+                let p = m.project.trim().to_ascii_lowercase();
+                if !p.is_empty() {
+                    coordinated_names.insert(p);
+                }
+            }
+        }
+    }
+
     for s in &live {
         let last_dt = DateTime::parse_from_rfc3339(&s.last_active_at)
             .map(|d| d.with_timezone(&Utc))
@@ -1945,12 +2016,13 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             )
         };
 
-        if idle_secs <= 1800 {
+        // Only consider truly concurrent (<= 5 min) non-worktree, non-read-only sessions for collision checks
+        if idle_secs <= 300 && !s.is_worktree && !is_read_only_audit_session(s) {
             if let Some(ref rp) = s.repo_path {
-                by_repo
-                    .entry(rp.replace('\\', "/").to_ascii_lowercase())
-                    .or_default()
-                    .push(s);
+                let k = norm_repo_key(rp);
+                if !k.is_empty() {
+                    by_repo.entry(k).or_default().push(s);
+                }
             }
         }
 
@@ -1979,13 +2051,28 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     });
 
     let mut collisions = Vec::new();
-    for (_, group) in by_repo {
+    let mut coordinated_repos: Vec<String> = Vec::new();
+    for (repo_key, group) in by_repo {
         if group.len() >= 2 {
             let mut provs: Vec<String> = group.iter().map(|s| s.provider.clone()).collect();
             provs.sort();
             provs.dedup();
             let first = group[0];
-            if first.dirty_files_count > 0 || provs.len() >= 2 {
+            let proj_lower = first.project.trim().to_ascii_lowercase();
+            let base_lower = repo_key.rsplit('/').next().unwrap_or("").to_string();
+            let is_coordinated = coordinated_keys.contains(&repo_key)
+                || coordinated_names.contains(&proj_lower)
+                || (!base_lower.is_empty() && coordinated_names.contains(&base_lower));
+
+            if is_coordinated {
+                if !coordinated_repos.contains(&repo_key) {
+                    coordinated_repos.push(repo_key);
+                }
+                continue;
+            }
+
+            let active_now_count = group.iter().filter(|s| s.is_active_now).count();
+            if provs.len() >= 2 && (first.dirty_files_count > 0 || active_now_count >= 2) {
                 collisions.push(RepoCollisionAlert {
                     project: first.project.clone(),
                     repo_path: first.repo_path.clone().unwrap_or_default(),
@@ -1994,6 +2081,12 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                     dirty_files_preview: first.dirty_files_preview.clone(),
                 });
             }
+        }
+    }
+    // Also surface coordinated repos even when sessions are staggered or in worktrees
+    for k in coordinated_keys {
+        if !coordinated_repos.contains(&k) {
+            coordinated_repos.push(k);
         }
     }
 
@@ -2008,6 +2101,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         ready_count,
         active_work_orders: active_wos,
         collisions,
+        coordinated_repos,
         agents,
     };
     if let Ok(mut guard) = cache.lock() {

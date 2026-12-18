@@ -61,6 +61,8 @@ pub struct ProjectPulse {
     pub summarized_by_gpu: bool,
     pub dirty_files_count: usize,
     pub has_collision: bool,
+    #[serde(default)]
+    pub coordinated_by_equinox: bool,
     pub has_obese_session: bool,
     /// Estimated peak accumulated-usage intensity (0..=100) across active sessions; see `peak_session_tokens` for exact billable total.
     #[serde(default)]
@@ -149,6 +151,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         review: Option<ReviewCard>,
         deliveries: Vec<WorkOrder>,
         has_collision: bool,
+        coordinated_by_equinox: bool,
     }
 
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
@@ -175,6 +178,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             review: None,
             deliveries: vec![],
             has_collision: false,
+            coordinated_by_equinox: false,
         });
         if entry.repo_path.is_none() && repo.is_some() {
             entry.repo_path = repo;
@@ -198,6 +202,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         let b = ensure_bucket(&mut buckets, &col.project, Some(col.repo_path.clone()));
         b.has_collision = true;
     }
+    let coordinated_set: std::collections::HashSet<String> =
+        radar.coordinated_repos.iter().cloned().collect();
     for mut hf in handoffs {
         // Strip heavy resume_prompt / git_diff_stat blobs from /api/agora (fetched live via handoffClaim!)
         hf.resume_prompt = String::new();
@@ -248,10 +254,14 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     let mut projects: Vec<ProjectPulse> = Vec::new();
     let mut needs_gpu_summary = false;
 
-    for (key, b) in buckets {
+    for (key, mut b) in buckets {
         // Hide generic "Sessões gerais" if it has no running/attention work and other named projects exist
         if key == "sessões gerais" && b.sessions.iter().all(|s| s.state == "ready") && b.handoff.is_none() {
             continue;
+        }
+        if coordinated_set.contains(&key) {
+            b.coordinated_by_equinox = true;
+            b.has_collision = false;
         }
 
         let mut providers: Vec<String> = Vec::new();
@@ -399,7 +409,11 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                         label: (*label).into(),
                         state: "idle".into(),
                         session_count: ok_recent,
-                        status_pt: format!("{ok_recent} entregue(s)"),
+                        status_pt: if ok_recent == 1 {
+                            "1 entregue".into()
+                        } else {
+                            format!("{ok_recent} entregues")
+                        },
                         detail_pt: "Pronta ($0)".into(),
                         detail_en: "Ready (no API fees)".into(),
                     }
@@ -512,9 +526,17 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             } else if has_handoff {
                 format!("Handoff ready to resume on {proj_en}")
             } else if !b.deliveries.is_empty() {
-                format!("{} recent local GPU delivery on {proj_en}", b.deliveries.len())
+                let d_n = b.deliveries.len();
+                format!(
+                    "{d_n} recent local GPU {} on {proj_en}",
+                    if d_n == 1 { "delivery" } else { "deliveries" }
+                )
             } else {
-                format!("Synced and calm · {} recent session(s)", b.sessions.len().max(1))
+                let s_n = b.sessions.len().max(1);
+                format!(
+                    "Synced and calm · {s_n} recent {}",
+                    if s_n == 1 { "session" } else { "sessions" }
+                )
             }
         };
 
@@ -533,6 +555,7 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             summarized_by_gpu,
             dirty_files_count,
             has_collision: b.has_collision,
+            coordinated_by_equinox: b.coordinated_by_equinox,
             has_obese_session,
             context_health_pct,
             peak_session_tokens,
@@ -629,16 +652,25 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     project: p.project.clone(),
                     project_key: Some(p.project_key.clone()),
                     title_pt: format!("Revisão pendente em {}: {}", p.project, rv.headline_pt),
-                    title_en: format!("Pending review in {} ({} file(s), verdict: {})", p.project, rv.files_changed, rv.verdict),
+                    title_en: format!(
+                        "Pending review in {} ({} {}, verdict: {})",
+                        p.project,
+                        rv.files_changed,
+                        if rv.files_changed == 1 { "file" } else { "files" },
+                        rv.verdict
+                    ),
                     detail_pt: rv
                         .risks_pt
                         .first()
                         .cloned()
                         .unwrap_or_else(|| "Verifique os pontos apontados antes de commitar.".into()),
-                    detail_en: format!(
-                        "{} flagged risk(s) to verify before committing.",
-                        rv.risks_pt.len().max(1)
-                    ),
+                    detail_en: {
+                        let r_n = rv.risks_pt.len().max(1);
+                        format!(
+                            "{r_n} flagged {} to verify before committing.",
+                            if r_n == 1 { "risk" } else { "risks" }
+                        )
+                    },
                     action_label: "Revisar em 10s".to_string(),
                     repo_path: p.repo_path.clone(),
                     ref_id: Some(rv.id.clone()),

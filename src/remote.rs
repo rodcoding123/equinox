@@ -10,11 +10,14 @@ pub struct RemoteStatus {
     pub enabled: bool,
     pub listening_all_interfaces: bool,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pin: String,
     pub lan_ip: Option<String>,
     pub tailscale_ip: Option<String>,
     pub preferred_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pair_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub qr_svg: String,
     pub ombro_notifications: bool,
     pub hint_pt: String,

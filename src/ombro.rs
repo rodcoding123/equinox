@@ -108,6 +108,7 @@ pub async fn build_ombro_snapshot(
                 ready_count: 0,
                 active_work_orders: 0,
                 collisions: vec![],
+                coordinated_repos: vec![],
                 agents: vec![],
             },
             insights::QuotaRadarReport {

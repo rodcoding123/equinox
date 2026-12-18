@@ -568,6 +568,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "futures-util",
+ "libc",
  "mime_guess",
  "qrcode",
  "regex",

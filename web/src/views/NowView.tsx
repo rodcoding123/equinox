@@ -122,7 +122,6 @@ export function NowView({
 
   const [liveReview, setLiveReview] = useState<ReviewCard | null>(null);
   const [councilResult, setCouncilResult] = useState<CouncilReviewResult | null>(null);
-  const [councilBusyProject, setCouncilBusyProject] = useState<string | null>(null);
   const [guardStatus, setGuardStatus] = useState<GuardHookStatus | null>(null);
   const [guardStatusState, setGuardStatusState] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [guardReport, setGuardReport] = useState<GuardReport | null>(null);
@@ -494,7 +493,6 @@ export function NowView({
     }
     const primaryAuthor = proj.sessions[0]?.provider?.toLowerCase();
     const key = projKey(proj);
-    setCouncilBusyProject(key);
     const opId = beginDrawerOp('rev_council', key);
     try {
       const res = await api.reviewCouncil({
@@ -545,7 +543,6 @@ export function NowView({
         err instanceof Error ? err.message : t('Erro ao pedir segunda opinião.', 'Could not run second opinion.')
       );
     } finally {
-      setCouncilBusyProject((cur) => (cur === key ? null : cur));
       endDrawerOp('rev_council', key, opId);
     }
   }
@@ -678,8 +675,8 @@ export function NowView({
 
   // Ranked plain-language Needs stack + sync urgentCount to topbar Now dot
   const needs = useMemo(
-    () => buildNeeds(agora, topology, nextRec, locale),
-    [agora, topology, nextRec, locale]
+    () => buildNeeds(agora, topology, nextRec, locale, adaptive),
+    [agora, topology, nextRec, locale, adaptive]
   );
 
   useEffect(() => {
@@ -693,11 +690,29 @@ export function NowView({
     setHfSessionId(undefined);
   }
 
+  const connectedProviders: Array<'claude' | 'codex' | 'gemini'> = useMemo(() => {
+    const out: Array<'claude' | 'codex' | 'gemini'> = [];
+    if (setup.claude_connected) out.push('claude');
+    if (setup.codex_connected) out.push('codex');
+    if (setup.gemini_connected) out.push('gemini');
+    return out;
+  }, [setup.claude_connected, setup.codex_connected, setup.gemini_connected]);
+
+  function pickConnectedTarget(src: 'claude' | 'codex' | 'gemini'): 'claude' | 'codex' | 'gemini' | 'any' {
+    if (!nextRec.unavailable && nextRec.provider !== src && connectedProviders.includes(nextRec.provider)) {
+      return nextRec.provider;
+    }
+    const alt = connectedProviders.find((p) => p !== src);
+    if (alt) return alt;
+    if (connectedProviders.includes(src)) return src;
+    return 'any';
+  }
+
   // Critic §2.3: Open form prefilled with focus on REQUIRED Next step (never silently invent default text!)
   function openHandoffForm(
     p?: ProjectPulse,
     fromOverride?: 'claude' | 'codex' | 'gemini',
-    toOverride?: 'claude' | 'codex' | 'gemini'
+    toOverride?: 'claude' | 'codex' | 'gemini' | 'any'
   ) {
     setHfDone('');
     setHfNext('');
@@ -715,15 +730,21 @@ export function NowView({
       const safeSrc = src === ('local' as string) ? 'claude' : src;
       setHfFrom(safeSrc);
       const target =
-        toOverride ??
-        (nextRec.provider !== safeSrc ? nextRec.provider : safeSrc === 'codex' ? 'claude' : 'codex');
+        toOverride && (toOverride === 'any' || connectedProviders.includes(toOverride))
+          ? toOverride
+          : pickConnectedTarget(safeSrc);
       setHfTo(target);
     } else {
       setHfProj('');
       setHfRepo('');
       setHfSessionId(undefined);
-      setHfFrom(fromOverride ?? 'claude');
-      setHfTo(toOverride ?? nextRec.provider);
+      const safeSrc = fromOverride ?? connectedProviders[0] ?? 'claude';
+      setHfFrom(safeSrc);
+      const target =
+        toOverride && (toOverride === 'any' || connectedProviders.includes(toOverride))
+          ? toOverride
+          : pickConnectedTarget(safeSrc);
+      setHfTo(target);
     }
     setHandoffOpen(true);
   }
@@ -817,6 +838,10 @@ export function NowView({
 
   function handleNeedAction(card: NeedCard) {
     setMoreNeedsOpen(false);
+    if (card.actionKind === 'coordinate') {
+      onNavigate('flow');
+      return;
+    }
     if (card.actionKind === 'protect' && card.blocker) {
       handleProtectCollision(card.blocker);
       return;
@@ -834,10 +859,10 @@ export function NowView({
   const connectedCount = [setup.claude_connected, setup.codex_connected, setup.gemini_connected].filter(Boolean).length;
   const showQuickstart = !quickstartDismissed && (connectedCount === 0 || !localReady);
 
-  // Reconciled Savings (exact cent agreement between card, drawer, Costs, and Limits — M12-03 + M12-04!)
+  // Reconciled Savings (exact cent agreement between card, drawer, Costs, and Limits — M12-03 + M12-04 + M13-05 + M13-06!)
   const currency = econ?.currency ?? 'USD';
   const usdToBrl = econ?.usd_to_brl ?? 5.5;
-  const savings = useMemo(() => savedUsd(econ, adaptive, 30), [econ, adaptive]);
+  const savings = useMemo(() => savedUsd(econ, adaptive, 30, currency, usdToBrl), [econ, adaptive, currency, usdToBrl]);
   const topOpportunity = econ?.opportunities?.[0] ?? null;
   const potentialMoreUsd = econ?.potential_monthly_savings_usd ?? topOpportunity?.est_monthly_usd ?? 0;
 
@@ -992,7 +1017,7 @@ export function NowView({
               ? '…'
               : econStatus === 'error'
                 ? '—'
-                : fmtMoney(savings.totalSavedUsd, currency, usdToBrl, { decimals: 2 })}
+                : fmtMoney(savings.displayTotal, currency, 1, { decimals: 2 })}
           </span>
           <ArrowRight size={14} color="var(--eq-ink-4)" aria-hidden="true" />
           {econStatus === 'ready' && savings.totalSavedUsd === 0 && (
@@ -1164,12 +1189,23 @@ export function NowView({
               {headerProviders.map((hp) => {
                 const pct = hp.node?.weekly_used_pct != null ? Math.round(hp.node.weekly_used_pct) : null;
                 const reset = hp.node?.reset_countdown_pt || hp.node?.reset_day_label_pt;
+                const src =
+                  adaptive?.weekly_coordinator?.providers.find((x) => x.provider === hp.id)?.data_source ??
+                  hp.node?.weekly_data_source ??
+                  'estimated_api';
+                const srcWord =
+                  src === 'live_telemetry'
+                    ? t('medido', 'measured')
+                    : src === 'user_calibrated' || src === 'mcp_report'
+                      ? t('calibrado', 'synced')
+                      : t('estimativa', 'estimate');
+                const isEstimated = src === 'estimated_api';
                 const tip = !hp.connected
                   ? t(`${hp.name} desconectado — clique para conectar`, `${hp.name} not connected — click to connect`)
                   : pct != null
                     ? t(
-                        `${hp.name}: ${pct}% desta semana usado (estimativa)${reset ? `, renova em ${reset}` : ''}`,
-                        `${hp.name}: ${pct}% of this week used (estimate)${reset ? `, resets in ${reset}` : ''}`
+                        `${hp.name}: ${pct}% desta semana usado (${srcWord})${reset ? `, renova em ${reset}` : ''}`,
+                        `${hp.name}: ${pct}% of this week used (${srcWord})${reset ? `, resets in ${reset}` : ''}`
                       )
                     : `${hp.name}`;
                 return (
@@ -1190,8 +1226,8 @@ export function NowView({
                     <span>{hp.name}</span>
                     {hp.connected ? (
                       <>
-                        <PhaseDisc pct={pct} connected={true} />
-                        {pct != null && pct >= 80 && (
+                        <PhaseDisc pct={isEstimated ? Math.min(pct ?? 0, 75) : pct} connected={true} />
+                        {pct != null && pct >= 80 && !isEstimated && (
                           <span className="mono" style={{ fontSize: 11, color: pct >= 100 ? 'var(--eq-fail)' : 'var(--eq-need)' }}>
                             {pct}%
                           </span>
@@ -1220,7 +1256,7 @@ export function NowView({
 
             {visibleProjects.map((p) => {
               const key = projKey(p);
-              const isBusyCouncil = councilBusyProject === key;
+              const isBusyCouncil = drawerOps[opSlot(key, 'rev_council')] !== undefined;
               const hasUrgent = urgentProjectKeys.has(key);
               const isLinked = hoveredNeedProjKey === key;
               const projName = p.project === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : p.project;
@@ -1228,8 +1264,9 @@ export function NowView({
                 ? p.sessions[0]?.title || t(p.status_pt, `${tn(p.sessions.length, ['sessão', 'sessões'], ['session', 'sessions'])}`)
                 : t(p.headline_pt, p.headline_en || p.headline_pt);
               const targetNext = (() => {
-                const src = normalizeProviderId(p.sessions[0]?.provider);
-                return src === nextRec.provider ? (src === 'codex' ? 'claude' : 'codex') : nextRec.provider;
+                const rawSrc = normalizeProviderId(p.sessions[0]?.provider);
+                const src = rawSrc === 'local' ? 'claude' : rawSrc;
+                return pickConnectedTarget(src);
               })();
 
               return (
@@ -1247,7 +1284,21 @@ export function NowView({
                   }}
                 >
                   <div className="eq-matrix-proj">
-                    <div className="eq-matrix-proj-name">{projName}</div>
+                    <div className="eq-matrix-proj-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span>{projName}</span>
+                      {p.coordinated_by_equinox && !p.has_collision && (
+                        <span
+                          className="eq-pill green"
+                          style={{ fontSize: 10, padding: '1px 6px', fontWeight: 500 }}
+                          title={t(
+                            'Coordenado pelo Equinox via travas de arquivo, missão ou recados entre IAs.',
+                            'Coordinated by Equinox via file leases, mission, or cross-AI messages.'
+                          )}
+                        >
+                          {t('Coordenado', 'Coordinated')}
+                        </span>
+                      )}
+                    </div>
                     <div className="eq-matrix-proj-sub" title={subLine}>
                       {subLine}
                     </div>
@@ -1274,13 +1325,15 @@ export function NowView({
                       </span>
                     ) : (
                       <>
-                        {p.repo_path && (
+                        {p.repo_path && connectedProviders.length > 0 && (
                           <button
                             type="button"
                             className="eq-btn soft sm"
                             onClick={() => openHandoffForm(p, undefined, targetNext)}
                           >
-                            {t(`Passar para ${providerName(targetNext, 'pt')}…`, `Hand off to ${providerName(targetNext, 'en')}…`)}
+                            {targetNext === 'any'
+                              ? t('Passar bastão…', 'Hand off…')
+                              : t(`Passar para ${providerName(targetNext, 'pt')}…`, `Hand off to ${providerName(targetNext, 'en')}…`)}
                           </button>
                         )}
                         {p.repo_path && (
@@ -1353,7 +1406,7 @@ export function NowView({
                       : 'var(--eq-ink-1)',
               }}
             >
-              {fmtMoney(savings.totalSavedUsd, currency, usdToBrl, { decimals: 2 })}
+              {fmtMoney(savings.displayTotal, currency, 1, { decimals: 2 })}
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--eq-ink-3)', marginTop: 2 }}>
               {t('Economia líquida atribuída ao Equinox (estimativa)', 'Net savings attributed to Equinox (estimate)')}
@@ -1361,21 +1414,21 @@ export function NowView({
             <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Pequenas tarefas feitas na sua GPU', 'Small jobs done on your own GPU')}</span>
-                <strong className="mono">{fmtMoney(savings.localGrossUsd, currency, usdToBrl, { decimals: 2 })}</strong>
+                <strong className="mono">{fmtMoney(savings.displayLocalGross, currency, 1, { decimals: 2 })}</strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}</span>
-                <strong className="mono">{fmtMoney(savings.cliFilterUsd, currency, usdToBrl, { decimals: 2 })}</strong>
+                <strong className="mono">{fmtMoney(savings.displayCliFilter, currency, 1, { decimals: 2 })}</strong>
               </div>
-              {savings.reviewReworkUsd > 0 && (
+              {savings.displayReviewRework > 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: 'var(--eq-ink-2)' }}>{t('Revisão e retrabalho descontados', 'Review and rework deducted')}</span>
-                  <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.reviewReworkUsd, currency, usdToBrl, { decimals: 2 })}</strong>
+                  <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.displayReviewRework, currency, 1, { decimals: 2 })}</strong>
                 </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Energia que sua GPU gastou', 'Electricity your GPU used')}</span>
-                <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.powerUsd, currency, usdToBrl, { decimals: 2 })}</strong>
+                <strong className="mono" style={{ color: 'var(--eq-ink-2)' }}>−{fmtMoney(savings.displayPower, currency, 1, { decimals: 2 })}</strong>
               </div>
             </div>
           </div>
@@ -2132,10 +2185,19 @@ export function NowView({
               value={hfTo}
               onChange={(e) => setHfTo(e.target.value as 'claude' | 'codex' | 'gemini' | 'any')}
             >
-              <option value="codex">{t('Continuar em: Codex', 'Continue on: Codex')}</option>
-              <option value="claude">{t('Continuar em: Claude', 'Continue on: Claude')}</option>
-              <option value="gemini">{t('Continuar em: Antigravity', 'Continue on: Antigravity')}</option>
-              <option value="any">{t('Qualquer IA', 'Any AI')}</option>
+              <option value="codex" disabled={!setup.codex_connected}>
+                {t('Continuar em: Codex', 'Continue on: Codex')}
+                {!setup.codex_connected ? t(' (desconectado)', ' (disconnected)') : ''}
+              </option>
+              <option value="claude" disabled={!setup.claude_connected}>
+                {t('Continuar em: Claude', 'Continue on: Claude')}
+                {!setup.claude_connected ? t(' (desconectado)', ' (disconnected)') : ''}
+              </option>
+              <option value="gemini" disabled={!setup.gemini_connected}>
+                {t('Continuar em: Antigravity', 'Continue on: Antigravity')}
+                {!setup.gemini_connected ? t(' (desconectado)', ' (disconnected)') : ''}
+              </option>
+              <option value="any">{t('Qualquer IA conectada', 'Any connected AI')}</option>
             </select>
           </div>
           <input

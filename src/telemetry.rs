@@ -102,9 +102,16 @@ pub struct GitSnapshot {
 
 static METRICS_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, ProviderMetricsReport)>>> =
     OnceLock::new();
+static GRANULAR_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, GranularUsageReport)>>> =
+    OnceLock::new();
 
 pub fn invalidate_metrics_cache() {
     if let Some(m) = METRICS_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = GRANULAR_CACHE.get() {
         if let Ok(mut g) = m.lock() {
             g.clear();
         }
@@ -1681,6 +1688,988 @@ fn compact_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
+// ============================================================================
+// GRANULAR USAGE BREAKDOWN (MCP Tools · All Tools · Work Types · Models)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolUsageRow {
+    pub server: String,
+    pub tool: String,
+    pub qualified: String,
+    pub providers: Vec<String>,
+    pub calls: u64,
+    pub est_tokens: u64,
+    pub avg_tokens_per_call: u64,
+    pub share_pct: f64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolUsageRow {
+    pub category: String,
+    pub label_pt: String,
+    pub label_en: String,
+    pub tool_name: String,
+    pub is_mcp: bool,
+    pub providers: Vec<String>,
+    pub calls: u64,
+    pub est_tokens: u64,
+    pub avg_tokens_per_call: u64,
+    pub share_pct: f64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkTypeUsageRow {
+    pub kind: String,
+    pub label_pt: String,
+    pub label_en: String,
+    pub sessions: u64,
+    pub billable_tokens: u64,
+    pub share_pct: f64,
+    pub est_usd: f64,
+    pub top_provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelUsageRow {
+    pub model: String,
+    pub provider: String,
+    pub sessions: u64,
+    pub billable_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub share_pct: f64,
+    pub est_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GranularSinkCallout {
+    pub title_pt: String,
+    pub title_en: String,
+    pub detail_pt: String,
+    pub detail_en: String,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GranularUsageReport {
+    pub window_days: u32,
+    pub updated_at: String,
+    pub sessions_scanned: u64,
+    pub total_tool_calls: u64,
+    pub total_tool_tokens: u64,
+    pub total_mcp_calls: u64,
+    pub total_mcp_tokens: u64,
+    pub total_billable_tokens: u64,
+    pub mcp_tools: Vec<McpToolUsageRow>,
+    pub tools: Vec<ToolUsageRow>,
+    pub tool_categories: Vec<ToolUsageRow>,
+    pub work_types: Vec<WorkTypeUsageRow>,
+    pub models: Vec<ModelUsageRow>,
+    pub top_sinks: Vec<GranularSinkCallout>,
+}
+
+#[derive(Default)]
+struct ToolAcc {
+    calls: u64,
+    est_tokens: u64,
+    errors: u64,
+    providers: HashSet<String>,
+}
+
+#[derive(Default)]
+struct WorkAcc {
+    sessions: u64,
+    billable_tokens: u64,
+    est_usd: f64,
+    by_provider: HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct ModelAcc {
+    provider: String,
+    sessions: u64,
+    billable_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    est_usd: f64,
+}
+
+#[derive(Default)]
+struct GranularBuilder {
+    sessions_scanned: u64,
+    tools: HashMap<String, ToolAcc>,
+    work_types: HashMap<&'static str, WorkAcc>,
+    models: HashMap<String, ModelAcc>,
+}
+
+impl GranularBuilder {
+    fn record_tool(&mut self, provider: &str, raw_name: &str, est_tokens: u64, is_err: bool, count_call: bool) {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let e = self.tools.entry(name.to_string()).or_default();
+        if count_call {
+            e.calls += 1;
+        }
+        e.est_tokens = e.est_tokens.saturating_add(est_tokens);
+        if is_err {
+            e.errors += 1;
+        }
+        e.providers.insert(provider.to_string());
+    }
+
+    fn record_session(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        prompt_hint: &str,
+        billable: u64,
+        cache_read: u64,
+        output: u64,
+    ) {
+        if billable == 0 && cache_read == 0 && output == 0 {
+            return;
+        }
+        self.sessions_scanned += 1;
+        let rate_per_m = crate::economics::blended_provider_usd_per_mtok(provider);
+        let usd = (billable as f64 / 1_000_000.0) * rate_per_m;
+
+        let kind = classify_work_type(prompt_hint);
+        let w = self.work_types.entry(kind).or_default();
+        w.sessions += 1;
+        w.billable_tokens = w.billable_tokens.saturating_add(billable);
+        w.est_usd += usd;
+        *w.by_provider.entry(provider.to_string()).or_default() += billable;
+
+        let m_name = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+            .unwrap_or(match provider {
+                "claude" => "claude",
+                "codex" => "codex",
+                _ => "antigravity",
+            });
+        let m_key = format!("{provider}::{m_name}");
+        let m = self.models.entry(m_key).or_default();
+        m.provider = provider.to_string();
+        m.sessions += 1;
+        m.billable_tokens = m.billable_tokens.saturating_add(billable);
+        m.cache_read_tokens = m.cache_read_tokens.saturating_add(cache_read);
+        m.output_tokens = m.output_tokens.saturating_add(output);
+        m.est_usd += usd;
+    }
+
+    fn finish(self, days: u32) -> GranularUsageReport {
+        let total_tool_calls: u64 = self.tools.values().map(|v| v.calls).sum();
+        let total_tool_tokens: u64 = self.tools.values().map(|v| v.est_tokens).sum();
+        let total_billable_tokens: u64 = self.models.values().map(|v| v.billable_tokens).sum();
+
+        let mut mcp_tools: Vec<McpToolUsageRow> = Vec::new();
+        let mut all_tools: Vec<ToolUsageRow> = Vec::new();
+        let mut by_cat: HashMap<&'static str, ToolAcc> = HashMap::new();
+        let mut total_mcp_calls = 0u64;
+        let mut total_mcp_tokens = 0u64;
+
+        for (raw_name, acc) in self.tools {
+            let mut provs: Vec<String> = acc.providers.into_iter().collect();
+            provs.sort();
+            let avg = if acc.calls > 0 { acc.est_tokens / acc.calls } else { 0 };
+            let share = if total_tool_tokens > 0 {
+                ((acc.est_tokens as f64 / total_tool_tokens as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let mcp_parsed = parse_mcp_tool_name(&raw_name);
+            let is_mcp = mcp_parsed.is_some();
+            let (cat_id, cat_pt, cat_en) = classify_tool_category(&raw_name, is_mcp);
+
+            let cat_entry = by_cat.entry(cat_id).or_default();
+            cat_entry.calls += acc.calls;
+            cat_entry.est_tokens = cat_entry.est_tokens.saturating_add(acc.est_tokens);
+            cat_entry.errors += acc.errors;
+            for p in &provs {
+                cat_entry.providers.insert(p.clone());
+            }
+
+            if let Some((server, tool)) = mcp_parsed {
+                total_mcp_calls += acc.calls;
+                total_mcp_tokens = total_mcp_tokens.saturating_add(acc.est_tokens);
+                mcp_tools.push(McpToolUsageRow {
+                    qualified: format!("{server}/{tool}"),
+                    server,
+                    tool,
+                    providers: provs.clone(),
+                    calls: acc.calls,
+                    est_tokens: acc.est_tokens,
+                    avg_tokens_per_call: avg,
+                    share_pct: 0.0,
+                    errors: acc.errors,
+                });
+            }
+
+            all_tools.push(ToolUsageRow {
+                category: cat_id.to_string(),
+                label_pt: cat_pt.to_string(),
+                label_en: cat_en.to_string(),
+                tool_name: raw_name,
+                is_mcp,
+                providers: provs,
+                calls: acc.calls,
+                est_tokens: acc.est_tokens,
+                avg_tokens_per_call: avg,
+                share_pct: share,
+                errors: acc.errors,
+            });
+        }
+
+        for row in &mut mcp_tools {
+            row.share_pct = if total_mcp_tokens > 0 {
+                ((row.est_tokens as f64 / total_mcp_tokens as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+        }
+        mcp_tools.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then_with(|| b.calls.cmp(&a.calls)));
+        mcp_tools.truncate(25);
+
+        all_tools.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then_with(|| b.calls.cmp(&a.calls)));
+        all_tools.truncate(25);
+
+        let mut tool_categories: Vec<ToolUsageRow> = by_cat
+            .into_iter()
+            .map(|(cat_id, acc)| {
+                let (pt, en) = tool_category_labels(cat_id);
+                let mut provs: Vec<String> = acc.providers.into_iter().collect();
+                provs.sort();
+                let avg = if acc.calls > 0 { acc.est_tokens / acc.calls } else { 0 };
+                let share = if total_tool_tokens > 0 {
+                    ((acc.est_tokens as f64 / total_tool_tokens as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                ToolUsageRow {
+                    category: cat_id.to_string(),
+                    label_pt: pt.to_string(),
+                    label_en: en.to_string(),
+                    tool_name: en.to_string(),
+                    is_mcp: cat_id == "mcp",
+                    providers: provs,
+                    calls: acc.calls,
+                    est_tokens: acc.est_tokens,
+                    avg_tokens_per_call: avg,
+                    share_pct: share,
+                    errors: acc.errors,
+                }
+            })
+            .collect();
+        tool_categories.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens));
+
+        let mut work_types: Vec<WorkTypeUsageRow> = self
+            .work_types
+            .into_iter()
+            .map(|(kind, acc)| {
+                let (pt, en) = work_type_labels(kind);
+                let top_provider = acc
+                    .by_provider
+                    .into_iter()
+                    .max_by_key(|(_, t)| *t)
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| "claude".into());
+                let share = if total_billable_tokens > 0 {
+                    ((acc.billable_tokens as f64 / total_billable_tokens as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                WorkTypeUsageRow {
+                    kind: kind.to_string(),
+                    label_pt: pt.to_string(),
+                    label_en: en.to_string(),
+                    sessions: acc.sessions,
+                    billable_tokens: acc.billable_tokens,
+                    share_pct: share,
+                    est_usd: (acc.est_usd * 100.0).round() / 100.0,
+                    top_provider,
+                }
+            })
+            .collect();
+        work_types.sort_by(|a, b| b.billable_tokens.cmp(&a.billable_tokens));
+
+        let mut models: Vec<ModelUsageRow> = self
+            .models
+            .into_iter()
+            .map(|(m_key, acc)| {
+                let model = m_key
+                    .split_once("::")
+                    .map(|(_, m)| m.to_string())
+                    .unwrap_or(m_key);
+                let share = if total_billable_tokens > 0 {
+                    ((acc.billable_tokens as f64 / total_billable_tokens as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                ModelUsageRow {
+                    model,
+                    provider: acc.provider,
+                    sessions: acc.sessions,
+                    billable_tokens: acc.billable_tokens,
+                    cache_read_tokens: acc.cache_read_tokens,
+                    output_tokens: acc.output_tokens,
+                    share_pct: share,
+                    est_usd: (acc.est_usd * 100.0).round() / 100.0,
+                }
+            })
+            .collect();
+        models.sort_by(|a, b| b.billable_tokens.cmp(&a.billable_tokens));
+        models.truncate(15);
+
+        let mut top_sinks: Vec<GranularSinkCallout> = Vec::new();
+        if let Some(top_mcp) = mcp_tools.first() {
+            top_sinks.push(GranularSinkCallout {
+                title_pt: format!("Maior ferramenta MCP: {}", top_mcp.qualified),
+                title_en: format!("Top MCP tool: {}", top_mcp.qualified),
+                detail_pt: format!(
+                    "{} chamadas (~{} tok no total, média de {} tok/chamada).",
+                    top_mcp.calls, top_mcp.est_tokens, top_mcp.avg_tokens_per_call
+                ),
+                detail_en: format!(
+                    "{} calls (~{} tok total, avg {} tok/call).",
+                    top_mcp.calls, top_mcp.est_tokens, top_mcp.avg_tokens_per_call
+                ),
+                tokens: top_mcp.est_tokens,
+            });
+        }
+        if let Some(top_cat) = tool_categories.first() {
+            top_sinks.push(GranularSinkCallout {
+                title_pt: format!("Categoria mais pesada: {}", top_cat.label_pt),
+                title_en: format!("Heaviest tool category: {}", top_cat.label_en),
+                detail_pt: format!(
+                    "{:.1}% do volume de ferramentas ({} chamadas).",
+                    top_cat.share_pct, top_cat.calls
+                ),
+                detail_en: format!(
+                    "{:.1}% of tool payload volume ({} calls).",
+                    top_cat.share_pct, top_cat.calls
+                ),
+                tokens: top_cat.est_tokens,
+            });
+        }
+        if let Some(top_wt) = work_types.first() {
+            top_sinks.push(GranularSinkCallout {
+                title_pt: format!("Tipo de trabalho dominante: {}", top_wt.label_pt),
+                title_en: format!("Top work type: {}", top_wt.label_en),
+                detail_pt: format!(
+                    "{:.1}% dos tokens faturáveis em {} sessões (~US$ {:.2} API).",
+                    top_wt.share_pct, top_wt.sessions, top_wt.est_usd
+                ),
+                detail_en: format!(
+                    "{:.1}% of billable tokens across {} sessions (~US$ {:.2} API).",
+                    top_wt.share_pct, top_wt.sessions, top_wt.est_usd
+                ),
+                tokens: top_wt.billable_tokens,
+            });
+        }
+
+        GranularUsageReport {
+            window_days: days,
+            updated_at: Utc::now().to_rfc3339(),
+            sessions_scanned: self.sessions_scanned,
+            total_tool_calls,
+            total_tool_tokens,
+            total_mcp_calls,
+            total_mcp_tokens,
+            total_billable_tokens,
+            mcp_tools,
+            tools: all_tools,
+            tool_categories,
+            work_types,
+            models,
+            top_sinks,
+        }
+    }
+}
+
+fn parse_mcp_tool_name(raw: &str) -> Option<(String, String)> {
+    if let Some(rest) = raw.strip_prefix("mcp__") {
+        if let Some((srv, tool)) = rest.split_once("__") {
+            return Some((srv.to_string(), tool.to_string()));
+        }
+        return Some(("mcp".to_string(), rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("codex_apps/") {
+        return Some(("codex_apps".to_string(), rest.to_string()));
+    }
+    None
+}
+
+fn tool_category_labels(cat: &str) -> (&'static str, &'static str) {
+    match cat {
+        "read_files" => ("Leitura de arquivos", "Read & Files"),
+        "shell" => ("Terminal & comandos", "Shell & Terminal"),
+        "edit_write" => ("Edição de código", "Edit & Write"),
+        "search" => ("Busca no código", "Search & Find"),
+        "mcp" => ("Ferramentas MCP", "MCP Tools"),
+        "subagents" => ("Subagentes & swarm", "Subagents & Swarm"),
+        "web_browser" => ("Web & navegador", "Web & Browser"),
+        _ => ("Planejamento & outros", "Planning & Other"),
+    }
+}
+
+fn classify_tool_category(raw: &str, is_mcp: bool) -> (&'static str, &'static str, &'static str) {
+    if is_mcp {
+        let (pt, en) = tool_category_labels("mcp");
+        return ("mcp", pt, en);
+    }
+    let low = raw.to_ascii_lowercase();
+    let cat = if matches!(
+        low.as_str(),
+        "read" | "read_file" | "view_file" | "list_dir" | "find_by_name" | "notebookread"
+    ) || low.contains("read_file")
+    {
+        "read_files"
+    } else if matches!(
+        low.as_str(),
+        "bash" | "exec" | "exec_command" | "run_command" | "write_stdin" | "command_status" | "shell"
+    ) {
+        "shell"
+    } else if matches!(
+        low.as_str(),
+        "edit"
+            | "write"
+            | "multiedit"
+            | "edit_file"
+            | "write_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "apply_patch"
+            | "notebookedit"
+    ) {
+        "edit_write"
+    } else if matches!(
+        low.as_str(),
+        "grep" | "glob" | "grep_search" | "codebase_search" | "search_code" | "find_files"
+    ) {
+        "search"
+    } else if matches!(
+        low.as_str(),
+        "agent" | "task" | "invoke_subagent" | "spawn_agent" | "wait" | "send_message" | "swarm" | "run_workflow"
+    ) {
+        "subagents"
+    } else if matches!(
+        low.as_str(),
+        "websearch" | "webfetch" | "search_web" | "read_url_content"
+    ) || low.starts_with("browser")
+    {
+        "web_browser"
+    } else {
+        "other"
+    };
+    let (pt, en) = tool_category_labels(cat);
+    (cat, pt, en)
+}
+
+fn work_type_labels(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "testing_qa" => ("Testes & QA", "Testing & QA"),
+        "review_audit" => ("Revisão & Auditoria", "Review & Audit"),
+        "debugging" => ("Correção de bugs", "Debugging & Fixes"),
+        "ui_frontend" => ("Interface & Design", "UI & Frontend"),
+        "devops_deploy" => ("Deploy & Infra", "DevOps & Deploy"),
+        "refactoring" => ("Refatoração & Polimento", "Refactoring & Polish"),
+        "planning_research" => ("Planejamento & Pesquisa", "Planning & Research"),
+        _ => ("Desenvolvimento", "Feature Coding"),
+    }
+}
+
+fn classify_work_type(hint: &str) -> &'static str {
+    let low = hint.to_ascii_lowercase();
+    if [
+        "adversarial",
+        "audit",
+        "revis",
+        "review",
+        "council",
+        "security",
+        "critique",
+        "hardening",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "review_audit"
+    } else if [
+        "vitest",
+        "pytest",
+        "playwright",
+        "cargo test",
+        "unit test",
+        "e2e",
+        "benchmark",
+        "arena",
+        "testes",
+        " qa ",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "testing_qa"
+    } else if [
+        "fix",
+        "bug",
+        "crash",
+        "erro",
+        "error",
+        "fail",
+        "debug",
+        "broken",
+        "timeout",
+        "stall",
+        "trav",
+        "not finishing",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "debugging"
+    } else if [
+        "ui",
+        "ux",
+        "css",
+        "html",
+        "design",
+        "dashboard",
+        "landing",
+        "frontend",
+        "layout",
+        "dark mode",
+        "drawer",
+        "modal",
+        "pagina",
+        "página",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "ui_frontend"
+    } else if [
+        "deploy",
+        "docker",
+        "hetzner",
+        "ssh",
+        "nginx",
+        "caddy",
+        "stripe",
+        "release",
+        "ci/cd",
+        "server",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "devops_deploy"
+    } else if [
+        "refactor",
+        "cleanup",
+        "migrat",
+        "simplif",
+        "dedup",
+        "polish",
+        "kaizen",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "refactoring"
+    } else if [
+        "plan",
+        "research",
+        "pesquis",
+        "brainstorm",
+        "roadmap",
+        "monetiz",
+        "architect",
+        "spec ",
+        "prd",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "planning_research"
+    } else {
+        "feature_coding"
+    }
+}
+
+fn json_payload_tokens(v: &Value) -> u64 {
+    let bytes = match v {
+        Value::String(s) => s.len(),
+        Value::Null => 0,
+        other => other.to_string().len(),
+    };
+    ((bytes as u64) / 4).max(16)
+}
+
+/// Scans recent Claude, Codex, and Antigravity session transcripts to attribute token volume
+/// to individual MCP tools, built-in tool categories, work types, and models.
+pub fn compute_granular_usage_report(window_days: u32) -> GranularUsageReport {
+    let days = window_days.clamp(1, 90);
+    let cache = GRANULAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, rep)) = guard.get(&days) {
+            if at.elapsed().as_secs() < 45 {
+                return rep.clone();
+            }
+        }
+    }
+
+    let cutoff = Utc::now() - Duration::days(days as i64);
+    let mut builder = GranularBuilder::default();
+
+    if let Some(home) = dirs::home_dir() {
+        // 1. Claude Code JSONLs (top 80 most recent in window)
+        let claude_root = home.join(".claude").join("projects");
+        if claude_root.is_dir() {
+            let mut files: Vec<(DateTime<Utc>, PathBuf)> = WalkDir::new(&claude_root)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+                .filter_map(|e| file_mtime_utc(e.path()).filter(|mt| *mt >= cutoff).map(|mt| (mt, e.path().to_path_buf())))
+                .collect();
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in files.into_iter().take(80) {
+                let _ = parse_claude_file_granular(&p, cutoff, &mut builder);
+            }
+        }
+
+        // 2. Codex JSONLs (top 80 most recent in window)
+        let codex_root = home.join(".codex").join("sessions");
+        if codex_root.is_dir() {
+            let mut files: Vec<(DateTime<Utc>, PathBuf)> = WalkDir::new(&codex_root)
+                .max_depth(5)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+                .filter_map(|e| file_mtime_utc(e.path()).filter(|mt| *mt >= cutoff).map(|mt| (mt, e.path().to_path_buf())))
+                .collect();
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in files.into_iter().take(80) {
+                let _ = parse_codex_file_granular(&p, cutoff, &mut builder);
+            }
+        }
+
+        // 3. Antigravity transcripts (top 80 most recent in window)
+        let agy_root = home.join(".gemini").join("antigravity").join("brain");
+        if let Ok(rd) = std::fs::read_dir(&agy_root) {
+            let mut files: Vec<(DateTime<Utc>, PathBuf)> = rd
+                .flatten()
+                .map(|e| e.path().join(".system_generated").join("logs").join("transcript.jsonl"))
+                .filter(|p| p.is_file())
+                .filter_map(|p| file_mtime_utc(&p).filter(|mt| *mt >= cutoff).map(|mt| (mt, p)))
+                .collect();
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in files.into_iter().take(80) {
+                let _ = parse_antigravity_file_granular(&p, cutoff, &mut builder);
+            }
+        }
+    }
+
+    let report = builder.finish(days);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(days, (Instant::now(), report.clone()));
+    }
+    report
+}
+
+fn parse_claude_file_granular(
+    path: &Path,
+    cutoff: DateTime<Utc>,
+    builder: &mut GranularBuilder,
+) -> Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut by_msg: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut seen_tool_ids: HashSet<String> = HashSet::new();
+    let mut id_to_tool: HashMap<String, String> = HashMap::new();
+    let mut anon_idx = 0u64;
+    let mut last_model: Option<String> = None;
+    let mut first_user = String::new();
+
+    for line in reader.lines().flatten() {
+        let has_tool = line.contains("\"tool_use\"") || line.contains("\"tool_result\"");
+        let has_usage = line.contains("\"output_tokens\"");
+        let need_user = first_user.is_empty() && line.contains("\"user\"");
+        if !has_tool && !has_usage && !need_user {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
+                if ts.with_timezone(&Utc) < cutoff {
+                    continue;
+                }
+            }
+        }
+        if first_user.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
+            if let Some(txt) = extract_claude_text(v.pointer("/message/content")) {
+                if !txt.starts_with("<system-reminder") && !txt.starts_with("<local-command") && txt.len() > 6 {
+                    first_user = compact_snippet(&txt, 220);
+                }
+            }
+        }
+        let msg = v.get("message").unwrap_or(&v);
+        if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+            for item in arr {
+                let ctype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if ctype == "tool_use" {
+                    let tid = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if !name.is_empty() && (tid.is_empty() || seen_tool_ids.insert(tid.to_string())) {
+                        if !tid.is_empty() {
+                            id_to_tool.insert(tid.to_string(), name.to_string());
+                        }
+                        let tok = item.get("input").map(json_payload_tokens).unwrap_or(20);
+                        builder.record_tool("claude", name, tok, false, true);
+                    }
+                } else if ctype == "tool_result" {
+                    let tid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(name) = id_to_tool.get(tid).cloned() {
+                        let tok = item.get("content").map(json_payload_tokens).unwrap_or(16);
+                        let is_err = item.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                        builder.record_tool("claude", &name, tok, is_err, false);
+                    }
+                }
+            }
+        }
+        if let Some(usage) = msg.get("usage") {
+            let inp = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cw = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cr = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out = usage.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            if let Some(m) = msg.get("model").and_then(|x| x.as_str()) {
+                if !m.is_empty() && !m.starts_with('<') {
+                    last_model = Some(m.to_string());
+                }
+            }
+            let key = msg
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    anon_idx += 1;
+                    format!("anon_{anon_idx}")
+                });
+            let entry = by_msg.entry(key).or_insert((0, 0, 0, 0));
+            if out >= entry.3 {
+                *entry = (inp, cw, cr, out);
+            }
+        }
+    }
+
+    let (mut billable, mut cr_tot, mut out_tot) = (0u64, 0u64, 0u64);
+    for (i, cw, cr, o) in by_msg.into_values() {
+        billable = billable.saturating_add(i + cw + o);
+        cr_tot = cr_tot.saturating_add(cr);
+        out_tot = out_tot.saturating_add(o);
+    }
+    builder.record_session("claude", last_model.as_deref(), &first_user, billable, cr_tot, out_tot);
+    Ok(())
+}
+
+fn parse_codex_file_granular(
+    path: &Path,
+    cutoff: DateTime<Utc>,
+    builder: &mut GranularBuilder,
+) -> Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut baseline: Option<(u64, u64, u64, u64)> = None;
+    let mut latest: Option<(u64, u64, u64, u64)> = None;
+    let mut started_in_window = false;
+    let mut first_line = true;
+    let mut model: Option<String> = None;
+    let mut first_user = String::new();
+    let mut call_to_tool: HashMap<String, String> = HashMap::new();
+
+    for line in reader.lines().flatten() {
+        if first_line {
+            first_line = false;
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
+                    if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
+                        if ts.with_timezone(&Utc) >= cutoff {
+                            started_in_window = true;
+                        }
+                    }
+                }
+            }
+        }
+        let interesting = line.contains("\"token_count\"")
+            || line.contains("\"function_call")
+            || line.contains("\"custom_tool_call")
+            || (model.is_none() && line.contains("\"thread_settings\""))
+            || (first_user.is_empty() && line.contains("\"user_message\""));
+        if !interesting {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let ts_in_window = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc) >= cutoff)
+            .unwrap_or(true);
+
+        let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
+        if model.is_none() && ptype == "thread_settings_applied" {
+            if let Some(m) = v.pointer("/payload/thread_settings/model").and_then(|x| x.as_str()) {
+                if !m.is_empty() && m != "codex-auto-review" {
+                    model = Some(m.to_string());
+                }
+            }
+        } else if first_user.is_empty() && ptype == "user_message" {
+            if let Some(msg) = v.pointer("/payload/message").and_then(|x| x.as_str()) {
+                first_user = compact_snippet(msg, 220);
+            }
+        } else if ts_in_window && (ptype == "function_call" || ptype == "custom_tool_call") {
+            let name = v.pointer("/payload/name").and_then(|x| x.as_str()).unwrap_or("");
+            let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
+            if !name.is_empty() {
+                if !cid.is_empty() {
+                    call_to_tool.insert(cid.to_string(), name.to_string());
+                }
+                let arg_v = v.pointer("/payload/arguments").or_else(|| v.pointer("/payload/input"));
+                let tok = arg_v.map(json_payload_tokens).unwrap_or(20);
+                builder.record_tool("codex", name, tok, false, true);
+            }
+        } else if ts_in_window && (ptype == "function_call_output" || ptype == "custom_tool_call_output") {
+            let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(name) = call_to_tool.get(cid).cloned() {
+                let out_v = v.pointer("/payload/output");
+                let tok = out_v.map(json_payload_tokens).unwrap_or(16);
+                let out_str = out_v.and_then(|x| x.as_str()).unwrap_or("");
+                let is_err = out_str.contains("exit_code\": 1")
+                    || out_str.contains("Exit code: 1")
+                    || out_str.starts_with("Error:");
+                builder.record_tool("codex", &name, tok, is_err, false);
+            }
+        } else if ptype == "token_count" {
+            if let Some(tot) = v.pointer("/payload/info/total_token_usage") {
+                let raw_in = tot.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cr = tot.get("cached_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cw = tot.get("cache_write_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let fresh_in = raw_in.saturating_sub(cr);
+                if !ts_in_window {
+                    baseline = Some((fresh_in, cw, cr, out));
+                } else {
+                    latest = Some((fresh_in, cw, cr, out));
+                }
+            }
+        }
+    }
+
+    if let Some((li, lcw, lcr, lo)) = latest {
+        let (bi, bcw, bcr, bo) = if started_in_window {
+            (0, 0, 0, 0)
+        } else {
+            baseline.unwrap_or((0, 0, 0, 0))
+        };
+        let billable = li.saturating_sub(bi) + lcw.saturating_sub(bcw) + lo.saturating_sub(bo);
+        let cr_tot = lcr.saturating_sub(bcr);
+        let out_tot = lo.saturating_sub(bo);
+        builder.record_session("codex", model.as_deref(), &first_user, billable, cr_tot, out_tot);
+    }
+    Ok(())
+}
+
+fn parse_antigravity_file_granular(
+    path: &Path,
+    cutoff: DateTime<Utc>,
+    builder: &mut GranularBuilder,
+) -> Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut billable = 0u64;
+    let mut cr_tot = 0u64;
+    let mut out_tot = 0u64;
+    let mut last_model: Option<String> = None;
+    let mut first_user = String::new();
+    let mut pending_tools: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+    for line in reader.lines().flatten() {
+        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
+        let is_generic = line.contains("\"GENERIC\"");
+        let is_user = first_user.is_empty() && line.contains("\"USER_INPUT\"");
+        if !is_planner && !is_generic && !is_user {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(ts_str) = v.get("created_at").and_then(|x| x.as_str()) {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
+                if ts.with_timezone(&Utc) < cutoff {
+                    continue;
+                }
+            }
+        }
+        let stype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if stype == "USER_INPUT" && first_user.is_empty() {
+            if let Some(txt) = v.get("content").and_then(|x| x.as_str()) {
+                first_user = compact_snippet(txt, 220);
+            }
+        } else if stype == "PLANNER_RESPONSE" {
+            let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cr = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            billable = billable.saturating_add(inp + out);
+            cr_tot = cr_tot.saturating_add(cr);
+            out_tot = out_tot.saturating_add(out);
+            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                if !m.is_empty() {
+                    last_model = Some(m.to_string());
+                }
+            }
+            pending_tools.clear();
+            if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                for tc in tcs {
+                    let raw = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let normalized = if raw == "call_mcp_tool" {
+                        let srv = tc.pointer("/args/ServerName").and_then(|x| x.as_str()).unwrap_or("mcp");
+                        let tool = tc.pointer("/args/ToolName").and_then(|x| x.as_str()).unwrap_or("tool");
+                        format!("mcp__{srv}__{tool}")
+                    } else {
+                        raw.to_string()
+                    };
+                    let tok = tc.get("args").map(json_payload_tokens).unwrap_or(20);
+                    builder.record_tool("gemini", &normalized, tok, false, true);
+                    pending_tools.push_back(normalized);
+                }
+            }
+        } else if stype == "GENERIC" {
+            if let Some(tool_name) = pending_tools.pop_front() {
+                let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
+                let is_err = v.get("status").and_then(|x| x.as_str()) == Some("ERROR");
+                builder.record_tool("gemini", &tool_name, tok, is_err, false);
+            }
+        }
+    }
+
+    builder.record_session("gemini", last_model.as_deref(), &first_user, billable, cr_tot, out_tot);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,6 +2765,62 @@ mod tests {
         assert_eq!(claimed.status, "claimed");
         assert_eq!(claimed.claimed_by.as_deref(), Some("claude"));
         assert!(md.contains("assumido por `claude`"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn granular_usage_parses_mcp_tools_builtin_tools_and_work_types() {
+        let dir = std::env::temp_dir().join(format!("equinox_gran_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let cutoff = Utc::now() - Duration::days(7);
+        let mut b = GranularBuilder::default();
+
+        // 1. Claude file with streaming duplicate tool_use id + MCP tool
+        let cf = dir.join("claude_g.jsonl");
+        std::fs::write(
+            &cf,
+            format!(
+                "{{\"type\":\"user\",\"timestamp\":\"{now}\",\"message\":{{\"content\":\"Run adversarial security audit\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{now}\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__equinox__equinox_get_context\",\"input\":{{\"project\":\"Equinox\"}}}}],\"usage\":{{\"input_tokens\":1000,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":8000,\"output_tokens\":200}}}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{now}\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__equinox__equinox_get_context\",\"input\":{{\"project\":\"Equinox\"}}}}],\"usage\":{{\"input_tokens\":1000,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":8000,\"output_tokens\":300}}}}}}\n\
+                 {{\"type\":\"user\",\"timestamp\":\"{now}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{}\"}}]}}}}\n",
+                "x".repeat(400)
+            ),
+        )
+        .unwrap();
+        parse_claude_file_granular(&cf, cutoff, &mut b).unwrap();
+
+        // 2. Antigravity file with call_mcp_tool + GENERIC result
+        let af = dir.join("agy_g.jsonl");
+        std::fs::write(
+            &af,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"created_at\":\"{now}\",\"content\":\"Fix dashboard UI CSS modal\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{now}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":3000,\"cache_read_tokens\":40000,\"output_tokens\":500,\"tool_calls\":[{{\"name\":\"call_mcp_tool\",\"args\":{{\"ServerName\":\"equinox\",\"ToolName\":\"equinox_get_context\"}}}},{{\"name\":\"read_file\",\"args\":{{\"Path\":\"a.ts\"}}}}]}}\n\
+                 {{\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n\
+                 {{\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n",
+                "y".repeat(800),
+                "z".repeat(1200)
+            ),
+        )
+        .unwrap();
+        parse_antigravity_file_granular(&af, cutoff, &mut b).unwrap();
+
+        let rep = b.finish(7);
+        assert_eq!(rep.sessions_scanned, 2);
+        // mcp__equinox__equinox_get_context called once in Claude (deduped!) + once in Antigravity = 2 calls
+        let eq_mcp = rep
+            .mcp_tools
+            .iter()
+            .find(|r| r.qualified == "equinox/equinox_get_context")
+            .expect("equinox MCP tool aggregated across providers");
+        assert_eq!(eq_mcp.calls, 2);
+        assert_eq!(eq_mcp.providers, vec!["claude".to_string(), "gemini".to_string()]);
+        assert!(rep.work_types.iter().any(|w| w.kind == "review_audit"));
+        assert!(rep.work_types.iter().any(|w| w.kind == "debugging"));
+        assert!(!rep.top_sinks.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

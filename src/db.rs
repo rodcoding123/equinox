@@ -1359,16 +1359,10 @@ impl Db {
         Ok(rows > 0)
     }
 
-    /// L12-05: Total count of work orders so server-side pagination reports exact `total` & `has_more`.
-    pub fn count_work_orders(&self) -> Result<usize> {
+    /// L12-05 / L13-03: Consistent offset-paginated list + total count under one lock with deterministic `id DESC` tie-breaker.
+    pub fn list_work_orders_paged_with_total(&self, limit: usize, offset: usize) -> Result<(Vec<WorkOrder>, usize)> {
         let conn = self.conn.lock().unwrap();
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM work_orders", [], |r| r.get(0))?;
-        Ok(n.max(0) as usize)
-    }
-
-    /// L12-05: Offset-paginated list of work orders (newest first).
-    pub fn list_work_orders_paged(&self, limit: usize, offset: usize) -> Result<Vec<WorkOrder>> {
-        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM work_orders", [], |r| r.get(0))?;
         let mut stmt = conn.prepare(
             "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
                     worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
@@ -1377,14 +1371,14 @@ impl Db {
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
                     created_at, started_at, finished_at, verified_patch_sha256
-             FROM work_orders ORDER BY created_at DESC LIMIT ?1 OFFSET ?2",
+             FROM work_orders ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
         )?;
         let rows = stmt.query_map(params![limit as i64, offset as i64], map_work_order_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
-        Ok(out)
+        Ok((out, total.max(0) as usize))
     }
 
     pub fn get_work_order(&self, id: &str) -> Result<Option<WorkOrder>> {

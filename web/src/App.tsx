@@ -679,6 +679,7 @@ export default function App() {
           >
             <HealthView
               refreshTick={refreshTick}
+              setup={setup}
               requestedDrawer={requestedHealthDrawer}
               onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
               onToast={showToast}

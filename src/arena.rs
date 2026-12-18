@@ -2790,7 +2790,13 @@ pub async fn start_arena_run(
         let winner_model = model_results.first().map(|r| r.model.clone());
         let summary_pt = if let Some(top) = model_results.first() {
             let incr_suffix = if reused_count > 0 {
-                format!(" ({fresh_count} novo(s) + {reused_count} reaproveitado(s))")
+                let novo_lbl = if fresh_count == 1 { "novo" } else { "novos" };
+                let reap_lbl = if reused_count == 1 {
+                    "reaproveitado"
+                } else {
+                    "reaproveitados"
+                };
+                format!(" ({fresh_count} {novo_lbl} + {reused_count} {reap_lbl})")
             } else {
                 String::new()
             };

@@ -288,14 +288,18 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleLoadFullDiff(woId: string) {
-    if (fullDiffLoadingId === woId) return;
-    setFullDiffLoadingId(woId);
+  const fullDiffKey = (wo: WorkOrder) =>
+    `${wo.id}:${wo.status}:${wo.verified_patch_sha256 ?? ''}:${wo.git_diff?.length ?? 0}`;
+
+  async function handleLoadFullDiff(wo: WorkOrder) {
+    const k = fullDiffKey(wo);
+    if (fullDiffLoadingId === k) return;
+    setFullDiffLoadingId(k);
     try {
-      const res = await api.workOrderFullDiff(woId);
+      const res = await api.workOrderFullDiff(wo.id);
       setFullDiffByWoId((prev) => ({
         ...prev,
-        [woId]: {
+        [k]: {
           full_diff: res.full_diff,
           complete: res.complete,
           total_bytes: res.total_bytes,
@@ -311,7 +315,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
           : t('Falha ao carregar patch completo.', 'Failed to load full patch.')
       );
     } finally {
-      setFullDiffLoadingId((cur) => (cur === woId ? null : cur));
+      setFullDiffLoadingId((cur) => (cur === k ? null : cur));
     }
   }
 
@@ -347,14 +351,27 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshTick, sub]);
 
-  // Real-time SSE push updates for live topology, local GPU FIFO queue & active Runs drawer (M12-07)
+  // Real-time SSE push updates for live topology, local GPU FIFO queue & active Runs drawer (M12-07 + M13-08)
   useEffect(() => {
     const onFlow = () => {
       if (flowDebounceRef.current) window.clearTimeout(flowDebounceRef.current);
       flowDebounceRef.current = window.setTimeout(() => {
         loadTopology(true);
-        if (subRef.current === 'runs' || selectedWoIdRef.current) {
+        const curSelId = selectedWoIdRef.current;
+        if (subRef.current === 'runs' || curSelId) {
           refreshWorkOrders(true, 30);
+        }
+        // M13-08: Directly refresh selected work order even if it sits on page 2+ (outside top 30)
+        if (curSelId) {
+          api
+            .workOrderGet(curSelId)
+            .then((res) => {
+              if (!res?.work_order) return;
+              setWorkOrders((prev) =>
+                prev.map((w) => (w.id === res.work_order.id ? res.work_order : w))
+              );
+            })
+            .catch(() => {});
         }
       }, 350);
     };
@@ -1975,7 +1992,9 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
             const isApplied = selectedWo.status === 'applied';
             const canSend =
               !isApplied && selectedWo.status !== 'running' && selectedWo.status !== 'queued';
-            const loadedFull = fullDiffByWoId[selectedWo.id] ?? null;
+            const woDiffKey = fullDiffKey(selectedWo);
+            const loadedFull = fullDiffByWoId[woDiffKey] ?? null;
+            const hashDiverged = loadedFull?.hash_matches === false;
             const isStoredTruncated = Boolean(selectedWo.git_diff?.endsWith('\n…[truncated]'));
             const activeDiffRaw = loadedFull ? loadedFull.full_diff : (selectedWo.git_diff ?? '');
             const diffIsStillTruncated = loadedFull ? !loadedFull.complete : isStoredTruncated;
@@ -2115,10 +2134,15 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       >
                         <span style={{ fontSize: 12.5, color: 'var(--eq-ink-1)', lineHeight: 1.4 }}>
                           {loadedFull
-                            ? t(
-                                'Prévia truncada em 32k caracteres — o worktree isolado não está mais disponível para leitura completa.',
-                                'Stored preview truncated at 32k chars — the isolated worktree is no longer available to load the full patch.'
-                              )
+                            ? loadedFull.source === 'stored_inplace'
+                              ? t(
+                                  'Prévia truncada em 32k caracteres — esta execução rodou direto nos seus arquivos sem cópia isolada.',
+                                  'Stored preview truncated at 32k chars — this run edited your files in place without an isolated worktree.'
+                                )
+                              : t(
+                                  'Prévia truncada em 32k caracteres — o worktree isolado não está mais disponível para leitura completa.',
+                                  'Stored preview truncated at 32k chars — the isolated worktree is no longer available to load the full patch.'
+                                )
                             : t(
                                 'Prévia truncada em 32k caracteres — pode não mostrar o patch completo.',
                                 'Stored preview truncated at 32k chars — may not show the full patch.'
@@ -2128,10 +2152,10 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                           <button
                             type="button"
                             className="eq-btn soft sm"
-                            disabled={fullDiffLoadingId === selectedWo.id}
-                            onClick={() => handleLoadFullDiff(selectedWo.id)}
+                            disabled={fullDiffLoadingId === woDiffKey}
+                            onClick={() => handleLoadFullDiff(selectedWo)}
                           >
-                            {fullDiffLoadingId === selectedWo.id
+                            {fullDiffLoadingId === woDiffKey
                               ? t('Carregando patch…', 'Loading full patch…')
                               : t('Carregar patch completo verificado', 'Load full verified patch')}
                           </button>
@@ -2329,13 +2353,23 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                         <button
                           type="button"
                           className="eq-btn primary sm"
-                          disabled={isPendingThis}
+                          disabled={isPendingThis || hashDiverged}
+                          title={
+                            hashDiverged
+                              ? t(
+                                  'O patch atual no worktree diverge do SHA-256 verificado.',
+                                  'Current worktree patch differs from the verified SHA-256.'
+                                )
+                              : undefined
+                          }
                           onClick={() => handleApplyWorkOrder(selectedWo)}
                         >
                           <Check size={12} aria-hidden="true" />
                           {isPendingThis && pendingKind === 'apply'
                             ? t('Aplicando…', 'Applying…')
-                            : t('Aplicar mudanças (⌘↵)', 'Apply changes (⌘↵)')}
+                            : hashDiverged
+                              ? t('Patch alterado — rever', 'Patch drifted — recheck')
+                              : t('Aplicar mudanças (⌘↵)', 'Apply changes (⌘↵)')}
                         </button>
                       )}
                     </div>

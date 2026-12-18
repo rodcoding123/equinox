@@ -8,7 +8,7 @@
       name="description"
       content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, no daemon telemetry."
     />
-    <script src="/mode.js?v=5.16.1"></script>
+    <script src="/mode.js?v=5.16.2"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,7 +16,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=Instrument+Sans:wdth,wght@75..100,400..700&family=M+PLUS+1+Code:wght@400..700&display=swap"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.16.1" />
+    <link rel="stylesheet" href="/styles.css?v=5.16.2" />
   </head>
   <body>
     <header class="topbar">
@@ -82,7 +82,7 @@
         </div>
 
         <div class="hero-half hero-night" data-tone="night">
-          <p class="eyebrow" data-rise><i class="led" aria-hidden="true"></i>127.0.0.1:7420 · no account · no telemetry</p>
+          <p class="eyebrow" data-rise><i class="led" aria-hidden="true"></i>127.0.0.1:7420 · no account · no daemon telemetry</p>
           <div class="hl-box" data-rise>
             <p class="hero-line" aria-hidden="true">
               <span>Your machine.</span>
@@ -207,7 +207,7 @@
 
         <div class="trust">
           <p data-tone="day" data-tone-m="night">MIT source · 18 MB binary · 30–40 MB RAM</p>
-          <p data-tone="night">No account · no telemetry · Ed25519 key verified offline</p>
+          <p data-tone="night">No account · no daemon telemetry · Ed25519 key verified offline</p>
         </div>
       </section>
 
@@ -380,7 +380,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
               <div>
                 <h3>Small-slice local GPU offload</h3>
                 <p>
-                  Unit tests, mocks, i18n JSON, and small helpers (default 1–2 files, ≤450 lines, adjusted adaptively per provider) run on Ollama, LM Studio, or llama-server inside an isolated git worktree by default for main-repository runs; nothing applies until your check passes and the diff hash matches.
+                  Unit tests, mocks, i18n JSON, and small helpers (default 1–2 files, ≤450 lines, adjusted adaptively per provider) run on Ollama, LM Studio, or llama-server inside an isolated git worktree by default for main-repository runs (linked-worktree repos edit in place); when a verify command is set, nothing applies until your check passes and the diff hash matches.
                 </p>
                 <code class="prim-cmd">equinox offload --verify "npm test" --wait</code>
               </div>
@@ -796,7 +796,7 @@ equinox license status</code></pre>
               <details class="faq-item">
                 <summary>Can a local model really write code I'd merge?<i class="faq-plus" aria-hidden="true"></i></summary>
                 <p>
-                  Small code, yes. Large code, no. In our ledger <code>qwen3.5:9b</code> passed first time on 84.7% of small L1 jobs (59 runs) and on 0 of 6 architecture-tier tasks. Equinox defaults to narrow slices (1–2 files, ≤450 lines, tuned adaptively per provider and model) with a verify command inside an isolated git worktree for main-repository dispatches. Everything else stays on your frontier model. Plan on 8 GB VRAM for one role, or 16 GB to keep a compressor and coder resident together.
+                  Small code, yes. Large code, no. In our ledger <code>qwen3.5:9b</code> passed first time on 84.7% of small L1 jobs (59 runs) and on 0 of 6 architecture-tier tasks. Equinox defaults to narrow slices (1–2 files, ≤450 lines, tuned adaptively per provider and model) with an optional verify command inside an isolated git worktree for main-repository dispatches (linked-worktree repos edit in place). Everything else stays on your frontier model. Plan on 8 GB VRAM for one role, or 16 GB to keep a compressor and coder resident together.
                 </p>
               </details>
 
@@ -894,7 +894,7 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.16.1" defer></script>
-    <script src="/transit.js?v=5.16.1" defer></script>
+    <script src="/app.js?v=5.16.2" defer></script>
+    <script src="/transit.js?v=5.16.2" defer></script>
   </body>
 </html>
