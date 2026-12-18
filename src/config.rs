@@ -1178,10 +1178,14 @@ pub fn usd_cents(v: f64) -> i64 {
     (v * 100.0).round() as i64
 }
 
-/// H17-05: Fast, subprocess-free checkout root resolver (supports both main `.git` directories and
-/// linked worktree `.git` gitdir pointer files) so two subdirectories of one checkout resolve to
-/// the exact same Git root while separate linked worktrees keep their distinct roots.
+/// H17-05 + H32-01: Fast, subprocess-free checkout root resolver (supports both main `.git`
+/// directories and linked worktree `.git` gitdir pointer files) so two subdirectories of one
+/// existing checkout resolve to the exact same Git root while separate linked worktrees keep their
+/// distinct roots — AND a missing/deleted nested path NEVER walks upward into a parent Git repo!
 pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
     let mut cur = if path.is_file() {
         path.parent()?.to_path_buf()
     } else {

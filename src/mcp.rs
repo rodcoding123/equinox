@@ -1722,7 +1722,8 @@ fn mcp_tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "keep_listening": { "type": "boolean", "description": "Set true for overnight / multi-wave runs so the spawned agent keeps monitoring Equinox Inbox." }
+                    "keep_listening": { "type": "boolean", "description": "Set true for overnight / multi-wave runs so the spawned agent keeps monitoring Equinox Inbox." },
+                    "allow_parallel": { "type": "boolean", "description": "Optional explicit opt-in (default false) to launch an intentional parallel session when another active session already targets the same provider and checkout." }
                 }
             }
         },

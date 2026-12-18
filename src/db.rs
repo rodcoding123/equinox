@@ -336,6 +336,10 @@ pub struct SpawnedSession {
     pub finished_at: Option<String>,
     #[serde(default)]
     pub delivered_msg_ids: Vec<String>,
+    /// M32-02: Trusted provenance flag — `true` ONLY for sessions created by Equinox's trusted
+    /// internal watchdog delivery path (pre-Cycle 33 / legacy HTTP rows default to `false`!).
+    #[serde(default)]
+    pub delivery_trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -905,7 +909,8 @@ impl Db {
                 created_at TEXT NOT NULL,
                 started_at TEXT,
                 finished_at TEXT,
-                delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
+                delivered_msg_ids TEXT NOT NULL DEFAULT '[]',
+                delivery_trusted INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -1103,8 +1108,24 @@ impl Db {
             "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
             "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(alter, []);
+        }
+
+        // L32-03: Heal Cycle 31 fresh databases that inadvertently added `delivered_msg_ids` to `work_orders`!
+        let wo_has_accidental_col = conn
+            .prepare("PRAGMA table_info(work_orders)")
+            .and_then(|mut stmt| {
+                let names: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|x| x.ok())
+                    .collect();
+                Ok(names.iter().any(|c| c == "delivered_msg_ids"))
+            })
+            .unwrap_or(false);
+        if wo_has_accidental_col {
+            let _ = conn.execute("ALTER TABLE work_orders DROP COLUMN delivered_msg_ids", []);
         }
 
         // Idempotent authoritative-ledger sanitation (Codex M3 & M4):
@@ -3255,6 +3276,10 @@ impl Db {
         Self::classify_session_ack_scope_conn(&conn, replier, project, thread_id)
     }
 
+    fn is_session_shaped_thread_id(tid: &str) -> bool {
+        tid.len() >= 4 && tid[..4].eq_ignore_ascii_case("ses_")
+    }
+
     fn classify_session_ack_scope_conn(
         conn: &rusqlite::Connection,
         replier: &str,
@@ -3264,17 +3289,39 @@ impl Db {
         let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return SessionAckScope::ProjectFallback;
         };
-        let sess_info: Option<(String, String, String)> = conn
+        let query_res: rusqlite::Result<Option<(String, String, String, i64)>> = conn
             .query_row(
-                "SELECT target_provider, repo_path, COALESCE(delivered_msg_ids, '[]')
+                "SELECT target_provider, repo_path, COALESCE(delivered_msg_ids, '[]'), COALESCE(delivery_trusted, 0)
                  FROM spawned_sessions WHERE id = ?1",
                 params![tid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
-            .ok();
-        let Some((target_prov, sess_repo_path, ids_json)) = sess_info else {
-            return SessionAckScope::ProjectFallback;
+            .optional();
+        let sess_info = match query_res {
+            // M32-03: Fail closed on SQLite lookup errors rather than falling back to project-wide ack!
+            Err(_) => return SessionAckScope::SuppressFallback,
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                // M32-03: Fail closed on unresolved session-shaped identifiers (`ses_*`, e.g. typo'd ID)
+                // so a mistyped session ID NEVER falls through and wipes undelivered overflow messages!
+                if Self::is_session_shaped_thread_id(tid) {
+                    return SessionAckScope::SuppressFallback;
+                }
+                return SessionAckScope::ProjectFallback;
+            }
         };
+        let (target_prov, sess_repo_path, ids_json, trusted_flag) = sess_info;
+        // M32-02: Suppress unverified legacy Cycle 31 delivery metadata (`delivery_trusted == 0`)!
+        if trusted_flag == 0 {
+            return SessionAckScope::SuppressFallback;
+        }
         let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
         let reply_is_path = project.contains('/') || project.contains('\\');
         let sess_canon = crate::config::canonical_repo_key(&sess_repo_path);
@@ -3401,12 +3448,13 @@ impl Db {
     pub fn insert_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
+        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         conn.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 s.id,
                 s.target_provider,
@@ -3424,7 +3472,8 @@ impl Db {
                 s.created_at,
                 s.started_at,
                 s.finished_at,
-                delivered_json
+                delivered_json,
+                trusted
             ],
         )?;
         Ok(())
@@ -3464,12 +3513,13 @@ impl Db {
             return Ok(false);
         }
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
+        let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 s.id,
                 s.target_provider,
@@ -3487,13 +3537,15 @@ impl Db {
                 s.created_at,
                 s.started_at,
                 s.finished_at,
-                delivered_json
+                delivered_json,
+                trusted
             ],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn update_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -3514,9 +3566,129 @@ impl Db {
         Ok(())
     }
 
+    fn is_legal_session_transition(from: &str, to: &str) -> bool {
+        match from {
+            "queued" => matches!(to, "queued" | "dispatched_to_app" | "running" | "succeeded" | "failed"),
+            "dispatched_to_app" => matches!(to, "dispatched_to_app" | "running" | "succeeded" | "failed"),
+            "running" => matches!(to, "running" | "succeeded" | "failed"),
+            // M32-05: Terminal states (`succeeded` | `failed`) are strictly immutable!
+            "succeeded" | "failed" => false,
+            _ => false,
+        }
+    }
+
+    /// M32-05: Atomically validates monotonic session lifecycle transitions AND active-session
+    /// exclusivity inside one SQLite `BEGIN IMMEDIATE` transaction so delayed ACKs or stale
+    /// timeout sweeps can NEVER resurrect a completed session or violate active uniqueness!
+    pub fn transition_spawned_session_atomic(
+        &self,
+        id: &str,
+        next_status_raw: &str,
+        external_session_id: Option<String>,
+        output_summary: Option<String>,
+        error: Option<String>,
+        now_iso: &str,
+    ) -> Result<SpawnedSession> {
+        let next_status = next_status_raw.trim().to_ascii_lowercase();
+        if !matches!(
+            next_status.as_str(),
+            "queued" | "dispatched_to_app" | "running" | "succeeded" | "failed"
+        ) {
+            anyhow::bail!("Status de sessão inválido: `{next_status_raw}`.");
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut cur: SpawnedSession = tx
+            .query_row(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
+                 FROM spawned_sessions WHERE id = ?1",
+                params![id],
+                Self::row_to_spawned_session,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Sessão `{id}` não encontrada."))?;
+
+        if !Self::is_legal_session_transition(&cur.status, &next_status) {
+            tx.rollback()?;
+            anyhow::bail!(
+                "Transição de estado ilegal para sessão `{id}`: `{}` -> `{next_status}`.",
+                cur.status
+            );
+        }
+
+        let entering_active_from_inactive =
+            matches!(next_status.as_str(), "queued" | "dispatched_to_app" | "running")
+                && !matches!(cur.status.as_str(), "queued" | "dispatched_to_app" | "running");
+        if entering_active_from_inactive {
+            let prov_lower = cur.target_provider.trim().to_ascii_lowercase();
+            let cur_canon = crate::config::canonical_repo_key(&cur.repo_path);
+            let other_repos: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT repo_path
+                     FROM spawned_sessions
+                     WHERE id != ?1
+                       AND status IN ('queued', 'running', 'dispatched_to_app')
+                       AND LOWER(target_provider) = ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![id, prov_lower], |r| r.get::<_, String>(0))?
+                    .filter_map(|x| x.ok())
+                    .collect();
+                rows
+            };
+            if other_repos.iter().any(|rp| {
+                let ck = crate::config::canonical_repo_key(rp);
+                !ck.is_empty() && ck == cur_canon
+            }) {
+                tx.rollback()?;
+                anyhow::bail!("Conflito de sessão ativa para `{}` em `{}`.", cur.target_provider, cur.repo_path);
+            }
+        }
+
+        cur.status = next_status;
+        if let Some(ext) = external_session_id {
+            cur.external_session_id = Some(ext);
+        }
+        if let Some(out) = output_summary {
+            cur.output_summary = Some(out);
+        }
+        if let Some(err) = error {
+            cur.error = Some(err);
+        }
+        if matches!(cur.status.as_str(), "succeeded" | "failed") {
+            cur.finished_at = Some(now_iso.to_string());
+        } else if matches!(cur.status.as_str(), "running" | "dispatched_to_app")
+            && cur.started_at.is_none()
+        {
+            cur.started_at = Some(now_iso.to_string());
+        }
+
+        tx.execute(
+            "UPDATE spawned_sessions
+             SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                 started_at = ?6, finished_at = ?7
+             WHERE id = ?1",
+            params![
+                cur.id,
+                cur.status,
+                cur.external_session_id,
+                cur.output_summary,
+                cur.error,
+                cur.started_at,
+                cur.finished_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(cur)
+    }
+
     fn row_to_spawned_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpawnedSession> {
         let delivered_raw: String = r.get(16).unwrap_or_else(|_| "[]".into());
         let delivered_msg_ids: Vec<String> = serde_json::from_str(&delivered_raw).unwrap_or_default();
+        let trusted_i: i64 = r.get(17).unwrap_or(0);
         Ok(SpawnedSession {
             id: r.get(0)?,
             target_provider: r.get(1)?,
@@ -3535,6 +3707,7 @@ impl Db {
             started_at: r.get(14)?,
             finished_at: r.get(15)?,
             delivered_msg_ids,
+            delivery_trusted: trusted_i != 0,
         })
     }
 
@@ -3543,7 +3716,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
-                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                    COALESCE(delivery_trusted, 0)
              FROM spawned_sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], Self::row_to_spawned_session)?;
@@ -3555,7 +3729,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
-                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                    COALESCE(delivery_trusted, 0)
              FROM spawned_sessions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -3572,7 +3747,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
-                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                    COALESCE(delivery_trusted, 0)
              FROM spawned_sessions
              WHERE status IN ('queued', 'running', 'dispatched_to_app')
              ORDER BY created_at DESC",
@@ -3593,7 +3769,8 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
-                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
                  FROM spawned_sessions
                  WHERE status = 'queued' AND LOWER(target_provider) = ?1
                  ORDER BY created_at DESC
@@ -3606,7 +3783,8 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
-                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
                  FROM spawned_sessions
                  WHERE status = 'queued'
                  ORDER BY created_at DESC

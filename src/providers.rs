@@ -972,48 +972,77 @@ async fn run_gemini_arena_prompt(
 
 /// Runs a full autonomous coding/orchestration turn on Claude, Codex, AGY, or Gemini CLI inside `repo_path`.
 /// Uses stdin piping (zero Windows quote escaping issues) and bounded timeout (20 minutes for deep autonomous work).
-pub async fn run_autonomous_provider_session(
+/// M32-01: Typed error marker for confirmed pre-execution launch failures (missing checkout dir,
+/// missing binary, or OS `spawn()` error BEFORE child execution starts) so callers can cleanly
+/// distinguish launch failure from runtime failure and restore retry eligibility.
+#[derive(Debug)]
+pub struct PreLaunchError(pub String);
+
+impl std::fmt::Display for PreLaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PreLaunchError {}
+
+pub struct LaunchedAutonomousProcess {
+    provider: String,
+    child: tokio::process::Child,
+    prompt: String,
+    out_tmp: Option<std::path::PathBuf>,
+    model_clean: String,
+}
+
+/// M32-01 + H31-01: Synchronously validates the checkout directory, resolves the CLI binary, and
+/// spawns the OS child process BEFORE returning `Ok` — ensuring missing directories or spawn
+/// errors NEVER report a false-positive "running" launch!
+pub fn launch_autonomous_provider_process(
     cfg: &EquinoxConfig,
     provider: &str,
     model: Option<&str>,
     repo_path: &str,
     prompt: &str,
-) -> Result<(String, Option<String>)> {
-    // H31-01: NEVER execute an editing-capable autonomous CLI in the daemon's inherited working
-    // directory when `repo_path` is empty, deleted, or not an existing directory!
+) -> Result<LaunchedAutonomousProcess> {
     let repo_dir = std::path::Path::new(repo_path);
     if repo_path.trim().is_empty() || !repo_dir.is_dir() {
-        return Err(anyhow!(
+        return Err(anyhow::Error::new(PreLaunchError(format!(
             "Diretório de checkout ausente ou inválido (`{repo_path}`) — execução autônoma abortada."
-        ));
+        ))));
     }
     match provider {
         "claude" => {
-            let bin = which_binary(&cfg.providers.claude_bin)
-                .ok_or_else(|| anyhow!("Claude CLI não encontrado no PATH."))?;
+            let bin = which_binary(&cfg.providers.claude_bin).ok_or_else(|| {
+                anyhow::Error::new(PreLaunchError("Claude CLI não encontrado no PATH.".into()))
+            })?;
             let mut args = vec!["-p", "--permission-mode", "acceptEdits", "--output-format", "json"];
             if let Some(m) = model.filter(|s| !s.trim().is_empty() && *s != "default") {
                 args.push("--model");
                 args.push(m);
             }
             let mut cmd = build_os_command(&bin, &args);
-            cmd.current_dir(repo_dir);
-            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
-            if let Ok(parsed) = parse_claude_json_output(&stdout, 1000) {
-                let sid = serde_json::from_str::<serde_json::Value>(&stdout)
-                    .ok()
-                    .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
-                return Ok((parsed.content, sid));
-            }
-            if !ok && stdout.is_empty() {
-                return Err(anyhow!("Claude falhou: {}", stderr.chars().take(300).collect::<String>()));
-            }
-            Ok((stdout, None))
+            cmd.current_dir(repo_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().map_err(|e| {
+                anyhow::Error::new(PreLaunchError(format!("Falha ao iniciar CLI do Claude: {e}")))
+            })?;
+            Ok(LaunchedAutonomousProcess {
+                provider: "claude".into(),
+                child,
+                prompt: prompt.to_string(),
+                out_tmp: None,
+                model_clean: String::new(),
+            })
         }
         "codex" => {
-            let bin = which_binary(&cfg.providers.codex_bin)
-                .ok_or_else(|| anyhow!("Codex CLI não encontrado no PATH."))?;
-            let out_tmp = std::env::temp_dir().join(format!("eq_codex_sess_{}.txt", Uuid::new_v4().simple()));
+            let bin = which_binary(&cfg.providers.codex_bin).ok_or_else(|| {
+                anyhow::Error::new(PreLaunchError("Codex CLI não encontrado no PATH.".into()))
+            })?;
+            let out_tmp =
+                std::env::temp_dir().join(format!("eq_codex_sess_{}.txt", Uuid::new_v4().simple()));
             let out_tmp_s = out_tmp.to_string_lossy().to_string();
             let mut args = vec![
                 "exec",
@@ -1049,20 +1078,21 @@ pub async fn run_autonomous_provider_session(
                 args.push(&eff_cfg);
             }
             args.push("-");
-            let cmd = build_os_command(&bin, &args);
-            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
-            let file_msg = std::fs::read_to_string(&out_tmp).ok();
-            let _ = std::fs::remove_file(&out_tmp);
-            let parsed = parse_codex_jsonl_output(&stdout, file_msg.as_deref(), &model_clean, 1000);
-            let tid = stdout.lines().find_map(|l| {
-                serde_json::from_str::<serde_json::Value>(l.trim())
-                    .ok()
-                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
-            });
-            if !ok && parsed.content.trim().is_empty() {
-                return Err(anyhow!("Codex falhou: {}", stderr.chars().take(300).collect::<String>()));
-            }
-            Ok((parsed.content, tid))
+            let mut cmd = build_os_command(&bin, &args);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().map_err(|e| {
+                anyhow::Error::new(PreLaunchError(format!("Falha ao iniciar CLI do Codex: {e}")))
+            })?;
+            Ok(LaunchedAutonomousProcess {
+                provider: "codex".into(),
+                child,
+                prompt: prompt.to_string(),
+                out_tmp: Some(out_tmp),
+                model_clean,
+            })
         }
         "gemini" => {
             let (bin, is_agy) = if let Some(p) = which_binary("agy") {
@@ -1070,7 +1100,9 @@ pub async fn run_autonomous_provider_session(
             } else if let Some(p) = which_binary(&cfg.providers.gemini_bin) {
                 (p, false)
             } else {
-                return Err(anyhow!("CLI `agy`/`gemini` não encontrado no PATH."));
+                return Err(anyhow::Error::new(PreLaunchError(
+                    "CLI `agy`/`gemini` não encontrado no PATH.".into(),
+                )));
             };
             let mut args = if is_agy {
                 vec!["-p", "--mode", "accept-edits"]
@@ -1082,15 +1114,128 @@ pub async fn run_autonomous_provider_session(
                 args.push(m);
             }
             let mut cmd = build_os_command(&bin, &args);
-            cmd.current_dir(repo_dir);
-            let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 1200).await?;
+            cmd.current_dir(repo_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().map_err(|e| {
+                anyhow::Error::new(PreLaunchError(format!(
+                    "Falha ao iniciar CLI do AGY/Gemini: {e}"
+                )))
+            })?;
+            Ok(LaunchedAutonomousProcess {
+                provider: "gemini".into(),
+                child,
+                prompt: prompt.to_string(),
+                out_tmp: None,
+                model_clean: String::new(),
+            })
+        }
+        other => Err(anyhow::Error::new(PreLaunchError(format!(
+            "Provedor `{other}` não suportado para sessão autônoma."
+        )))),
+    }
+}
+
+/// Awaits completion of an already-launched autonomous provider CLI child process (1200s cap).
+pub async fn finish_autonomous_provider_process(
+    mut proc: LaunchedAutonomousProcess,
+) -> Result<(String, Option<String>)> {
+    let payload_bytes = proc.prompt.into_bytes();
+    let timeout_secs = 1200u64;
+    let out_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        if let Some(mut stdin) = proc.child.stdin.take() {
+            let _ = stdin.write_all(&payload_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+        proc.child.wait_with_output().await
+    })
+    .await;
+    let output = match out_res {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            if let Some(p) = proc.out_tmp.as_ref() {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(anyhow!("Falha aguardando saída do CLI do provedor: {e}"));
+        }
+        Err(_) => {
+            if let Some(p) = proc.out_tmp.as_ref() {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(anyhow!(
+                "Timeout após {timeout_secs}s na chamada do provedor (processo encerrado)"
+            ));
+        }
+    };
+
+    let ok = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    match proc.provider.as_str() {
+        "claude" => {
+            if let Ok(parsed) = parse_claude_json_output(&stdout, 1000) {
+                let sid = serde_json::from_str::<serde_json::Value>(&stdout)
+                    .ok()
+                    .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
+                return Ok((parsed.content, sid));
+            }
             if !ok && stdout.is_empty() {
-                return Err(anyhow!("AGY/Gemini falhou: {}", stderr.chars().take(300).collect::<String>()));
+                return Err(anyhow!(
+                    "Claude falhou: {}",
+                    stderr.chars().take(300).collect::<String>()
+                ));
+            }
+            Ok((stdout, None))
+        }
+        "codex" => {
+            let file_msg = proc
+                .out_tmp
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok());
+            if let Some(p) = proc.out_tmp.as_ref() {
+                let _ = std::fs::remove_file(p);
+            }
+            let parsed =
+                parse_codex_jsonl_output(&stdout, file_msg.as_deref(), &proc.model_clean, 1000);
+            let tid = stdout.lines().find_map(|l| {
+                serde_json::from_str::<serde_json::Value>(l.trim())
+                    .ok()
+                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
+            });
+            if !ok && parsed.content.trim().is_empty() {
+                return Err(anyhow!(
+                    "Codex falhou: {}",
+                    stderr.chars().take(300).collect::<String>()
+                ));
+            }
+            Ok((parsed.content, tid))
+        }
+        "gemini" => {
+            if !ok && stdout.is_empty() {
+                return Err(anyhow!(
+                    "AGY/Gemini falhou: {}",
+                    stderr.chars().take(300).collect::<String>()
+                ));
             }
             Ok((stdout, None))
         }
         other => Err(anyhow!("Provedor `{other}` não suportado para sessão autônoma.")),
     }
+}
+
+#[cfg(test)]
+pub async fn run_autonomous_provider_session(
+    cfg: &EquinoxConfig,
+    provider: &str,
+    model: Option<&str>,
+    repo_path: &str,
+    prompt: &str,
+) -> Result<(String, Option<String>)> {
+    let launched = launch_autonomous_provider_process(cfg, provider, model, repo_path, prompt)?;
+    finish_autonomous_provider_process(launched).await
 }
 
 #[cfg(test)]
