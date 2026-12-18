@@ -884,6 +884,9 @@ fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) 
     }
     let models_url = format!("{}/models", coder_cfg.endpoint.trim_end_matches('/'));
     let want = coder_cfg.model.trim().to_string();
+    let mode = coder_cfg.mode.clone();
+    let endpoint = coder_cfg.endpoint.clone();
+    let primary_backend = coder_cfg.primary_backend.clone();
     let is_mag = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let is_managed = coder_cfg.mode == "managed_llama_server";
     let model_path = coder_cfg.model_path.clone();
@@ -954,23 +957,19 @@ fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) 
             let Some(models) = crate::llm::parse_openai_models_response(&bytes) else {
                 return EndpointProbeOutcome::OccupiedWrongModel;
             };
-            if is_managed {
-                if crate::llm::managed_model_matches_advertised(&models, &want, model_path.as_deref()).is_some() {
-                    return EndpointProbeOutcome::Ready;
-                }
-                return EndpointProbeOutcome::OccupiedWrongModel;
-            }
-            if want.is_empty() {
-                return EndpointProbeOutcome::Ready;
-            }
-            let matched = if is_mag {
-                models.is_empty() || models.iter().any(|m| m.eq_ignore_ascii_case(&want))
-            } else {
-                models
-                    .iter()
-                    .any(|m| crate::llm::ollama_model_matches(m, &want))
-            };
-            if matched {
+            // C13-M10: Reuse the exact runtime `model_present_in_inventory` predicate (plus explicit
+            // Magnitude lazy-load when `/models` is empty and a model name is configured) so hook
+            // readiness NEVER accepts empty model names or Ollama implicit-tag matches on LM Studio!
+            let present = crate::llm::model_present_in_inventory(
+                &models,
+                &want,
+                &endpoint,
+                &mode,
+                primary_backend.as_deref(),
+                model_path.as_deref(),
+            );
+            let mag_lazy_ok = is_mag && !want.is_empty() && models.is_empty();
+            if present || mag_lazy_ok {
                 EndpointProbeOutcome::Ready
             } else {
                 EndpointProbeOutcome::OccupiedWrongModel
@@ -1770,6 +1769,72 @@ mod tests {
             closed_res,
             EndpointProbeOutcome::ConfirmedOffline,
             "M2: Closed loopback port MUST confirm ConnectionRefused -> ConfirmedOffline! got: {closed_res:?}"
+        );
+    }
+
+    #[test]
+    fn c13_m10_hook_readiness_matches_runtime_inventory_semantics() {
+        let spawn_models_server = |body: &'static str| -> String {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut s = stream;
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}/v1")
+        };
+
+        let lms_ep = spawn_models_server(r#"{"data":[{"id":"foo:latest"}]}"#);
+        let mut lms_cfg = crate::config::EquinoxConfig::default().local_engine;
+        lms_cfg.mode = "external".into();
+        lms_cfg.primary_backend = Some("lm-studio".into());
+        lms_cfg.endpoint = lms_ep.clone();
+        lms_cfg.model = "foo".into();
+        assert_eq!(
+            probe_coder_endpoint_readiness(&lms_cfg),
+            EndpointProbeOutcome::OccupiedWrongModel,
+            "C13-M10: LM Studio MUST NOT treat `foo:latest` as satisfying exact model `foo`!"
+        );
+
+        let mut empty_cfg = lms_cfg.clone();
+        empty_cfg.model = String::new();
+        assert_eq!(
+            probe_coder_endpoint_readiness(&empty_cfg),
+            EndpointProbeOutcome::OccupiedWrongModel,
+            "C13-M10: Empty configured model MUST NOT report Ready!"
+        );
+
+        let mut ollama_cfg = lms_cfg.clone();
+        ollama_cfg.primary_backend = Some("ollama".into());
+        assert_eq!(
+            probe_coder_endpoint_readiness(&ollama_cfg),
+            EndpointProbeOutcome::Ready,
+            "C13-M10: Ollama SHOULD still match implicit `:latest` tag!"
+        );
+
+        let mag_ep = format!(
+            "{}/inference/v1",
+            spawn_models_server(r#"{"data":[]}"#).trim_end_matches("/v1")
+        );
+        let mut mag_cfg = crate::config::EquinoxConfig::default().local_engine;
+        mag_cfg.mode = "external".into();
+        mag_cfg.primary_backend = Some("magnitude".into());
+        mag_cfg.endpoint = mag_ep;
+        mag_cfg.model = "qwen3-coder-30b-a3b".into();
+        assert_eq!(
+            probe_coder_endpoint_readiness(&mag_cfg),
+            EndpointProbeOutcome::Ready,
+            "C13-M10: Magnitude lazy-load with empty `/models` and non-empty model MUST report Ready!"
         );
     }
 }

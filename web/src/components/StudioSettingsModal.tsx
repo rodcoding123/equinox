@@ -334,6 +334,7 @@ export function StudioSettingsModal({
         }
         invalidateCachedPrefix('setup:');
         invalidateCachedPrefix('models:');
+        invalidateCachedPrefix('arena');
         invalidateCachedPrefix('topology');
         window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
         onRefresh();
@@ -380,6 +381,7 @@ export function StudioSettingsModal({
       }
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
       window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
       onRefresh();

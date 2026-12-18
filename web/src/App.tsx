@@ -270,6 +270,7 @@ export default function App() {
   const loadSeqRef = useRef(0);
   const overviewSeqRef = useRef(0);
   const setupLoadSeqRef = useRef(0);
+  const lastCommittedSetupSeqRef = useRef(0);
   const pendingSetupRetryTimerRef = useRef<number | null>(null);
   const pendingSetupRetryCountRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
@@ -291,63 +292,74 @@ export default function App() {
     };
   }, []);
 
-  const loadCore = useCallback(async (force = false) => {
-    loadSeqRef.current += 1;
+  const loadOverview = useCallback(async (force = false) => {
     const reqOvSeq = ++overviewSeqRef.current;
+    try {
+      const ov = await fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force });
+      if (reqOvSeq !== overviewSeqRef.current) return;
+      setOverview(ov);
+      setNeedsPairing(false);
+    } catch {
+      // handled by auth-required event if remote 401
+    }
+  }, []);
+
+  const loadSetup = useCallback(async (force = false) => {
     const reqSetupSeq = ++setupLoadSeqRef.current;
     const sseSeqAtStart = sseSetupSeqRef.current;
-    // C12-M11: Reconcile `overview` and `setup:status` independently via `Promise.allSettled`
-    // so a failed overview request NEVER discards a fulfilled replacement daemon setup snapshot!
-    const [ovRes, stRes] = await Promise.allSettled([
-      fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force }),
-      fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force }),
-    ]);
-    if (ovRes.status === 'fulfilled' && reqOvSeq === overviewSeqRef.current) {
-      setOverview(ovRes.value);
-      setNeedsPairing(false);
-    }
-    if (stRes.status === 'fulfilled' && reqSetupSeq === setupLoadSeqRef.current) {
+    try {
+      const st = await fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force });
+      // C13-M04: Independent completion path — adopt fulfilled snapshots whenever no NEWER
+      // snapshot has already committed (so a later failing overlap never discards a fulfilled one!).
+      if (reqSetupSeq <= lastCommittedSetupSeqRef.current) return;
       if (pendingSetupRetryTimerRef.current !== null) {
         window.clearTimeout(pendingSetupRetryTimerRef.current);
         pendingSetupRetryTimerRef.current = null;
       }
       pendingSetupRetryCountRef.current = 0;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
-      const res = applySetupSnapshot(setupSyncRef.current, stRes.value, staleSnapshot);
+      const res = applySetupSnapshot(setupSyncRef.current, st, staleSnapshot);
       setupSyncRef.current = res.nextState;
       dualLaneWatermarkRef.current = syncDualLaneWatermarkWithSetup(
         dualLaneWatermarkRef.current,
         setupSyncRef.current
       );
       if (res.accepted) {
+        lastCommittedSetupSeqRef.current = reqSetupSeq;
         setSetup(res.nextState.setup);
         setNeedsPairing(false);
       } else if (res.shouldRefetch) {
         invalidateCachedPrefix('setup:');
         setRefreshTick((n) => n + 1);
       }
-    } else if (stRes.status === 'rejected' && reqSetupSeq === setupLoadSeqRef.current) {
-      // C10-M08 + C11-M09 + C12-M11: Clear in-flight pending-daemon lock on error, and retry
-      // unresolved foreign-daemon adoption on BOTH stale invalidation AND transient fetch errors!
-      setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
-      if (setupSyncRef.current.pendingSseJob !== null) {
-        if (isStaleError(stRes.reason)) {
-          setRefreshTick((n) => n + 1);
-        } else if (pendingSetupRetryCountRef.current < 4) {
-          pendingSetupRetryCountRef.current += 1;
-          if (pendingSetupRetryTimerRef.current !== null) {
-            window.clearTimeout(pendingSetupRetryTimerRef.current);
-          }
-          pendingSetupRetryTimerRef.current = window.setTimeout(() => {
-            pendingSetupRetryTimerRef.current = null;
-            invalidateCachedPrefix('setup:');
+    } catch (err) {
+      if (reqSetupSeq === setupLoadSeqRef.current) {
+        setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
+        if (setupSyncRef.current.pendingSseJob !== null) {
+          if (isStaleError(err)) {
             setRefreshTick((n) => n + 1);
-          }, 1500);
+          } else if (pendingSetupRetryCountRef.current < 4) {
+            pendingSetupRetryCountRef.current += 1;
+            if (pendingSetupRetryTimerRef.current !== null) {
+              window.clearTimeout(pendingSetupRetryTimerRef.current);
+            }
+            pendingSetupRetryTimerRef.current = window.setTimeout(() => {
+              pendingSetupRetryTimerRef.current = null;
+              invalidateCachedPrefix('setup:');
+              setRefreshTick((n) => n + 1);
+            }, 1500);
+          }
         }
       }
-      // handled by auth-required event if remote 401
     }
   }, []);
+
+  const loadCore = useCallback((force = false) => {
+    loadSeqRef.current += 1;
+    // C13-M04: Never block setup adoption on overview via Promise.all / Promise.allSettled!
+    void loadOverview(force);
+    void loadSetup(force);
+  }, [loadOverview, loadSetup]);
 
   // Auto-pair if phone scanned QR link `/?remote=1&pin=123456`
   useEffect(() => {
@@ -496,6 +508,7 @@ export default function App() {
           }
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');
+          invalidateCachedPrefix('arena');
           invalidateCachedPrefix('topology');
           invalidateCachedPrefix('adaptive');
           window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: msg.data }));

@@ -1229,32 +1229,37 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                         title={
                                           confirmDelete.endpoint
                                             ? t(
-                                                `Remover de ${confirmDelete.endpoint}`,
-                                                `Remove from ${confirmDelete.endpoint}`
+                                                `Remover ${confirmDelete.installedTag || confirmDelete.modelId} de ${confirmDelete.endpoint}`,
+                                                `Remove ${confirmDelete.installedTag || confirmDelete.modelId} from ${confirmDelete.endpoint}`
                                               )
-                                            : undefined
+                                            : confirmDelete.installedTag
+                                              ? t(
+                                                  `Remover ${confirmDelete.installedTag}`,
+                                                  `Remove ${confirmDelete.installedTag}`
+                                                )
+                                              : undefined
                                         }
-                                        disabled={busy === `del_${confirmDelete.modelId}`}
+                                        disabled={busy === `del_${confirmDelete.deleteTargetId}`}
                                         onClick={() => {
                                           if (!matchesPendingUninstallConfirmation(confirmDelete, m)) {
                                             setConfirmDelete(null);
                                             return;
                                           }
                                           handleUninstall(
-                                            confirmDelete.modelId,
+                                            confirmDelete.deleteTargetId,
                                             confirmDelete.backend,
                                             confirmDelete.endpoint
                                           );
                                         }}
                                       >
-                                        {busy === `del_${confirmDelete.modelId}`
+                                        {busy === `del_${confirmDelete.deleteTargetId}`
                                           ? t('Removendo…', 'Removing…')
                                           : t('Confirmar', 'Confirm')}
                                       </button>
                                       <button
                                         type="button"
                                         className="eq-btn ghost sm"
-                                        disabled={busy === `del_${confirmDelete.modelId}`}
+                                        disabled={busy === `del_${confirmDelete.deleteTargetId}`}
                                         onClick={() => setConfirmDelete(null)}
                                       >
                                         {t('Cancelar', 'Cancel')}

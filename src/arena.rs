@@ -217,12 +217,13 @@ pub fn arena_model_result_key(mr: &ArenaModelResult, run_ollama_base: Option<&st
     }
 }
 
-/// C12-M08: Parses a canonical typed Arena target key into `(kind, optional_endpoint, model)`
-/// while preserving URL path case for `local:<endpoint>:<model>`!
+/// C12-M08 + C13-M06: Parses a canonical typed Arena target key into `(endpoint, model)`
+/// while preserving URL path case for `local:<endpoint>:<model>` — uses `rfind("/v1:")` so gateway
+/// paths containing embedded `/v1:` tokens are NOT split prematurely!
 fn split_local_typed_key(rest: &str) -> Option<(&str, &str)> {
     let lower = rest.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Some(idx) = lower.find("/v1:") {
+        if let Some(idx) = lower.rfind("/v1:") {
             return Some((&rest[..idx + 3], &rest[idx + 4..]));
         }
         let after_scheme = rest.find("://")? + 3;
@@ -235,14 +236,84 @@ fn split_local_typed_key(rest: &str) -> Option<(&str, &str)> {
         } else {
             after_scheme
         };
-        let sep = rest[search_from..].find(':')? + search_from;
+        let sep = rest[search_from..].rfind(':')? + search_from;
         return Some((&rest[..sep], &rest[sep + 1..]));
     }
     None
 }
 
+/// C13-M06: Structured candidate-aware matcher comparing a raw typed Arena key against a concrete
+/// `ArenaModelResult`'s recorded `(provider_kind, endpoint_base, model)` tuple. Strips `local:`
+/// from the left and `:<model>` from the right so ANY embedded `/v1:` inside a gateway path is
+/// compared strictly case-sensitively!
+pub fn arena_typed_key_matches_result(
+    raw_key: &str,
+    mr: &ArenaModelResult,
+    run_ollama_base: Option<&str>,
+) -> bool {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let model = mr.model.trim();
+    let pkind = mr.provider_kind.trim().to_ascii_lowercase();
+    if !pkind.is_empty() && pkind != "local" {
+        return trimmed.eq_ignore_ascii_case(&format!("cloud:{pkind}:{model}"));
+    }
+    let resolved_base = if mr.origin_inferred_legacy {
+        None
+    } else {
+        mr.endpoint_base
+            .as_deref()
+            .or(run_ollama_base)
+            .and_then(|b| {
+                let t = b.trim().trim_end_matches('/');
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(
+                        config::LocalEngineConfig::canonicalize_native_ollama_base(t)
+                            .unwrap_or_else(|| t.to_string()),
+                    )
+                }
+            })
+    };
+    let Some(base) = resolved_base else {
+        return trimmed.eq_ignore_ascii_case(&format!("local:legacy-unknown:{model}"));
+    };
+    if trimmed.len() <= 6 || !trimmed[..6].eq_ignore_ascii_case("local:") {
+        return false;
+    }
+    let rest = &trimmed[6..];
+    let suffix_len = model.len() + 1;
+    if rest.len() <= suffix_len {
+        return false;
+    }
+    let split_pos = rest.len() - suffix_len;
+    if !rest.is_char_boundary(split_pos) || rest.as_bytes()[split_pos] != b':' {
+        return false;
+    }
+    if !rest[split_pos + 1..].eq_ignore_ascii_case(model) {
+        return false;
+    }
+    let ep_slice = &rest[..split_pos];
+    let expected_ep = format!("{base}/v1");
+    config::LocalEngineConfig::endpoints_equal(ep_slice, &expected_ep)
+}
+
+/// C13-M11: True when every recorded task outcome on `mr` failed due to execution or GPU
+/// coordination error (disqualified from Arena winner selection & profile evidence scoring).
+pub fn is_arena_result_all_errors(mr: &ArenaModelResult) -> bool {
+    !mr.tasks.is_empty()
+        && mr
+            .tasks
+            .iter()
+            .all(|t| t.error.is_some() || t.verified_by.eq_ignore_ascii_case("error"))
+}
+
 /// C12-M08: Compares two canonical typed Arena target keys while preserving case-sensitive URL
 /// path prefixes (`/Team/v1` != `/team/v1`), treating scheme/host/provider/model case-insensitively!
+#[allow(dead_code)]
 pub fn arena_typed_keys_equal(a: &str, b: &str) -> bool {
     let ta = a.trim();
     let tb = b.trim();
@@ -273,8 +344,8 @@ pub fn arena_typed_keys_equal(a: &str, b: &str) -> bool {
     ta == tb
 }
 
-/// C11-M08 + C12-M08: Resolves an incoming target key (either canonical typed key or unambiguous
-/// legacy bare model name) against `run.results` using case-sensitive URL path comparison!
+/// C11-M08 + C12-M08 + C13-M06: Resolves an incoming target key (either canonical typed key or
+/// unambiguous legacy bare model name) against `run.results` using structured candidate matching!
 fn resolve_arena_result_key_for_run(run: &ArenaRunResult, raw_key: &str) -> Result<String> {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
@@ -287,7 +358,7 @@ fn resolve_arena_result_key_for_run(run: &ArenaRunResult, raw_key: &str) -> Resu
         .collect();
     if let Some((exact_key, _)) = typed_pairs
         .iter()
-        .find(|(tk, _)| arena_typed_keys_equal(tk, trimmed))
+        .find(|(_, mr)| arena_typed_key_matches_result(trimmed, mr, run.ollama_base.as_deref()))
     {
         return Ok(exact_key.clone());
     }
@@ -359,6 +430,10 @@ pub struct ArenaRunResult {
     pub reused_models_count: usize,
     #[serde(default)]
     pub rubric_version: String,
+    /// C13-M03: Strictly monotonic mutation counter incremented on every blind vote / judge update
+    /// so clients reject older out-of-order responses instead of erasing newer votes or verdicts!
+    #[serde(default)]
+    pub mutation_revision: u64,
     pub created_at: String,
 }
 
@@ -1879,6 +1954,7 @@ pub async fn judge_arena_run(
     db.update_arena_run_payload_txn(run_id, |latest_raw| {
         let mut latest_run: ArenaRunResult = serde_json::from_str(latest_raw)?;
         latest_run.judge_verdict = Some(verdict.clone());
+        latest_run.mutation_revision = latest_run.mutation_revision.saturating_add(1);
         let updated_json = serde_json::to_string(&latest_run)?;
         Ok((updated_json, latest_run))
     })
@@ -1955,7 +2031,7 @@ pub fn record_blind_vote(
         } else {
             let canon = resolve_arena_result_key_for_run(&run, trimmed_winner)?;
             let competitor_has_task = run.results.iter().any(|mr| {
-                arena_typed_keys_equal(&arena_model_result_key(mr, run.ollama_base.as_deref()), &canon)
+                arena_typed_key_matches_result(&canon, mr, run.ollama_base.as_deref())
                     && mr.tasks.iter().any(|t| t.task_id == tid)
             });
             if !competitor_has_task {
@@ -1966,6 +2042,7 @@ pub fn record_blind_vote(
             canon
         };
         run.blind_votes.insert(tid.to_string(), stored_winner);
+        run.mutation_revision = run.mutation_revision.saturating_add(1);
         let updated_json = serde_json::to_string(&run)?;
         Ok((updated_json, run))
     })
@@ -2180,13 +2257,17 @@ fn build_run_summary_en(
     fresh_count: usize,
     reused_count: usize,
 ) -> String {
-    if let Some(top) = results.first() {
+    if let Some(top) = results.iter().find(|r| !is_arena_result_all_errors(r)) {
         let incr_suffix = if reused_count > 0 {
             format!(" ({fresh_count} new + {reused_count} reused)")
         } else {
             String::new()
         };
-        if let Some(second) = results.get(1) {
+        if let Some(second) = results
+            .iter()
+            .filter(|r| !is_arena_result_all_errors(r))
+            .nth(1)
+        {
             format!(
                 "{} won with {:.1}/100 (pass@1: {}/{} · correctness {:.0}% · {:.0} tok/s), ahead of {} ({:.1}/100 · pass@1 {}/{}){incr_suffix}.",
                 top.model,
@@ -2211,6 +2292,8 @@ fn build_run_summary_en(
                 top.speed_avg_tps
             )
         }
+    } else if !results.is_empty() {
+        "No winner: all targets failed execution or GPU coordination checks.".to_string()
     } else {
         "Run cancelled before finishing the first model.".to_string()
     }
@@ -2734,7 +2817,11 @@ pub(crate) fn resolve_arena_targets(
         Ok(())
     };
 
-    if let Some(ref req_ep) = req.ollama_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref req_ep) = req
+        .ollama_endpoint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() || s.chars().any(|c| c.is_control()))
+    {
         verify_expected_endpoint(req_ep)?;
     }
 
@@ -2748,7 +2835,11 @@ pub(crate) fn resolve_arena_targets(
             }
             match spec.kind.trim().to_ascii_lowercase().as_str() {
                 "local" => {
-                    if let Some(ref ep) = spec.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(ref ep) = spec
+                        .endpoint
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() || s.chars().any(|c| c.is_control()))
+                    {
                         verify_expected_endpoint(ep)?;
                     }
                     if let Some(found) = installed_on_target
@@ -3517,10 +3608,16 @@ pub async fn start_arena_run_with_config(
             }
         }
 
+        // C13-M11: Rank valid (non-all-error) targets strictly ahead of infrastructure-failed ones,
+        // and return `winner_model: None` when every target failed execution/GPU checks!
         model_results.sort_by(|a, b| {
-            b.overall_score
-                .partial_cmp(&a.overall_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            is_arena_result_all_errors(a)
+                .cmp(&is_arena_result_all_errors(b))
+                .then_with(|| {
+                    b.overall_score
+                        .partial_cmp(&a.overall_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| {
                     b.speed_avg_tps
                         .partial_cmp(&a.speed_avg_tps)
@@ -3531,8 +3628,12 @@ pub async fn start_arena_run_with_config(
             mr.rank = idx + 1;
         }
 
-        let winner_model = model_results.first().map(|r| r.model.clone());
-        let summary_pt = if let Some(top) = model_results.first() {
+        let eligible: Vec<&ArenaModelResult> = model_results
+            .iter()
+            .filter(|r| !is_arena_result_all_errors(r))
+            .collect();
+        let winner_model = eligible.first().map(|r| r.model.clone());
+        let summary_pt = if let Some(top) = eligible.first() {
             let incr_suffix = if reused_count > 0 {
                 let novo_lbl = if fresh_count == 1 { "novo" } else { "novos" };
                 let reap_lbl = if reused_count == 1 {
@@ -3544,7 +3645,7 @@ pub async fn start_arena_run_with_config(
             } else {
                 String::new()
             };
-            if let Some(second) = model_results.get(1) {
+            if let Some(second) = eligible.get(1) {
                 format!(
                     "{} venceu com {:.1}/100 (pass@1: {}/{} · corretude {:.0}% · {:.0} tok/s), à frente de {} ({:.1}/100 · pass@1 {}/{}){incr_suffix}.",
                     top.model,
@@ -3569,6 +3670,8 @@ pub async fn start_arena_run_with_config(
                     top.speed_avg_tps
                 )
             }
+        } else if !model_results.is_empty() {
+            "Nenhum vencedor: todos os alvos falharam por erro de execução/GPU.".to_string()
         } else {
             "Execução cancelada antes de concluir o primeiro modelo.".to_string()
         };
@@ -3596,6 +3699,7 @@ pub async fn start_arena_run_with_config(
             fresh_models_count: fresh_count,
             reused_models_count: reused_count,
             rubric_version: "v2_unified_50_25_15_10".into(),
+            mutation_revision: 0,
             created_at: created_at.clone(),
         };
 
@@ -3829,6 +3933,7 @@ mod tests {
             fresh_models_count: 1,
             reused_models_count: 0,
             rubric_version: "v2_unified_50_25_15_10".into(),
+            mutation_revision: 0,
             created_at: now,
         };
 
@@ -4031,6 +4136,7 @@ mod tests {
             fresh_models_count: 1,
             reused_models_count: 0,
             rubric_version: "v2".into(),
+            mutation_revision: 0,
             created_at: "2026-12-01T00:00:00Z".into(),
         };
         assert!(
@@ -4306,6 +4412,7 @@ mod tests {
                 fresh_models_count: 1,
                 reused_models_count: 0,
                 rubric_version: "v2".into(),
+                mutation_revision: 0,
                 created_at: now.clone(),
             };
             db.insert_arena_run(
@@ -4561,6 +4668,7 @@ mod tests {
                 fresh_models_count: 2,
                 reused_models_count: 0,
                 rubric_version: "v2".into(),
+                mutation_revision: 0,
                 created_at: now.clone(),
             };
             db.insert_arena_run(
@@ -4666,6 +4774,7 @@ mod tests {
                 fresh_models_count: 1,
                 reused_models_count: 0,
                 rubric_version: "v1".into(),
+                mutation_revision: 0,
                 created_at: now.clone(),
             };
             let reusable = find_reusable_model_results_typed(
@@ -4777,6 +4886,7 @@ mod tests {
                     fresh_models_count: 2,
                     reused_models_count: 0,
                     rubric_version: "v2".into(),
+                    mutation_revision: 0,
                     created_at: now.clone(),
                 };
                 db.insert_arena_run(
@@ -4841,6 +4951,78 @@ mod tests {
                     "C12-M10: Judge transactional merge MUST preserve concurrent blind votes!"
                 );
                 assert!(merged.judge_verdict.is_some());
+            }
+
+            // 6) Cycle 14 C13-M03 + C13-M06 + C13-M11 + C13-L01:
+            //    - Embedded `/v1:` in gateway path stays strictly case-sensitive!
+            //    - `record_blind_vote` increments monotonic `mutation_revision`!
+            //    - All-error outcomes are disqualified from winner eligibility!
+            {
+                let mut emb_upper = mk_mr("local", Some("http://127.0.0.1:18080/Team/v1:Team".into()), false);
+                emb_upper.model = "m:7b".into();
+                let mut emb_lower = mk_mr("local", Some("http://127.0.0.1:18080/Team/v1:team".into()), false);
+                emb_lower.model = "m:7b".into();
+                let k_up = arena_model_result_key(&emb_upper, None);
+                let k_lo = arena_model_result_key(&emb_lower, None);
+                assert_ne!(k_up, k_lo);
+                assert!(arena_typed_key_matches_result(&k_up, &emb_upper, None));
+                assert!(
+                    !arena_typed_key_matches_result(&k_lo, &emb_upper, None),
+                    "C13-M06: Embedded `/v1:` gateway path MUST stay strictly case-sensitive!"
+                );
+                assert!(arena_typed_keys_equal(&k_up, &k_up));
+                assert!(!arena_typed_keys_equal(&k_up, &k_lo));
+
+                let mut emb_run = ArenaRunResult {
+                    id: "arn_c14_emb".into(),
+                    suite: "codigo_tools".into(),
+                    suite_label_pt: "Código".into(),
+                    suite_label_en: "Code".into(),
+                    models_tested: vec!["m:7b".into(), "m:7b".into()],
+                    tasks_count: 1,
+                    winner_model: Some("m:7b".into()),
+                    summary_pt: "ok".into(),
+                    summary_en: "ok".into(),
+                    duration_secs: 1.0,
+                    cancelled: false,
+                    results: vec![emb_upper, emb_lower],
+                    blind_votes: HashMap::new(),
+                    judge_verdict: None,
+                    tasks_fingerprint: "fp_emb".into(),
+                    ollama_base: None,
+                    system_context: None,
+                    fresh_models_count: 2,
+                    reused_models_count: 0,
+                    rubric_version: "v2".into(),
+                    mutation_revision: 0,
+                    created_at: now.clone(),
+                };
+                db.insert_arena_run(
+                    &emb_run.id,
+                    &emb_run.suite,
+                    emb_run.winner_model.as_deref(),
+                    &emb_run.summary_pt,
+                    &serde_json::to_string(&emb_run).unwrap(),
+                    &now,
+                )
+                .unwrap();
+                let v1 = record_blind_vote(&db, "arn_c14_emb", "t1", &k_up).unwrap();
+                assert_eq!(v1.mutation_revision, 1, "C13-M03: First vote MUST bump mutation_revision to 1!");
+                let v2 = record_blind_vote(&db, "arn_c14_emb", "t1", &k_lo).unwrap();
+                assert_eq!(v2.mutation_revision, 2, "C13-M03: Second vote MUST bump mutation_revision to 2!");
+                assert_eq!(v2.blind_votes.get("t1").map(String::as_str), Some(k_lo.as_str()));
+
+                let (j_emb, _) = parse_judge_maps_typed(&v2, &json!({ "model_scores": { k_up.clone(): 88.0 } }), None);
+                assert_eq!(j_emb.get(&k_up).copied(), Some(88.0));
+                assert!(j_emb.get(&k_lo).is_none());
+
+                // C13-M11: All-error target disqualified from winner eligibility!
+                emb_run.results[0].tasks[0].error = Some("warmup persistence error".into());
+                emb_run.results[0].tasks[0].verified_by = "error".into();
+                assert!(is_arena_result_all_errors(&emb_run.results[0]));
+                assert!(!is_arena_result_all_errors(&emb_run.results[1]));
+                let summary_en_all_err = build_run_summary_en(&emb_run.results[..1], 1, 0);
+                assert!(summary_en_all_err.contains("No winner"));
             }
 
             drop(db);

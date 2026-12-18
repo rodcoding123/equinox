@@ -1948,7 +1948,7 @@ Rules:
         }));
         if let Ok(Ok(wrap)) = tokio::time::timeout(
             rem_for_wrap.min(Duration::from_secs(15)),
-            engine.chat(&coder_engine_cfg, &messages, None, 0.15, 512),
+            engine.chat_for_coder_lane(&coder_engine_cfg, pin_coder_lane, &messages, None, 0.15, 512),
         )
         .await
         {

@@ -2261,6 +2261,20 @@ fn resolve_exact_ollama_uninstall_tag(
     trimmed: &str,
     target_ref: &str,
 ) -> Result<String> {
+    // C13-H01: When the caller submits an explicit tag (`model:tag`), require an EXACT match on
+    // that tag and NEVER fall back to an untagged `target_ref` prefix (so rotating `rnj-1:latest` ->
+    // `rnj-1:custom` strictly aborts deletion instead of removing the wrong variant!).
+    if trimmed.contains(':') {
+        return existing
+            .iter()
+            .find(|im| im.eq_ignore_ascii_case(trimmed))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "Tag exata `{trimmed}` não foi encontrada no inventário local do Ollama — nenhuma remoção executada."
+                )
+            });
+    }
     if let Some(exact) = existing
         .iter()
         .find(|im| im.eq_ignore_ascii_case(trimmed) || im.eq_ignore_ascii_case(target_ref))
@@ -2513,7 +2527,8 @@ pub async fn uninstall_model_with_backend(
                     && primary_base.as_deref() == Some(target_ollama_origin.as_str());
                 let primary_model_matches = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
                     || c.local_engine.model.eq_ignore_ascii_case(trimmed)
-                    || c.local_engine.model.eq_ignore_ascii_case(target_ref);
+                    || c.local_engine.model.eq_ignore_ascii_case(target_ref)
+                    || crate::llm::ollama_model_matches(&c.local_engine.model, &exact_tag);
                 let did_clear_primary = primary_is_target_ollama && primary_model_matches;
                 if did_clear_primary {
                     c.local_engine.model.clear();
@@ -2539,6 +2554,7 @@ pub async fn uninstall_model_with_backend(
                             cm.eq_ignore_ascii_case(&exact_tag)
                                 || cm.eq_ignore_ascii_case(trimmed)
                                 || cm.eq_ignore_ascii_case(target_ref)
+                                || crate::llm::ollama_model_matches(cm, &exact_tag)
                         })
                         .unwrap_or(false);
                 if coder_matched {
@@ -7975,6 +7991,17 @@ mod tests {
                 );
                 let _ = std::fs::remove_dir_all(&rev_dir);
             }
+
+            // 14) Cycle 14 C13-H01: Explicit `rnj-1:latest` uninstall MUST reject inventory that
+            //     rotated to `rnj-1:custom` instead of falling back to `target_ref` prefix matching!
+            assert!(
+                resolve_exact_ollama_uninstall_tag(&["rnj-1:custom".into()], "rnj-1:latest", "rnj-1").is_err(),
+                "C13-H01: Explicit tag `rnj-1:latest` MUST NOT match rotated `rnj-1:custom`!"
+            );
+            assert_eq!(
+                resolve_exact_ollama_uninstall_tag(&["rnj-1:latest".into()], "rnj-1:latest", "rnj-1").unwrap(),
+                "rnj-1:latest"
+            );
 
             pull_srv.abort();
         }

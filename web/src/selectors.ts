@@ -1550,10 +1550,18 @@ export function syncDualLaneWatermarkWithSetup<T extends { install_job: InstallJ
   }
   const activeInst =
     (setupSync.pendingSseJob?.instance_id || setupSync.setup?.install_job?.instance_id || '').trim() || null;
-  const oldInstRetired = Boolean(watermark.instanceId && mergedRetired.has(watermark.instanceId));
-  const instanceSwitched = Boolean(
-    activeInst && watermark.instanceId && activeInst !== watermark.instanceId && oldInstRetired
+  // C13-M05: If a save previously observed daemon B and authoritative setup now adopts daemon C
+  // (even when setup never independently observed B!), retire B immediately and reset generation!
+  const authoritativeSwitch = Boolean(
+    activeInst && !mergedRetired.has(activeInst) && watermark.instanceId && watermark.instanceId !== activeInst
   );
+  if (authoritativeSwitch && watermark.instanceId) {
+    mergedRetired.add(watermark.instanceId);
+  }
+  const oldInstRetired = Boolean(watermark.instanceId && mergedRetired.has(watermark.instanceId));
+  const instanceSwitched =
+    authoritativeSwitch ||
+    Boolean(activeInst && watermark.instanceId && activeInst !== watermark.instanceId && oldInstRetired);
   if (
     mergedRetired.size === watermark.retiredInstanceIds.size &&
     !instanceSwitched &&
@@ -1593,13 +1601,27 @@ export function reconcileDualLaneResponse(
     }
   }
   const externalActive = (externalDaemon?.activeInstanceId || '').trim() || null;
+  // C13-M05: Retire a save-only watermark daemon when authoritative setup has moved to a newer daemon!
+  let effectiveInst = watermark.instanceId;
+  let effectiveMaxGen = watermark.maxGeneration;
+  if (
+    externalActive &&
+    !mergedRetired.has(externalActive) &&
+    effectiveInst &&
+    effectiveInst !== externalActive
+  ) {
+    mergedRetired.add(effectiveInst);
+    effectiveInst = externalActive;
+    effectiveMaxGen = 0;
+  }
 
   // 1) Delayed response from a retired daemon instance (local OR setup-observed) -> strictly superseded!
   if (respInst && mergedRetired.has(respInst)) {
     return {
       next: {
         ...watermark,
-        instanceId: externalActive || watermark.instanceId,
+        instanceId: effectiveInst || externalActive,
+        maxGeneration: effectiveMaxGen,
         retiredInstanceIds: mergedRetired,
       },
       outcome: 'superseded',
@@ -1610,7 +1632,12 @@ export function reconcileDualLaneResponse(
   // 2) Stale client submission from an earlier modal/click after a newer request was dispatched!
   if (requestSeq < watermark.latestRequestSeq) {
     return {
-      next: { ...watermark, retiredInstanceIds: mergedRetired },
+      next: {
+        ...watermark,
+        instanceId: effectiveInst,
+        maxGeneration: effectiveMaxGen,
+        retiredInstanceIds: mergedRetired,
+      },
       outcome: 'superseded',
       applyUiSideEffects: false,
     };
@@ -1618,8 +1645,8 @@ export function reconcileDualLaneResponse(
 
   // 3) Daemon restarted (`instance_id` changed to a brand-new non-retired daemon):
   //    Retire old instance and reset `maxGeneration` so generation `1` on the new daemon succeeds!
-  if (respInst && watermark.instanceId && respInst !== watermark.instanceId) {
-    mergedRetired.add(watermark.instanceId);
+  if (respInst && effectiveInst && respInst !== effectiveInst) {
+    mergedRetired.add(effectiveInst);
     const nextWatermark: DualLaneWatermark = {
       instanceId: respInst,
       maxGeneration: respGen ?? 0,
@@ -1635,10 +1662,10 @@ export function reconcileDualLaneResponse(
   }
 
   // 4) Same daemon instance (or first observed response): enforce monotonic generation watermark!
-  const outcome = evaluateDualLaneModalOutcome(res, backend, watermark.maxGeneration);
+  const outcome = evaluateDualLaneModalOutcome(res, backend, effectiveMaxGen);
   const nextWatermark: DualLaneWatermark = {
-    instanceId: respInst ?? externalActive ?? watermark.instanceId,
-    maxGeneration: respGen !== null ? Math.max(watermark.maxGeneration, respGen) : watermark.maxGeneration,
+    instanceId: respInst ?? externalActive ?? effectiveInst,
+    maxGeneration: respGen !== null ? Math.max(effectiveMaxGen, respGen) : effectiveMaxGen,
     retiredInstanceIds: mergedRetired,
     latestRequestSeq: watermark.latestRequestSeq,
   };
@@ -1916,19 +1943,82 @@ type ArenaRunLike = {
 function splitLocalTypedKey(rest: string): [string, string] | null {
   const lower = rest.toLowerCase();
   if (lower.startsWith('http://') || lower.startsWith('https://')) {
-    const v1Idx = lower.indexOf('/v1:');
+    const v1Idx = lower.lastIndexOf('/v1:');
     if (v1Idx !== -1) {
       return [rest.slice(0, v1Idx + 3), rest.slice(v1Idx + 4)];
     }
     const afterScheme = rest.indexOf('://') + 3;
     const slashIdx = rest.indexOf('/', afterScheme);
     const searchFrom = slashIdx !== -1 ? slashIdx : afterScheme;
-    const sep = rest.indexOf(':', searchFrom);
-    if (sep !== -1) {
+    const sep = rest.lastIndexOf(':');
+    if (sep >= searchFrom) {
       return [rest.slice(0, sep), rest.slice(sep + 1)];
     }
   }
   return null;
+}
+
+/**
+ * C13-M06: Structured candidate-aware matcher comparing a raw typed Arena key against a concrete
+ * result's `(provider_kind, endpoint_base, model)` tuple — strips `local:` from the left and
+ * `:<model>` from the right so embedded `/v1:` inside gateway paths stays strictly case-sensitive!
+ */
+export function arenaTypedKeyMatchesResult(
+  rawKey: string,
+  mr: ArenaTargetLike,
+  runOllamaBase?: string | null
+): boolean {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return false;
+  const model = mr.model.trim();
+  const pk = (mr.provider_kind || '').trim().toLowerCase();
+  if (pk && pk !== 'local') {
+    return trimmed.toLowerCase() === `cloud:${pk}:${model.toLowerCase()}`;
+  }
+  const ep = resolveArenaModelEndpoint(mr.endpoint_base, runOllamaBase, mr.origin_inferred_legacy);
+  if (!ep) {
+    return trimmed.toLowerCase() === `local:legacy-unknown:${model.toLowerCase()}`;
+  }
+  if (!trimmed.toLowerCase().startsWith('local:')) return false;
+  const rest = trimmed.slice(6);
+  const suffix = `:${model}`;
+  if (rest.length <= suffix.length) return false;
+  const tail = rest.slice(rest.length - suffix.length);
+  if (tail.toLowerCase() !== suffix.toLowerCase()) return false;
+  const epSlice = rest.slice(0, rest.length - suffix.length);
+  return endpointsEqualCaseSensitivePath(epSlice, ep);
+}
+
+/**
+ * C13-M03: Pure Arena run-update merger that rejects older `mutation_revision` responses and
+ * preserves newer accepted blind votes & judge verdicts when revisions tie (legacy runs).
+ */
+export function mergeArenaRunUpdate<
+  R extends ArenaRunLike & { id: string; mutation_revision?: number; judge_verdict?: unknown },
+  T extends { runs: R[] },
+>(prev: T | null, updated: R): T | null {
+  if (!prev) return prev;
+  const existing = prev.runs.find((r) => r.id === updated.id);
+  if (!existing) return prev;
+  const exRev = existing.mutation_revision ?? 0;
+  const inRev = updated.mutation_revision ?? 0;
+  if (inRev < exRev) return prev;
+  const nextRun: R =
+    inRev > exRev
+      ? updated
+      : {
+          ...existing,
+          ...updated,
+          blind_votes: {
+            ...(existing.blind_votes || {}),
+            ...(updated.blind_votes || {}),
+          },
+          judge_verdict: updated.judge_verdict ?? existing.judge_verdict,
+        };
+  return {
+    ...prev,
+    runs: prev.runs.map((r) => (r.id === updated.id ? nextRun : r)),
+  };
 }
 
 export function arenaTypedKeysEqual(a: string, b: string): boolean {
@@ -1982,7 +2072,7 @@ export function resolveArenaBlindVoteKeyForRun(
     mr,
     key: arenaModelHistoryKey(mr, run.ollama_base),
   }));
-  const exact = keys.find((x) => arenaTypedKeysEqual(x.key, trimmed));
+  const exact = keys.find((x) => arenaTypedKeyMatchesResult(trimmed, x.mr, run.ollama_base));
   if (exact) return exact.key;
   const lowerTrimmed = trimmed.toLowerCase();
   if (lowerTrimmed.startsWith('local:') || lowerTrimmed.startsWith('cloud:')) {
@@ -2001,7 +2091,7 @@ export function resolveArenaBlindVoteMatchesTarget(
 ): boolean {
   const resolved = resolveArenaBlindVoteKeyForRun(rawVote, run);
   if (!resolved || resolved === 'tie' || !run) return false;
-  return arenaTypedKeysEqual(resolved, arenaModelHistoryKey(mr, run.ollama_base));
+  return arenaTypedKeyMatchesResult(resolved, mr, run.ollama_base);
 }
 
 export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
@@ -2028,12 +2118,22 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
       taskIdsByTarget.set(k, tset);
     }
   }
+  // C13-M07: Deduplicate whitespace-alias historical keys (`"t"` vs `" t "`) before tallying!
+  const normalizedVotes = new Map<string, string>();
+  const exactTaskKeys = new Set<string>();
+  for (const [rawTid, rawWinner] of Object.entries(votes)) {
+    const tid = rawTid.trim();
+    if (!tid || !rawWinner || !rawWinner.trim()) continue;
+    const isExact = rawTid === tid;
+    if (isExact || !exactTaskKeys.has(tid)) {
+      if (isExact) exactTaskKeys.add(tid);
+      normalizedVotes.set(tid, rawWinner);
+    }
+  }
   const counts: Record<string, number> = {};
   let ties = 0;
   let totalVotes = 0;
-  for (const [taskId, raw] of Object.entries(votes)) {
-    const tid = taskId.trim();
-    if (!raw || !raw.trim()) continue;
+  for (const [tid, raw] of normalizedVotes.entries()) {
     // C12-M09: Filter out historical or fabricated votes whose task_id does not exist on the run!
     if (hasTaskMetadata && !validTaskIds.has(tid)) continue;
     const resolved = resolveArenaBlindVoteKeyForRun(raw, run);
@@ -2060,7 +2160,7 @@ export function resolveArenaJudgeEntry<V>(
     return map[targetKey];
   }
   for (const [k, v] of Object.entries(map)) {
-    if (arenaTypedKeysEqual(k, targetKey)) return v;
+    if (arenaTypedKeyMatchesResult(k, mr, run.ollama_base)) return v;
   }
   // Legacy bare model fallback ONLY when unambiguous within this run!
   const counts = countModelNames(run.results);
@@ -2390,6 +2490,7 @@ export interface CatalogActionTargetLike {
   install_method?: string | null;
   recommended_backend?: string | null;
   target_endpoint?: string | null;
+  installed_tag?: string | null;
   already_installed?: boolean;
 }
 
@@ -2397,13 +2498,24 @@ export interface PendingUninstallConfirmation {
   readonly modelId: string;
   readonly sourceRef: string;
   readonly backend: string;
+  readonly installedTag?: string;
+  readonly deleteTargetId: string;
   readonly endpoint?: string;
 }
 
+function preserveRawControlOrTrim(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return hasEndpointControlChars(raw) ? raw : raw.trim();
+}
+
 function isManagedQwen4Target(m: CatalogActionTargetLike): boolean {
+  // C13-M01: Rely strictly on explicit `install_method` / backend metadata — NEVER match Ollama `qwen4`!
   const method = (m.install_method || '').trim().toLowerCase();
+  if (method) return method === 'llama_server_qwen4';
+  const rec = (m.recommended_backend || '').trim().toLowerCase();
+  if (rec === 'ollama' || rec === 'magnitude') return false;
   const idLower = m.id.trim().toLowerCase();
-  return method === 'llama_server_qwen4' || idLower === 'qwen4-fable5' || idLower === 'qwen4';
+  return idLower === 'qwen4-fable5' || rec === 'llama-server' || rec === 'llama_server_qwen4';
 }
 
 function normalizedCatalogBackend(m: CatalogActionTargetLike): string {
@@ -2423,7 +2535,7 @@ export function buildCatalogInstallOptions(m: CatalogActionTargetLike): {
   if (isManagedQwen4) {
     return { backend };
   }
-  const ep = (m.target_endpoint || '').trim();
+  const ep = preserveRawControlOrTrim(m.target_endpoint);
   return ep ? { backend, endpoint: ep } : { backend };
 }
 
@@ -2432,19 +2544,17 @@ export function createPendingUninstallConfirmation(
 ): PendingUninstallConfirmation {
   const isManagedQwen4 = isManagedQwen4Target(m);
   const backend = normalizedCatalogBackend(m);
-  const ep = !isManagedQwen4 ? (m.target_endpoint || '').trim() : '';
-  const tuple: PendingUninstallConfirmation = ep
-    ? {
-        modelId: m.id,
-        sourceRef: (m.source_ref || m.id).trim(),
-        backend,
-        endpoint: ep,
-      }
-    : {
-        modelId: m.id,
-        sourceRef: (m.source_ref || m.id).trim(),
-        backend,
-      };
+  const installedTag = m.installed_tag?.trim() || undefined;
+  const deleteTargetId = !isManagedQwen4 && installedTag ? installedTag : m.id;
+  const ep = !isManagedQwen4 ? preserveRawControlOrTrim(m.target_endpoint) : '';
+  const tuple: PendingUninstallConfirmation = {
+    modelId: m.id,
+    sourceRef: (m.source_ref || m.id).trim(),
+    backend,
+    ...(installedTag ? { installedTag } : {}),
+    deleteTargetId,
+    ...(ep ? { endpoint: ep } : {}),
+  };
   return Object.freeze(tuple);
 }
 
@@ -2456,10 +2566,17 @@ export function matchesPendingUninstallConfirmation(
   if (pending.modelId !== m.id) return false;
   if (pending.sourceRef !== (m.source_ref || m.id).trim()) return false;
   if (pending.backend !== normalizedCatalogBackend(m)) return false;
-  const targetEp = !isManagedQwen4Target(m) ? (m.target_endpoint || '').trim() : '';
-  const pendingEp = (pending.endpoint || '').trim();
+  // C13-H01: Require exact installed-tag equality so tag rotation clears confirmation!
+  const pendingTag = (pending.installedTag || '').trim().toLowerCase();
+  const currentTag = (m.installed_tag || '').trim().toLowerCase();
+  if (pendingTag !== currentTag) return false;
+  const targetEp = !isManagedQwen4Target(m) ? preserveRawControlOrTrim(m.target_endpoint) : '';
+  const pendingEp = preserveRawControlOrTrim(pending.endpoint);
   if (!pendingEp && !targetEp) return true;
   if (!pendingEp || !targetEp) return false;
+  if (hasEndpointControlChars(pendingEp) || hasEndpointControlChars(targetEp)) {
+    return pendingEp === targetEp;
+  }
   return endpointsEqualCaseSensitivePath(pendingEp, targetEp);
 }
 

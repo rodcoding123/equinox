@@ -168,6 +168,10 @@ pub struct ModelRecommendation {
     pub target_endpoint: Option<String>,
     pub recommended: bool,
     pub already_installed: bool,
+    /// C13-H01: Exact resolved tag observed in the backend inventory (e.g. `rnj-1:latest`), frozen
+    /// into Studio uninstall confirmations so tag rotation can NEVER redirect deletion silently!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_tag: Option<String>,
     pub active: bool,
 }
 
@@ -1368,13 +1372,26 @@ pub fn recommend_for_hardware_with_endpoint_identity(
 
             let friction_bonus = if m.install_method == "ollama" { 8 } else { 0 };
 
-            let installed = if m.install_method == "ollama" {
-                installed_ollama.iter().any(|im| {
-                    im.eq_ignore_ascii_case(&m.source_ref)
-                        || im.to_ascii_lowercase().starts_with(&format!("{}:", m.source_ref.to_ascii_lowercase()))
-                })
+            let installed_tag = if m.install_method == "ollama" {
+                resolve_catalog_installed_ollama_tag(installed_ollama, &m.source_ref)
             } else if m.install_method == "magnitude" {
-                installed_magnitude.iter().any(|im| im.eq_ignore_ascii_case(&m.source_ref))
+                installed_magnitude
+                    .iter()
+                    .find(|im| im.eq_ignore_ascii_case(&m.source_ref))
+                    .cloned()
+            } else if m.install_method == "llama_server_qwen4" && qwen4_fable_present {
+                Some("qwen4-fable5".to_string())
+            } else {
+                None
+            };
+            let installed = if m.install_method == "ollama" {
+                installed_tag.is_some()
+                    || installed_ollama.iter().any(|im| {
+                        im.eq_ignore_ascii_case(&m.source_ref)
+                            || im.to_ascii_lowercase().starts_with(&format!("{}:", m.source_ref.to_ascii_lowercase()))
+                    })
+            } else if m.install_method == "magnitude" {
+                installed_tag.is_some()
             } else {
                 qwen4_fable_present
             };
@@ -1520,6 +1537,7 @@ pub fn recommend_for_hardware_with_endpoint_identity(
                     target_endpoint: Some(card_target_endpoint),
                     recommended: false,
                     already_installed: installed,
+                    installed_tag,
                     active,
                 },
             )
@@ -1632,5 +1650,62 @@ mod tests {
             .find(|m| m.install_method == "magnitude" && m.source_ref == "qwen3-coder-30b-a3b")
             .unwrap();
         assert!(mag_entry2.already_installed, "H-05: Magnitude inventory MUST mark matching Magnitude entry installed!");
+
+        // C13-H01: Exact installed tag resolution (prefers exact, then :latest, then sole prefix match; None on ambiguity).
+        assert_eq!(
+            resolve_catalog_installed_ollama_tag(&["rnj-1:latest".into()], "rnj-1").as_deref(),
+            Some("rnj-1:latest")
+        );
+        assert_eq!(
+            resolve_catalog_installed_ollama_tag(&["rnj-1:custom".into()], "rnj-1").as_deref(),
+            Some("rnj-1:custom")
+        );
+        assert_eq!(
+            resolve_catalog_installed_ollama_tag(&["rnj-1:a".into(), "rnj-1:b".into()], "rnj-1"),
+            None
+        );
+        let rnj_rec = recommend_for_hardware_with_backends(
+            &desktop,
+            "gems",
+            &["rnj-1:latest".into()],
+            &[],
+            "",
+            false,
+        );
+        let rnj = rnj_rec.models.iter().find(|m| m.id == "rnj-1").unwrap();
+        assert_eq!(rnj.installed_tag.as_deref(), Some("rnj-1:latest"));
     }
+}
+
+/// C13-H01: Resolves the exact unambiguous installed Ollama tag corresponding to a catalog
+/// `source_ref` so Studio binds uninstall confirmations to the concrete tag on disk!
+pub fn resolve_catalog_installed_ollama_tag(
+    installed_ollama: &[String],
+    source_ref: &str,
+) -> Option<String> {
+    let want = source_ref.trim();
+    if want.is_empty() {
+        return None;
+    }
+    if let Some(exact) = installed_ollama.iter().find(|im| im.eq_ignore_ascii_case(want)) {
+        return Some(exact.clone());
+    }
+    if !want.contains(':') {
+        let latest = format!("{want}:latest");
+        if let Some(exact_latest) = installed_ollama
+            .iter()
+            .find(|im| im.eq_ignore_ascii_case(&latest))
+        {
+            return Some(exact_latest.clone());
+        }
+        let pref = format!("{}:", want.to_ascii_lowercase());
+        let matches: Vec<&String> = installed_ollama
+            .iter()
+            .filter(|im| im.to_ascii_lowercase().starts_with(&pref))
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0].clone());
+        }
+    }
+    None
 }

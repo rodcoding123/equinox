@@ -1325,6 +1325,8 @@ export interface ModelRecommendation {
   target_endpoint?: string;
   recommended: boolean;
   already_installed: boolean;
+  /** C13-H01: Exact resolved tag observed in backend inventory (frozen into uninstall confirmations). */
+  installed_tag?: string;
   active: boolean;
 }
 
@@ -2211,6 +2213,8 @@ export interface ArenaRunResult {
   fresh_models_count?: number;
   reused_models_count?: number;
   rubric_version?: string;
+  /** C13-M03: Monotonic mutation counter incremented on every blind vote / judge verdict write. */
+  mutation_revision?: number;
   created_at: string;
 }
 

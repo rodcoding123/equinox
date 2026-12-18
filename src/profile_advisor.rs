@@ -265,35 +265,37 @@ pub fn collect_arena_evidence_for_origin(
         let Ok(run) = serde_json::from_str::<ArenaRunResult>(&payload) else {
             continue;
         };
+        let run_has_tasks = run
+            .results
+            .iter()
+            .any(|r| r.tasks.iter().any(|t| !t.task_id.trim().is_empty()));
         let mut model_name_counts: HashMap<String, usize> = HashMap::new();
-        let mut valid_task_ids: HashSet<String> = HashSet::new();
         for r in &run.results {
             *model_name_counts.entry(norm_key(&r.model)).or_insert(0) += 1;
-            for t in &r.tasks {
-                if !t.task_id.trim().is_empty() {
-                    valid_task_ids.insert(t.task_id.trim().to_string());
-                }
-            }
         }
-        let enforce_task_membership = !valid_task_ids.is_empty();
-        // Keep exact case-sensitive typed vote strings so `/Team/v1` vs `/team/v1` NEVER collide!
-        let mut typed_votes: Vec<String> = Vec::new();
-        let mut legacy_blind_counts: HashMap<String, u32> = HashMap::new();
-        for (task_id, winner) in &run.blind_votes {
-            if enforce_task_membership && !valid_task_ids.contains(task_id.trim()) {
+        // C13-M07: Normalize & deduplicate historical blind votes by trimmed `task_id` (preferring
+        // exact trimmed key when both `"t"` and `" t "` exist) while preserving task-to-winner pairing!
+        let mut normalized_votes: HashMap<String, String> = HashMap::new();
+        let mut exact_task_keys: HashSet<String> = HashSet::new();
+        for (raw_tid, raw_winner) in &run.blind_votes {
+            let tid = raw_tid.trim();
+            let winner = raw_winner.trim();
+            if tid.is_empty() || winner.is_empty() || winner.eq_ignore_ascii_case("tie") {
                 continue;
             }
-            let trimmed = winner.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("tie") {
-                continue;
-            }
-            if trimmed.starts_with("local:") || trimmed.starts_with("cloud:") {
-                typed_votes.push(trimmed.to_string());
-            } else {
-                *legacy_blind_counts.entry(norm_key(trimmed)).or_insert(0) += 1;
+            let is_exact = raw_tid == tid;
+            if is_exact || !exact_task_keys.contains(tid) {
+                if is_exact {
+                    exact_task_keys.insert(tid.to_string());
+                }
+                normalized_votes.insert(tid.to_string(), winner.to_string());
             }
         }
         for mr in &run.results {
+            // C13-M11: Exclude all-error / infrastructure-failed targets from recommendation evidence!
+            if crate::arena::is_arena_result_all_errors(mr) {
+                continue;
+            }
             // C11-M08: Exclude cloud benchmark competitors from local GPU model recommendations!
             let is_local = mr.provider_kind.trim().is_empty()
                 || mr.provider_kind.eq_ignore_ascii_case("local");
@@ -326,13 +328,17 @@ pub fn collect_arena_evidence_for_origin(
             if k.is_empty() {
                 continue;
             }
-            let typed_key =
-                crate::arena::arena_model_result_key(mr, run.ollama_base.as_deref());
             let is_unambiguous_bare = model_name_counts.get(&k).copied().unwrap_or(0) == 1;
             let judge_sc = run.judge_verdict.as_ref().and_then(|jv| {
                 jv.model_scores
                     .iter()
-                    .find(|(jm, _)| crate::arena::arena_typed_keys_equal(jm, &typed_key))
+                    .find(|(jm, _)| {
+                        crate::arena::arena_typed_key_matches_result(
+                            jm,
+                            mr,
+                            run.ollama_base.as_deref(),
+                        )
+                    })
                     .map(|(_, v)| *v)
                     .or_else(|| {
                         if !is_unambiguous_bare {
@@ -342,23 +348,39 @@ pub fn collect_arena_evidence_for_origin(
                             .iter()
                             .find(|(jm, _)| {
                                 let t = jm.trim();
-                                !t.starts_with("local:")
-                                    && !t.starts_with("cloud:")
+                                let tl = t.to_ascii_lowercase();
+                                !tl.starts_with("local:")
+                                    && !tl.starts_with("cloud:")
                                     && norm_key(t) == k
                             })
                             .map(|(_, v)| *v)
                     })
             });
-            let typed_bwins = typed_votes
+            let mr_task_ids: HashSet<String> = mr
+                .tasks
                 .iter()
-                .filter(|v| crate::arena::arena_typed_keys_equal(v, &typed_key))
-                .count() as u32;
-            let bwins = typed_bwins
-                + if is_unambiguous_bare {
-                    legacy_blind_counts.get(&k).copied().unwrap_or(0)
-                } else {
-                    0
-                };
+                .map(|t| t.task_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut bwins = 0u32;
+            for (tid, winner) in &normalized_votes {
+                // C13-M07: Each vote MUST belong to THIS competitor's actual task set!
+                if run_has_tasks && !mr_task_ids.contains(tid) {
+                    continue;
+                }
+                let wl = winner.to_ascii_lowercase();
+                if wl.starts_with("local:") || wl.starts_with("cloud:") {
+                    if crate::arena::arena_typed_key_matches_result(
+                        winner,
+                        mr,
+                        run.ollama_base.as_deref(),
+                    ) {
+                        bwins += 1;
+                    }
+                } else if is_unambiguous_bare && norm_key(winner) == k {
+                    bwins += 1;
+                }
+            }
 
             let entry = map.entry(k).or_insert_with(|| ArenaModelEvidence {
                 model: mr.model.clone(),
@@ -1702,6 +1724,7 @@ mod tests {
             fresh_models_count: 1,
             reused_models_count: 0,
             rubric_version: "v2_unified_50_25_15_10".into(),
+            mutation_revision: 0,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         db.insert_arena_run(
@@ -1831,6 +1854,7 @@ mod tests {
             fresh_models_count: 2,
             reused_models_count: 0,
             rubric_version: "v2".into(),
+            mutation_revision: 0,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         db.insert_arena_run(
@@ -1916,6 +1940,7 @@ mod tests {
             fresh_models_count: 1,
             reused_models_count: 0,
             rubric_version: "v2".into(),
+            mutation_revision: 0,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         db.insert_arena_run(
@@ -1938,6 +1963,68 @@ mod tests {
             ev_lower.get(&norm_key("qwen3.5:9b")).is_none(),
             "C12-M08: Evidence from `/Team` MUST NOT bleed into `/team`!"
         );
+
+        // C13-M07 + C13-M11: Whitespace-alias duplicate votes count ONCE, competitor lacking task `t_only_a`
+        // gets 0 blind wins for it, and all-error infrastructure failures are excluded from evidence!
+        let mut mr_a = mk("local", 80.0, Some("http://127.0.0.1:18080/Iso".into()));
+        mr_a.model = "iso-a:7b".into();
+        let mut t_a = real_task.clone();
+        t_a.task_id = "t_only_a".into();
+        mr_a.tasks = vec![t_a];
+        let mut mr_b = mk("local", 82.0, Some("http://127.0.0.1:18080/Iso".into()));
+        mr_b.model = "iso-b:7b".into();
+        let mut t_b = real_task.clone();
+        t_b.task_id = "t_only_b".into();
+        mr_b.tasks = vec![t_b];
+        let mut mr_err = mk("local", 0.0, Some("http://127.0.0.1:18080/Iso".into()));
+        mr_err.model = "iso-err:7b".into();
+        let mut t_err = real_task.clone();
+        t_err.task_id = "t_only_a".into();
+        t_err.error = Some("GPU state persistence error".into());
+        t_err.verified_by = "error".into();
+        mr_err.tasks = vec![t_err];
+
+        let mut dup_votes = HashMap::new();
+        dup_votes.insert("t_only_a".into(), "local:http://127.0.0.1:18080/Iso/v1:iso-a:7b".into());
+        dup_votes.insert(" t_only_a ".into(), "local:http://127.0.0.1:18080/Iso/v1:iso-b:7b".into());
+        dup_votes.insert("t_only_a_alias".into(), "local:http://127.0.0.1:18080/Iso/v1:iso-b:7b".into());
+        let run_iso = ArenaRunResult {
+            id: "arn_c14_iso".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código".into(),
+            suite_label_en: "Code".into(),
+            models_tested: vec!["iso-a:7b".into(), "iso-b:7b".into(), "iso-err:7b".into()],
+            tasks_count: 1,
+            winner_model: Some("iso-b:7b".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 1.0,
+            cancelled: false,
+            results: vec![mr_a, mr_b, mr_err],
+            blind_votes: dup_votes,
+            judge_verdict: None,
+            tasks_fingerprint: "fp_iso".into(),
+            ollama_base: Some("http://127.0.0.1:18080/Iso".into()),
+            system_context: None,
+            fresh_models_count: 3,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            mutation_revision: 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run_iso.id,
+            &run_iso.suite,
+            run_iso.winner_model.as_deref(),
+            &run_iso.summary_pt,
+            &serde_json::to_string(&run_iso).unwrap(),
+            &run_iso.created_at,
+        )
+        .unwrap();
+        let ev_iso = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Iso");
+        assert_eq!(ev_iso.get(&norm_key("iso-a:7b")).unwrap().blind_wins, 1);
+        assert_eq!(ev_iso.get(&norm_key("iso-b:7b")).unwrap().blind_wins, 0, "C13-M07: Competitor lacking task t_only_a MUST NOT receive credit!");
+        assert!(ev_iso.get(&norm_key("iso-err:7b")).is_none(), "C13-M11: All-error target MUST be excluded from recommendation evidence!");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

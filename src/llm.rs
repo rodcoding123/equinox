@@ -3127,6 +3127,25 @@ impl LocalEngineManager {
                 "Magnitude ({norm_ep}) está offline. Inicie o daemon do Magnitude (`magnitude serve`) ou conclua esta fatia na faixa rápida / frontier."
             ));
         }
+        // C13-M09: Permit cold startup of the EXACT configured managed `llama-server` model before
+        // returning pinned-offline, while keeping all non-managed endpoints strictly pinned!
+        if pinned
+            && cfg.mode == "managed_llama_server"
+            && cfg
+                .model_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            let status = self.start_managed_scoped(cfg, require_loopback).await?;
+            if status.status == "ready" {
+                return Ok((status.active_endpoint, status.active_model));
+            }
+            return Err(anyhow!(
+                "Falha ao iniciar motor gerenciado fixado ({norm_ep}) para o modelo `{}`.",
+                cfg.model
+            ));
+        }
         if pinned {
             return Err(anyhow!(
                 "Backend fixado ({norm_ep}) para o modelo `{}` está offline ou indisponível.",
@@ -7704,6 +7723,30 @@ mod tests {
             assert!(err.to_string().contains("requested-model"));
             assert_eq!(chat_hits.load(Ordering::SeqCst), 0);
             srv.abort();
+        }
+
+        // 21. Cycle 14 C13-M09: Pinned `managed_llama_server` config with a valid `model_path` MUST
+        //     attempt managed cold startup instead of returning the generic pinned-offline error!
+        {
+            let closed_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_addr = closed_l.local_addr().unwrap();
+            drop(closed_l);
+            let mut m_cfg = crate::config::EquinoxConfig::default().local_engine;
+            m_cfg.mode = "managed_llama_server".into();
+            m_cfg.endpoint = format!("http://{closed_addr}/v1");
+            m_cfg.model = "managed-qwen4".into();
+            m_cfg.model_path = Some("Z:/nonexistent_c13_m09/model.gguf".into());
+            m_cfg.llama_server_bin = Some("Z:/nonexistent_c13_m09/llama-server.exe".into());
+            let mgr = LocalEngineManager::new_for_test(&m_cfg, Some(16_384), None)
+                .with_ram_available_override_mb(24_000);
+            let err = mgr
+                .ensure_ready_scoped(&m_cfg, false, true)
+                .await
+                .expect_err("Expected managed cold startup failure for missing test binary");
+            assert!(
+                !err.to_string().contains("Backend fixado"),
+                "C13-M09: Pinned managed_llama_server MUST attempt start_managed_scoped instead of returning generic pinned-offline error! got: {err}"
+            );
         }
     }
 }

@@ -43,6 +43,7 @@ import {
   formatInstallJobFeedback,
   isArenaLocalModelActive,
   isArenaResultCloud,
+  mergeArenaRunUpdate,
   reconcileArenaOverviewSelection,
   resolveArenaBlindVoteMatchesTarget,
   resolveArenaJudgeEntry,
@@ -173,6 +174,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const pickEn = (pt: string | null | undefined, en: string | null | undefined, useEn = isEn) =>
     useEn && en && en.trim().length > 0 ? en : pt || '';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
+  const arenaLoadSeqRef = useRef(0);
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   // C10-H03 + C11-M07: Endpoint-bound Arena selection state separating local vs cloud targets,
   // clearing local selections on gateway switches, and preserving intentional empty local selections!
@@ -252,17 +254,20 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const [tWeight, setTWeight] = useState<number>(2);
 
   async function loadArena(force = false) {
+    const reqSeq = ++arenaLoadSeqRef.current;
     try {
       const ov = await fetchCached('arena', () => api.arenaOverview(), {
         maxAgeMs: 25_000,
         force,
       });
+      if (reqSeq !== arenaLoadSeqRef.current) return;
       setData(ov);
       setProgress(ov.progress);
       setArenaSel((prev) => reconcileArenaOverviewSelection(prev, ov));
-      if (!activeRunId && ov.runs[0]) {
-        setActiveRunId(ov.runs[0].id);
-      }
+      // C13-L02: Functional updater preserves an intentionally selected historical run across SSE refreshes!
+      setActiveRunId((curr) =>
+        curr && ov.runs.some((r) => r.id === curr) ? curr : ov.runs[0]?.id ?? null
+      );
       if (!pRepoPath && ov.detected_repos?.[0]) {
         setPRepoPath(ov.detected_repos[0].path);
       }
@@ -282,7 +287,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     loadArena(false);
   }, []);
 
-  // Listen to dedicated real-time Arena SSE events from App.tsx (zero global re-render!)
+  // Listen to dedicated real-time Arena SSE events & setup completions from App.tsx (zero global re-render!)
   useEffect(() => {
     const onArenaEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<{ type?: string; data?: unknown }>).detail;
@@ -309,8 +314,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         loadArena(true);
       }
     };
+    // C13-M12: Keep mounted Arena synchronized when setup changes active model or gateway!
+    const onSetupDone = () => {
+      void loadArena(true);
+    };
     window.addEventListener('equinox:arena', onArenaEvent);
-    return () => window.removeEventListener('equinox:arena', onArenaEvent);
+    window.addEventListener('equinox:setup-done', onSetupDone);
+    return () => {
+      window.removeEventListener('equinox:arena', onArenaEvent);
+      window.removeEventListener('equinox:setup-done', onSetupDone);
+    };
   }, []);
 
   function toggleLocalModel(m: string) {
@@ -441,17 +454,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     try {
       const updated = await api.arenaJudgeRun(activeRun.id, provider);
       setJudgePickerOpen(false);
-      // C12-M07: Functional updater prevents a delayed judge response from restoring a stale
-      // overview (e.g. old `/Team/v1` gateway) over a newer `/team/v1` overview!
-      setData((prev) => {
-        if (!prev) return prev;
-        const next: ArenaOverview = {
-          ...prev,
-          runs: prev.runs.map((r) => (r.id === updated.id ? updated : r)),
-        };
-        setCached('arena', next);
-        return next;
-      });
+      // C13-M02 + C13-M03: Pure monotonic run merger (NO `setCached` side effect inside React updater
+      // so in-flight authoritative overview refreshes never get killed by StaleRequestError!).
+      setData((prev) => mergeArenaRunUpdate(prev, updated));
       onToast(
         tr(
           `Avaliação semântica concluída por ${architectLabel(provider, isEn)}!`,
@@ -470,16 +475,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBusy(`vote_${taskId}`);
     try {
       const updated = await api.arenaBlindVote(activeRun.id, taskId, winnerModel);
-      // C12-M07: Functional updater prevents a delayed blind vote from restoring a stale overview!
-      setData((prev) => {
-        if (!prev) return prev;
-        const next: ArenaOverview = {
-          ...prev,
-          runs: prev.runs.map((r) => (r.id === updated.id ? updated : r)),
-        };
-        setCached('arena', next);
-        return next;
-      });
+      // C13-M02 + C13-M03: Pure monotonic run merger (NO `setCached` side effect inside React updater!).
+      setData((prev) => mergeArenaRunUpdate(prev, updated));
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao registrar voto cego.', 'Failed to record blind vote.'));
     } finally {
@@ -617,6 +614,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
+      void loadArena(true);
       const fb = formatInstallJobFeedback(res, locale, model, 'ollama');
       if (fb) onToast(fb);
       onRefresh();
@@ -1222,8 +1220,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               {!blindMode &&
                 activeRun.winner_model &&
                 (() => {
-                  const winRow =
-                    activeRun.results.find((r) => r.rank === 1) ?? activeRun.results[0];
+                  // C13-M11: Never offer "Use winner" for an infrastructure-failed / all-error result!
+                  const winRow = activeRun.results.find(
+                    (r) =>
+                      r.model === activeRun.winner_model &&
+                      !(
+                        r.tasks.length > 0 &&
+                        r.tasks.every((t) => Boolean(t.error) || t.verified_by === 'error')
+                      )
+                  );
                   if (!winRow || isArenaResultCloud(winRow)) return null;
                   const winEp = resolveArenaModelEndpoint(
                     winRow.endpoint_base,
