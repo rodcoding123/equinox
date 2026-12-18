@@ -1939,9 +1939,13 @@ fn compute_attention_radar_for_sessions(
         None => crate::config::canonical_repo_key(rp),
     };
 
-    // M27-01 + M27-02: Normalize an explicit absolute checkout-root path strictly without
-    // relative CWD resolution, basename fallback, default `"global"` sentinels, parent/dot
-    // segments, subdirectory Git-root walk-up, or case-insensitive directory folding.
+    // M27-01 + M27-02 + M28-02: Validate native absolute-path semantics BEFORE any separator
+    // conversion:
+    // - Windows drive-rooted paths (`X:\...`, `X:/...`, or `\\?\X:\...`): normalize `\` -> `/` and
+    //   uppercase drive letter while preserving exact directory casing.
+    // - POSIX absolute paths (`/...`): MUST start with `/` (never `\`) and preserve `\` literally
+    //   as a valid filename character (never turning `\repos\App`, `/repos\App`, or `/repos/App\`
+    //   into `/repos/App`!).
     fn format_exact_path(raw: &str) -> Option<(String, bool)> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -1950,38 +1954,53 @@ fn compute_attention_radar_for_sessions(
         {
             return None;
         }
-        let stripped = trimmed
+        let is_win_drive_root = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+        };
+        let win_candidate = trimmed
             .strip_prefix(r"\\?\")
             .or_else(|| trimmed.strip_prefix("//?/"))
+            .filter(|s| is_win_drive_root(s))
             .unwrap_or(trimmed);
-        let mut norm = stripped.replace('\\', "/");
-        while norm.len() > 1 && norm.ends_with('/') {
-            norm.pop();
-        }
-        let bytes = norm.as_bytes();
-        let (is_win_abs, rest) =
-            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-                norm.replace_range(0..1, &norm[0..1].to_ascii_uppercase());
-                (true, &norm[3..])
-            } else if norm.starts_with('/') && !norm.starts_with("//") && norm.len() > 1 {
-                (false, &norm[1..])
-            } else {
+        if is_win_drive_root(win_candidate) {
+            let mut norm = win_candidate.replace('\\', "/");
+            while norm.len() > 3 && norm.ends_with('/') {
+                norm.pop();
+            }
+            norm.replace_range(0..1, &norm[0..1].to_ascii_uppercase());
+            let rest = &norm[3..];
+            if rest.is_empty() || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
                 return None;
-            };
-        if rest.is_empty() || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-            return None;
+            }
+            return Some((norm, true));
         }
-        Some((norm, is_win_abs))
+        if trimmed.starts_with('/') && !trimmed.starts_with("//") && trimmed.len() > 1 {
+            let mut norm = trimmed.to_string();
+            while norm.len() > 1 && norm.ends_with('/') {
+                norm.pop();
+            }
+            let rest = &norm[1..];
+            if rest.is_empty() || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+                return None;
+            }
+            return Some((norm, false));
+        }
+        None
     }
 
     fn normalize_strict_absolute_checkout_root(raw: &str) -> Option<String> {
-        let (norm, _is_win_abs) = format_exact_path(raw)?;
-        let stripped = raw
-            .trim()
-            .strip_prefix(r"\\?\")
-            .or_else(|| raw.trim().strip_prefix("//?/"))
-            .unwrap_or(raw.trim());
-        let p = std::path::Path::new(stripped);
+        let (norm, is_win_abs) = format_exact_path(raw)?;
+        let trimmed = raw.trim();
+        let disk_str = if is_win_abs {
+            trimmed
+                .strip_prefix(r"\\?\")
+                .or_else(|| trimmed.strip_prefix("//?/"))
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let p = std::path::Path::new(disk_str);
         if p.exists() {
             let canon = std::fs::canonicalize(p).ok()?;
             let (canon_norm, _) = format_exact_path(&canon.to_string_lossy())?;
@@ -3973,6 +3992,10 @@ mod tests {
             "D:/Dev/outfight/Equinox/src",
             "/repos/Acme",
             "/repos/global/../global",
+            r"\repos\global",
+            r"/repos\global",
+            r"/repos/global\",
+            r"\\?\repos\global",
         ]
         .iter()
         .enumerate()

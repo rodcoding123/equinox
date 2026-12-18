@@ -665,7 +665,10 @@ async fn dispatch_tool_call(
                     .ok_or((-32602, "Missing `body`".to_string()))?
                     .to_string(),
                 thread_id: args.get("thread_id").and_then(|v| v.as_str()).map(String::from),
-                kind: args.get("kind").and_then(|v| v.as_str()).map(String::from),
+                kind: args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(crate::db::AgentMessageKind::parse),
             };
             let saved = crate::orchestrator::send_agent_message(db, tx, req)
                 .map_err(|e| (-32000, e.to_string()))?;

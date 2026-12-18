@@ -825,6 +825,109 @@ fn effective_claude_session_mtime(path: &Path) -> Option<DateTime<Utc>> {
     Some(best)
 }
 
+/// M28-01: Full-file chunked backward scanner resolving the LATEST authoritative read-only mode
+/// across arbitrarily long JSONL logs (zero middle-gap blind spot between head and tail windows!).
+/// Stops immediately on the newest authoritative record:
+/// - Codex (`is_codex = true`): newest `type == "turn_context"` -> `true` ONLY when
+///   `payload.sandbox_policy.type == "read-only"` (missing/`null`/other policy immediately returns `false`).
+/// - Claude (`is_codex = false`): newest record carrying key `"permissionMode"` -> `true` ONLY when
+///   `"permissionMode" == "plan"` (`null`/non-string/other mode immediately returns `false`).
+/// Conservatively returns `false` (writable) on I/O errors, oversized lines (>8 MiB), malformed JSON
+/// newer than any authoritative record, or absence of any authoritative record.
+fn resolve_latest_read_only_mode(path: &Path, is_codex: bool) -> bool {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len == 0 {
+        return false;
+    }
+
+    let inspect_line = |raw_line: &[u8]| -> Option<bool> {
+        let mut line = raw_line;
+        while matches!(line.last(), Some(b'\r' | b'\n' | b' ' | b'\t')) {
+            line = &line[..line.len() - 1];
+        }
+        while matches!(line.first(), Some(b' ' | b'\t')) {
+            line = &line[1..];
+        }
+        if line.is_empty() {
+            return None;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            return Some(false);
+        };
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return Some(false);
+        };
+        if is_codex {
+            if v.get("type").and_then(|x| x.as_str()) == Some("turn_context") {
+                let is_ro = v
+                    .pointer("/payload/sandbox_policy/type")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("read-only"))
+                    .unwrap_or(false);
+                return Some(is_ro);
+            }
+        } else if let Some(obj) = v.as_object() {
+            if obj.contains_key("permissionMode") {
+                let is_ro = obj
+                    .get("permissionMode")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("plan"))
+                    .unwrap_or(false);
+                return Some(is_ro);
+            }
+        }
+        None
+    };
+
+    let mut pos = file_len;
+    let mut carry: Vec<u8> = Vec::new();
+    while pos > 0 {
+        let read_size = (pos as usize).min(CHUNK_SIZE);
+        pos -= read_size as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            return false;
+        }
+        let mut chunk = vec![0u8; read_size];
+        if file.read_exact(&mut chunk).is_err() {
+            return false;
+        }
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
+        let mut end = chunk.len();
+        let mut idx = end;
+        while idx > 0 {
+            idx -= 1;
+            if chunk[idx] == b'\n' {
+                if let Some(decision) = inspect_line(&chunk[idx + 1..end]) {
+                    return decision;
+                }
+                end = idx;
+            }
+        }
+        if pos == 0 {
+            if let Some(decision) = inspect_line(&chunk[..end]) {
+                return decision;
+            }
+        } else {
+            if end > MAX_LINE_BYTES {
+                return false;
+            }
+            carry = chunk[..end].to_vec();
+        }
+    }
+    false
+}
+
 fn inspect_claude_session(
     path: &Path,
     mtime: DateTime<Utc>,
@@ -842,16 +945,11 @@ fn inspect_claude_session(
     let mut tail_in = 0u64;
     let mut tail_out = 0u64;
     let mut tail_cache = 0u64;
-    let mut head_permission_mode: Option<String> = None;
-    let mut tail_permission_mode: Option<String> = None;
 
     for line in &head {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             if repo_path.is_none() {
                 repo_path = v.get("cwd").and_then(|x| x.as_str()).map(String::from);
-            }
-            if let Some(pm) = v.get("permissionMode").and_then(|x| x.as_str()) {
-                head_permission_mode = Some(pm.trim().to_string());
             }
             if first_user.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
                 if let Some(t) = extract_claude_text(v.pointer("/message/content")) {
@@ -869,11 +967,6 @@ fn inspect_claude_session(
         };
         if repo_path.is_none() {
             repo_path = v.get("cwd").and_then(|x| x.as_str()).map(String::from);
-        }
-        if tail_permission_mode.is_none() {
-            if let Some(pm) = v.get("permissionMode").and_then(|x| x.as_str()) {
-                tail_permission_mode = Some(pm.trim().to_string());
-            }
         }
         let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if kind == "assistant" {
@@ -926,11 +1019,7 @@ fn inspect_claude_session(
         format!("Sessão Claude ({project})")
     };
 
-    let latest_permission_mode = tail_permission_mode.or(head_permission_mode);
-    let is_read_only = latest_permission_mode
-        .as_deref()
-        .map(|pm| pm.eq_ignore_ascii_case("plan"))
-        .unwrap_or(false);
+    let is_read_only = resolve_latest_read_only_mode(path, false);
 
     Some(LiveSession {
         id: format!("claude:{session_id}"),
@@ -983,8 +1072,6 @@ fn inspect_codex_session(
     let mut billable = 0u64;
     let mut out_tok = 0u64;
     let mut cache_tok = 0u64;
-    let mut head_sandbox_type: Option<String> = None;
-    let mut tail_sandbox_type: Option<String> = None;
 
     for line in &head {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -999,14 +1086,9 @@ fn inspect_codex_session(
                 repo_path = Some(cwd.to_string());
             }
         }
-        if t == "turn_context" {
-            if let Some(st) = v.pointer("/payload/sandbox_policy/type").and_then(|x| x.as_str()) {
-                head_sandbox_type = Some(st.trim().to_string());
-            }
-            if repo_path.is_none() {
-                if let Some(cwd) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
-                    repo_path = Some(cwd.to_string());
-                }
+        if t == "turn_context" && repo_path.is_none() {
+            if let Some(cwd) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
+                repo_path = Some(cwd.to_string());
             }
         }
         if t == "event_msg"
@@ -1038,16 +1120,7 @@ fn inspect_codex_session(
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        if t == "turn_context" {
-            if tail_sandbox_type.is_none() {
-                if let Some(st) = v.pointer("/payload/sandbox_policy/type").and_then(|x| x.as_str()) {
-                    tail_sandbox_type = Some(st.trim().to_string());
-                }
-            }
-            continue;
-        }
-        if t != "event_msg" {
+        if v.get("type").and_then(|x| x.as_str()) != Some("event_msg") {
             continue;
         }
         let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
@@ -1107,11 +1180,7 @@ fn inspect_codex_session(
         format!("Sessão Codex ({project})")
     };
 
-    let latest_sandbox_type = tail_sandbox_type.or(head_sandbox_type);
-    let is_read_only = latest_sandbox_type
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case("read-only"))
-        .unwrap_or(false);
+    let is_read_only = resolve_latest_read_only_mode(path, true);
 
     Some(LiveSession {
         id: format!("codex:{session_id}"),
@@ -3359,6 +3428,83 @@ mod tests {
         assert!(
             !inspect_claude_session(&cl_exited, mtime, active_cut).unwrap().is_read_only,
             "M27-04: Claude session exiting plan mode to acceptEdits MUST be writable!"
+        );
+
+        // M28-01 (1/4): Codex write-mode transition located inside >210 KB unsampled middle gap!
+        let cx_gap = dir.join("codex_gap.jsonl");
+        let pad_line = format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"note\",\"data\":\"{}\"}}}}\n", "a".repeat(2000));
+        let mut cx_gap_body = String::new();
+        cx_gap_body.push_str("{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"gap1\",\"cwd\":\"/tmp/demo\"}}\n");
+        cx_gap_body.push_str("{\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n");
+        for _ in 0..22 {
+            cx_gap_body.push_str(&pad_line); // >44 KB pushes transition past 32 KB head window
+        }
+        cx_gap_body.push_str("{\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"workspace-write\"}}}\n");
+        for _ in 0..95 {
+            cx_gap_body.push_str(&pad_line); // >190 KB pushes transition before 160 KB tail window
+        }
+        std::fs::write(&cx_gap, &cx_gap_body).unwrap();
+        assert!(
+            !inspect_codex_session(&cx_gap, mtime, active_cut).unwrap().is_read_only,
+            "M28-01: Codex workspace-write transition in middle gap MUST NOT inherit stale read-only head!"
+        );
+
+        // M28-01 (2/4): Claude acceptEdits transition located inside >210 KB unsampled middle gap!
+        let cl_gap = dir.join("claude_gap.jsonl");
+        let cl_pad = format!("{{\"type\":\"assistant\",\"message\":{{\"content\":\"{}\"}}}}\n", "b".repeat(2000));
+        let mut cl_gap_body = String::new();
+        cl_gap_body.push_str("{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"plan\",\"message\":{\"role\":\"user\",\"content\":\"Plan\"}}\n");
+        for _ in 0..22 {
+            cl_gap_body.push_str(&cl_pad);
+        }
+        cl_gap_body.push_str("{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"acceptEdits\",\"message\":{\"role\":\"user\",\"content\":\"Edit\"}}\n");
+        for _ in 0..95 {
+            cl_gap_body.push_str(&cl_pad);
+        }
+        std::fs::write(&cl_gap, &cl_gap_body).unwrap();
+        assert!(
+            !inspect_claude_session(&cl_gap, mtime, active_cut).unwrap().is_read_only,
+            "M28-01: Claude acceptEdits transition in middle gap MUST NOT inherit stale plan head!"
+        );
+
+        // M28-01 (3/4): Codex newest turn_context missing sandbox_policy MUST conservatively be writable!
+        let cx_incomplete = dir.join("codex_incomplete.jsonl");
+        std::fs::write(
+            &cx_incomplete,
+            "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"inc1\",\"cwd\":\"/tmp/demo\"}}\n\
+             {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n\
+             {\"type\":\"turn_context\",\"payload\":{}}\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_codex_session(&cx_incomplete, mtime, active_cut).unwrap().is_read_only,
+            "M28-01: Incomplete newest Codex turn_context MUST NOT inherit older read-only policy!"
+        );
+
+        // M28-01 (4/4): Claude newest permissionMode: null (and corrupt trailing JSON) MUST conservatively be writable!
+        let cl_null = dir.join("claude_null.jsonl");
+        std::fs::write(
+            &cl_null,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"plan\",\"message\":{\"role\":\"user\",\"content\":\"Plan\"}}\n\
+             {\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":null,\"message\":{\"role\":\"user\",\"content\":\"Next\"}}\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_claude_session(&cl_null, mtime, active_cut).unwrap().is_read_only,
+            "M28-01: Claude newest permissionMode=null MUST NOT inherit older plan mode!"
+        );
+
+        let cx_corrupt_tail = dir.join("codex_corrupt_tail.jsonl");
+        std::fs::write(
+            &cx_corrupt_tail,
+            "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"cor1\",\"cwd\":\"/tmp/demo\"}}\n\
+             {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n\
+             {truncated_json_mid_write\n",
+        )
+        .unwrap();
+        assert!(
+            !inspect_codex_session(&cx_corrupt_tail, mtime, active_cut).unwrap().is_read_only,
+            "M28-01: Malformed trailing JSON newer than read-only record MUST fail safe to writable!"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

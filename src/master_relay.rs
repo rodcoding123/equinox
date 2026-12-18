@@ -645,7 +645,7 @@ pub async fn spawn_provider_session(
                 subject: format!("[Spawn {sid}] {}", req.title.trim()),
                 body: full_prompt,
                 thread_id: Some(sid.clone()),
-                kind: Some("note".into()),
+                kind: Some(crate::db::AgentMessageKind::Note),
             },
         );
         sync_urgent_inbox_disk_cache(&db);
@@ -815,6 +815,44 @@ pub fn spawn_watchdog_loop(
     });
 }
 
+/// L28-01: Canonical key normalizer shared across watchdog repo indexing, active-provider
+/// tracking, and message grouping so exact absolute checkout targets (e.g. `D:/Dev/outfight/Equinox`)
+/// resolve cleanly alongside display/basename keys!
+fn watchdog_project_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        crate::config::canonical_repo_key(trimmed)
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn index_watchdog_repo(
+    repo_by_project: &mut HashMap<String, String>,
+    display_name: Option<&str>,
+    repo_path: &str,
+) {
+    let rp = repo_path.trim();
+    if rp.is_empty() {
+        return;
+    }
+    let canon = crate::config::canonical_repo_key(rp);
+    if !canon.is_empty() {
+        repo_by_project.insert(canon, rp.to_string());
+    }
+    if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        repo_by_project
+            .entry(dn.to_ascii_lowercase())
+            .or_insert_with(|| rp.to_string());
+    }
+    if let Some(fname) = Path::new(rp).file_name().and_then(|s| s.to_str()) {
+        let fk = fname.trim().to_ascii_lowercase();
+        if !fk.is_empty() {
+            repo_by_project.entry(fk).or_insert_with(|| rp.to_string());
+        }
+    }
+}
+
 /// One deterministic Proactive Flow Watchdog patrol cycle:
 /// 1. Cleans expired file leases (prevents silent lock deadlocks).
 /// 2. Syncs `~/.equinox/urgent_inbox.json` (live mid-turn hook whispers).
@@ -867,19 +905,25 @@ pub async fn run_watchdog_patrol_once(
         if let Ok(ag) = serde_json::from_value::<crate::agora::AgoraSnapshot>(hit.value) {
             for proj in ag.projects {
                 let pk = proj.project.trim().to_ascii_lowercase();
-                if let Some(rp) = proj.repo_path {
-                    if !rp.trim().is_empty() {
-                        repo_by_project.insert(pk.clone(), rp);
-                    }
+                if let Some(ref rp) = proj.repo_path {
+                    index_watchdog_repo(&mut repo_by_project, Some(&proj.project), rp);
                 }
                 for s in proj.sessions {
-                    if let Some(rp) = s.repo_path {
-                        if !rp.trim().is_empty() {
-                            repo_by_project.entry(pk.clone()).or_insert(rp);
-                        }
-                    }
+                    let s_canon = s
+                        .repo_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(|rp| {
+                            index_watchdog_repo(&mut repo_by_project, Some(&proj.project), rp);
+                            crate::config::canonical_repo_key(rp)
+                        });
                     if s.state == "working" || s.state == "attention" {
-                        working_providers_by_project.insert((norm_provider(&s.provider), pk.clone()));
+                        let prov = norm_provider(&s.provider);
+                        working_providers_by_project.insert((prov.clone(), pk.clone()));
+                        if let Some(ck) = s_canon.filter(|c| !c.is_empty()) {
+                            working_providers_by_project.insert((prov, ck));
+                        }
                     }
                 }
             }
@@ -891,14 +935,21 @@ pub async fn run_watchdog_patrol_once(
         for l in leases {
             let rp = l.repo_path.trim().to_string();
             if !rp.is_empty() {
-                if let Some(name) = Path::new(&rp).file_name().and_then(|s| s.to_str()) {
-                    let pk = name.trim().to_ascii_lowercase();
-                    repo_by_project.entry(pk.clone()).or_insert_with(|| rp.clone());
-                    let age = chrono::DateTime::parse_from_rfc3339(&l.created_at)
-                        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
-                        .unwrap_or(9999);
-                    if age <= ACTIVE_PEER_WINDOW_SECS {
-                        working_providers_by_project.insert((norm_provider(&l.holder_provider), pk));
+                index_watchdog_repo(&mut repo_by_project, None, &rp);
+                let age = chrono::DateTime::parse_from_rfc3339(&l.created_at)
+                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                    .unwrap_or(9999);
+                if age <= ACTIVE_PEER_WINDOW_SECS {
+                    let prov = norm_provider(&l.holder_provider);
+                    let ck = crate::config::canonical_repo_key(&rp);
+                    if !ck.is_empty() {
+                        working_providers_by_project.insert((prov.clone(), ck));
+                    }
+                    if let Some(name) = Path::new(&rp).file_name().and_then(|s| s.to_str()) {
+                        let pk = name.trim().to_ascii_lowercase();
+                        if !pk.is_empty() {
+                            working_providers_by_project.insert((prov, pk));
+                        }
                     }
                 }
             }
@@ -908,13 +959,9 @@ pub async fn run_watchdog_patrol_once(
     // Signal 3: Recent work orders also provide authoritative repo_path resolution
     if let Ok(wos) = db.list_work_orders(40) {
         for wo in wos {
-            let rp = wo.repo_path.trim().to_string();
+            let rp = wo.repo_path.trim();
             if !rp.is_empty() {
-                if let Some(name) = Path::new(&rp).file_name().and_then(|s| s.to_str()) {
-                    repo_by_project
-                        .entry(name.trim().to_ascii_lowercase())
-                        .or_insert(rp);
-                }
+                index_watchdog_repo(&mut repo_by_project, None, rp);
             }
         }
     }
@@ -931,7 +978,7 @@ pub async fn run_watchdog_patrol_once(
             if age <= ACTIVE_PEER_WINDOW_SECS {
                 working_providers_by_project.insert((
                     norm_provider(&m.from_provider),
-                    m.project.trim().to_ascii_lowercase(),
+                    watchdog_project_key(&m.project),
                 ));
             }
         }
@@ -974,7 +1021,7 @@ pub async fn run_watchdog_patrol_once(
         if !(AUTO_WAKE_MIN_AGE_SECS..=AUTO_WAKE_MAX_AGE_SECS).contains(&age) {
             continue;
         }
-        let proj_key = m.project.trim().to_ascii_lowercase();
+        let proj_key = watchdog_project_key(&m.project);
         if working_providers_by_project.contains(&(to_p.clone(), proj_key.clone()))
             || active_providers_any_project.contains(&to_p)
         {
@@ -985,13 +1032,20 @@ pub async fn run_watchdog_patrol_once(
     }
 
     // Also skip if there is already a queued/running spawned session for that (target, project)
-    let active_spawns: HashSet<(String, String)> = db
+    let mut active_spawns: HashSet<(String, String)> = HashSet::new();
+    for s in db
         .list_spawned_sessions(30)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| matches!(s.status.as_str(), "queued" | "running" | "dispatched_to_app"))
-        .map(|s| (norm_provider(&s.target_provider), s.project.to_ascii_lowercase()))
-        .collect();
+    {
+        let prov = norm_provider(&s.target_provider);
+        active_spawns.insert((prov.clone(), watchdog_project_key(&s.project)));
+        let rpk = watchdog_project_key(&s.repo_path);
+        if !rpk.is_empty() {
+            active_spawns.insert((prov, rpk));
+        }
+    }
 
     for ((to_p, proj_key), msgs) in grouped {
         if active_spawns.contains(&(to_p.clone(), proj_key.clone())) {
@@ -1302,6 +1356,20 @@ mod tests {
         assert_eq!(
             msgs[0].project, repo_path,
             "M27-03: Queued spawn notification must preserve authoritative repo_path instead of display alias!"
+        );
+
+        // L28-01: Watchdog repo index resolves BOTH display basename AND exact absolute checkout path!
+        let mut repo_map: HashMap<String, String> = HashMap::new();
+        index_watchdog_repo(&mut repo_map, Some("DisplayAlias"), &repo_path);
+        assert_eq!(
+            repo_map.get(&watchdog_project_key(&repo_path)).map(String::as_str),
+            Some(repo_path.as_str()),
+            "L28-01: Exact absolute checkout target MUST resolve in watchdog repo_by_project!"
+        );
+        assert_eq!(
+            repo_map.get(&watchdog_project_key("DisplayAlias")).map(String::as_str),
+            Some(repo_path.as_str()),
+            "L28-01: Display name MUST still resolve in watchdog repo_by_project!"
         );
 
         drop(db);

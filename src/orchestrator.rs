@@ -60,9 +60,9 @@ pub struct SendAgentMsgReq {
     pub body: String,
     #[serde(default)]
     pub thread_id: Option<String>,
-    /// Explicit structured message kind: `"note"` (default) | `"coordination"` | `"handoff"`.
+    /// Explicit structured message kind: `Note` (default) | `Coordination` | `Handoff`.
     #[serde(default)]
-    pub kind: Option<String>,
+    pub kind: Option<crate::db::AgentMessageKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,11 +425,7 @@ pub fn send_agent_message(
     if req.subject.trim().is_empty() || req.body.trim().is_empty() {
         return Err(anyhow!("Assunto e mensagem são obrigatórios."));
     }
-    let norm_kind = req
-        .kind
-        .as_deref()
-        .map(crate::db::AgentMessageKind::parse)
-        .unwrap_or_default();
+    let norm_kind = req.kind.unwrap_or_default();
     let msg = AgentMessage {
         id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..10]),
         from_provider: req.from_provider.trim().to_ascii_lowercase(),
