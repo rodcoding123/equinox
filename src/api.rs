@@ -2034,7 +2034,10 @@ async fn run_autoresearch_now(State(state): State<AppState>) -> impl IntoRespons
 
 async fn get_orchestrator_overview(State(state): State<AppState>) -> impl IntoResponse {
     let leases = state.db.list_active_leases(None).unwrap_or_default();
-    let messages = state.db.list_agent_messages(None, false, 30).unwrap_or_default();
+    let messages = state
+        .db
+        .list_agent_messages_with_generation(None, false, 30)
+        .unwrap_or_default();
     let missions = orchestrator::list_missions_with_nodes(&state.db, 15).unwrap_or_default();
     Json(json!({
         "leases": leases,
@@ -2126,6 +2129,8 @@ struct AckMsgBody {
     status: Option<String>,
     #[serde(default)]
     session_claim_token: Option<String>,
+    #[serde(default)]
+    expected_generation: Option<i64>,
 }
 
 async fn ack_orchestrator_message(
@@ -2134,10 +2139,11 @@ async fn ack_orchestrator_message(
     Json(body): Json<AckMsgBody>,
 ) -> impl IntoResponse {
     let st = body.status.as_deref().unwrap_or("ack");
-    match state.db.mark_agent_message_status_authorized(
+    match state.db.mark_agent_message_status_authorized_gen(
         &id,
         st,
         body.session_claim_token.as_deref(),
+        body.expected_generation,
     ) {
         Ok(crate::db::MarkMessageStatusOutcome::Updated) => {
             crate::master_relay::sync_urgent_inbox_disk_cache(&state.db);

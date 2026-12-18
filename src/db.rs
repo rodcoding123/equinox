@@ -904,9 +904,16 @@ pub enum MarkMessageStatusOutcome {
     ProtectedDeliveryConflict(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessageSnapshot {
+    #[serde(flatten)]
+    pub message: AgentMessage,
+    pub delivery_generation: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct InboxReadOutcome {
-    pub messages: Vec<AgentMessage>,
+    pub messages: Vec<AgentMessageSnapshot>,
     pub marked_read_ids: Vec<String>,
     pub protected_conflicts: Vec<(String, String)>,
 }
@@ -1885,12 +1892,17 @@ impl Db {
                 std::collections::HashMap::new();
             let mut rearmed_msg_max_gen: std::collections::HashMap<String, i64> =
                 std::collections::HashMap::new();
+            let mut has_legacy_gen0_tombstone: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let rearm_rows: Vec<(String, String, i64, i64)> = rearm_stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(rearm_stmt);
             for (mid, sid, r_ns, r_gen) in rearm_rows {
                 rearmed_pairs.insert((mid.clone(), sid));
+                if r_gen == 0 {
+                    has_legacy_gen0_tombstone.insert(mid.clone());
+                }
                 if r_ns > 0 {
                     rearmed_msg_max_ns
                         .entry(mid.clone())
@@ -2048,15 +2060,20 @@ impl Db {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(md_stmt);
 
-            // H43-03: Give existing, consistent, non-tombstoned `message_deliveries` ownership
-            // strict precedence during legacy conversion (immune to equal or rolled-back timestamps!).
+            // H43-03 + H44-01 + M44-03: Give EVERY consistent, non-tombstoned durable
+            // `message_deliveries` reservation (INCLUDING protected failure states
+            // `uncertain_timeout` and `failed_after_handoff`!) strict precedence during legacy
+            // conversion, validating `md_gen` and `gens_map` against impossible/stale generations!
             let mut authoritative_live_owners: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
-            for (mid, sid, md_st, _md_gen) in &md_rows {
+            for (mid, sid, md_st, md_gen) in &md_rows {
                 if rearmed_pairs.contains(&(mid.clone(), sid.clone())) {
                     continue;
                 }
-                if !matches!(md_st.as_str(), "active" | "completed") {
+                if !matches!(
+                    md_st.as_str(),
+                    "active" | "completed" | "uncertain_timeout" | "failed_after_handoff"
+                ) {
                     continue;
                 }
                 let Some((st, ids_vec, gens_map, trusted, exec_started, has_started, _, _, _, _)) =
@@ -2074,8 +2091,13 @@ impl Db {
                 }
                 let eff_msg_gen = msg_gen_map.get(mid).copied().unwrap_or(0);
                 if eff_msg_gen > 0 {
+                    // Reject stale non-zero OR impossible future ledger generation (`md_gen > eff_msg_gen`);
+                    // `md_gen == 0` is permitted ONLY for pre-Cycle-43 legacy conversion!
+                    if *md_gen != 0 && *md_gen != eff_msg_gen {
+                        continue;
+                    }
                     if let Some(&rec_gen) = gens_map.get(mid) {
-                        if rec_gen < eff_msg_gen {
+                        if rec_gen != eff_msg_gen {
                             continue;
                         }
                     }
@@ -2083,13 +2105,24 @@ impl Db {
                 authoritative_live_owners.insert(mid.clone(), sid.clone());
             }
 
-            // H42-02 + H43-02 + H43-03: Reconcile pre-existing Cycle 41/42 `message_delivery_rearms`
-            // tombstones into `agent_messages`, `message_deliveries`, AND `spawned_sessions.delivered_msg_generations`
-            // in ONE atomic transaction!
+            // H42-02 + H43-02 + H43-03 + H44-01 + H44-02: Durable migration provenance (`schema_meta`)
+            // + targeted reconciliation for BOTH direct Cycle 41 AND staged Cycle 41 -> Cycle 43 -> Cycle 45
+            // upgrades inside ONE atomic transaction!
+            let rearm_recon_ver: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'rearm_reconciliation_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let needs_c45_rearm_provenance_pass =
+                rearm_recon_ver.as_deref() != Some("c45_authoritative");
+            let mut ambiguous_c43_rearm_ids: Vec<String> = Vec::new();
             let mut dirty_gen_sessions: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for (mid, &tomb_gen) in &rearmed_msg_max_gen {
                 let tomb_ns = rearmed_msg_max_ns.get(mid).copied().unwrap_or(0);
+                let is_legacy_gen0_tomb = has_legacy_gen0_tombstone.contains(mid);
                 let msg_state_opt: Option<(String, Option<i64>, Option<i64>, i64)> = tx
                     .query_row(
                         "SELECT status, rearmed_at_ns, rearm_after_rowid, COALESCE(delivery_generation, 0)
@@ -2102,21 +2135,39 @@ impl Db {
                     let target_gen = cur_gen.max(tomb_gen).max(1);
                     msg_gen_map.insert(mid.clone(), target_gen);
                     let live_owner_opt = authoritative_live_owners.get(mid).cloned();
-                    if cur_r_ns.is_none() || cur_r_rowid.is_none() || cur_gen < target_gen {
+                    let is_direct_c41_upgrade = cur_r_rowid.is_none();
+                    // H44-02: Cycle 43 migrated Cycle 41 tombstones leaving `rearmed_generation = 0`,
+                    // an un-restored `'ack'` status, and a timestamp-derived defective `rearm_after_rowid`.
+                    let is_staged_legacy_repair = needs_c45_rearm_provenance_pass
+                        && is_legacy_gen0_tomb
+                        && live_owner_opt.is_none();
+                    if is_direct_c41_upgrade
+                        || is_staged_legacy_repair
+                        || cur_r_ns.is_none()
+                        || cur_gen < target_gen
+                    {
                         let eff_r_ns = cur_r_ns.unwrap_or(if tomb_ns > 0 { tomb_ns } else { now_ns });
-                        // H43-02 B: Legacy tombstones lacking `rearm_after_rowid` capture the
-                        // authoritative migration-time `MAX(rowid)` so rolled-back historical
-                        // replies can NEVER satisfy the floor!
-                        let conservative_floor_rowid = cur_r_rowid.unwrap_or(migration_max_msg_rowid);
-                        // H43-02 A: Restore ALL consumed states (`read`, `ack`, etc.) on one-time
-                        // Cycle 41 upgrade when no live post-rearm owner exists!
-                        let is_legacy_c41_upgrade = cur_r_rowid.is_none();
-                        let next_status = if is_legacy_c41_upgrade
-                            && live_owner_opt.is_none()
-                            && m_status != "unread"
+                        let conservative_floor_rowid = if is_direct_c41_upgrade {
+                            migration_max_msg_rowid
+                        } else if is_staged_legacy_repair
+                            && matches!(m_status.as_str(), "unread" | "ack")
+                        {
+                            cur_r_rowid.unwrap_or(0).max(migration_max_msg_rowid)
+                        } else {
+                            cur_r_rowid.unwrap_or(migration_max_msg_rowid)
+                        };
+                        let next_status = if live_owner_opt.is_none()
+                            && ((is_direct_c41_upgrade && m_status != "unread")
+                                || (is_staged_legacy_repair && m_status == "ack"))
                         {
                             "unread"
                         } else {
+                            if is_staged_legacy_repair
+                                && !is_direct_c41_upgrade
+                                && m_status == "read"
+                            {
+                                ambiguous_c43_rearm_ids.push(mid.clone());
+                            }
                             m_status.as_str()
                         };
                         tx.execute(
@@ -2127,6 +2178,14 @@ impl Db {
                                  delivery_generation = ?5
                              WHERE id = ?1",
                             params![mid, next_status, eff_r_ns, conservative_floor_rowid, target_gen],
+                        )?;
+                    }
+                    if is_legacy_gen0_tomb {
+                        tx.execute(
+                            "UPDATE message_delivery_rearms
+                             SET rearmed_generation = ?2
+                             WHERE msg_id = ?1 AND COALESCE(rearmed_generation, 0) = 0",
+                            params![mid, target_gen],
                         )?;
                     }
                     if let Some(owner_sid) = live_owner_opt {
@@ -2143,9 +2202,30 @@ impl Db {
                     }
                 }
             }
+            if needs_c45_rearm_provenance_pass {
+                if !ambiguous_c43_rearm_ids.is_empty() {
+                    ambiguous_c43_rearm_ids.sort();
+                    let ev_json =
+                        serde_json::to_string(&ambiguous_c43_rearm_ids).unwrap_or_else(|_| "[]".into());
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                         VALUES ('c45_ambiguous_legacy_rearm_ids', ?1, ?2)",
+                        params![ev_json, now_iso],
+                    )?;
+                    tracing::warn!(
+                        msg_ids = ?ambiguous_c43_rearm_ids,
+                        "Preserved evidence of legacy rearmed mission(s) already marked `read` prior to Cycle 45 upgrade; explicit operator review/rearm required"
+                    );
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                     VALUES ('rearm_reconciliation_version', 'c45_authoritative', ?1)",
+                    params![now_iso],
+                )?;
+            }
 
-            // H43-03: Also promote authoritative live owners for rearmed missions whose tombstone
-            // came from `agent_messages.delivery_generation > 0` directly (e.g. Cycle 42 -> 44).
+            // H43-03 + H44-01: Also promote authoritative live owners for rearmed missions whose
+            // generation came from `agent_messages.delivery_generation > 0` directly.
             for (mid, &m_gen) in &msg_gen_map {
                 if m_gen > 0 {
                     if let Some(owner_sid) = authoritative_live_owners.get(mid) {
@@ -2159,15 +2239,14 @@ impl Db {
                 }
             }
 
-            // H43-03 + M42-05: Strict deterministic superseded classification (ZERO reliance on
-            // wall-clock timestamps to manufacture current-generation authority for historical rows!):
+            // H43-03 + H44-01 + M44-03: Strict ledger-authoritative superseded classification!
             // - Exact `(msg_id, session_id)` tombstone -> ALWAYS superseded.
-            // - When `msg_gen > 0`: ONLY the authoritative live ledger owner OR a session carrying
-            //   explicit `recorded_gen >= msg_gen` survives; ANY other historical session retaining
-            //   `mid` in `delivered_msg_ids` is unconditionally superseded!
+            // - When `msg_gen > 0`: ONLY the consistent existing durable `message_deliveries` owner
+            //   (`authoritative_live_owners`) survives! Session JSON alone (`delivered_msg_generations`)
+            //   can NEVER resurrect an absent ledger owner or fabricate future generations!
             let is_superseded_by_rearm = |mid: &str,
                                           sid: &str,
-                                          sess_gens: &std::collections::HashMap<String, i64>|
+                                          _sess_gens: &std::collections::HashMap<String, i64>|
              -> bool {
                 if rearmed_pairs.contains(&(mid.to_string(), sid.to_string())) {
                     return true;
@@ -2178,13 +2257,7 @@ impl Db {
                     .or_else(|| rearmed_msg_max_gen.get(mid).copied())
                     .unwrap_or(0);
                 if msg_gen > 0 {
-                    if authoritative_live_owners.get(mid).map(|s| s.as_str()) == Some(sid) {
-                        return false;
-                    }
-                    if let Some(&recorded_gen) = sess_gens.get(mid) {
-                        return recorded_gen < msg_gen;
-                    }
-                    return true;
+                    return authoritative_live_owners.get(mid).map(|s| s.as_str()) != Some(sid);
                 }
                 false
             };
@@ -5401,12 +5474,20 @@ impl Db {
         let Some((_cur_status, cur_gen)) = msg_row else {
             return Ok(MarkMessageStatusOutcome::NotFound);
         };
-        if let Some(exp_gen) = expected_generation {
-            if cur_gen != exp_gen {
+        match expected_generation {
+            Some(exp_gen) if cur_gen != exp_gen => {
                 return Ok(MarkMessageStatusOutcome::ProtectedDeliveryConflict(format!(
-                    "Mensagem `{id}` mudou de geração ({exp_gen} -> {cur_gen}) — recarregue a inbox."
+                    "Mensagem `{id}` mudou de geração ({exp_gen} -> {cur_gen}) — recarregue o snapshot atual."
                 )));
             }
+            // H44-03: Rearmed missions (`delivery_generation > 0`) MUST supply a matching
+            // `expected_generation` so a delayed REST acknowledgement can never consume a newer generation!
+            None if cur_gen > 0 => {
+                return Ok(MarkMessageStatusOutcome::ProtectedDeliveryConflict(format!(
+                    "Mensagem `{id}` já foi rearmada (geração {cur_gen}) — informe `expected_generation` do snapshot atual para evitar confirmação atrasada."
+                )));
+            }
+            _ => {}
         }
         #[allow(clippy::type_complexity)]
         let res_opt: Option<(String, String, Option<String>, Option<String>, Option<String>)> = tx
@@ -5459,16 +5540,10 @@ impl Db {
                 }
             }
         }
-        let updated = match expected_generation {
-            Some(exp_gen) => tx.execute(
-                "UPDATE agent_messages SET status = ?2 WHERE id = ?1 AND COALESCE(delivery_generation, 0) = ?3",
-                params![id, status, exp_gen],
-            )?,
-            None => tx.execute(
-                "UPDATE agent_messages SET status = ?2 WHERE id = ?1",
-                params![id, status],
-            )?,
-        };
+        let updated = tx.execute(
+            "UPDATE agent_messages SET status = ?2 WHERE id = ?1 AND COALESCE(delivery_generation, 0) = ?3",
+            params![id, status, cur_gen],
+        )?;
         Ok(if updated > 0 {
             MarkMessageStatusOutcome::Updated
         } else {
@@ -5478,16 +5553,22 @@ impl Db {
         })
     }
 
-    pub fn mark_agent_message_status_authorized(
+    pub fn mark_agent_message_status_authorized_gen(
         &self,
         id: &str,
         status: &str,
         session_claim_token: Option<&str>,
+        expected_generation: Option<i64>,
     ) -> Result<MarkMessageStatusOutcome> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let outcome =
-            Self::mark_agent_message_status_in_tx(&tx, id, status, session_claim_token, None)?;
+        let outcome = Self::mark_agent_message_status_in_tx(
+            &tx,
+            id,
+            status,
+            session_claim_token,
+            expected_generation,
+        )?;
         if matches!(outcome, MarkMessageStatusOutcome::Updated) {
             tx.commit()?;
         } else {
@@ -5496,9 +5577,85 @@ impl Db {
         Ok(outcome)
     }
 
-    /// H43-04 + L43-02: Reads agent inbox and (when `mark_read == true`) conditionally marks eligible
-    /// rows read inside ONE `BEGIN IMMEDIATE` transaction so a concurrent `/rearm` CANNOT interleave
-    /// between inbox selection and mutation, returning explicit `marked_read_ids` and `protected_conflicts`!
+    #[cfg(test)]
+    pub fn mark_agent_message_status_authorized(
+        &self,
+        id: &str,
+        status: &str,
+        session_claim_token: Option<&str>,
+    ) -> Result<MarkMessageStatusOutcome> {
+        self.mark_agent_message_status_authorized_gen(id, status, session_claim_token, None)
+    }
+
+    /// H44-03: Lists agent messages WITH their monotonic `delivery_generation` so REST/MCP
+    /// callers can pass `expected_generation` when confirming previously rearmed missions!
+    pub fn list_agent_messages_with_generation(
+        &self,
+        to_provider: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AgentMessageSnapshot>> {
+        let conn = self.conn.lock().unwrap();
+        let tf = to_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let row_to_snap = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AgentMessageSnapshot> {
+            let message = Self::row_to_agent_message(row)?;
+            let delivery_generation: i64 = row.get(11)?;
+            Ok(AgentMessageSnapshot {
+                message,
+                delivery_generation,
+            })
+        };
+        let rows: Vec<AgentMessageSnapshot> = match (unread_only, tf) {
+            (true, Some(target)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at, COALESCE(delivery_generation, 0)
+                     FROM agent_messages
+                     WHERE status = 'unread'
+                       AND (LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all')
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![target, limit as i64], row_to_snap)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (true, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at, COALESCE(delivery_generation, 0)
+                     FROM agent_messages
+                     WHERE status = 'unread'
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![limit as i64], row_to_snap)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (false, Some(target)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at, COALESCE(delivery_generation, 0)
+                     FROM agent_messages
+                     WHERE LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all'
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![target, limit as i64], row_to_snap)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (false, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at, COALESCE(delivery_generation, 0)
+                     FROM agent_messages
+                     ORDER BY COALESCE(created_at_ns, 0) DESC, created_at DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![limit as i64], row_to_snap)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// H43-04 + H44-03 + L43-02: Reads agent inbox (with `delivery_generation`) and (when
+    /// `mark_read == true`) conditionally marks eligible rows read inside ONE `BEGIN IMMEDIATE`
+    /// transaction so a concurrent `/rearm` CANNOT interleave between inbox selection and mutation,
+    /// returning explicit `marked_read_ids` and `protected_conflicts`!
     pub fn read_agent_inbox_atomic(
         &self,
         to_provider: Option<&str>,
@@ -5508,7 +5665,7 @@ impl Db {
         session_claim_token: Option<&str>,
     ) -> Result<InboxReadOutcome> {
         if !mark_read {
-            let messages = self.list_agent_messages(to_provider, unread_only, limit)?;
+            let messages = self.list_agent_messages_with_generation(to_provider, unread_only, limit)?;
             return Ok(InboxReadOutcome {
                 messages,
                 marked_read_ids: Vec::new(),
@@ -5520,12 +5677,15 @@ impl Db {
         let tf = to_provider
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && s != "all");
-        let row_with_gen = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(AgentMessage, i64)> {
-            let msg = Self::row_to_agent_message(row)?;
-            let d_gen: i64 = row.get(11)?;
-            Ok((msg, d_gen))
+        let row_with_gen = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AgentMessageSnapshot> {
+            let message = Self::row_to_agent_message(row)?;
+            let delivery_generation: i64 = row.get(11)?;
+            Ok(AgentMessageSnapshot {
+                message,
+                delivery_generation,
+            })
         };
-        let rows: Vec<(AgentMessage, i64)> = match (unread_only, tf) {
+        let rows: Vec<AgentMessageSnapshot> = match (unread_only, tf) {
             (true, Some(target)) => {
                 let mut stmt = tx.prepare(
                     "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at, COALESCE(delivery_generation, 0)
@@ -5570,21 +5730,21 @@ impl Db {
         let mut messages = Vec::with_capacity(rows.len());
         let mut marked_read_ids = Vec::new();
         let mut protected_conflicts = Vec::new();
-        for (m, m_gen) in rows {
+        for snap in rows {
             match Self::mark_agent_message_status_in_tx(
                 &tx,
-                &m.id,
+                &snap.message.id,
                 "read",
                 session_claim_token,
-                Some(m_gen),
+                Some(snap.delivery_generation),
             )? {
-                MarkMessageStatusOutcome::Updated => marked_read_ids.push(m.id.clone()),
+                MarkMessageStatusOutcome::Updated => marked_read_ids.push(snap.message.id.clone()),
                 MarkMessageStatusOutcome::ProtectedDeliveryConflict(reason) => {
-                    protected_conflicts.push((m.id.clone(), reason));
+                    protected_conflicts.push((snap.message.id.clone(), reason));
                 }
                 MarkMessageStatusOutcome::NotFound => {}
             }
-            messages.push(m);
+            messages.push(snap);
         }
         tx.commit()?;
         Ok(InboxReadOutcome {

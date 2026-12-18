@@ -1494,38 +1494,178 @@ enum CoreWorktreeConfig {
     Ambiguous,
 }
 
-/// M40-04 + M42-04: Strips unquoted inline Git config comments (`#` or `;`) matching git-config(1),
-/// failing closed (`Err(())`) on unterminated double quotes or dangling escape at end of line!
-fn strip_git_config_inline_comment(line: &str) -> std::result::Result<&str, ()> {
+fn trim_git_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+fn is_valid_git_section_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+fn is_valid_git_var_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() => {
+            bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }
+        _ => false,
+    }
+}
+
+/// M44-02: Joins Git config logical lines across backslash line continuations (`\` immediately
+/// before `\n` or `\r\n`, outside comments) and strips trailing `\r`, failing closed on dangling `\`
+/// at EOF.
+fn join_git_config_logical_lines(raw: &str) -> std::result::Result<Vec<String>, ()> {
+    let mut logical_lines = Vec::new();
+    let mut cur = String::new();
     let mut in_quotes = false;
     let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
+    let mut in_comment = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                logical_lines.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
         if escaped {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                escaped = false;
+                continue;
+            }
+            if ch == '\n' {
+                escaped = false;
+                continue;
+            }
+            cur.push('\\');
+            cur.push(ch);
             escaped = false;
             continue;
         }
         match ch {
             '\\' => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '#' | ';' if !in_quotes => return Ok(&line[..idx]),
-            _ => {}
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push('"');
+            }
+            '#' | ';' if !in_quotes => {
+                in_comment = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    if in_quotes {
+                        return Err(());
+                    }
+                    logical_lines.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push('\r');
+                }
+            }
+            '\n' => {
+                if in_quotes {
+                    return Err(());
+                }
+                logical_lines.push(std::mem::take(&mut cur));
+            }
+            c => cur.push(c),
         }
     }
     if in_quotes || escaped {
         return Err(());
     }
-    Ok(line)
+    if !cur.is_empty() {
+        logical_lines.push(cur);
+    }
+    Ok(logical_lines)
 }
 
-/// M42-04 + M43-01: Parses and unquotes a Git config value strictly matching `git-config(1)`:
-/// - Strips unquoted leading/trailing whitespace BEFORE unquoting, preserving significant
-///   whitespace inside balanced `"..."` (so `" false "` stays `" false "` and fails boolean parse!)
+/// M44-02: Parses one `[section]` or `[section "subsection"]` header at the start of `s`,
+/// returning `(section_name, remainder_after_closing_bracket)` with strict quote/escape validation.
+fn parse_git_section_header(s: &str) -> std::result::Result<(&str, &str), ()> {
+    let rest = s.strip_prefix('[').ok_or(())?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                ']' => {
+                    close_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let close = close_idx.ok_or(())?;
+    let header_inner = &rest[..close];
+    let remainder = &rest[close + 1..];
+    if let Some(q_start) = header_inner.find('"') {
+        let name_part = &header_inner[..q_start];
+        // Git requires ASCII space/tab between section name and quoted subsection
+        if name_part.is_empty()
+            || !name_part
+                .chars()
+                .last()
+                .map(|c| c == ' ' || c == '\t')
+                .unwrap_or(false)
+        {
+            return Err(());
+        }
+        let sec_name = trim_git_ascii_ws(name_part);
+        if !is_valid_git_section_name(sec_name) {
+            return Err(());
+        }
+        // Validate quoted subsection ends at closing `"` with no trailing junk before `]`
+        let sub_slice = &header_inner[q_start..];
+        if !sub_slice.ends_with('"') || sub_slice.len() < 2 {
+            return Err(());
+        }
+        let mut sub_chars = sub_slice[1..sub_slice.len() - 1].chars();
+        while let Some(c) = sub_chars.next() {
+            if c == '\\' {
+                if sub_chars.next().is_none() {
+                    return Err(());
+                }
+            } else if c == '"' {
+                return Err(());
+            }
+        }
+        Ok((sec_name, remainder))
+    } else {
+        if !is_valid_git_section_name(header_inner) {
+            return Err(());
+        }
+        Ok((header_inner, remainder))
+    }
+}
+
+/// M42-04 + M43-01 + M44-01: Parses and unquotes a Git config value strictly matching `git-config(1)`:
+/// - Strips ONLY unquoted ASCII spaces/tabs (`' '` and `'\t'`) BEFORE unquoting, preserving
+///   non-ASCII whitespace like U+00A0 AND preserving significant whitespace inside balanced `"..."`!
 /// - Decodes ONLY valid Git config escapes (`\"`, `\\`, `\n`, `\t`, `\b`) and rejects unknown
-///   escapes (`\s`, `\0`, etc.) REGARDLESS of quote state!
+///   escapes (`\s`, `\0`, `\q`, etc.) REGARDLESS of quote state!
 /// - Fails closed on unterminated quotes or trailing escape.
 fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
-    let s = raw.trim_start();
-    // Trim trailing unquoted whitespace while keeping quoted whitespace intact!
+    let s = raw.trim_start_matches(|c| c == ' ' || c == '\t');
+    // Trim trailing unquoted ASCII spaces/tabs while keeping quoted & non-ASCII chars intact!
     let mut in_quotes_scan = false;
     let mut escaped_scan = false;
     let mut last_sig_end = 0usize;
@@ -1544,7 +1684,7 @@ fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
                 in_quotes_scan = !in_quotes_scan;
                 last_sig_end = idx + 1;
             }
-            c if !in_quotes_scan && c.is_whitespace() => {}
+            ' ' | '\t' if !in_quotes_scan => {}
             c => {
                 last_sig_end = idx + c.len_utf8();
             }
@@ -1583,12 +1723,14 @@ fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
     Ok(out)
 }
 
-/// M41-04 + M42-04 + M43-01: Parses a Git-compatible boolean value (`git-config(1)`):
-/// - Preserves quoted whitespace (does NOT re-trim `val`, so `" false "` fails closed!)
-/// - `true | yes | on` (case-insensitive) -> `Ok(true)`
-/// - `false | no | off | ""` (case-insensitive) -> `Ok(false)`
-/// - Signed decimal or `0x`/`0X` hex integers with optional `k`/`m`/`g` suffix (`0x1` -> `true`,
-///   `0k` -> `false`, `1m` -> `true`), validating strict digit & overflow grammar
+/// M41-04 + M42-04 + M43-01 + M44-01: Parses a Git-compatible boolean value matching Git 2.49
+/// `git_config_bool_or_int` / `git_parse_signed(..., INT_MAX)` byte-for-byte:
+/// - `true | yes | on` -> `Ok(true)` (exact, NO whitespace stripping!)
+/// - `false | no | off | ""` -> `Ok(false)` (exact, NO whitespace stripping!)
+/// - Numeric fallback (`strtol(s, &end, 0)` + `k`/`m`/`g` unit + `|val| <= i32::MAX`):
+///   - Strips ONLY leading C `isspace` (` `, `\t`, `\n`, `\r`, `\x0b`, `\x0c`), rejecting trailing whitespace!
+///   - Supports `0x`/`0X` hex, leading-`0` OCTAL (`07` -> true, `00` -> false, `08` -> Err!), and base-10
+///   - Enforces symmetric signed 32-bit range `[-2147483647, 2147483647]` (`1g` -> true, `2g`/`-2g`/`-2147483648`/`2147483648` -> Err!)
 /// - Unrecognized values -> `Err(())` (fail closed!)
 fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
     if val.is_empty()
@@ -1604,13 +1746,16 @@ fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
     {
         return Ok(true);
     }
-    // Optional leading sign + optional single trailing scale unit (`k`/`m`/`g`) + dec or `0x` hex!
-    let (neg, rest) = if let Some(r) = val.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = val.strip_prefix('+') {
-        (false, r)
+    // C `strtol` skips leading ASCII C-locale whitespace (`isspace`), NEVER trailing whitespace!
+    let num_s = val.trim_start_matches(|c| {
+        matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+    });
+    let rest = if let Some(r) = num_s.strip_prefix('-') {
+        r
+    } else if let Some(r) = num_s.strip_prefix('+') {
+        r
     } else {
-        (false, val)
+        num_s
     };
     if rest.is_empty() {
         return Err(());
@@ -1632,23 +1777,24 @@ fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
             return Err(());
         }
         u64::from_str_radix(hex, 16).map_err(|_| ())?
+    } else if digits_part.len() > 1 && digits_part.starts_with('0') {
+        // M44-01: C `strtol(..., 0)` parses leading-zero integers as OCTAL (rejects `08`, `09`!)
+        if !digits_part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(());
+        }
+        u64::from_str_radix(digits_part, 8).map_err(|_| ())?
     } else {
         if !digits_part.bytes().all(|b| b.is_ascii_digit()) {
             return Err(());
         }
         digits_part.parse::<u64>().map_err(|_| ())?
     };
-    // Match Git's signed 64-bit scaled integer overflow check (`git_parse_int64`)
-    let max_mag: u64 = if neg {
-        (i64::MAX as u64) + 1
-    } else {
-        i64::MAX as u64
-    };
+    // M44-01: Match Git's `git_parse_signed(..., INT_MAX)` symmetric bound `|scaled| <= i32::MAX`!
     let scaled = parsed_u64.checked_shl(scale_shift).ok_or(())?;
     if scale_shift > 0 && (scaled >> scale_shift) != parsed_u64 {
         return Err(());
     }
-    if scaled > max_mag {
+    if scaled > (i32::MAX as u64) {
         return Err(());
     }
     Ok(scaled != 0)
@@ -1661,10 +1807,11 @@ struct ParsedGitConfigFile {
     worktree_config_ext: Option<bool>,
 }
 
-/// M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + M43-01 + M43-02: Parses a single Git config file
-/// (`config` or `config.worktree`), honoring UTF-8 BOM, inline `#`/`;` comments, same-line
-/// `[core] bare = true`, strict quote/escape/boolean grammar, rejecting symlinked config files and
-/// non-NotFound metadata/I/O errors!
+/// M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + M43-01 + M43-02 + M44-01 + M44-02:
+/// Parses a single Git config file (`config` or `config.worktree`), honoring UTF-8 BOM, backslash
+/// logical-line continuations, inline `#`/`;` comments, same-line `[core] bare = true`, strict
+/// full-file syntax validation across ALL sections (rejecting malformed assignments like `bare true`
+/// and bad escapes in any section!), strict Git 2.49 boolean grammar, and non-NotFound I/O errors!
 fn parse_git_config_file(
     cfg_path: &Path,
     worktree_base_dir: &Path,
@@ -1686,37 +1833,44 @@ fn parse_git_config_file(
     }
     let raw_full = std::fs::read_to_string(cfg_path).map_err(|_| ())?;
     let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
+    let logical_lines = join_git_config_logical_lines(raw)?;
+    let mut has_section = false;
     let mut section_kind: u8 = 0; // 0 = other, 1 = core, 2 = extensions
     let mut bare: Option<bool> = None;
     let mut worktree_config_ext: Option<bool> = None;
     let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
     let mut ambiguous_wt = false;
-    for line in raw.lines() {
-        let stripped = strip_git_config_inline_comment(line)?.trim();
-        if stripped.is_empty() {
+    for line in logical_lines {
+        let mut remainder = trim_git_ascii_ws(&line);
+        if remainder.is_empty() {
             continue;
         }
         // Support both standalone `[core]` and same-line `[core] bare = true`
-        let mut remainder = stripped;
         while remainder.starts_with('[') {
-            let Some(close_idx) = remainder.find(']') else {
-                return Err(());
-            };
-            let section = remainder[1..close_idx].trim();
-            section_kind = if section.eq_ignore_ascii_case("core") {
+            let (sec_name, after) = parse_git_section_header(remainder)?;
+            has_section = true;
+            section_kind = if sec_name.eq_ignore_ascii_case("core") {
                 1
-            } else if section.eq_ignore_ascii_case("extensions") {
+            } else if sec_name.eq_ignore_ascii_case("extensions") {
                 2
             } else {
                 0
             };
-            remainder = remainder[close_idx + 1..].trim();
+            remainder = trim_git_ascii_ws(after);
         }
-        if remainder.is_empty() || section_kind == 0 {
+        if remainder.is_empty() {
             continue;
         }
+        // M44-02: Variable declarations outside any section header are invalid in Git!
+        if !has_section {
+            return Err(());
+        }
         if let Some((k, v)) = remainder.split_once('=') {
-            let key = k.trim();
+            let key = trim_git_ascii_ws(k);
+            if !is_valid_git_var_name(key) {
+                return Err(());
+            }
+            // M44-02: Validate value syntax/escapes across EVERY section, not just `[core]`!
             let val = unquote_git_config_value(v)?;
             if section_kind == 1 {
                 if key.eq_ignore_ascii_case("bare") {
@@ -1749,10 +1903,17 @@ fn parse_git_config_file(
             } else if section_kind == 2 && key.eq_ignore_ascii_case("worktreeconfig") {
                 worktree_config_ext = Some(parse_git_config_bool(&val)?);
             }
-        } else if section_kind == 1 && remainder.eq_ignore_ascii_case("bare") {
-            bare = Some(true);
-        } else if section_kind == 2 && remainder.eq_ignore_ascii_case("worktreeconfig") {
-            worktree_config_ext = Some(true);
+        } else {
+            // M44-02: Valueless boolean declaration MUST be a single valid key (rejects `bare true`!)
+            let key = trim_git_ascii_ws(remainder);
+            if !is_valid_git_var_name(key) {
+                return Err(());
+            }
+            if section_kind == 1 && key.eq_ignore_ascii_case("bare") {
+                bare = Some(true);
+            } else if section_kind == 2 && key.eq_ignore_ascii_case("worktreeconfig") {
+                worktree_config_ext = Some(true);
+            }
         }
     }
     let worktree = if ambiguous_wt {
@@ -2062,21 +2223,26 @@ pub fn inspect_git_checkout_state(path: &Path) -> GitCheckoutState {
             return GitCheckoutState::MalformedGit;
         }
         let dot_git = cur.join(".git");
-        if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
-            let valid_marker = if dot_git.is_dir() {
-                validate_git_dir_entry(&cur, &dot_git)
-            } else if dot_git.is_file() {
-                validate_linked_gitdir_file(&cur, &dot_git)
-            } else {
-                false
-            };
-            if !valid_marker {
-                return GitCheckoutState::MalformedGit;
+        // M44-02: Distinguish genuine `NotFound` from metadata/permission errors at outer `.git`!
+        match dot_git.symlink_metadata() {
+            Ok(_) => {
+                let valid_marker = if dot_git.is_dir() {
+                    validate_git_dir_entry(&cur, &dot_git)
+                } else if dot_git.is_file() {
+                    validate_linked_gitdir_file(&cur, &dot_git)
+                } else {
+                    false
+                };
+                if !valid_marker {
+                    return GitCheckoutState::MalformedGit;
+                }
+                if step > 0 && !path.exists() {
+                    return GitCheckoutState::MalformedGit;
+                }
+                return GitCheckoutState::ValidGitRoot(cur);
             }
-            if step > 0 && !path.exists() {
-                return GitCheckoutState::MalformedGit;
-            }
-            return GitCheckoutState::ValidGitRoot(cur);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return GitCheckoutState::MalformedGit,
         }
         if !cur.pop() {
             reached_root = true;
@@ -2954,6 +3120,15 @@ mod tests {
             ("unquoted_zero_escape", "[core]\n\tbare = \\0\n"),
             ("quoted_ws_false", "[core]\n\tbare = \" false \"\n"),
             ("overflow_int_g", "[core]\n\tbare = 9999999999999999g\n"),
+            ("m44_2g_over_i32", "[core]\n\tbare = 2g\n"),
+            ("m44_neg2g_over_i32", "[core]\n\tbare = -2g\n"),
+            ("m44_over_i32", "[core]\n\tbare = 2147483648\n"),
+            ("m44_min_i32", "[core]\n\tbare = -2147483648\n"),
+            ("m44_invalid_octal_08", "[core]\n\tbare = 08\n"),
+            ("m44_trailing_space_0", "[core]\n\tbare = \"0 \"\n"),
+            ("m44_nbsp_after_false", "[core]\n\tbare = false\u{00A0}\n"),
+            ("m44_bare_true_no_eq", "[core]\n\tbare true\n"),
+            ("m44_bad_escape_other_sec", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = bad\\q\n"),
         ] {
             let wt = base.join(format!("wt_m43_{label}"));
             let gd = base.join(format!("gd_m43_{label}.git"));
@@ -2964,9 +3139,33 @@ mod tests {
             std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
             assert!(
                 !validate_linked_gitdir_file(&wt, &wt.join(".git")),
-                "M43-01: Malformed Git config `{label}` MUST be rejected!"
+                "M43-01 / M44-01 / M44-02: Malformed Git config `{label}` MUST be rejected!"
             );
         }
+
+        // M44-01 + M44-02 positive Git 2.49 boundary parity:
+        // `" 0"` (false), `00` (octal false), `1g` / `07` / `2147483647` (true), AND valid multiline `\` continuation!
+        assert_eq!(parse_git_config_bool(" 0"), Ok(false));
+        assert_eq!(parse_git_config_bool("00"), Ok(false));
+        assert_eq!(parse_git_config_bool("07"), Ok(true));
+        assert_eq!(parse_git_config_bool("1g"), Ok(true));
+        assert_eq!(parse_git_config_bool("2147483647"), Ok(true));
+        assert_eq!(parse_git_config_bool("-2147483647"), Ok(true));
+        let wt_cont = base.join("wt_m44_multiline");
+        let gd_cont = base.join("gd_m44_multiline.git");
+        std::fs::create_dir_all(&wt_cont).unwrap();
+        std::fs::create_dir_all(gd_cont.join("objects")).unwrap();
+        std::fs::write(gd_cont.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            gd_cont.join("config"),
+            "[core]\n\tbare = \" 0\"\n[alias]\n\tco = checkout \\\n\t--quiet\n",
+        )
+        .unwrap();
+        std::fs::write(wt_cont.join(".git"), format!("gitdir: {}\n", gd_cont.display())).unwrap();
+        assert!(
+            validate_linked_gitdir_file(&wt_cont, &wt_cont.join(".git")),
+            "M44-01 / M44-02: Valid Git config with `\" 0\"` and backslash multiline continuation MUST be accepted!"
+        );
 
         // M43-02a: Linked worktree attached to a bare common repo -> ACCEPTED (matches Git 2.49!)
         let bare_common = base.join("common_bare.git");

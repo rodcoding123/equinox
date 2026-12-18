@@ -1587,7 +1587,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "equinox_agent_inbox",
-            "description": "Read unread/recent asynchronous messages left by sibling AI providers (Claude, Codex, Gemini) in Equinox Agent Inbox.",
+            "description": "Read unread/recent asynchronous messages left by sibling AI providers (Claude, Codex, Gemini) in Equinox Agent Inbox. Response shape: when `mark_read` is false (default), returns a JSON array of message snapshots (each including `delivery_generation`); when `mark_read` is true, atomically marks eligible messages read in one transaction and returns `{ \"messages\": [...], \"marked_read_ids\": [...], \"protected_skipped\": [{ \"id\", \"reason\" }] }`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2122,6 +2122,105 @@ mod tests {
         let ok_report = format_completed_work_order_report(&failed_wt_wo);
         assert!(ok_report.contains("call `equinox_apply_work_order(work_order_id=\"wo_m22_fail\")`"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cycle45_l44_02_mcp_inbox_response_shapes_and_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "equinox_mcp_c45_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("mcp_c45.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        let cfg_lock = Arc::new(RwLock::new(cfg));
+        let (tx, _rx) = broadcast::channel::<String>(16);
+
+        let now = chrono::Utc::now().to_rfc3339();
+        db.insert_agent_message(&crate::db::AgentMessage {
+            id: "msg_mcp_plain".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: "Equinox".into(),
+            subject: "Plain MCP".into(),
+            body: "hello".into(),
+            thread_id: "thr_mcp".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            session_outcome: None,
+            status: "unread".into(),
+            created_at: now,
+        })
+        .unwrap();
+
+        // 1) tools/list explicitly documents both response shapes
+        let list_resp = handle_rpc(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            &db,
+            &cfg_lock,
+            &engine,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        let inbox_def = tools
+            .iter()
+            .find(|t| t["name"] == "equinox_agent_inbox")
+            .unwrap();
+        let desc = inbox_def["description"].as_str().unwrap();
+        assert!(
+            desc.contains("JSON array") && desc.contains("marked_read_ids") && desc.contains("protected_skipped"),
+            "L44-02: equinox_agent_inbox description MUST explicitly document both response shapes!"
+        );
+
+        // 2) mark_read=false returns a JSON array with `delivery_generation`
+        let read_only_resp = handle_rpc(
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "equinox_agent_inbox",
+                    "arguments": { "provider": "codex", "unread_only": true, "mark_read": false }
+                }
+            }),
+            &db,
+            &cfg_lock,
+            &engine,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let ro_text = read_only_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let ro_json: Value = serde_json::from_str(ro_text).unwrap();
+        assert!(ro_json.is_array(), "L44-02: mark_read=false MUST return a JSON array!");
+        assert_eq!(ro_json[0]["id"], "msg_mcp_plain");
+        assert_eq!(ro_json[0]["delivery_generation"], 0);
+
+        // 3) mark_read=true returns an explicit object `{ messages, marked_read_ids, protected_skipped }`
+        let mark_resp = handle_rpc(
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "equinox_agent_inbox",
+                    "arguments": { "provider": "codex", "unread_only": true, "mark_read": true }
+                }
+            }),
+            &db,
+            &cfg_lock,
+            &engine,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let mr_text = mark_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let mr_json: Value = serde_json::from_str(mr_text).unwrap();
+        assert!(mr_json.is_object(), "L44-02: mark_read=true MUST return structured outcome object!");
+        assert_eq!(mr_json["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(mr_json["marked_read_ids"], json!(["msg_mcp_plain"]));
+        assert_eq!(mr_json["protected_skipped"], json!([]));
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
