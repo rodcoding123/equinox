@@ -194,47 +194,49 @@ fn redact_regexes() -> &'static RedactRegexes {
         )
         .expect("url_pw");
         let json_dq = Regex::new(&format!(
-            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}")((?:\\.|[^"\\\r\n]){{1,}})(")"#
         ))
         .expect("json_dq");
         let json_sq = Regex::new(&format!(
-            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+            r#"(?i)(["'][A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']{JSON_COLON}')((?:\\.|[^'\\\r\n]){{1,}})(')"#
         ))
         .expect("json_sq");
         let code_dq = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}")((?:\\.|[^"\\\r\n]){{4,}})(")"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}")((?:\\.|[^"\\\r\n]){{1,}})(")"#
         ))
         .expect("code_dq");
         let code_sq = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}')((?:\\.|[^'\\\r\n]){{4,}})(')"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}')((?:\\.|[^'\\\r\n]){{1,}})(')"#
         ))
         .expect("code_sq");
         let code_bt = Regex::new(&format!(
-            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}`)((?:\\.|[^`\\\r\n]){{4,}})(`)"#
+            r#"(?i)(\b[A-Za-z0-9_]*{KW}[A-Za-z0-9_]*{OP}`)((?:\\.|[^`\\\r\n]){{1,}})(`)"#
         ))
         .expect("code_bt");
         // Handles truncated/unclosed credential string literals at end-of-line (e.g. truncated JSON/TS diffs!)
         let trunc_kv = Regex::new(&format!(
-            r#"(?im)(["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`])([^\r\n"'`]{{4,}})$"#
+            r#"(?im)(["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`])([^\r\n"'`]{{1,}})$"#
         ))
         .expect("trunc_kv");
         let env_dq = Regex::new(
-            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){4,})(")"#,
+            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*")((?:\\.|[^"\\\r\n]){1,})(")"#,
         )
         .expect("env_dq");
         let env_sq = Regex::new(
-            r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){4,})(')",
+            r"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*')((?:\\.|[^'\\\r\n]){1,})(')",
         )
         .expect("env_sq");
+        // C18-L01: Restrict env_unquoted strictly to `=` assignments (never standalone TS/YAML `password: string;`)
+        // and consume full non-whitespace values so embedded punctuation/suffixes cannot leak!
         let env_unquoted = Regex::new(
-            r##"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*)([^\s'"#;\r\n]{4,})"##,
+            r#"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*[ \t]*=[ \t]*)([^\s'"\r\n]+)"#,
         )
         .expect("env_unquoted");
-        // C16-H02 + C17-H01: Redacts inline unquoted credentials appearing after ordinary prose/diagnostics
-        // (including `#` inside secret values like `password=p#ExampleOnly42` and short values >= 2 chars),
-        // keeping `]` inside values so `[REDACTED_SECRET]` is captured whole and skipping TS/Rust type keywords.
+        // C16-H02 + C17-H01 + C18-H01 + C18-L01: Unified inline unquoted credential matcher covering
+        // ALL punctuation inside secret values (`#`, `,`, `;`, `)`, `}`, `&`, etc.) and short values >= 1 char,
+        // paired with `classify_inline_unquoted` for comparison/type-annotation/trailing-delim parity!
         let inline_unquoted = Regex::new(&format!(
-            r##"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*\s*[:=]\s*)([^\s'"`,;)\}}\r\n]{{2,}})"##
+            r#"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*[ \t]*)(:=|=|:)([ \t]*)([^\s'"`\r\n]+)"#
         ))
         .expect("inline_unquoted");
         let unresolved_markers = [
@@ -256,21 +258,21 @@ fn redact_regexes() -> &'static RedactRegexes {
         .map(|p| Regex::new(p).expect("unresolved marker"))
         .collect();
         let unresolved_kv = Regex::new(&format!(
-            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}(?:"((?:\\.|[^"\\\r\n]){{4,}})"|'((?:\\.|[^'\\\r\n]){{4,}})'|`((?:\\.|[^`\\\r\n]){{4,}})`)"#
+            r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}(?:"((?:\\.|[^"\\\r\n]){{1,}})"|'((?:\\.|[^'\\\r\n]){{1,}})'|`((?:\\.|[^`\\\r\n]){{1,}})`)"#
         ))
         .expect("unresolved_kv");
         let unresolved_trunc = Regex::new(&format!(
-            r#"(?im)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`]([^\r\n"'`]{{4,}})$"#
+            r#"(?im)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?{OP}["'`]([^\r\n"'`]{{1,}})$"#
         ))
         .expect("unresolved_trunc");
         let decl_pending = Regex::new(&format!(
             r#"(?i)["']?[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*["']?\s*(?::\s*[^=\r\n"'`{{;]{{1,64}}\s*=|[:=])[ \t]*{CMT}$"#
         ))
         .expect("decl_pending");
-        let cont_dq = Regex::new(r#"^([+\- \t]*")((?:\\.|[^"\\\r\n]){4,})(")"#).expect("cont_dq");
-        let cont_sq = Regex::new(r"^([+\- \t]*')((?:\\.|[^'\\\r\n]){4,})(')").expect("cont_sq");
-        let cont_bt = Regex::new(r"^([+\- \t]*`)((?:\\.|[^`\\\r\n]){4,})(`)").expect("cont_bt");
-        let cont_trunc = Regex::new(r#"^([+\- \t]*["'`])([^\r\n"'`]{4,})$"#).expect("cont_trunc");
+        let cont_dq = Regex::new(r#"^([+\- \t]*")((?:\\.|[^"\\\r\n]){1,})(")"#).expect("cont_dq");
+        let cont_sq = Regex::new(r"^([+\- \t]*')((?:\\.|[^'\\\r\n]){1,})(')").expect("cont_sq");
+        let cont_bt = Regex::new(r"^([+\- \t]*`)((?:\\.|[^`\\\r\n]){1,})(`)").expect("cont_bt");
+        let cont_trunc = Regex::new(r#"^([+\- \t]*["'`])([^\r\n"'`]{1,})$"#).expect("cont_trunc");
 
         RedactRegexes {
             direct,
@@ -870,39 +872,12 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
         .into_owned();
     out = re
         .env_unquoted
-        .replace_all(&out, "${1}[REDACTED_SECRET]")
-        .into_owned();
-    out = re
-        .inline_unquoted
         .replace_all(&out, |caps: &regex::Captures| {
             let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let vl = val.to_ascii_lowercase();
-            let is_type_annot = prefix.trim_end().ends_with(':')
-                && matches!(
-                    vl.as_str(),
-                    "string"
-                        | "number"
-                        | "boolean"
-                        | "unknown"
-                        | "object"
-                        | "symbol"
-                        | "bigint"
-                        | "never"
-                        | "void"
-                        | "undefined"
-                        | "null"
-                        | "bool"
-                        | "float"
-                        | "bytes"
-                        | "list"
-                        | "dict"
-                        | "char"
-                        | "usize"
-                        | "isize"
-                        | "readonly"
-                );
-            if is_type_annot
+            if val.starts_with('=')
+                || val.starts_with('>')
                 || val == "[REDACTED_SECRET]"
                 || val == "[REDACTED]"
                 || matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
@@ -913,7 +888,116 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
             }
         })
         .into_owned();
+    out = re
+        .inline_unquoted
+        .replace_all(&out, |caps: &regex::Captures| {
+            let head = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let op = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let ws = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            match classify_inline_unquoted(op, val) {
+                InlineUnquotedClass::Safe => caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string(),
+                InlineUnquotedClass::Secret { trailing } => {
+                    format!("{head}{op}{ws}[REDACTED_SECRET]{trailing}")
+                }
+            }
+        })
+        .into_owned();
     out
+}
+
+enum InlineUnquotedClass<'a> {
+    Safe,
+    Secret { trailing: &'a str },
+}
+
+/// C18-H01 + C18-L01: Single shared classifier used 1:1 by both `redact_secrets_in_diff` and
+/// `has_unresolved_secret_marker_single`:
+/// - Excludes comparison/arrow operators (`==`, `===`, `=>`).
+/// - Rejects partial placeholder continuations like `[REDACTED_SECRET]leak` as unresolved secrets.
+/// - Splits trailing punctuation ONLY from the end of `val` so interior `,`, `;`, `)`, `}`, `#`
+///   inside credential values are 100% consumed and redacted with zero suffix leakage.
+/// - Exempts primitive/type keywords and short alphabetic identifier types after `:` only.
+fn classify_inline_unquoted<'a>(op: &str, val: &'a str) -> InlineUnquotedClass<'a> {
+    if op == "=" && (val.starts_with('=') || val.starts_with('>')) {
+        return InlineUnquotedClass::Safe;
+    }
+    for ph in ["[REDACTED_SECRET]", "[REDACTED]"] {
+        if let Some(rest) = val.strip_prefix(ph) {
+            if rest.chars().all(|c| matches!(c, ',' | ';' | ')' | '}')) {
+                return InlineUnquotedClass::Safe;
+            }
+            return InlineUnquotedClass::Secret { trailing: "" };
+        }
+    }
+    let trim_end_idx = val
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| matches!(c, ',' | ';' | ')' | '}'))
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(val.len());
+    let (core, trailing) = if trim_end_idx > 0 {
+        (&val[..trim_end_idx], &val[trim_end_idx..])
+    } else {
+        (val, "")
+    };
+    let cl = core.to_ascii_lowercase();
+    if matches!(cl.as_str(), "null" | "none" | "true" | "false" | "undefined") {
+        return InlineUnquotedClass::Safe;
+    }
+    if op == ":" {
+        let base = cl.trim_end_matches('?').trim_end_matches("[]");
+        let is_known_type = matches!(
+            base,
+            "string"
+                | "number"
+                | "boolean"
+                | "unknown"
+                | "any"
+                | "object"
+                | "symbol"
+                | "bigint"
+                | "never"
+                | "void"
+                | "undefined"
+                | "null"
+                | "bool"
+                | "float"
+                | "int"
+                | "str"
+                | "bytes"
+                | "list"
+                | "dict"
+                | "char"
+                | "usize"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "f32"
+                | "f64"
+                | "readonly"
+        );
+        let is_decl_ident_type = trailing
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, ')' | ';' | '{' | '|' | '&' | '>'))
+            && !core.is_empty()
+            && core.len() <= 24
+            && core.chars().all(|c| c.is_ascii_alphabetic());
+        if is_known_type || is_decl_ident_type {
+            return InlineUnquotedClass::Safe;
+        }
+    }
+    InlineUnquotedClass::Secret { trailing }
 }
 
 fn has_unresolved_secret_marker_single(text: &str) -> bool {
@@ -955,38 +1039,9 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
         }
     }
     for cap in re.inline_unquoted.captures_iter(text) {
-        let prefix = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let val = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let vl = val.to_ascii_lowercase();
-        let is_type_annot = prefix.trim_end().ends_with(':')
-            && matches!(
-                vl.as_str(),
-                "string"
-                    | "number"
-                    | "boolean"
-                    | "unknown"
-                    | "object"
-                    | "symbol"
-                    | "bigint"
-                    | "never"
-                    | "void"
-                    | "undefined"
-                    | "null"
-                    | "bool"
-                    | "float"
-                    | "bytes"
-                    | "list"
-                    | "dict"
-                    | "char"
-                    | "usize"
-                    | "isize"
-                    | "readonly"
-            );
-        if !is_type_annot
-            && val != "[REDACTED_SECRET]"
-            && val != "[REDACTED]"
-            && !matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
-        {
+        let op = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let val = cap.get(4).map(|m| m.as_str()).unwrap_or("");
+        if matches!(classify_inline_unquoted(op, val), InlineUnquotedClass::Secret { .. }) {
             return true;
         }
     }
@@ -3949,5 +4004,53 @@ mod tests {
             0,
             "F-H01: Local GPU review MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
         );
+    }
+
+    #[test]
+    fn c18_h01_and_c18_l01_redaction_punctuation_short_quoted_and_code_safety() {
+        let cases = [
+            ("Database failed password=p,ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=ab;ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=ab)ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=ab}ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=p#ExampleOnly42", "ExampleOnly42"),
+            ("Database failed ACCESS_KEY=ExampleOnly42", "ExampleOnly42"),
+            ("Database failed password=\"ab\"", "\"ab\""),
+            ("Database failed password='p1'", "'p1'"),
+            ("Database failed password=[REDACTED_SECRET]leak", "leak"),
+        ];
+        for (raw, forbidden) in cases {
+            assert!(
+                has_unresolved_secret_marker(raw),
+                "C18-H01: Raw diagnostic MUST trigger unresolved-secret detector: {raw}"
+            );
+            let redacted = redact_secrets_in_diff(raw);
+            assert!(
+                !redacted.contains(forbidden),
+                "C18-H01: Redacted output MUST NOT contain `{forbidden}`: raw=`{raw}` -> `{redacted}`"
+            );
+            assert!(
+                !has_unresolved_secret_marker(&redacted),
+                "C18-H01: Redacted output MUST clear unresolved-secret detector: `{redacted}`"
+            );
+        }
+
+        // C18-L01: Ordinary comparisons and type annotations stay intact!
+        let safe_lines = [
+            "const ok = token === oldToken",
+            "function f(token: ID) {}",
+            "password: string;",
+        ];
+        for line in safe_lines {
+            assert_eq!(
+                redact_secrets_in_diff(line),
+                line,
+                "C18-L01: Ordinary code MUST NOT be corrupted by redaction: {line}"
+            );
+            assert!(
+                !has_unresolved_secret_marker(line),
+                "C18-L01: Ordinary code MUST NOT trigger unresolved-secret detector: {line}"
+            );
+        }
     }
 }

@@ -1186,11 +1186,15 @@ async fn run_gemini_arena_prompt(
         args.push(model);
     }
 
+    let sandbox_dir = std::env::temp_dir().join(format!("eq_gemini_arena_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&sandbox_dir).context("Falha ao criar sandbox temporário Arena Gemini")?;
+    let _sandbox_guard = TempSandboxGuard(sandbox_dir.clone());
     let full_prompt = format!(
         "Responda de forma direta, técnica e rigorosa seguindo exatamente o formato pedido, sem preâmbulos.\n\n{prompt}"
     );
     let t0 = Instant::now();
-    let cmd = build_os_command(&bin_path, &args);
+    let mut cmd = build_os_command(&bin_path, &args);
+    cmd.current_dir(&sandbox_dir);
     let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &full_prompt, 110).await?;
     let wall_ms = t0.elapsed().as_millis().max(1) as u64;
     if !ok && stdout.is_empty() {

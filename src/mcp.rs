@@ -909,6 +909,7 @@ async fn dispatch_tool_call(
                     ollama_endpoint: None,
                     task_ids,
                     skip_tested,
+                    allow_external_personal_tasks: false,
                 },
             )
             .await

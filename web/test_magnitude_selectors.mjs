@@ -56,7 +56,9 @@ const {
   reconcileSetupSnapshot,
   reconcileSseInstallJob,
   isTerminalOrSupersededJob,
+  isSetupSseConfigChanging,
   selectDistinctBlindDuelPair,
+  computeArenaBlindDuelPairTally,
   createSetupSyncState,
   applySetupSnapshot,
   applySetupSseEvent,
@@ -1365,10 +1367,11 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
 // 13g. C13-M07: Whitespace-alias duplicate historical votes (`'t'` and `' t '`) count ONCE!
 {
   const m = { model: 'q:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
+  const m2 = { model: 'r:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
   const k = arenaModelHistoryKey(m, null);
   const tally = computeArenaBlindTally({
     ollama_base: 'http://127.0.0.1:11434',
-    results: [m],
+    results: [m, m2],
     blind_votes: { t: k, ' t ': k },
   });
   assert.equal(tally.totalVotes, 1, 'C13-M07: Duplicate trimmed task keys MUST tally as 1!');
@@ -1681,22 +1684,23 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
 // 15d. C15-M04: `{"t":""," t ":"winner"}` suppresses alias & `legacy_tasks_omitted` preserves legacy votes!
 {
   const m = { model: 'w:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', legacy_tasks_omitted: true, tasks: [] };
+  const m2 = { model: 'w2:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', legacy_tasks_omitted: true, tasks: [] };
   const k = arenaModelHistoryKey(m, null);
   const tEmptyExact = computeArenaBlindTally({
     ollama_base: 'http://127.0.0.1:11434',
-    results: [m],
+    results: [m, m2],
     blind_votes: { t: '', ' t ': k },
   });
   assert.equal(tEmptyExact.totalVotes, 0, 'C15-M04: Exact empty winner MUST suppress whitespace alias!');
   const tLegacy = computeArenaBlindTally({
     ollama_base: 'http://127.0.0.1:11434',
-    results: [m],
+    results: [m, m2],
     blind_votes: { t_legacy: k },
   });
   assert.equal(tLegacy.totalVotes, 1, 'C15-M04: legacy_tasks_omitted preserves legacy vote!');
   const tExplicitEmpty = computeArenaBlindTally({
     ollama_base: 'http://127.0.0.1:11434',
-    results: [{ ...m, legacy_tasks_omitted: false }],
+    results: [{ ...m, legacy_tasks_omitted: false }, { ...m2, legacy_tasks_omitted: false }],
     blind_votes: { t_legacy: k },
   });
   assert.equal(tExplicitEmpty.totalVotes, 0, 'C15-M04: Explicit tasks: [] MUST reject vote!');
@@ -1706,9 +1710,10 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
 {
   const withT = { model: 'dup:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
   const noT = { model: 'dup:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [] };
+  const other = { model: 'peer:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
   const k = arenaModelHistoryKey(withT, null);
-  const tally1 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [withT, noT], blind_votes: { t: k } });
-  const tally2 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [noT, withT], blind_votes: { t: k } });
+  const tally1 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [withT, noT, other], blind_votes: { t: k } });
+  const tally2 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [noT, withT, other], blind_votes: { t: k } });
   assert.equal(tally1.totalVotes, 1);
   assert.equal(tally2.totalVotes, 1, 'C15-M07: Row order MUST NOT change duplicate task-union tally!');
 }
@@ -1766,10 +1771,11 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
 {
   const mLo = { model: 'model-a:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:18080/Team', tasks: [{ task_id: 't' }] };
   const mHi = { model: 'MODEL-A:7B', provider_kind: 'local', endpoint_base: 'HTTP://127.0.0.1:18080/Team', tasks: [] };
+  const mOther = { model: 'other:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:18080/Team', tasks: [{ task_id: 't' }] };
   const k = arenaModelHistoryKey(mLo, null);
   assert.equal(k, arenaModelHistoryKey(mHi, null));
-  const t1 = computeArenaBlindTally({ ollama_base: null, results: [mLo, mHi], blind_votes: { t: k } });
-  const t2 = computeArenaBlindTally({ ollama_base: null, results: [mHi, mLo], blind_votes: { t: k } });
+  const t1 = computeArenaBlindTally({ ollama_base: null, results: [mLo, mHi, mOther], blind_votes: { t: k } });
+  const t2 = computeArenaBlindTally({ ollama_base: null, results: [mHi, mLo, mOther], blind_votes: { t: k } });
   assert.equal(t1.totalVotes, 1);
   assert.equal(t2.totalVotes, 1, 'C16-M04: Order of case/scheme-equivalent duplicates MUST NOT drop votes!');
 }
@@ -1934,4 +1940,109 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(cacheMod.getArenaRunLedgerSize(), 0, 'C17-L03: raw rev 2 >= ledger rev 2 MUST prune!');
 }
 
-console.log('CYCLE18_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 18a. C18-M01: Malformed barrier snapshots, equal-rev superseded, revisionless terminal, and progress-tick non-starvation!
+{
+  // B terminal 2 -> stale snapshot missing instance_id MUST be rejected and keep barrier!
+  let s1 = createSetupSyncState();
+  s1 = applySetupSseEvent(s1, { instance_id: 'B', revision: 2, state: 'done', percent: 100, step: 'done', message: '' }).nextState;
+  const noInst = applySetupSnapshot(s1, {
+    install_job: { instance_id: '', revision: 2, state: 'idle', percent: 0, step: '', message: '' },
+  });
+  assert.equal(noInst.accepted, false, 'C18-M01: Snapshot missing instance_id MUST be rejected while barrier active!');
+  assert.equal(noInst.nextState.pendingTerminalBarrier?.instanceId, 'B', 'C18-M01: Barrier MUST stay intact!');
+
+  // idle/activation_superseded rev 2 -> running rev 2 MUST stay superseded!
+  const sup = { instance_id: 'B', revision: 2, state: 'idle', percent: 0, step: '', message: '', outcome_code: 'activation_superseded' };
+  const run2 = { instance_id: 'B', revision: 2, state: 'running', percent: 50, step: 'pull', message: '' };
+  assert.equal(mergeInstallJobState(sup, run2), sup, 'C18-M01: Equal-rev running MUST NOT overwrite activation_superseded!');
+
+  // Revisionless terminal -> idle rev 0 MUST NOT regress!
+  const revlessTerm = { instance_id: 'B', state: 'done', percent: 100, step: 'done', message: '' };
+  const idle0 = { instance_id: 'B', revision: 0, state: 'idle', percent: 0, step: '', message: '' };
+  assert.equal(mergeInstallJobState(revlessTerm, idle0), revlessTerm, 'C18-M01: Revisionless terminal MUST NOT regress to idle rev 0!');
+
+  // Progress ticks on same daemon MUST NOT be marked config-changing!
+  assert.equal(
+    isSetupSseConfigChanging({ accepted: true, emitTerminalEffects: false }, 'B', { instance_id: 'B', revision: 4, state: 'running', percent: 45, step: 'pull', message: '' }),
+    false,
+    'C18-M01: Same-daemon running progress MUST NOT starve setup snapshots!'
+  );
+  assert.equal(
+    isSetupSseConfigChanging({ accepted: true, emitTerminalEffects: true }, 'B', { instance_id: 'B', revision: 5, state: 'done', percent: 100, step: 'done', message: '' }),
+    true
+  );
+  assert.equal(
+    isSetupSseConfigChanging({ accepted: true, emitTerminalEffects: false }, 'A', { instance_id: 'B', revision: 1, state: 'running', percent: 5, step: 'pull', message: '' }),
+    true
+  );
+}
+
+// 18b. C18-M04: Order-independent max-overlap duel pair selection & duplicate-only tally zeroing!
+{
+  const mk = (model, ep, taskIds, score = 50) => ({
+    model,
+    provider_kind: 'local',
+    endpoint_base: ep,
+    overall_score: score,
+    tasks: taskIds.map((task_id) => ({ task_id })),
+  });
+  const ord1 = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      mk('Alpha', 'http://127.0.0.1:11434', ['x']),
+      mk('Beta', 'http://127.0.0.1:11434', ['y']),
+      mk('ALPHA', 'HTTP://127.0.0.1:11434', ['z']),
+      mk('Gamma', 'http://127.0.0.1:11434', ['x', 'z']),
+    ],
+  };
+  const ord2 = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      mk('ALPHA', 'HTTP://127.0.0.1:11434', ['z']),
+      mk('Gamma', 'http://127.0.0.1:11434', ['x', 'z']),
+      mk('Beta', 'http://127.0.0.1:11434', ['y']),
+      mk('Alpha', 'http://127.0.0.1:11434', ['x']),
+    ],
+  };
+  const p1 = selectDistinctBlindDuelPair(ord1);
+  const p2 = selectDistinctBlindDuelPair(ord2);
+  assert.ok(p1 && p2, 'C18-M04: Shared pair Alpha/Gamma MUST be selected!');
+  assert.equal(p1[0].model.toLowerCase(), 'alpha');
+  assert.equal(p1[1].model.toLowerCase(), 'gamma');
+  assert.equal(p2[0].model.toLowerCase(), 'alpha');
+  assert.equal(p2[1].model.toLowerCase(), 'gamma');
+
+  // Disjoint pairs MUST return null!
+  const disjoint = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      mk('Alpha', 'http://127.0.0.1:11434', ['x']),
+      mk('Beta', 'http://127.0.0.1:11434', ['y']),
+    ],
+  };
+  assert.equal(selectDistinctBlindDuelPair(disjoint), null, 'C18-M04: Zero-overlap run MUST return null duel pair!');
+
+  // Duplicate-only run with historical tie MUST report 0 votes!
+  const dupRun = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      mk('Alpha', 'http://127.0.0.1:11434', ['x']),
+      mk('ALPHA', 'HTTP://127.0.0.1:11434', ['x']),
+    ],
+    blind_votes: { x: 'tie' },
+  };
+  assert.equal(selectDistinctBlindDuelPair(dupRun), null);
+  assert.equal(computeArenaBlindTally(dupRun).totalVotes, 0, 'C18-M04: Duplicate-only run MUST NOT count historical tie!');
+
+  // Pair tally counts strictly over shared tasks!
+  const kBeta = arenaModelHistoryKey(ord1.results[1], ord1.ollama_base);
+  const kGamma = arenaModelHistoryKey(p1[1], ord1.ollama_base);
+  const pairRun = { ...ord1, blind_votes: { x: 'tie', y: kBeta, z: kGamma } };
+  const pt = computeArenaBlindDuelPairTally(pairRun, p1);
+  assert.equal(pt.eligibleTaskIds.length, 2);
+  assert.equal(pt.eligibleVotesCount, 2);
+  assert.equal(pt.ties, 1);
+  assert.equal(pt.counts[kGamma], 1);
+}
+
+console.log('CYCLE19_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

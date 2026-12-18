@@ -44,6 +44,7 @@ import {
   createSetupSyncState,
   DualLaneWatermark,
   formatInstallJobFeedback,
+  isSetupSseConfigChanging,
   markSetupRefreshFailed,
   nextAi,
   qrSvgToDataUri,
@@ -282,6 +283,7 @@ export default function App() {
   const lastCommittedSetupSeqRef = useRef(0);
   const pendingSetupRetryTimerRef = useRef<number | null>(null);
   const pendingSetupRetryCountRef = useRef(0);
+  const rejectedSetupRetryCountRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
   const setupSyncRef = useRef<SetupSyncState<SetupStatus>>(createSetupSyncState<SetupStatus>());
   // C11-M02: Hoist Dual-Lane watermark ABOVE StudioSettingsModal mount so remounting Settings
@@ -341,13 +343,23 @@ export default function App() {
       setupSyncRef.current = synced.setupSync;
       dualLaneWatermarkRef.current = synced.watermark;
       if (res.accepted) {
+        rejectedSetupRetryCountRef.current = 0;
         lastCommittedSetupSeqRef.current = reqSetupSeq;
         patchCachedSilent<SetupStatus>('setup:status', () => synced.setupSync.setup);
         setSetup(synced.setupSync.setup);
         setNeedsPairing(false);
       } else if (res.shouldRefetch) {
-        invalidateCachedPrefix('setup:');
-        setRefreshTick((n) => n + 1);
+        if (rejectedSetupRetryCountRef.current < 4) {
+          rejectedSetupRetryCountRef.current += 1;
+          invalidateCachedPrefix('setup:');
+          if (pendingSetupRetryTimerRef.current !== null) {
+            window.clearTimeout(pendingSetupRetryTimerRef.current);
+          }
+          pendingSetupRetryTimerRef.current = window.setTimeout(() => {
+            pendingSetupRetryTimerRef.current = null;
+            setRefreshTick((n) => n + 1);
+          }, 600);
+        }
       }
     } catch (err) {
       if (reqSetupSeq === setupLoadSeqRef.current && lastCommittedSetupSeqRef.current < reqSetupSeq) {
@@ -487,9 +499,9 @@ export default function App() {
           window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
         }
         if (msg.type === 'setup_updated') {
-          sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
+            const prevSetupInst = setupSyncRef.current.setup?.install_job?.instance_id;
             const sseRes = applySetupSseEvent(
               setupSyncRef.current,
               job,
@@ -499,6 +511,11 @@ export default function App() {
               setupSyncRef.current = sseRes.nextState;
               // F-M02 + C14-M03: Reject stale, retired-instance, or duplicate terminal SSE BEFORE any side effect!
               return;
+            }
+            // C18-M01: Advance snapshot invalidation sequence ONLY on accepted config-changing events
+            // (terminal or daemon switch) so 650ms running progress ticks never starve snapshots!
+            if (isSetupSseConfigChanging(sseRes, prevSetupInst, job)) {
+              sseSetupSeqRef.current += 1;
             }
             const prevSetup = setupSyncRef.current.setup;
             const synced = reconcileSetupAndWatermark(sseRes.nextState, dualLaneWatermarkRef.current);

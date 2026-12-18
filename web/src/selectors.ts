@@ -1351,19 +1351,24 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     };
   }
 
-  // C15-M02 + C16-M02 + C17-M02: Enforce `pendingTerminalBarrier` independently of `setupInst`
-  // AND independently of subsequent `running` progress events (covers `done`, `error`, AND
-  // `idle/activation_superseded` across cold-start, cross-daemon A -> B, and same-daemon A -> A!).
+  // C15-M02 + C16-M02 + C17-M02 + C18-M01: Enforce `pendingTerminalBarrier` strictly:
+  // - Reject ANY snapshot missing `instance_id` while a barrier is active.
+  // - Reject behind-barrier or stale snapshots matching the barrier instance (or empty barrier).
+  // - Reject stale or retired cross-instance snapshots (only a fresh, non-retired daemon may supersede).
   const barrier = state.pendingTerminalBarrier;
-  if (barrier && inInst && inInst === barrier.instanceId) {
+  if (barrier) {
     const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
     const belowBarrier = !inHasRev || (incoming.install_job.revision as number) < barrier.minRevision;
-    if (belowBarrier || staleSnapshot) {
+    const rejectMissingInst = !inInst;
+    const rejectSameInst = Boolean(barrier.instanceId) && inInst === barrier.instanceId && (belowBarrier || staleSnapshot);
+    const rejectEmptyBarrier = !barrier.instanceId && (belowBarrier || staleSnapshot);
+    const rejectCrossInst = Boolean(barrier.instanceId) && inInst !== barrier.instanceId && (staleSnapshot || effectiveRetired.has(inInst));
+    if (rejectMissingInst || rejectSameInst || rejectEmptyBarrier || rejectCrossInst) {
       return {
         nextState: {
           ...state,
           retiredInstanceIds: effectiveRetired,
-          inFlightRefreshInstanceId: barrier.instanceId,
+          inFlightRefreshInstanceId: barrier.instanceId || state.inFlightRefreshInstanceId,
         },
         accepted: false,
         shouldRefetch: true,
@@ -1509,14 +1514,16 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   const nextInst = (rec.merged.instance_id || '').trim();
 
   const isTerminal = isTerminalOrSupersededJob(rec.merged);
+  const mergedHasRev = typeof rec.merged.revision === 'number' && Number.isFinite(rec.merged.revision);
+  const barrierMinRev = mergedHasRev ? (rec.merged.revision as number) : 1;
   const prevBarrier = state.pendingTerminalBarrier;
   const nextBarrier = isTerminal
     ? {
         instanceId: nextInst,
         minRevision:
           prevBarrier && prevBarrier.instanceId === nextInst
-            ? Math.max(prevBarrier.minRevision, rec.merged.revision ?? 0)
-            : (rec.merged.revision ?? 0),
+            ? Math.max(prevBarrier.minRevision, barrierMinRev)
+            : barrierMinRev,
       }
     : prevBarrier && prevBarrier.instanceId === nextInst
       ? prevBarrier
@@ -1576,6 +1583,18 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
     emitTerminalEffects: isTerminal,
     shouldRefetch: isTerminal,
   };
+}
+
+export function isSetupSseConfigChanging(
+  sseRes: { accepted: boolean; emitTerminalEffects: boolean },
+  prevSetupInst: string | null | undefined,
+  incomingJob: InstallJobState
+): boolean {
+  if (!sseRes.accepted) return false;
+  if (sseRes.emitTerminalEffects) return true;
+  const p = (prevSetupInst || '').trim();
+  const n = (incomingJob.instance_id || '').trim();
+  return Boolean(p && n && p !== n);
 }
 
 /**
@@ -2312,39 +2331,126 @@ export function resolveArenaBlindVoteMatchesTarget(
 }
 
 /**
- * C17-M04: Selects two DISTINCT canonical competitors for Blind A/B Duel (merging tasks by `task_id`
- * across any historical duplicate rows of the same canonical identity). Returns `null` when fewer
- * than 2 distinct canonical competitors exist, preventing meaningless self-comparison votes!
+ * C17-M04 + C18-M04: Deterministically selects two DISTINCT canonical competitors maximizing shared
+ * `task_id` overlap (merging duplicate canonical rows order-independently first). Returns `null`
+ * whenever fewer than 2 distinct canonical competitors exist OR zero tasks are shared!
  */
 export function selectDistinctBlindDuelPair<M extends ArenaTargetLike>(
   run: { ollama_base?: string | null; results: M[] } | null | undefined
 ): [M, M] | null {
   if (!run || !run.results?.length) return null;
   const byKey = new Map<string, M>();
-  const orderedKeys: string[] = [];
+  const taskIdSets = new Map<string, Set<string>>();
   for (const mr of run.results) {
     const k = arenaModelHistoryKey(mr, run.ollama_base);
     const prev = byKey.get(k);
+    const tSet = taskIdSets.get(k) ?? new Set<string>();
     if (!prev) {
-      byKey.set(k, { ...mr, tasks: [...(mr.tasks || [])] });
-      orderedKeys.push(k);
-    } else {
-      const mergedTasks = [...(prev.tasks || [])];
-      const seen = new Set(mergedTasks.map((t) => (t.task_id || '').trim()).filter(Boolean));
+      const clonedTasks: Array<{ task_id?: string }> = [];
       for (const t of mr.tasks || []) {
         const tid = (t.task_id || '').trim();
-        if (tid && !seen.has(tid)) {
-          seen.add(tid);
+        if (tid && !tSet.has(tid)) {
+          tSet.add(tid);
+          clonedTasks.push(t);
+        }
+      }
+      byKey.set(k, { ...mr, tasks: clonedTasks });
+      taskIdSets.set(k, tSet);
+    } else {
+      const mergedTasks = [...(prev.tasks || [])];
+      for (const t of mr.tasks || []) {
+        const tid = (t.task_id || '').trim();
+        if (tid && !tSet.has(tid)) {
+          tSet.add(tid);
           mergedTasks.push(t);
         }
       }
-      byKey.set(k, { ...prev, tasks: mergedTasks });
+      const prevScore = (prev as { overall_score?: number }).overall_score ?? 0;
+      const mrScore = (mr as { overall_score?: number }).overall_score ?? 0;
+      const rep = mrScore > prevScore ? mr : prev;
+      byKey.set(k, { ...rep, tasks: mergedTasks });
+      taskIdSets.set(k, tSet);
     }
   }
-  if (orderedKeys.length < 2) return null;
-  const a = byKey.get(orderedKeys[0]);
-  const b = byKey.get(orderedKeys[1]);
-  return a && b ? [a, b] : null;
+  const sortedKeys = [...byKey.keys()].sort((a, b) => a.localeCompare(b));
+  if (sortedKeys.length < 2) return null;
+
+  let bestPair: [M, M] | null = null;
+  let bestShared = 0;
+  let bestScoreSum = -Infinity;
+  for (let i = 0; i < sortedKeys.length; i++) {
+    const ka = sortedKeys[i];
+    const ma = byKey.get(ka)!;
+    const sa = taskIdSets.get(ka)!;
+    const scoreA = (ma as { overall_score?: number }).overall_score ?? 0;
+    for (let j = i + 1; j < sortedKeys.length; j++) {
+      const kb = sortedKeys[j];
+      const mb = byKey.get(kb)!;
+      const sb = taskIdSets.get(kb)!;
+      let shared = 0;
+      for (const tid of sa) {
+        if (sb.has(tid)) shared += 1;
+      }
+      if (shared < 1) continue;
+      const scoreSum = scoreA + ((mb as { overall_score?: number }).overall_score ?? 0);
+      if (shared > bestShared || (shared === bestShared && scoreSum > bestScoreSum)) {
+        bestShared = shared;
+        bestScoreSum = scoreSum;
+        bestPair = [ma, mb];
+      }
+    }
+  }
+  return bestPair;
+}
+
+/**
+ * C18-M04: Computes Blind Duel tally strictly over the shared `task_id`s of the selected pair so
+ * the header counter and revealed score banner ALWAYS agree 100%!
+ */
+export function computeArenaBlindDuelPairTally<M extends ArenaTargetLike>(
+  run: ArenaRunLike | null | undefined,
+  pair: [M, M] | null | undefined
+): {
+  eligibleTaskIds: string[];
+  eligibleVotesCount: number;
+  counts: Record<string, number>;
+  ties: number;
+} {
+  if (!run || !pair) {
+    return { eligibleTaskIds: [], eligibleVotesCount: 0, counts: {}, ties: 0 };
+  }
+  const [m0, m1] = pair;
+  const k0 = arenaModelHistoryKey(m0, run.ollama_base);
+  const k1 = arenaModelHistoryKey(m1, run.ollama_base);
+  if (arenaTypedKeysEqual(k0, k1)) {
+    return { eligibleTaskIds: [], eligibleVotesCount: 0, counts: {}, ties: 0 };
+  }
+  const s0 = new Set((m0.tasks || []).map((t) => (t.task_id || '').trim()).filter(Boolean));
+  const s1 = new Set((m1.tasks || []).map((t) => (t.task_id || '').trim()).filter(Boolean));
+  const eligibleTaskIds: string[] = [];
+  for (const tid of s0) {
+    if (s1.has(tid)) eligibleTaskIds.push(tid);
+  }
+  const votes = run.blind_votes || {};
+  const counts: Record<string, number> = {};
+  let ties = 0;
+  let eligibleVotesCount = 0;
+  for (const tid of eligibleTaskIds) {
+    const raw = votes[tid];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const nv = raw.trim().toLowerCase();
+    if (nv === 'tie') {
+      ties += 1;
+      eligibleVotesCount += 1;
+    } else if (resolveArenaBlindVoteMatchesTarget(raw, m0, run)) {
+      counts[k0] = (counts[k0] || 0) + 1;
+      eligibleVotesCount += 1;
+    } else if (resolveArenaBlindVoteMatchesTarget(raw, m1, run)) {
+      counts[k1] = (counts[k1] || 0) + 1;
+      eligibleVotesCount += 1;
+    }
+  }
+  return { eligibleTaskIds, eligibleVotesCount, counts, ties };
 }
 
 export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
@@ -2358,9 +2464,12 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
   const hasTaskMetadata = run.results.some((r) => Array.isArray(r.tasks) && !r.legacy_tasks_omitted);
   const validTaskIds = new Set<string>();
   const taskIdsByTarget = new Map<string, Set<string>>();
-  if (hasTaskMetadata) {
-    for (const r of run.results) {
-      const k = arenaModelHistoryKey(r, run.ollama_base);
+  const competitorsByTask = new Map<string, Set<string>>();
+  const distinctCanonicalKeys = new Set<string>();
+  for (const r of run.results) {
+    const k = arenaModelHistoryKey(r, run.ollama_base);
+    distinctCanonicalKeys.add(k);
+    if (hasTaskMetadata) {
       // C15-M07: UNION task IDs per canonical competitor so unequal duplicate rows are order-independent!
       const tset = taskIdsByTarget.get(k) ?? new Set<string>();
       for (const t of r.tasks || []) {
@@ -2368,10 +2477,17 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
         if (tid) {
           validTaskIds.add(tid);
           tset.add(tid);
+          const cset = competitorsByTask.get(tid) ?? new Set<string>();
+          cset.add(k);
+          competitorsByTask.set(tid, cset);
         }
       }
       taskIdsByTarget.set(k, tset);
     }
+  }
+  // C18-M04: Duplicate-only runs (fewer than 2 distinct canonical competitors) cannot yield valid duel tallies!
+  if (distinctCanonicalKeys.size < 2) {
+    return { totalVotes: 0, counts: {}, ties: 0 };
   }
   // C13-M07 + C15-M04 + C16-L02: Deterministic trimmed-key resolution:
   // 1) Exact trimmed key (`rawTid === tid`) always wins (even if `""` or `"tie"`).
@@ -2405,8 +2521,8 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
   let ties = 0;
   let totalVotes = 0;
   for (const [tid, raw] of normalizedVotes.entries()) {
-    // C12-M09: Filter out historical or fabricated votes whose task_id does not exist on the run!
-    if (hasTaskMetadata && !validTaskIds.has(tid)) continue;
+    // C12-M09 + C18-M04: Filter out votes whose task_id doesn't exist or lacks >= 2 distinct competitors!
+    if (hasTaskMetadata && (!validTaskIds.has(tid) || (competitorsByTask.get(tid)?.size ?? 0) < 2)) continue;
     const resolved = resolveArenaBlindVoteKeyForRun(raw, run);
     if (resolved === 'tie') {
       totalVotes += 1;
@@ -2605,7 +2721,7 @@ export function mergeInstallJobState(
     if (prevInst || inInst || prevRev > 0 || inRev > 0) {
       if (inRev < prevRev) return prev;
       if (inRev === prevRev) {
-        if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+        if (isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
           return prev;
         }
         if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
@@ -2619,13 +2735,18 @@ export function mergeInstallJobState(
     }
   }
 
+  // C18-M01: A revisionless terminal/superseded job MUST NOT regress to a non-terminal job (e.g. idle rev 0)!
+  if (!prevHasRev && isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
+    return prev;
+  }
+
   const prevId = prev.job_id ?? 0;
   const inId = incoming.job_id ?? 0;
 
   if (prevId > 0 && inId > 0) {
     if (inId < prevId) return prev;
     if (inId === prevId) {
-      if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+      if (isTerminalOrSupersededJob(prev) && !isTerminalOrSupersededJob(incoming)) {
         return prev;
       }
       if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
@@ -2635,7 +2756,7 @@ export function mergeInstallJobState(
   }
 
   if (opts?.staleSnapshot) {
-    if (isTerminalInstallState(prev.state)) {
+    if (isTerminalOrSupersededJob(prev)) {
       return prev;
     }
     if (prevId > 0 && inId === 0) {

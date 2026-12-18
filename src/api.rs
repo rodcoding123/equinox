@@ -1030,17 +1030,19 @@ async fn trigger_task_run(
 }
 
 async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
-    // C17-M03: Never overlay a newer `install_job` onto a cached status from an older generation!
-    // Store status + generation metadata inside ONE atomic `"setup:status:v2"` envelope and serve it
-    // ONLY when `activation_generation`, `config_revision`, and `install_job (instance_id, revision)`
-    // match live state exactly; otherwise compute a coherent snapshot!
+    // C17-M03 + C18-M02 + C18-M03: Store status + ALL revision guards inside ONE atomic
+    // `"setup:status:v2"` envelope. Serve cached status ONLY when `act_gen`, `setup_rev`, `cfg_rev`,
+    // and `install_job (instance_id, revision)` match live state exactly. Return retryable 503 if
+    // coherence cannot be established instead of emitting an unvalidated HTTP 200 mixed snapshot!
     let live_job = state.install_job.read().await.clone();
     let live_act_gen = setup::current_activation_generation();
+    let live_setup_rev = setup::current_setup_revision();
     let live_cfg_rev = state.cfg.read().await.local_engine.config_revision;
     let installing = live_job.state == "running";
     if !installing {
         if let Some(hit) = warm_cache::get("setup:status:v2") {
             let meta_matches = hit.value.get("act_gen").and_then(|v| v.as_u64()) == Some(live_act_gen)
+                && hit.value.get("setup_rev").and_then(|v| v.as_u64()) == Some(live_setup_rev)
                 && hit.value.get("cfg_rev").and_then(|v| v.as_u64()) == Some(live_cfg_rev)
                 && hit.value.get("job_rev").and_then(|v| v.as_u64()) == Some(live_job.revision)
                 && hit.value.get("job_inst").and_then(|v| v.as_str()) == Some(live_job.instance_id.as_str());
@@ -1050,18 +1052,19 @@ async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
                         let st = state.clone();
                         tokio::spawn(async move {
                             let start_epoch = warm_cache::current_epoch();
-                            let (status, act_gen, cfg_rev, job_rev, job_inst, coherent) =
+                            let snap =
                                 setup::get_setup_status_coherent(&st.cfg, &st.engine, &st.install_job).await;
-                            if coherent && status.install_job.state != "running" {
-                                if let Ok(v) = serde_json::to_value(&status) {
+                            if snap.coherent && snap.status.install_job.state != "running" {
+                                if let Ok(v) = serde_json::to_value(&snap.status) {
                                     warm_cache::put_if_epoch(
                                         "setup:status:v2",
                                         json!({
                                             "status": v,
-                                            "act_gen": act_gen,
-                                            "cfg_rev": cfg_rev,
-                                            "job_rev": job_rev,
-                                            "job_inst": job_inst,
+                                            "act_gen": snap.act_gen,
+                                            "setup_rev": snap.setup_rev,
+                                            "cfg_rev": snap.cfg_rev,
+                                            "job_rev": snap.job_rev,
+                                            "job_inst": snap.job_inst,
                                         }),
                                         25,
                                         start_epoch,
@@ -1074,31 +1077,39 @@ async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
                             }
                         });
                     }
-                    return Json(status_val);
+                    return Json(status_val).into_response();
                 }
             }
         }
     }
     warm_cache::record_miss();
     let start_epoch = warm_cache::current_epoch();
-    let (status, act_gen, cfg_rev, job_rev, job_inst, coherent) =
-        setup::get_setup_status_coherent(&state.cfg, &state.engine, &state.install_job).await;
-    let val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
-    if coherent && status.install_job.state != "running" {
+    let snap = setup::get_setup_status_coherent(&state.cfg, &state.engine, &state.install_job).await;
+    if !snap.coherent {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({ "error": "setup_status_incoherent", "retryable": true })),
+        )
+            .into_response();
+    }
+    let val = serde_json::to_value(&snap.status).unwrap_or_else(|_| json!({}));
+    if snap.status.install_job.state != "running" {
         warm_cache::put_if_epoch(
             "setup:status:v2",
             json!({
                 "status": val.clone(),
-                "act_gen": act_gen,
-                "cfg_rev": cfg_rev,
-                "job_rev": job_rev,
-                "job_inst": job_inst,
+                "act_gen": snap.act_gen,
+                "setup_rev": snap.setup_rev,
+                "cfg_rev": snap.cfg_rev,
+                "job_rev": snap.job_rev,
+                "job_inst": snap.job_inst,
             }),
             25,
             start_epoch,
         );
     }
-    Json(val)
+    Json(val).into_response()
 }
 
 #[derive(Deserialize)]

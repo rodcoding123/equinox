@@ -17,7 +17,24 @@ use tokio::sync::{RwLock, broadcast};
 static NEXT_INSTALL_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INSTALL_REVISION: AtomicU64 = AtomicU64::new(1);
 static ACTIVATION_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SETUP_STATUS_REVISION: AtomicU64 = AtomicU64::new(1);
 static DAEMON_INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn current_setup_revision() -> u64 {
+    SETUP_STATUS_REVISION.load(Ordering::SeqCst)
+}
+
+pub(crate) fn bump_setup_revision_counter() -> u64 {
+    SETUP_STATUS_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// C18-M03: Monotonic revision covering ALL serialized `SetupStatus` fields (engine AND non-engine
+/// settings: terse mode, offload mode, protocols, hooks, autostart, shortcuts, provider connections).
+pub fn bump_setup_revision() -> u64 {
+    let rev = bump_setup_revision_counter();
+    crate::warm_cache::evict_prefix("setup");
+    rev
+}
 
 fn next_install_job_id() -> u64 {
     NEXT_INSTALL_JOB_ID.fetch_add(1, Ordering::SeqCst)
@@ -349,7 +366,7 @@ pub async fn configure_dual_lane(
 
     let _ = engine.status(&saved).await;
     EquinoxConfig::invalidate_quota_caches();
-    crate::warm_cache::evict_prefix("setup");
+    bump_setup_revision();
     crate::warm_cache::evict_prefix("topology");
     crate::warm_cache::evict_prefix("adaptive");
     crate::warm_cache::evict_prefix("models:");
@@ -495,7 +512,7 @@ async fn configure_dual_lane_with_gen(
     let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, req, norm_coder_backend, norm_primary_ep, norm_coder_ep).await?;
     let status = engine.status(&saved).await;
     EquinoxConfig::invalidate_quota_caches();
-    crate::warm_cache::evict_prefix("setup");
+    bump_setup_revision();
     crate::warm_cache::evict_prefix("topology");
     crate::warm_cache::evict_prefix("adaptive");
     crate::warm_cache::evict_prefix("models:");
@@ -505,39 +522,70 @@ async fn configure_dual_lane_with_gen(
     Ok((saved, status, act_gen))
 }
 
-/// C17-M03: Collects a generation-coherent `SetupStatus` snapshot by verifying that neither
-/// `ACTIVATION_GENERATION`, `local_engine.config_revision`, nor `install_job` mutated during
-/// asynchronous backend discovery (retrying up to 3 times instead of mixing A settings + B job!).
-/// The trailing `bool` (`coherent`) is `true` only when a retry observed identical state before
-/// and after discovery, and `false` on the post-loop fallback.
+/// C17-M03 + C18-M02 + C18-M03: Coherent `SetupStatus` snapshot envelope carrying all revision
+/// guards. `coherent == true` ONLY when a retry iteration observed identical
+/// `(act_gen, setup_rev, cfg_rev, job_rev, job_inst)` before and after async backend discovery.
+pub struct CoherentSetupSnapshot {
+    pub status: SetupStatus,
+    pub act_gen: u64,
+    pub setup_rev: u64,
+    pub cfg_rev: u64,
+    pub job_rev: u64,
+    pub job_inst: String,
+    pub coherent: bool,
+}
+
 pub async fn get_setup_status_coherent(
     cfg_lock: &Arc<RwLock<EquinoxConfig>>,
     engine: &LocalEngineManager,
     job: &Arc<RwLock<InstallJobState>>,
-) -> (SetupStatus, u64, u64, u64, String, bool) {
-    for _ in 0..3 {
+) -> CoherentSetupSnapshot {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let g0 = current_activation_generation();
+        let s0 = current_setup_revision();
         let cfg_snap = cfg_lock.read().await.clone();
         let rev0 = cfg_snap.local_engine.config_revision;
         let j0 = job.read().await.clone();
         let status = get_setup_status_with_job(&cfg_snap, engine, j0.clone()).await;
         let g1 = current_activation_generation();
+        let s1 = current_setup_revision();
         let rev1 = cfg_lock.read().await.local_engine.config_revision;
         let j1 = job.read().await.clone();
         if g1 == g0
+            && s1 == s0
             && rev1 == rev0
             && j1.revision == j0.revision
             && j1.instance_id == j0.instance_id
         {
-            return (status, g0, rev0, j0.revision, j0.instance_id, true);
+            return CoherentSetupSnapshot {
+                status,
+                act_gen: g0,
+                setup_rev: s0,
+                cfg_rev: rev0,
+                job_rev: j0.revision,
+                job_inst: j0.instance_id,
+                coherent: true,
+            };
         }
     }
     let g = current_activation_generation();
+    let s = current_setup_revision();
     let cfg_snap = cfg_lock.read().await.clone();
     let rev = cfg_snap.local_engine.config_revision;
     let j = job.read().await.clone();
     let status = get_setup_status_with_job(&cfg_snap, engine, j.clone()).await;
-    (status, g, rev, j.revision, j.instance_id, false)
+    CoherentSetupSnapshot {
+        status,
+        act_gen: g,
+        setup_rev: s,
+        cfg_rev: rev,
+        job_rev: j.revision,
+        job_inst: j.instance_id,
+        coherent: false,
+    }
 }
 
 pub async fn get_setup_status(
@@ -773,6 +821,7 @@ pub async fn connect_provider(
     };
 
     let _ = db.log_event("mcp_call", provider, &format!("{provider} conectado ao Equinox"), &msg, 0, 0);
+    bump_setup_revision();
     let _ = tx.send(json!({"type": "setup_updated", "data": {"provider": provider}}).to_string());
     Ok(msg)
 }
@@ -858,7 +907,7 @@ pub async fn activate_ollama_quick(
         }));
     };
     EquinoxConfig::invalidate_quota_caches();
-    crate::warm_cache::evict_prefix("setup");
+    bump_setup_revision();
     crate::warm_cache::evict_prefix("models:");
 
     let cfg_now = cfg_lock.read().await.clone();
@@ -3657,6 +3706,7 @@ async fn set_terse_mode_with_protocol_files(
         _ => "Modo Direto desativado — respostas voltam ao estilo padrão.".to_string(),
     };
     let _ = db.log_event("kaizen", "equinox", "Modo de concisão atualizado", &message, 0, 0);
+    bump_setup_revision();
     let _ = tx.send(json!({"type": "setup_updated", "data": {"terse_mode": normalized}}).to_string());
     Ok(json!({ "ok": true, "terse_mode": normalized, "message": message }))
 }
@@ -3846,6 +3896,7 @@ pub fn set_provider_protocols(
         "Instruções automáticas e atalho /offload removidos das IAs.".to_string()
     };
     let _ = db.log_event("mcp_call", "equinox", "Protocolo de delegação atualizado", &msg, 0, 0);
+    bump_setup_revision();
     let _ = tx.send(json!({"type": "setup_updated", "data": {"protocols": enabled, "offload_mode": offload_mode}}).to_string());
     Ok(msg)
 }
@@ -4804,6 +4855,7 @@ pub async fn set_hooks_enforcement(
     };
 
     let _ = db.log_event("hook", "equinox", "Hooks PreToolUse atualizados", &msg, 0, 0);
+    bump_setup_revision();
     let _ = tx.send(json!({"type": "setup_updated", "data": {"enforce_hooks": enabled, "hooks_providers": hooks_providers}}).to_string());
 
     Ok(json!({
@@ -5010,6 +5062,10 @@ pub fn set_autostart(enabled: bool) -> Result<String> {
             Ok("Inicialização automática desativada.".to_string())
         }
     }
+    .map(|msg| {
+        bump_setup_revision();
+        msg
+    })
 }
 
 async fn set_job_progress_owned(
@@ -5173,6 +5229,7 @@ foreach ($lnkPath in @($startMenu, $desktop)) {{
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        bump_setup_revision();
         Ok("Atalho do Equinox criado na Área de Trabalho e no Menu Iniciar (abre sem janela preta)!".to_string())
     } else {
         Ok(format!("Use `{exe} serve --open` para iniciar e abrir o Equinox no navegador."))
@@ -8110,5 +8167,19 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c18_m03_bump_setup_revision_advances_and_evicts_cache() {
+        let before = current_setup_revision();
+        crate::warm_cache::put("setup:status:v2", json!({ "status": { "ok": true } }), 25);
+        assert!(crate::warm_cache::get("setup:status:v2").is_some());
+        let after = bump_setup_revision();
+        assert!(after > before, "C18-M03: setup revision MUST advance monotonically!");
+        assert_eq!(current_setup_revision(), after);
+        assert!(
+            crate::warm_cache::get("setup:status:v2").is_none(),
+            "C18-M03: setup:status:v2 cache MUST be evicted on setup revision bump!"
+        );
     }
 }

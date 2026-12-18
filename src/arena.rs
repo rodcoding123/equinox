@@ -598,6 +598,9 @@ pub struct StartArenaRunReq {
     /// Default true: skips models already tested on this exact suite/task set and merges them into the podium
     #[serde(default = "default_true")]
     pub skip_tested: bool,
+    /// C18-H03: Auto-generated repo/replay personal tasks stay local-only unless explicitly approved!
+    #[serde(default)]
+    pub allow_external_personal_tasks: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -669,7 +672,10 @@ pub fn redact_secrets(input: &str) -> String {
 /// Scans ANY local repository in <150ms across 12+ language ecosystems to extract real dependencies,
 /// 3 real source snippets, and recent git commits.
 pub fn scan_repo_dna(repo_path: &str) -> Option<RepoDna> {
-    let root = Path::new(repo_path.trim());
+    if repo_path.trim().is_empty() {
+        return None;
+    }
+    let root = Path::new(repo_path);
     if !root.is_dir() {
         return None;
     }
@@ -976,18 +982,23 @@ fn discover_active_repos(db: &Db) -> Vec<DetectedRepo> {
     let mut out: Vec<DetectedRepo> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut add = |raw: &str| {
-        let norm = raw.trim().replace('\\', "/");
-        if norm.is_empty() || !Path::new(&norm).is_dir() {
+        if raw.trim().is_empty() || !Path::new(raw).is_dir() {
             return;
         }
-        let key = norm.to_ascii_lowercase();
+        let key = config::canonical_repo_key(raw);
+        if key.is_empty() {
+            return;
+        }
         if seen.insert(key) {
-            let name = Path::new(&norm)
+            let name = Path::new(raw)
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&norm)
+                .unwrap_or(raw)
                 .to_string();
-            out.push(DetectedRepo { name, path: norm });
+            out.push(DetectedRepo {
+                name,
+                path: raw.to_string(),
+            });
         }
     };
 
@@ -1738,6 +1749,56 @@ pub fn curate_tasks_from_frontier(
 /// a bespoke JSON benchmark suite crafted specifically for THIS user!
 /// C15-H01: Resolves the Co-Design target repo strictly honoring explicit omission and preventing
 /// implicit repo fallback for external cloud architects (`claude`/`codex`/`gemini`).
+/// C18-H03: Validates outbound cloud benchmark eligibility upfront (fail-closed!).
+/// - Auto-harvested `repo_dna` / `replay` tasks stay local-only unless explicitly approved.
+/// - Unisolated `gemini` benchmark runner is blocked on personal/sensitive tasks even if approved.
+fn validate_arena_cloud_policy(
+    selected_tasks: &[ArenaTaskRow],
+    targets: &[ArenaResolvedTarget],
+    allow_external_personal_tasks: bool,
+) -> Result<()> {
+    let has_cloud = targets.iter().any(|t| t.is_cloud());
+    if !has_cloud {
+        return Ok(());
+    }
+    let has_auto_personal = selected_tasks
+        .iter()
+        .any(|t| t.curated_by == "repo_dna" || t.curated_by == "replay");
+    if has_auto_personal && !allow_external_personal_tasks {
+        return Err(anyhow!(
+            "Tarefas pessoais com código do repositório ou histórico de prompts ficam apenas na GPU local por padrão. Remova competidores da nuvem ou aprove explicitamente o envio externo."
+        ));
+    }
+    let has_personal_or_sensitive = selected_tasks.iter().any(|t| {
+        t.suite == "personal" || t.curated_by == "repo_dna" || t.curated_by == "replay"
+    });
+    let has_gemini = targets.iter().any(|t| match t {
+        ArenaResolvedTarget::Cloud { model, provider } => {
+            provider.eq_ignore_ascii_case("gemini")
+                || model.to_ascii_lowercase().starts_with("gemini/")
+        }
+        ArenaResolvedTarget::Local { .. } => false,
+    });
+    if has_personal_or_sensitive && has_gemini {
+        return Err(anyhow!(
+            "Competidor `gemini` bloqueado para tarefas pessoais/sensíveis (fail-closed): CLI sem modo tool-disabled/no-MCP verificado."
+        ));
+    }
+    Ok(())
+}
+
+/// C18-H03: Final secret-redaction + fail-closed unresolved-secret barrier before cloud Arena dispatch.
+fn prepare_arena_cloud_prompt(raw: &str) -> Result<String> {
+    let sanitized = crate::review::redact_secrets_in_diff(raw);
+    let sanitized = redact_secrets(&sanitized).replace("[REDACTED]", "[REDACTED_SECRET]");
+    if crate::review::has_unresolved_secret_marker(&sanitized) {
+        return Err(anyhow!(
+            "Envio Arena cloud bloqueado por segurança: credencial não redigida detectada no prompt."
+        ));
+    }
+    Ok(sanitized)
+}
+
 fn resolve_codesign_repo(
     architect: &str,
     requested_repo: Option<&str>,
@@ -1745,8 +1806,7 @@ fn resolve_codesign_repo(
     discovered: &[DetectedRepo],
 ) -> Option<String> {
     let explicit = requested_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(String::from);
     if explicit.is_some() {
         return explicit;
@@ -1757,11 +1817,11 @@ fn resolve_codesign_repo(
     discovered.first().map(|r| r.path.clone())
 }
 
-/// C15-H02 + C17-H02: Scopes failed local work-order summaries strictly to `chosen_repo` using
-/// filesystem-aware `config::canonical_repo_key` (omits failures whenever checkout identity cannot
-/// be established reliably on disk, preserving case-sensitive distinctions on POSIX filesystems!).
+/// C15-H02 + C17-H02 + C18-H02: Scopes failed local work-order summaries strictly to `chosen_repo`
+/// preserving native path bytes (only using `.trim()` to reject blank inputs) and comparing via
+/// filesystem-aware `config::canonical_repo_key`.
 fn collect_scoped_past_failures(db: &Db, chosen_repo: Option<&str>) -> Vec<String> {
-    let Some(repo) = chosen_repo.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(repo) = chosen_repo.filter(|s| !s.trim().is_empty()) else {
         return Vec::new();
     };
     if !Path::new(repo).exists() {
@@ -1810,6 +1870,15 @@ pub async fn co_design_suite_with_ai(
         req.omit_repo,
         &repos,
     );
+    if architect != "local" {
+        if let Some(ref r) = chosen_repo {
+            if !Path::new(r).is_dir() || config::canonical_repo_key(r).is_empty() {
+                return Err(anyhow!(
+                    "Co-Design cloud bloqueado: caminho de repositório inválido ou não resolvível no disco."
+                ));
+            }
+        }
+    }
     let dna = chosen_repo.as_deref().and_then(scan_repo_dna);
     // C15-H02: Never leak unscoped global prompt history or cross-project shared memory to cloud architects!
     let replays = if architect == "local" {
@@ -3113,6 +3182,7 @@ pub(crate) fn validate_arena_requested_models(
         ollama_endpoint: None,
         task_ids: vec![],
         skip_tested: false,
+        allow_external_personal_tasks: false,
     };
     resolve_arena_targets(&req, installed_on_target, ollama_base)
         .map(|v| v.into_iter().map(|t| t.model().to_string()).collect())
@@ -3250,32 +3320,6 @@ pub async fn start_arena_run_with_config(
         .unwrap_or("harness_pro")
         .to_string();
 
-    let all_tasks = if suite == "personal" && !all_tasks.iter().any(|t| t.suite == "personal") {
-        let _ = generate_personal_suite(&db);
-        db.list_arena_tasks()?
-    } else {
-        all_tasks
-    };
-
-    let selected_tasks: Vec<ArenaTaskRow> = if !req.task_ids.is_empty() {
-        let id_set: HashSet<&str> = req.task_ids.iter().map(String::as_str).collect();
-        all_tasks
-            .into_iter()
-            .filter(|t| id_set.contains(t.id.as_str()))
-            .collect()
-    } else if suite == "all" {
-        all_tasks.into_iter().filter(|t| t.enabled).collect()
-    } else {
-        all_tasks
-            .into_iter()
-            .filter(|t| t.suite == suite && t.enabled)
-            .collect()
-    };
-
-    if selected_tasks.is_empty() {
-        return Err(anyhow!("Nenhuma tarefa ativa encontrada nesta suite. Ative ou crie pelo menos 1 tarefa."));
-    }
-
     let ollama_base = resolve_arena_local_ollama_base(&run_cfg.local_engine);
     // C11-H01: NEVER turn `/api/tags` failures into an empty Vec (`unwrap_or_default()`) for local,
     // auto-discovered, or legacy untyped requests — fail closed so a local Ollama model named like a
@@ -3302,6 +3346,41 @@ pub async fn start_arena_run_with_config(
     if targets.is_empty() {
         return Err(anyhow!("Nenhum modelo Ollama instalado foi encontrado para testar."));
     }
+
+    let has_cloud_target = targets.iter().any(|t| t.is_cloud());
+    let all_tasks = if suite == "personal" && !all_tasks.iter().any(|t| t.suite == "personal") {
+        // C18-H03: NEVER auto-harvest repo DNA / global prompt replay when cloud targets are selected!
+        if has_cloud_target {
+            return Err(anyhow!(
+                "Suite pessoal vazia: gere ou aprove explicitamente tarefas pessoais antes de executar competidores na nuvem."
+            ));
+        }
+        let _ = generate_personal_suite(&db);
+        db.list_arena_tasks()?
+    } else {
+        all_tasks
+    };
+
+    let selected_tasks: Vec<ArenaTaskRow> = if !req.task_ids.is_empty() {
+        let id_set: HashSet<&str> = req.task_ids.iter().map(String::as_str).collect();
+        all_tasks
+            .into_iter()
+            .filter(|t| id_set.contains(t.id.as_str()))
+            .collect()
+    } else if suite == "all" {
+        all_tasks.into_iter().filter(|t| t.enabled).collect()
+    } else {
+        all_tasks
+            .into_iter()
+            .filter(|t| t.suite == suite && t.enabled)
+            .collect()
+    };
+
+    if selected_tasks.is_empty() {
+        return Err(anyhow!("Nenhuma tarefa ativa encontrada nesta suite. Ative ou crie pelo menos 1 tarefa."));
+    }
+
+    validate_arena_cloud_policy(&selected_tasks, &targets, req.allow_external_personal_tasks)?;
 
     let models: Vec<String> = targets.iter().map(|t| t.model().to_string()).collect();
     let run_id = format!("arn_{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -3554,7 +3633,13 @@ pub async fn start_arena_run_with_config(
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
 
                 let outcome = if is_cloud {
-                    match providers::run_arena_cloud_prompt(&run_cfg, &model, &task.prompt).await {
+                    let cloud_res = match prepare_arena_cloud_prompt(&task.prompt) {
+                        Ok(sanitized_prompt) => {
+                            providers::run_arena_cloud_prompt(&run_cfg, &model, &sanitized_prompt).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match cloud_res {
                         Ok(res) => {
                             total_in_tok += res.input_tokens;
                             total_out_tok += res.output_tokens;
@@ -4347,6 +4432,7 @@ mod tests {
             ollama_endpoint: None,
             task_ids: vec![],
             skip_tested: false,
+            allow_external_personal_tasks: false,
         };
         let auto_resolved = resolve_arena_targets(&auto_req, &installed, "http://127.0.0.1:11434").unwrap();
         assert_eq!(auto_resolved.len(), 2);
@@ -4367,6 +4453,7 @@ mod tests {
             ollama_endpoint: Some("http://127.0.0.1:11434/v1".into()),
             task_ids: vec![],
             skip_tested: false,
+            allow_external_personal_tasks: false,
         };
         let r_local = resolve_arena_targets(&typed_local, &installed, "http://127.0.0.1:11434").unwrap();
         assert_eq!(
@@ -4385,6 +4472,7 @@ mod tests {
             ollama_endpoint: None,
             task_ids: vec![],
             skip_tested: false,
+            allow_external_personal_tasks: false,
         };
         let ambig_err = resolve_arena_targets(&ambig_req, &installed, "http://127.0.0.1:11434")
             .unwrap_err()
@@ -4406,6 +4494,7 @@ mod tests {
             ollama_endpoint: Some("http://127.0.0.1:18080/Team/v1".into()),
             task_ids: vec![],
             skip_tested: false,
+            allow_external_personal_tasks: false,
         };
         assert!(
             resolve_arena_targets(&mismatch_req, &installed, "http://127.0.0.1:18080/Other").is_err(),
@@ -4721,6 +4810,7 @@ mod tests {
                     ollama_endpoint: None,
                     task_ids: vec![],
                     skip_tested: false,
+                    allow_external_personal_tasks: false,
                 },
             )
             .await
@@ -4749,6 +4839,7 @@ mod tests {
                     ollama_endpoint: None,
                     task_ids: vec![],
                     skip_tested: false,
+                    allow_external_personal_tasks: false,
                 },
             )
             .await
@@ -5224,6 +5315,7 @@ mod tests {
                     ],
                     task_ids: vec![],
                     skip_tested: false,
+                    allow_external_personal_tasks: false,
                     ollama_endpoint: None,
                 };
                 let dedup_res = resolve_arena_targets(
@@ -5349,6 +5441,46 @@ mod tests {
                 assert!(
                     record_blind_vote(&db, "arn_c16_hist_cancel", "t1", "tie").is_ok()
                 );
+
+                // C18-H02: `resolve_codesign_repo` preserves native trailing spaces on POSIX paths!
+                assert_eq!(
+                    resolve_codesign_repo("codex", Some("/repos/project "), false, &[]),
+                    Some("/repos/project ".to_string()),
+                    "C18-H02: Native trailing spaces MUST be preserved through repo selection!"
+                );
+
+                // C18-H03: Cloud policy gates repo_dna/replay personal tasks & unisolated Gemini!
+                let mk_task = |id: &str, suite: &str, by: &str| ArenaTaskRow {
+                    id: id.into(),
+                    suite: suite.into(),
+                    title: id.into(),
+                    category: "coding".into(),
+                    prompt: "hello".into(),
+                    must_contain: vec![],
+                    must_not_contain: vec![],
+                    require_json: false,
+                    max_words: None,
+                    weight: 1,
+                    is_builtin: false,
+                    enabled: true,
+                    curated_by: by.into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+                let codex_t = ArenaResolvedTarget::Cloud {
+                    model: "codex/gpt-5".into(),
+                    provider: "codex".into(),
+                };
+                let gemini_t = ArenaResolvedTarget::Cloud {
+                    model: "gemini/default".into(),
+                    provider: "gemini".into(),
+                };
+                assert!(validate_arena_cloud_policy(&[mk_task("p1", "personal", "repo_dna")], &[codex_t.clone()], false).is_err());
+                assert!(validate_arena_cloud_policy(&[mk_task("p2", "personal", "replay")], &[codex_t.clone()], false).is_err());
+                assert!(validate_arena_cloud_policy(&[mk_task("p1", "personal", "repo_dna")], &[codex_t], true).is_ok());
+                assert!(validate_arena_cloud_policy(&[mk_task("p3", "personal", "user")], &[gemini_t], true).is_err());
+                let san = prepare_arena_cloud_prompt("oops password=p,ExampleOnly42").unwrap();
+                assert!(!san.contains("ExampleOnly42"));
             }
 
             drop(db);

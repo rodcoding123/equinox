@@ -46,6 +46,7 @@ import {
   arenaModelHistoryKey,
   ArenaSelectionState,
   buildArenaRunPayload,
+  computeArenaBlindDuelPairTally,
   computeArenaBlindTally,
   createArenaSelectionState,
   formatInstallJobFeedback,
@@ -431,7 +432,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         role: pRole,
         stack: pStack,
         language: pLang,
-        repo_path: pRepoPath.trim() ? pRepoPath.trim() : null,
+        repo_path: pRepoPath.trim() ? pRepoPath : null,
         include_replay: pIncludeReplay,
       });
       setProfileOpen(false);
@@ -456,7 +457,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     try {
       const r = await api.arenaCoDesign({
         architect: coArchitect,
-        repo_path: coRepoPath.trim() ? coRepoPath.trim() : null,
+        repo_path: coRepoPath.trim() ? coRepoPath : null,
         omit_repo: coRepoTouchedRef.current && !coRepoPath.trim(),
         focus_note: coFocusNote.trim() ? coFocusNote.trim() : null,
         language: coLang,
@@ -1471,28 +1472,15 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 duelTasks.push(t);
               }
             }
-            const eligibleDuelTasks = duelTasks.filter(
-              (tRef) =>
-                m0.tasks.some((t) => t.task_id === tRef.task_id) &&
-                m1.tasks.some((t) => t.task_id === tRef.task_id)
-            );
-            const eligibleVotesCount = eligibleDuelTasks.filter((tRef) => {
-              const v = activeRun.blind_votes?.[tRef.task_id];
-              const nv = (v ?? '').trim().toLowerCase();
-              return (
-                nv === 'tie' ||
-                resolveArenaBlindVoteMatchesTarget(v, m0, activeRun) ||
-                resolveArenaBlindVoteMatchesTarget(v, m1, activeRun)
-              );
-            }).length;
+            const pairTally = computeArenaBlindDuelPairTally(activeRun, duelPair);
             return (
             <div style={{ padding: '14px 16px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
                   <strong>{tr('Duelo Cego:', 'Blind Duel:')}</strong>{' '}
                   {tr(
-                    `leia Modelo A vs Modelo B em cada tarefa e vote no melhor resultado (${eligibleVotesCount}/${eligibleDuelTasks.length} votadas).`,
-                    `compare Model A vs Model B on each task and vote for the best answer (${eligibleVotesCount}/${eligibleDuelTasks.length} voted).`
+                    `leia Modelo A vs Modelo B em cada tarefa e vote no melhor resultado (${pairTally.eligibleVotesCount}/${pairTally.eligibleTaskIds.length} votadas).`,
+                    `compare Model A vs Model B on each task and vote for the best answer (${pairTally.eligibleVotesCount}/${pairTally.eligibleTaskIds.length} voted).`
                   )}
                 </div>
                 <button
@@ -1505,7 +1493,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </button>
               </div>
 
-              {blindReveal && blindTally.totalVotes > 0 && (
+              {blindReveal && pairTally.eligibleVotesCount > 0 && (
                 <div
                   style={{
                     padding: '10px 12px',
@@ -1527,13 +1515,13 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                     return (
                       <span key={mrKey} className="eq-pill green mono">
                         {mr.model} ({mrIsCloud ? mrBadge.label : 'Local'}):{' '}
-                        {tn(blindTally.counts[mrKey] || 0, ['vitória', 'vitórias'], ['win', 'wins'])}
+                        {tn(pairTally.counts[mrKey] || 0, ['vitória', 'vitórias'], ['win', 'wins'])}
                       </span>
                     );
                   })}
-                  {blindTally.ties > 0 && (
+                  {pairTally.ties > 0 && (
                     <span className="eq-pill gray">
-                      {tr('Empates:', 'Ties:')} {blindTally.ties}
+                      {tr('Empates:', 'Ties:')} {pairTally.ties}
                     </span>
                   )}
                 </div>
