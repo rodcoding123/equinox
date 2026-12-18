@@ -368,17 +368,23 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
+  const loadAllSeqRef = useRef(0);
+
   async function loadAll(force = false) {
+    const seq = ++loadAllSeqRef.current;
     // Keep default Map view strictly <= 2 requests; load runs & routines lazily when opened.
     const [o, topo] = await Promise.all([
       fetchCached('orch', () => api.orchestratorOverview(), { maxAgeMs: 20_000, force }).catch(() => null),
       fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 6_000, force }).catch(() => null),
     ]);
+    // M46-04: Never let an older overlapping refresh overwrite a newer 409/forced snapshot!
+    if (seq !== loadAllSeqRef.current) return;
     if (o) setOrch(o);
     if (topo) setTopology(topo);
 
     if (sub === 'automations') {
       const tsk = await fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => null);
+      if (seq !== loadAllSeqRef.current) return;
       if (tsk) setTasks(tsk.tasks);
     } else if (sub === 'runs') {
       await refreshWorkOrders(force, Math.max(30, workOrders.length || 30));

@@ -1607,7 +1607,12 @@ fn parse_git_config_value_stream(
         match ch {
             '\\' => {
                 let Some(next) = chars.next() else {
-                    return Err(());
+                    // L46-02: Match Git 2.49 EOF handling — unquoted trailing `\` at EOF ends the
+                    // value cleanly (`bare = false\` -> `false`), while quoted EOF fails closed!
+                    if in_quotes {
+                        return Err(());
+                    }
+                    break;
                 };
                 if next == '\n' {
                     // Valid backslash line continuation inside a value
@@ -1703,7 +1708,12 @@ fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
             '"' => in_quotes = !in_quotes,
             '\\' => {
                 let Some(next) = chars.next() else {
-                    return Err(());
+                    // L46-02: Match Git 2.49 EOF handling — unquoted trailing `\` at EOF ends the
+                    // value cleanly (`bare = false\` -> `false`), while quoted EOF fails closed!
+                    if in_quotes {
+                        return Err(());
+                    }
+                    break;
                 };
                 match next {
                     '"' => out.push('"'),
@@ -1982,18 +1992,6 @@ fn parse_git_config_file(
                     worktree_config_ext = Some(true);
                 }
             }
-            Some('#') | Some(';') => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                if section_kind == 1 && key.eq_ignore_ascii_case("bare") {
-                    bare = Some(true);
-                } else if section_kind == 2 && key.eq_ignore_ascii_case("worktreeconfig") {
-                    worktree_config_ext = Some(true);
-                }
-            }
             None => {
                 if section_kind == 1 && key.eq_ignore_ascii_case("bare") {
                     bare = Some(true);
@@ -2001,7 +1999,8 @@ fn parse_git_config_file(
                     worktree_config_ext = Some(true);
                 }
             }
-            // Any other character after key (e.g. `bare true` or `ba\re`) is invalid!
+            // M46-02: Valueless declarations MUST terminate at physical EOL or EOF — inline
+            // comments (`x #comment`, `x;comment`) or trailing tokens (`bare true`) fail closed!
             Some(_) => return Err(()),
         }
     }
@@ -3223,6 +3222,10 @@ mod tests {
             ("m45_cont_var_name", "[core]\n\tba\\\nre = false\n"),
             ("m45_cont_subsection", "[core \"a\\\nb\"]\n\tbare = false\n"),
             ("m45_leading_space_sec", "[ core \"x\"]\n\tbare = false\n"),
+            ("m46_valueless_hash_comment", "[core]\n\tbare = false\n[alias]\n\tx #comment\n"),
+            ("m46_valueless_semi_comment", "[core]\n\tbare = false\n[alias]\n\tx;comment\n"),
+            ("m46_valueless_worktree_comment", "[core]\n\tworktree # comment\n"),
+            ("l46_quoted_eof_backslash", "[core]\n\tbare = \"false\\"),
         ] {
             let wt = base.join(format!("wt_m43_{label}"));
             let gd = base.join(format!("gd_m43_{label}.git"));
@@ -3259,6 +3262,12 @@ mod tests {
         assert!(
             validate_linked_gitdir_file(&wt_cont, &wt_cont.join(".git")),
             "M44-01 / M44-02 / M45-02: Valid Git config with value-level `\\` continuation MUST be accepted!"
+        );
+        // L46-02: Unquoted trailing `\` at EOF without terminating newline MUST be accepted (matches Git 2.49)!
+        std::fs::write(gd_cont.join("config"), "[core]\nbare = false\\").unwrap();
+        assert!(
+            validate_linked_gitdir_file(&wt_cont, &wt_cont.join(".git")),
+            "L46-02: Unquoted trailing backslash at EOF (`bare = false\\`) MUST be accepted!"
         );
 
         // M43-02a: Linked worktree attached to a bare common repo -> ACCEPTED (matches Git 2.49!)

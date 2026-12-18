@@ -2224,18 +2224,45 @@ async fn get_master_dispatch_queue(
     }
 }
 
-/// H39-02 + H40-01 + CL-L39-03: Explicit operator recovery endpoint to re-arm a message whose prior
-/// Relay delivery ended in `'uncertain_timeout'` or `'failed_after_handoff'`, persisting durable
+#[derive(Deserialize, Default)]
+struct RearmMessageBody {
+    #[serde(default)]
+    expected_generation: Option<i64>,
+}
+
+/// H39-02 + H40-01 + M46-01 + CL-L39-03: Explicit operator recovery endpoint to re-arm a message
+/// whose prior Relay delivery ended in `'uncertain_timeout'` / `'failed_after_handoff'`, OR an
+/// ownerless ambiguous staged legacy mission with matching `expected_generation`, persisting durable
 /// rearm provenance AND clearing live Watchdog promotion/cooldown state immediately after commit!
 async fn rearm_orchestrator_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    match crate::master_relay::rearm_message_delivery_and_clear_watchdog(&state.db, &state.tx, &id) {
+    let expected_generation = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        match serde_json::from_slice::<RearmMessageBody>(&body) {
+            Ok(parsed) => parsed.expected_generation,
+            Err(e) => {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!("Corpo JSON inválido para `/rearm`: {e}"),
+                )
+                .into_response();
+            }
+        }
+    };
+    match crate::master_relay::rearm_message_delivery_and_clear_watchdog_with_expected(
+        &state.db,
+        &state.tx,
+        &id,
+        expected_generation,
+    ) {
         Ok(true) => Json(json!({ "ok": true, "rearmed": true, "message_id": id })).into_response(),
         Ok(false) => err_json(
             StatusCode::CONFLICT,
-            "Mensagem não está em estado elegível para rearmamento (`uncertain_timeout` ou `failed_after_handoff`).".to_string(),
+            "Mensagem não está em estado elegível para rearmamento (`uncertain_timeout`, `failed_after_handoff`, ou legado ambíguo com `expected_generation` correspondente).".to_string(),
         )
         .into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
