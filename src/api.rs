@@ -2124,6 +2124,8 @@ async fn send_orchestrator_message(
 #[derive(Deserialize)]
 struct AckMsgBody {
     status: Option<String>,
+    #[serde(default)]
+    session_claim_token: Option<String>,
 }
 
 async fn ack_orchestrator_message(
@@ -2132,10 +2134,20 @@ async fn ack_orchestrator_message(
     Json(body): Json<AckMsgBody>,
 ) -> impl IntoResponse {
     let st = body.status.as_deref().unwrap_or("ack");
-    match state.db.mark_agent_message_status(&id, st) {
-        Ok(ok) => {
+    match state.db.mark_agent_message_status_authorized(
+        &id,
+        st,
+        body.session_claim_token.as_deref(),
+    ) {
+        Ok(crate::db::MarkMessageStatusOutcome::Updated) => {
             crate::master_relay::sync_urgent_inbox_disk_cache(&state.db);
-            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Ok(crate::db::MarkMessageStatusOutcome::NotFound) => {
+            (StatusCode::OK, Json(json!({ "ok": false }))).into_response()
+        }
+        Ok(crate::db::MarkMessageStatusOutcome::ProtectedDeliveryConflict(reason)) => {
+            err_json(StatusCode::CONFLICT, reason)
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

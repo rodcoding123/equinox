@@ -1494,8 +1494,9 @@ enum CoreWorktreeConfig {
     Ambiguous,
 }
 
-/// M40-04: Strips unquoted inline Git config comments (`#` or `;`) matching git-config(1) syntax.
-fn strip_git_config_inline_comment(line: &str) -> &str {
+/// M40-04 + M42-04: Strips unquoted inline Git config comments (`#` or `;`) matching git-config(1),
+/// failing closed (`Err(())`) on unterminated double quotes or dangling escape at end of line!
+fn strip_git_config_inline_comment(line: &str) -> std::result::Result<&str, ()> {
     let mut in_quotes = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
@@ -1504,20 +1505,61 @@ fn strip_git_config_inline_comment(line: &str) -> &str {
             continue;
         }
         match ch {
-            '\\' if in_quotes => escaped = true,
+            '\\' => escaped = true,
             '"' => in_quotes = !in_quotes,
-            '#' | ';' if !in_quotes => return &line[..idx],
+            '#' | ';' if !in_quotes => return Ok(&line[..idx]),
             _ => {}
         }
     }
-    line
+    if in_quotes || escaped {
+        return Err(());
+    }
+    Ok(line)
 }
 
-/// M41-04: Parses a Git-compatible boolean value (`git-config(1)`):
+/// M42-04: Parses and unquotes a Git config value (preserving characters inside balanced `"..."`,
+/// decoding `\"`, `\\`, `\n`, `\t`, `\b`, and failing closed on unterminated quotes/escapes).
+fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
+    let s = raw.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut in_quotes = false;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(());
+                };
+                match next {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\x08'),
+                    other => {
+                        if in_quotes {
+                            return Err(());
+                        }
+                        out.push(other);
+                    }
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(());
+    }
+    Ok(out)
+}
+
+/// M41-04 + M42-04: Parses a Git-compatible boolean value (`git-config(1)`):
 /// - Valueless declaration (`bare` without `=`) -> `Ok(true)` (handled by caller)
 /// - `true | yes | on` (case-insensitive) -> `Ok(true)`
 /// - `false | no | off | ""` (case-insensitive) -> `Ok(false)`
-/// - Integer literals (`0` -> `false`, non-zero -> `true`)
+/// - Signed decimal or `0x`/`0X` hex integers with optional `k`/`m`/`g` suffix (`0x1` -> `true`,
+///   `0k` -> `false`, `1m` -> `true`)
 /// - Unrecognized values -> `Err(())` (fail closed!)
 fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
     let trimmed = val.trim();
@@ -1534,53 +1576,86 @@ fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
     {
         return Ok(true);
     }
-    if let Ok(num) = trimmed.parse::<i64>() {
-        return Ok(num != 0);
+    // Optional leading sign + optional single trailing scale unit (`k`/`m`/`g`) + dec or `0x` hex!
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let _ = neg;
+    if rest.is_empty() {
+        return Err(());
     }
-    Err(())
+    let (digits_part, _has_unit) = match rest.as_bytes().last().copied() {
+        Some(b'k' | b'K' | b'm' | b'M' | b'g' | b'G') if rest.len() > 1 => {
+            (&rest[..rest.len() - 1], true)
+        }
+        _ => (rest, false),
+    };
+    let parsed_u128 = if let Some(hex) = digits_part
+        .strip_prefix("0x")
+        .or_else(|| digits_part.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return Err(());
+        }
+        u128::from_str_radix(hex, 16).map_err(|_| ())?
+    } else {
+        digits_part.parse::<u128>().map_err(|_| ())?
+    };
+    Ok(parsed_u128 != 0)
 }
 
-/// M38-04 + M39-04 + M40-04 + M41-04 + CL-L38-04: Parses ALL `[core] worktree = <path>` and
-/// `[core] bare` declarations in `<git_dir>/config`, honoring inline `#`/`;` comments on section
-/// headers & values, ALL Git boolean forms (`bare`, `bare = on`, `bare = yes`, `bare = 1`, etc.),
-/// failing closed on non-NotFound config read/parse errors, and rejecting conflicting `worktree`!
+/// M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + CL-L38-04: Parses ALL `[core] worktree = <path>`
+/// and `[core] bare` declarations in `<git_dir>/config`, honoring UTF-8 BOM, inline `#`/`;`
+/// comments, same-line `[core] bare = true`, ALL Git boolean forms (`bare`, `on`, `0x1`, `0k`),
+/// strict quote/escape validation, failing closed on non-NotFound config read/parse errors, and
+/// rejecting conflicting `worktree`!
 fn parse_git_config_core_worktree_and_bare(
     git_dir: &Path,
 ) -> std::result::Result<(CoreWorktreeConfig, bool), ()> {
     let cfg_path = git_dir.join("config");
-    let raw = match std::fs::read_to_string(&cfg_path) {
+    let raw_full = match std::fs::read_to_string(&cfg_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((CoreWorktreeConfig::None, false));
         }
         Err(_) => return Err(()),
     };
+    let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
     let mut in_core = false;
     let mut is_bare = false;
     let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
     for line in raw.lines() {
-        let stripped = strip_git_config_inline_comment(line).trim();
+        let stripped = strip_git_config_inline_comment(line)?.trim();
         if stripped.is_empty() {
             continue;
         }
-        if stripped.starts_with('[') && stripped.ends_with(']') {
-            let section = stripped[1..stripped.len() - 1].trim();
+        // M42-04: Support both standalone `[core]` AND same-line `[core] bare = true`!
+        let mut remainder = stripped;
+        while remainder.starts_with('[') {
+            let Some(close_idx) = remainder.find(']') else {
+                return Err(());
+            };
+            let section = remainder[1..close_idx].trim();
             in_core = section.eq_ignore_ascii_case("core");
+            remainder = remainder[close_idx + 1..].trim();
+        }
+        if remainder.is_empty() || !in_core {
             continue;
         }
-        if !in_core {
-            continue;
-        }
-        if let Some((k, v)) = stripped.split_once('=') {
+        if let Some((k, v)) = remainder.split_once('=') {
             let key = k.trim();
-            let val = v.trim().trim_matches('"');
+            let val = unquote_git_config_value(v)?;
             if key.eq_ignore_ascii_case("bare") {
-                is_bare = parse_git_config_bool(val)?;
+                is_bare = parse_git_config_bool(&val)?;
             } else if key.eq_ignore_ascii_case("worktree") {
                 if val.is_empty() {
                     return Ok((CoreWorktreeConfig::Ambiguous, is_bare));
                 }
-                let wp = Path::new(val);
+                let wp = Path::new(&val);
                 let resolved = if wp.is_absolute() {
                     wp.to_path_buf()
                 } else {
@@ -1600,7 +1675,7 @@ fn parse_git_config_core_worktree_and_bare(
                     }
                 }
             }
-        } else if stripped.eq_ignore_ascii_case("bare") {
+        } else if remainder.eq_ignore_ascii_case("bare") {
             // M41-04: Git treats valueless boolean key `bare` (no `=`) as `true`!
             is_bare = true;
         }
@@ -1648,10 +1723,13 @@ fn validate_git_dir_entry(checkout_root: &Path, dot_git: &Path) -> bool {
     }
 }
 
-/// M37-01 + M38-04 + M41-03: Validates that `git_dir` contains real Git administrative structure:
+/// M37-01 + M38-04 + M41-03 + M42-03: Validates that `git_dir` contains real Git administrative
+/// structure:
 /// - Must be an existing directory with a syntactically valid `HEAD` file (`ref: refs/...` or SHA)
-/// - Either a main/submodule Git dir (`objects/` directory present) OR a linked worktree Git dir
-///   whose non-redirected `commondir` resolves to an existing directory containing `objects/`!
+/// - Whenever `commondir` exists, it MUST be validated FIRST (local `objects/` NEVER short-circuits
+///   a redirected or malformed `commondir`!): non-redirected regular file resolving to a
+///   non-redirected directory containing a non-redirected `objects/` dir!
+/// - Only when `commondir` is absent: requires non-redirected `objects/` directory directly.
 fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
     if !git_dir.is_dir() {
         return false;
@@ -1666,34 +1744,36 @@ fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
     if !is_valid_git_head_content(&head_raw) {
         return false;
     }
-    if git_dir.join("objects").is_dir() {
-        return true;
-    }
     let commondir_file = git_dir.join("commondir");
-    if commondir_file.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
-            if let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                let common_p = Path::new(first);
-                let resolved_common = if common_p.is_absolute() {
-                    common_p.to_path_buf()
-                } else {
-                    git_dir.join(common_p)
-                };
-                if path_resolves_without_leaf_redirect(&resolved_common)
-                    && resolved_common.join("objects").is_dir()
-                {
-                    return true;
-                }
-            }
+    if commondir_file.symlink_metadata().is_ok() {
+        // M42-03: If `commondir` is present, validate it strictly BEFORE checking `objects/`!
+        if !commondir_file.is_file() || !path_resolves_without_leaf_redirect(&commondir_file) {
+            return false;
         }
+        let Ok(raw) = std::fs::read_to_string(&commondir_file) else {
+            return false;
+        };
+        let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let common_p = Path::new(first);
+        let resolved_common = if common_p.is_absolute() {
+            common_p.to_path_buf()
+        } else {
+            git_dir.join(common_p)
+        };
+        let common_objects = resolved_common.join("objects");
+        return path_resolves_without_leaf_redirect(&resolved_common)
+            && common_objects.is_dir()
+            && path_resolves_without_leaf_redirect(&common_objects);
     }
-    false
+    let local_objects = git_dir.join("objects");
+    local_objects.is_dir() && path_resolves_without_leaf_redirect(&local_objects)
 }
 
-/// M37-01 + M38-04 + M41-03 + M41-04 + CL-L38-04: Validates a `.git` gitdir pointer file AND
-/// enforces checkout ownership for BOTH linked worktrees (`commondir` + `gitdir` back-pointer
-/// referencing THIS checkout's `.git` file) AND submodule / separate-git-dir pointers (rejecting
-/// symlink/junction admin dirs, bare repositories, unreadable configs, and hijacked foreign `.git`!).
+/// M37-01 + M38-04 + M41-03 + M41-04 + M42-04 + CL-L38-04: Validates a `.git` gitdir pointer file
+/// AND enforces checkout ownership, config integrity, and bare-repository rejection across BOTH
+/// linked worktrees (`commondir` + `gitdir` back-pointer) AND submodule / separate-git-dir pointers!
 fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
     // M40-04: Reject symlinked `.git` files so `/Fake/.git -> /Real/.git` can never satisfy
     // canonicalized back-pointer ownership checks!
@@ -1722,10 +1802,21 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
     if !is_valid_git_admin_dir(&resolved) {
         return false;
     }
+    // M42-04: Validate `<resolved>/config` (rejecting unreadable/malformed config or `bare = true`)
+    // BEFORE accepting EITHER linked-worktree Case A OR separate-git-dir Case B!
+    let Ok((wt_cfg, is_bare)) = parse_git_config_core_worktree_and_bare(&resolved) else {
+        return false;
+    };
+    if is_bare {
+        return false;
+    }
     // Case A: Linked worktree admin dir (`commondir` or `gitdir` back-pointer must reference THIS
     // non-symlink checkout `.git` file!).
     let back_ptr_file = resolved.join("gitdir");
     if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
+        if let CoreWorktreeConfig::Ambiguous = wt_cfg {
+            return false;
+        }
         let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
             return false;
         };
@@ -1747,18 +1838,10 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
         return actual_canon == expected_canon;
     }
     // Case B (M38-04 + M39-04 + M40-04 + M41-04 + CL-L38-04):
-    // - Fail closed on unreadable/corrupt Git config OR any bare repository (`bare`, `bare = on`,
-    //   `bare = true`, etc.) BEFORE accepting any worktree ownership branch!
     // - If `[core] worktree` is configured, it MUST uniquely resolve back to `worktree_root`.
     // - If `[core] worktree` is absent (e.g. `git init --separate-git-dir=/path/sep.git`), allow
     //   ONLY genuine non-bare separate git directories (NOT another checkout's main `.git` dir and
     //   NOT inside another checkout's `.git/` admin tree!).
-    let Ok((wt_cfg, is_bare)) = parse_git_config_core_worktree_and_bare(&resolved) else {
-        return false;
-    };
-    if is_bare {
-        return false;
-    }
     match wt_cfg {
         CoreWorktreeConfig::Unique(cfg_wt) => {
             let (Ok(expected_wt), Ok(actual_wt)) = (
@@ -2580,32 +2663,62 @@ mod tests {
             "Positive control: genuine non-bare separate-git-dir must pass"
         );
 
-        // 2) M41-04: ALL valid Git bare boolean forms MUST be rejected (including with matching core.worktree!)
-        for (label, cfg_body) in [
-            ("bare = on", "[core]\n\tbare = on\n"),
-            ("valueless bare", "[core]\n\tbare\n"),
-            ("bare = yes", "[core]\n\tbare = yes\n"),
-            ("bare = 2", "[core]\n\tbare = 2\n"),
+        // 2) M41-04 + M42-04 + L42-02: ALL valid Git bare boolean forms (including same-line
+        //    `[core] bare = true`, UTF-8 BOM, hex `0x1`, unterminated `"false`, AND matching own
+        //    `worktree = <wt>`!) MUST be rejected, while `bare = 0k` (false) passes!
+        let wt_0k = base.join("wt_bare_0k");
+        let gd_0k = base.join("gd_bare_0k.git");
+        std::fs::create_dir_all(&wt_0k).unwrap();
+        std::fs::create_dir_all(gd_0k.join("objects")).unwrap();
+        std::fs::write(gd_0k.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(gd_0k.join("config"), "[core]\n\tbare = 0k\n").unwrap();
+        std::fs::write(wt_0k.join(".git"), format!("gitdir: {}\n", gd_0k.display())).unwrap();
+        assert!(
+            validate_linked_gitdir_file(&wt_0k, &wt_0k.join(".git")),
+            "M42-04: Git treats `bare = 0k` as false; non-bare separate git dir must pass"
+        );
+
+        let bare_cases: Vec<(&str, Box<dyn Fn(&Path) -> String>)> = vec![
+            ("bare = on", Box::new(|_| "[core]\n\tbare = on\n".into())),
+            ("valueless bare", Box::new(|_| "[core]\n\tbare\n".into())),
+            ("bare = yes", Box::new(|_| "[core]\n\tbare = yes\n".into())),
+            ("bare = 2", Box::new(|_| "[core]\n\tbare = 2\n".into())),
+            ("bare = 0x1", Box::new(|_| "[core]\n\tbare = 0x1\n".into())),
+            ("same-line core bare", Box::new(|_| "[core] bare = true\n".into())),
+            ("UTF-8 BOM bare", Box::new(|_| "\u{FEFF}[core]\n\tbare = true\n".into())),
+            ("unterminated quote", Box::new(|_| "[core]\n\tbare = \"false\n".into())),
             (
-                "bare = true with matching worktree",
-                &format!("[core]\n\tbare = true\n\tworktree = {}\n", wt_ok.display().to_string().replace('\\', "/")),
+                "bare = true with OWN matching worktree",
+                Box::new(|wt| {
+                    format!(
+                        "[core]\n\tbare = true\n\tworktree = {}\n",
+                        wt.display().to_string().replace('\\', "/")
+                    )
+                }),
             ),
             (
-                "valueless bare with matching worktree",
-                &format!("[core]\n\tbare\n\tworktree = {}\n", wt_ok.display().to_string().replace('\\', "/")),
+                "valueless bare with OWN matching worktree",
+                Box::new(|wt| {
+                    format!(
+                        "[core]\n\tbare\n\tworktree = {}\n",
+                        wt.display().to_string().replace('\\', "/")
+                    )
+                }),
             ),
-            ("invalid boolean fails closed", "[core]\n\tbare = maybe\n"),
-        ] {
-            let wt = base.join(format!("wt_{}", label.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
-            let gd = base.join(format!("gd_{}.git", label.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
+            ("invalid boolean fails closed", Box::new(|_| "[core]\n\tbare = maybe\n".into())),
+        ];
+        for (label, mk_cfg) in bare_cases {
+            let slug = label.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let wt = base.join(format!("wt_{slug}"));
+            let gd = base.join(format!("gd_{slug}.git"));
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::create_dir_all(gd.join("objects")).unwrap();
             std::fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-            std::fs::write(gd.join("config"), cfg_body).unwrap();
+            std::fs::write(gd.join("config"), mk_cfg(&wt)).unwrap();
             std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
             assert!(
                 !validate_linked_gitdir_file(&wt, &wt.join(".git")),
-                "M41-04: `{label}` MUST be rejected!"
+                "M41-04 / M42-04: `{label}` MUST be rejected!"
             );
         }
 
@@ -2622,7 +2735,8 @@ mod tests {
             "M41-04: Non-NotFound config read error MUST fail closed!"
         );
 
-        // 4) M41-03: Regular `.git` pointer file targeting a junction/symlinked administrative dir MUST be rejected!
+        // 4) M41-03 + M42-03: Regular `.git` pointer file targeting a junction/symlinked admin dir
+        //    OR a linked admin dir with BOTH local `objects/` AND redirected `commondir` MUST be rejected!
         let wt_junc = base.join("wt_junc");
         let junc_admin = base.join("junc_admin.git");
         std::fs::create_dir_all(&wt_junc).unwrap();
@@ -2651,6 +2765,35 @@ mod tests {
         assert!(
             !validate_linked_gitdir_file(&wt_junc, &wt_junc.join(".git")),
             "M41-03: `.git` pointer targeting a symlink/junction admin directory MUST be rejected!"
+        );
+
+        // M42-03: Local `objects/` MUST NOT short-circuit a redirected `commondir`!
+        let wt_obj_cd = base.join("wt_obj_commondir");
+        let gd_obj_cd = base.join("gd_obj_commondir");
+        std::fs::create_dir_all(&wt_obj_cd).unwrap();
+        std::fs::create_dir_all(gd_obj_cd.join("objects")).unwrap();
+        std::fs::write(gd_obj_cd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(gd_obj_cd.join("commondir"), format!("{}\n", junc_admin.display())).unwrap();
+        std::fs::write(gd_obj_cd.join("gitdir"), format!("{}\n", wt_obj_cd.join(".git").display())).unwrap();
+        std::fs::write(wt_obj_cd.join(".git"), format!("gitdir: {}\n", gd_obj_cd.display())).unwrap();
+        assert!(
+            !validate_linked_gitdir_file(&wt_obj_cd, &wt_obj_cd.join(".git")),
+            "M42-03: Local `objects/` MUST NOT bypass redirected `commondir` validation!"
+        );
+
+        // M42-04: Linked worktree back-pointer branch MUST also reject `bare = true` in admin config!
+        let wt_linked_bare = base.join("wt_linked_bare");
+        let gd_linked_bare = base.join("gd_linked_bare");
+        std::fs::create_dir_all(&wt_linked_bare).unwrap();
+        std::fs::create_dir_all(&gd_linked_bare).unwrap();
+        std::fs::write(gd_linked_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(gd_linked_bare.join("commondir"), format!("{}\n", sep_ok.display())).unwrap();
+        std::fs::write(gd_linked_bare.join("gitdir"), format!("{}\n", wt_linked_bare.join(".git").display())).unwrap();
+        std::fs::write(gd_linked_bare.join("config"), "[core] bare = true\n").unwrap();
+        std::fs::write(wt_linked_bare.join(".git"), format!("gitdir: {}\n", gd_linked_bare.display())).unwrap();
+        assert!(
+            !validate_linked_gitdir_file(&wt_linked_bare, &wt_linked_bare.join(".git")),
+            "M42-04: Linked worktree admin dir with `[core] bare = true` MUST be rejected!"
         );
 
         let _ = std::fs::remove_dir_all(&base);

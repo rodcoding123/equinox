@@ -691,12 +691,21 @@ async fn dispatch_tool_call(
             let provider = args.get("provider").and_then(|v| v.as_str());
             let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
             let mark_read = args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(false);
+            let session_claim_token = args.get("session_claim_token").and_then(|v| v.as_str());
             let msgs = db
                 .list_agent_messages(provider, unread_only, 20)
                 .map_err(|e| (-32000, e.to_string()))?;
             if mark_read {
                 for m in &msgs {
-                    let _ = db.mark_agent_message_status(&m.id, "read");
+                    // H42-01: Never silently consume reserved Relay deliveries via generic inbox
+                    // `mark_read`; authorized collector tokens or non-reserved notes still update!
+                    if let Err(e) = db.mark_agent_message_status_authorized(
+                        &m.id,
+                        "read",
+                        session_claim_token,
+                    ) {
+                        tracing::warn!(msg_id = %m.id, error = %e, "Failed to mark inbox message read");
+                    }
                 }
                 crate::master_relay::sync_urgent_inbox_disk_cache(db);
             }
@@ -1580,7 +1589,12 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "provider": { "type": "string" },
-                    "unread_only": { "type": "boolean" }
+                    "unread_only": { "type": "boolean" },
+                    "mark_read": { "type": "boolean" },
+                    "session_claim_token": {
+                        "type": "string",
+                        "description": "Optional relay collector ownership token (`clm_...`) required to mark a protected `antigravity_queue` delivery read."
+                    }
                 }
             }
         },
