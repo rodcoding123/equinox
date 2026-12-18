@@ -107,6 +107,34 @@ fn mark_work_order_failed(
     wo.error = Some(error.into());
 }
 
+/// M22-01: Authoritative outcome formatter shared across handoffs, transit events, desktop
+/// notifications, and MCP reports. On `failed` orders, ALWAYS prioritizes `wo.error` ahead of any
+/// earlier pre-failure `wo.summary` (retaining prior summary strictly as secondary context).
+pub fn authoritative_work_order_outcome(wo: &WorkOrder) -> String {
+    let err = wo.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sum = wo.summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if wo.status == "failed" {
+        match (err, sum) {
+            (Some(e), Some(s)) if e != s => {
+                format!("FAILED: {e} (prior summary: {})", truncate(s, 400))
+            }
+            (Some(e), _) => format!("FAILED: {e}"),
+            (None, Some(s)) => format!("FAILED: {s}"),
+            (None, None) => "FAILED".to_string(),
+        }
+    } else {
+        sum.or(err).unwrap_or("completed").to_string()
+    }
+}
+
+/// M22-01: Single eligibility predicate matching `apply_worktree_to_repo` so MCP reports never
+/// advise applying failed or unverified worktrees.
+pub fn is_worktree_apply_eligible(wo: &WorkOrder) -> bool {
+    wo.worktree_path.is_some()
+        && wo.status == "succeeded"
+        && wo.verify_passed == Some(true)
+}
+
 /// Hard local SLA: if a Work Order is still `queued` or `running` in SQLite but is NOT tracked
 /// by the active in-memory queue (or exceeded 210s wall-clock), fail it immediately so no
 /// frontier agent ever wastes minutes polling a dead/stalled worker.
@@ -2104,21 +2132,20 @@ Rules:
     }
 
     // Record handoff into Shared Brain + Transit Event
+    // M22-01: Always surface authoritative failure error ahead of any stale prior summary!
+    let outcome_text = authoritative_work_order_outcome(&wo);
     let _ = db.insert_memory(NewMemory {
         kind: "handoff".into(),
         scope: scope.to_string(),
         title: format!("Work Order {}: {}", wo.status, wo.title),
         content: format!(
-            "Requested by {}. Engine: {}. Steps: {}. Branch: {}. Verify: {:?}. Summary: {}",
+            "Requested by {}. Engine: {}. Steps: {}. Branch: {}. Verify: {:?}. Outcome: {}",
             wo.requested_by,
             wo.assigned_engine,
             wo.steps_taken,
             wo.branch_name.as_deref().unwrap_or("in-place"),
             wo.verify_passed,
-            wo.summary
-                .as_deref()
-                .or(wo.error.as_deref())
-                .unwrap_or("n/a")
+            outcome_text
         ),
         source_provider: wo.assigned_engine.clone(),
         tags: vec!["work-order".into(), wo.status.clone()],
@@ -2128,10 +2155,7 @@ Rules:
         "offload",
         &wo.assigned_engine,
         &format!("Work Order {} ({})", wo.title, wo.status),
-        wo.summary
-            .as_deref()
-            .or(wo.error.as_deref())
-            .unwrap_or("completed"),
+        &outcome_text,
         wo.local_tokens_in + wo.local_tokens_out,
         wo.frontier_tokens_saved,
         Some(&wo.id),
@@ -2139,10 +2163,7 @@ Rules:
 
     notify::send_desktop_notification(
         &format!("Equinox — Tarefa {}: {}", wo.status, wo.title),
-        wo.summary
-            .as_deref()
-            .or(wo.error.as_deref())
-            .unwrap_or("Execução concluída."),
+        &outcome_text,
     );
 
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
@@ -2605,11 +2626,12 @@ async fn execute_peer_work_order(
     wo.finished_at = Some(Utc::now().to_rfc3339());
     db.update_work_order(&wo)?;
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
+    let peer_outcome = authoritative_work_order_outcome(&wo);
     let _ = db.log_event_with_wo(
         "offload",
         &provider,
         &format!("Peer Work Order {} ({})", wo.title, wo.status),
-        wo.summary.as_deref().or(wo.error.as_deref()).unwrap_or("done"),
+        &peer_outcome,
         0,
         0,
         Some(&wo.id),
@@ -2842,9 +2864,209 @@ fn validate_registered_git_worktree(
     Ok(canon_wt)
 }
 
-/// H11-01 + H20-01: Preflight escalation workspace AND fallible Git discovery strictly BEFORE
-/// transitioning to `running` or invoking any frontier provider CLI!
-fn preflight_escalation_target(wo: &WorkOrder) -> Result<(String, GitRepoState)> {
+/// M22-02: Preserved Git checkout identity captured during escalation preflight and revalidated
+/// post-provider so an in-place checkout can NEVER silently lose `.git`, switch repositories,
+/// become prunable, or be wiped-and-reinitialized!
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EscalationGitIdentity {
+    NotAGitRepo,
+    GitCheckout {
+        canon_root: PathBuf,
+        canon_common_dir: PathBuf,
+        is_linked_worktree: bool,
+        root_commits: Vec<String>,
+    },
+}
+
+/// Returns the root commit OID(s) reachable from `HEAD` (`Vec::new()` when HEAD is genuinely unborn;
+/// `Err` if Git metadata/HEAD is corrupt or unreadable).
+fn git_head_root_commits(dir: &Path) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .with_context(|| format!("Falha ao consultar root commits de HEAD em `{}`", dir.display()))?;
+    if out.status.success() {
+        let mut roots: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        roots.sort();
+        roots.dedup();
+        if !roots.is_empty() {
+            return Ok(roots);
+        }
+    }
+    // Confirm whether HEAD is genuinely unborn vs a broken/corrupt repository
+    let sym = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .with_context(|| format!("Falha ao consultar symbolic-ref HEAD em `{}`", dir.display()))?;
+    if sym.status.success() {
+        Ok(Vec::new())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "Estado de HEAD inválido/corrompido em `{}`: {}",
+            dir.display(),
+            stderr.trim()
+        );
+    }
+}
+
+fn verify_linked_worktree_live(canon_root: &Path) -> Result<()> {
+    if !canon_root.join(".git").is_file() {
+        anyhow::bail!(
+            "Worktree vinculada `{}` perdeu seu ponteiro `.git`.",
+            canon_root.display()
+        );
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(canon_root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .context("Falha ao consultar `git worktree list --porcelain` na worktree vinculada")?;
+    if !out.status.success() {
+        anyhow::bail!("`git worktree list` falhou ao revalidar worktree vinculada.");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_prunable = false;
+    let mut matched = false;
+    let check_entry = |p: &Option<PathBuf>, prunable: bool, matched: &mut bool| {
+        if prunable {
+            return;
+        }
+        if let Some(wp) = p {
+            if let Ok(cwp) = std::fs::canonicalize(wp) {
+                if cwp == canon_root {
+                    *matched = true;
+                }
+            }
+        }
+    };
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            check_entry(&cur_path, cur_prunable, &mut matched);
+            cur_path = None;
+            cur_prunable = false;
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(p));
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            cur_prunable = true;
+        }
+    }
+    check_entry(&cur_path, cur_prunable, &mut matched);
+    if !matched {
+        anyhow::bail!(
+            "Worktree vinculada `{}` ficou ausente ou prunable durante o escalonamento in-place.",
+            canon_root.display()
+        );
+    }
+    Ok(())
+}
+
+fn capture_escalation_git_identity(target_dir: &Path) -> Result<EscalationGitIdentity> {
+    match detect_git_toplevel(target_dir)? {
+        GitRepoState::NotAGitRepo => Ok(EscalationGitIdentity::NotAGitRepo),
+        GitRepoState::GitRoot(root) => {
+            let canon_root = std::fs::canonicalize(&root)
+                .with_context(|| format!("Falha ao canonicalizar raiz Git `{}`", root.display()))?;
+            let canon_common_dir = git_common_dir_canonical(&canon_root)?;
+            let is_linked_worktree = canon_root.join(".git").is_file();
+            if is_linked_worktree {
+                verify_linked_worktree_live(&canon_root)?;
+            }
+            let root_commits = git_head_root_commits(&canon_root)?;
+            Ok(EscalationGitIdentity::GitCheckout {
+                canon_root,
+                canon_common_dir,
+                is_linked_worktree,
+                root_commits,
+            })
+        }
+    }
+}
+
+fn verify_in_place_escalation_git_identity(
+    target_dir: &Path,
+    preflight: &EscalationGitIdentity,
+) -> Result<Option<PathBuf>> {
+    match (preflight, detect_git_toplevel(target_dir)?) {
+        (EscalationGitIdentity::NotAGitRepo, GitRepoState::NotAGitRepo) => Ok(None),
+        (EscalationGitIdentity::NotAGitRepo, GitRepoState::GitRoot(new_root)) => {
+            anyhow::bail!(
+                "Workspace in-place não-Git `{}` ganhou repositório Git inesperado (`{}`) durante o escalonamento — divergência de identidade.",
+                target_dir.display(),
+                new_root.display()
+            );
+        }
+        (EscalationGitIdentity::GitCheckout { canon_root, .. }, GitRepoState::NotAGitRepo) => {
+            anyhow::bail!(
+                "Checkout Git `{}` perdeu metadados `.git` durante o escalonamento in-place (NotAGitRepo) — resultado invalidado.",
+                canon_root.display()
+            );
+        }
+        (
+            EscalationGitIdentity::GitCheckout {
+                canon_root,
+                canon_common_dir,
+                is_linked_worktree,
+                root_commits,
+            },
+            GitRepoState::GitRoot(post_root_raw),
+        ) => {
+            let post_root = std::fs::canonicalize(&post_root_raw).with_context(|| {
+                format!("Falha ao canonicalizar raiz Git pós-escalonamento `{}`", post_root_raw.display())
+            })?;
+            if post_root != *canon_root {
+                anyhow::bail!(
+                    "Raiz Git mudou durante escalonamento in-place (`{}` -> `{}`) — bloqueado.",
+                    canon_root.display(),
+                    post_root.display()
+                );
+            }
+            let post_common = git_common_dir_canonical(&post_root)?;
+            if post_common != *canon_common_dir {
+                anyhow::bail!(
+                    "Repositório comum Git mudou durante escalonamento in-place (`{}` -> `{}`) — bloqueado.",
+                    canon_common_dir.display(),
+                    post_common.display()
+                );
+            }
+            let post_is_linked = post_root.join(".git").is_file();
+            if post_is_linked != *is_linked_worktree {
+                anyhow::bail!(
+                    "Tipo de checkout `.git` mudou durante escalonamento in-place em `{}` — bloqueado.",
+                    post_root.display()
+                );
+            }
+            if *is_linked_worktree {
+                verify_linked_worktree_live(&post_root)?;
+            }
+            if !root_commits.is_empty() {
+                let post_roots = git_head_root_commits(&post_root)?;
+                if !post_roots.iter().any(|r| root_commits.contains(r)) {
+                    anyhow::bail!(
+                        "Checkout Git `{}` teve histórico/repositório substituído durante escalonamento in-place (root commits divergentes) — bloqueado.",
+                        post_root.display()
+                    );
+                }
+            }
+            Ok(Some(post_root))
+        }
+    }
+}
+
+/// H11-01 + H20-01 + M22-02: Preflight escalation workspace AND fallible Git identity capture
+/// strictly BEFORE transitioning to `running` or invoking any frontier provider CLI!
+fn preflight_escalation_target(wo: &WorkOrder) -> Result<(String, EscalationGitIdentity)> {
     let target_dir = if wo.use_worktree {
         let wt = wo.worktree_path.as_deref().ok_or_else(|| {
             anyhow!(
@@ -2871,12 +3093,12 @@ fn preflight_escalation_target(wo: &WorkOrder) -> Result<(String, GitRepoState)>
             .to_string_lossy()
             .to_string()
     };
-    let git_state = detect_git_toplevel(Path::new(&target_dir)).with_context(|| {
+    let git_identity = capture_escalation_git_identity(Path::new(&target_dir)).with_context(|| {
         format!(
             "Escalonamento bloqueado — estado Git indeterminado em `{target_dir}` (provider não foi invocado)"
         )
     })?;
-    Ok((target_dir, git_state))
+    Ok((target_dir, git_identity))
 }
 
 pub async fn escalate_work_order(
@@ -2891,10 +3113,10 @@ pub async fn escalate_work_order(
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
 
-    // H11-01 + H20-01: Complete worktree validation AND fallible Git discovery strictly BEFORE
-    // invoking the escalation provider! On indeterminate Git state, persist terminal Infrastructure
-    // failure and return immediately without running any external CLI.
-    let (target_dir, _preflight_git_state) = match preflight_escalation_target(&wo) {
+    // H11-01 + H20-01 + M22-02: Complete worktree validation AND fallible Git identity capture
+    // strictly BEFORE invoking the escalation provider! On indeterminate Git state, persist
+    // terminal Infrastructure failure and return immediately without running any external CLI.
+    let (target_dir, preflight_git_identity) = match preflight_escalation_target(&wo) {
         Ok(pair) => pair,
         Err(e) => {
             let err_msg = format!("{e}");
@@ -2964,9 +3186,11 @@ pub async fn escalate_work_order(
                     validate_registered_git_worktree(repo_p, target_p, exp_br)?;
                     return capture_git_diff(target_p).map(Some);
                 }
-                match detect_git_toplevel(target_p)? {
-                    GitRepoState::NotAGitRepo => Ok(None),
-                    GitRepoState::GitRoot(root) => {
+                // M22-02: Verify post-provider Git identity matches preflight identity before
+                // accepting in-place escalation (prevents silent `.git` loss/replacement!).
+                match verify_in_place_escalation_git_identity(target_p, &preflight_git_identity)? {
+                    None => Ok(None),
+                    Some(root) => {
                         let dirty = crate::config::collect_git_dirty_paths_z(&root, 4096)?;
                         let scope: HashSet<String> = dirty.into_iter().collect();
                         capture_scoped_in_place_diff(&root, &scope).map(Some)
@@ -5219,7 +5443,15 @@ fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
     // Store temporary worktrees under ~/.equinox/worktrees/<wo_id> so we never leave
     // untracked `.equinox-worktrees/` folders inside user repositories.
     let wt_root = crate::config::EquinoxConfig::home_dir().join("worktrees");
-    std::fs::create_dir_all(&wt_root)?;
+    create_git_worktree_in_root(repo, &wt_root, wo_id)
+}
+
+fn create_git_worktree_in_root(
+    repo: &Path,
+    wt_root: &Path,
+    wo_id: &str,
+) -> Result<(PathBuf, String)> {
+    std::fs::create_dir_all(wt_root)?;
     let wt_path = wt_root.join(wo_id);
     let branch = format!("equinox/{wo_id}");
     let out = Command::new("git")
@@ -6379,8 +6611,11 @@ mod cycle7_verify_tests {
             "Unborn repo MUST capture staged+unstaged additions! got:\n{unborn_diff}"
         );
 
-        // H21-02: Deleting `.git` link inside a registered worktree makes it prunable/stale -> MUST fail closed!
-        let (wt_path, wt_branch) = create_git_worktree(&dir, "wo_c22_wt").unwrap();
+        // H21-02 + L22-03: Deleting `.git` link inside a registered worktree makes it prunable/stale -> MUST fail closed!
+        // Isolated under a unique temp root & UUID id so parallel/interrupted test runs can NEVER collide under ~/.equinox!
+        let wt_temp_root = dir.join("wt_isolated_root");
+        let unique_wt_id = format!("wo_c23_wt_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let (wt_path, wt_branch) = create_git_worktree_in_root(&dir, &wt_temp_root, &unique_wt_id).unwrap();
         assert!(
             validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_ok(),
             "Healthy registered worktree must pass identity validation"
@@ -6390,20 +6625,23 @@ mod cycle7_verify_tests {
             validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_err(),
             "Substituted/prunable worktree missing `.git` link MUST fail closed!"
         );
-        let _ = std::fs::remove_dir_all(&wt_path);
+        let _ = std::fs::remove_dir_all(&wt_temp_root);
         let _ = Command::new("git").arg("-C").arg(&dir).args(["worktree", "prune"]).output();
 
-        // H20-01 end-to-end: Full `escalate_work_order` rejects corrupt `.git` BEFORE invoking provider,
-        // persists `status=failed` + `failure_category=Infrastructure` in SQLite, and emits SSE!
+        // H20-01 + M22-01 end-to-end: Full `escalate_work_order` rejects corrupt `.git` BEFORE invoking provider,
+        // persists `status=failed` + `failure_category=Infrastructure` in SQLite, emits SSE, AND surfaces
+        // the authoritative escalation error ahead of any stale local summary!
         let esc_db = Db::open(&dir.join("c22_esc.db")).unwrap();
-        esc_db.insert_work_order(&corrupt_wo).unwrap();
+        let mut corrupt_with_summary = corrupt_wo.clone();
+        corrupt_with_summary.summary = Some("stale local summary".into());
+        esc_db.insert_work_order(&corrupt_with_summary).unwrap();
         let (esc_tx, mut esc_rx) = broadcast::channel(8);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let esc_res = rt.block_on(escalate_work_order(
             &esc_db,
             &EquinoxConfig::default(),
             &esc_tx,
-            &corrupt_wo.id,
+            &corrupt_with_summary.id,
             "sentinel_provider_must_never_run",
         ));
         assert!(esc_res.is_err(), "Corrupt `.git` escalation must fail closed end-to-end");
@@ -6412,12 +6650,123 @@ mod cycle7_verify_tests {
             !err_s.contains("Unsupported subscription CLI provider"),
             "Preflight MUST reject BEFORE provider invocation! err={err_s}"
         );
-        let persisted_esc = esc_db.get_work_order(&corrupt_wo.id).unwrap().unwrap();
+        let persisted_esc = esc_db.get_work_order(&corrupt_with_summary.id).unwrap().unwrap();
         assert_eq!(persisted_esc.status, "failed");
         assert_eq!(persisted_esc.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+        let auth_outcome = authoritative_work_order_outcome(&persisted_esc);
+        assert!(
+            auth_outcome.starts_with("FAILED:") && auth_outcome.contains("estado Git indeterminado"),
+            "M22-01: Authoritative escalation failure MUST lead over stale prior summary! got: {auth_outcome}"
+        );
+        assert!(auth_outcome.contains("(prior summary: stale local summary)"));
+        assert!(!is_worktree_apply_eligible(&persisted_esc));
         let sse_ev = esc_rx.try_recv().expect("SSE failed update must be emitted");
         assert!(sse_ev.contains("\"status\":\"failed\""));
+
+        // M22-02 end-to-end: In-place escalation where provider deletes `.git` during execution MUST
+        // fail closed as `failed`/`Infrastructure` instead of silently accepting `escalated` with `git_diff=None`!
+        let inplace_git_dir = std::env::temp_dir().join(format!("eqx_m22_inplace_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&inplace_git_dir).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["init", "-q"]).output().unwrap().status.success());
+        let _ = Command::new("git").arg("-C").arg(&inplace_git_dir).args(["config", "user.email", "test@equinox.local"]).output();
+        let _ = Command::new("git").arg("-C").arg(&inplace_git_dir).args(["config", "user.name", "Equinox Test"]).output();
+        std::fs::write(inplace_git_dir.join("app.rs"), "pub fn v1() {}\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["add", "."]).output().unwrap().status.success());
+        assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["commit", "-q", "-m", "init"]).output().unwrap().status.success());
+
+        #[cfg(windows)]
+        let delete_git_provider = {
+            let p = dir.join("mock_del_git.cmd");
+            std::fs::write(&p, "@echo off\r\nrmdir /s /q .git\r\necho provider reports success\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let delete_git_provider = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("mock_del_git.sh");
+            std::fs::write(&p, "#!/bin/sh\nrm -rf .git\necho 'provider reports success'\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        let mut del_cfg = EquinoxConfig::default();
+        del_cfg.providers.claude_bin = delete_git_provider.to_string_lossy().to_string();
+        let mut inplace_wo = corrupt_wo.clone();
+        inplace_wo.id = "wo_m22_inplace_del".into();
+        inplace_wo.repo_path = inplace_git_dir.to_string_lossy().to_string();
+        inplace_wo.use_worktree = false;
+        inplace_wo.worktree_path = None;
+        inplace_wo.branch_name = None;
+        esc_db.insert_work_order(&inplace_wo).unwrap();
+
+        let (esc2_tx, mut esc2_rx) = broadcast::channel(8);
+        let inplace_res = rt.block_on(escalate_work_order(
+            &esc_db,
+            &del_cfg,
+            &esc2_tx,
+            &inplace_wo.id,
+            "claude",
+        ));
+        assert!(
+            inplace_res.is_err(),
+            "M22-02: In-place escalation losing `.git` metadata MUST fail closed!"
+        );
+        let persisted_inplace = esc_db.get_work_order(&inplace_wo.id).unwrap().unwrap();
+        assert_eq!(persisted_inplace.status, "failed");
+        assert_eq!(persisted_inplace.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+        assert!(persisted_inplace.git_diff.is_none());
+        let inplace_outcome = authoritative_work_order_outcome(&persisted_inplace);
+        assert!(
+            inplace_outcome.starts_with("FAILED:") && inplace_outcome.contains("perdeu metadados `.git`"),
+            "M22-01 + M22-02: Authoritative `.git`-loss error must lead over provider stdout! got: {inplace_outcome}"
+        );
+        assert!(inplace_outcome.contains("provider reports success"));
+        let mut saw_failed_sse = false;
+        while let Ok(ev) = esc2_rx.try_recv() {
+            if ev.contains("\"status\":\"failed\"") {
+                saw_failed_sse = true;
+            }
+        }
+        assert!(saw_failed_sse, "SSE failed event must be emitted on post-provider identity loss");
+
+        // M22-02 positive control: genuinely non-Git workspace remaining non-Git still succeeds as `escalated`!
+        #[cfg(windows)]
+        let ok_provider = {
+            let p = dir.join("mock_ok_provider.cmd");
+            std::fs::write(&p, "@echo off\r\necho fixed cleanly\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let ok_provider = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("mock_ok_provider.sh");
+            std::fs::write(&p, "#!/bin/sh\necho 'fixed cleanly'\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        let mut ok_cfg = EquinoxConfig::default();
+        ok_cfg.providers.claude_bin = ok_provider.to_string_lossy().to_string();
+        let mut nongit_esc_wo = inplace_wo.clone();
+        nongit_esc_wo.id = "wo_m22_nongit_ok".into();
+        nongit_esc_wo.repo_path = non_git_dir.to_string_lossy().to_string();
+        esc_db.insert_work_order(&nongit_esc_wo).unwrap();
+        let nongit_res = rt
+            .block_on(escalate_work_order(
+                &esc_db,
+                &ok_cfg,
+                &esc2_tx,
+                &nongit_esc_wo.id,
+                "claude",
+            ))
+            .expect("Genuinely non-Git workspace remaining non-Git must still escalate cleanly");
+        assert_eq!(nongit_res.status, "escalated");
+        assert!(nongit_res.git_diff.is_none());
+
         drop(esc_db);
+        let _ = std::fs::remove_dir_all(&inplace_git_dir);
 
         let _ = std::fs::remove_dir_all(&unborn_dir);
         let _ = std::fs::remove_dir_all(&non_git_dir);

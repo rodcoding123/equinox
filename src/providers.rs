@@ -1184,6 +1184,56 @@ mod tests {
         );
         assert_ne!(args[c_idx + 1], plain_dir.to_string_lossy().to_string());
 
+        // L22-03: Also execute `run_subscription_cli` end-to-end against a mock CLI binary and
+        // observe the spawned child process's ACTUAL OS working directory!
+        #[cfg(windows)]
+        let mock_bin = {
+            let p = base.join("mock_cwd_provider.cmd");
+            std::fs::write(&p, "@echo off\r\ncd\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let mock_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = base.join("mock_cwd_provider.sh");
+            std::fs::write(&p, "#!/bin/sh\npwd -P\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.providers.claude_bin = mock_bin.to_string_lossy().to_string();
+        cfg.providers.codex_bin = mock_bin.to_string_lossy().to_string();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let canon_spaced = std::fs::canonicalize(&spaced_dir).unwrap();
+        let canon_plain = std::fs::canonicalize(&plain_dir).unwrap();
+
+        for prov in ["claude", "codex"] {
+            let out = rt
+                .block_on(run_subscription_cli(&cfg, prov, "verify cwd", Some(&spaced_str)))
+                .unwrap_or_else(|e| panic!("mock {prov} run failed: {e}"));
+            let observed_line = out
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .expect("mock CLI must print observed OS cwd");
+            let observed_canon = std::fs::canonicalize(observed_line.trim_end_matches(['\r', '\n']))
+                .unwrap_or_else(|e| panic!("failed to canonicalize observed cwd `{observed_line}`: {e}"));
+            assert_eq!(
+                observed_canon, canon_spaced,
+                "Spawned `{prov}` process MUST execute in verbatim whitespace-bearing dir!"
+            );
+            assert_ne!(
+                observed_canon, canon_plain,
+                "Spawned `{prov}` process MUST NOT trim into sibling `repo` dir!"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -308,41 +308,7 @@ async fn dispatch_tool_call(
                         .map_err(|e| (-32000, e.to_string()))?
                         .map_err(|e| (-32000, e.to_string()))?;
 
-                    let apply_hint = if completed.worktree_path.is_some() {
-                        format!(
-                            "\n- **Next step:** Review the diff below, then call `equinox_apply_work_order(work_order_id=\"{}\")` to apply cleanly and remove the temp worktree.",
-                            completed.id
-                        )
-                    } else {
-                        "\n- **Mode:** Applied directly in-place inside your workspace (no extra apply step needed).".to_string()
-                    };
-
-                    let realized_saved = crate::db::realized_work_order_tokens_saved(
-                        &completed.status,
-                        completed.verify_passed,
-                        completed.frontier_tokens_saved,
-                    );
-                    let report = format!(
-                        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}\n- Local tokens used: {} | Realized frontier tokens saved: {}{}\n\n### Summary\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
-                        completed.id,
-                        completed.status,
-                        completed.assigned_engine,
-                        completed.steps_taken,
-                        completed.max_steps,
-                        completed.worktree_path.as_deref().unwrap_or("in-place"),
-                        completed.branch_name.as_deref().unwrap_or("none"),
-                        completed.verify_passed,
-                        completed.local_tokens_in + completed.local_tokens_out,
-                        realized_saved,
-                        apply_hint,
-                        completed
-                            .summary
-                            .as_deref()
-                            .or(completed.error.as_deref())
-                            .unwrap_or("(none)"),
-                        completed.verify_output.as_deref().unwrap_or("(none)"),
-                        completed.git_diff.as_deref().unwrap_or("(no diff)")
-                    );
+                    let report = format_completed_work_order_report(&completed);
                     Ok(tool_text_ok(&report))
                 } else {
                     let cur = db.get_work_order(&wo.id).ok().flatten();
@@ -415,6 +381,15 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32000, e.to_string()))?
                 .ok_or((-32000, format!("Work order `{id}` not found")))?;
             if existing.worktree_path.is_none() {
+                if existing.status == "failed" {
+                    return Err((
+                        -32000,
+                        format!(
+                            "Work Order `{id}` failed ({}) — cannot apply failed in-place work order.",
+                            worker::authoritative_work_order_outcome(&existing)
+                        ),
+                    ));
+                }
                 return Ok(tool_text_ok(&format!(
                     "Work Order `{id}` already executed in-place inside `{}` (status: {}). Its edits are already on disk — no separate apply step is required.",
                     existing.repo_path, existing.status
@@ -1843,6 +1818,82 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
     Ok(())
 }
 
+/// M22-01: Formats the MCP `equinox_offload_task(wait=true)` report with authoritative failure
+/// precedence (failed orders ALWAYS surface `error` first and keep any earlier `summary` strictly
+/// secondary) and strict `equinox_apply_work_order` eligibility matching `apply_worktree_to_repo`.
+fn format_completed_work_order_report(completed: &crate::db::WorkOrder) -> String {
+    let apply_hint = if worker::is_worktree_apply_eligible(completed) {
+        format!(
+            "\n- **Next step:** Review the diff below, then call `equinox_apply_work_order(work_order_id=\"{}\")` to apply cleanly and remove the temp worktree.",
+            completed.id
+        )
+    } else if completed.status == "failed" {
+        "\n- **Next step:** Work Order failed — do NOT call `equinox_apply_work_order`; inspect the authoritative error below and finish directly in frontier.".to_string()
+    } else if completed.worktree_path.is_some() {
+        format!(
+            "\n- **Next step:** Worktree edits are not eligible for `equinox_apply_work_order` (requires `status=succeeded` and `verify_passed=true`; current: `{}`, verify={:?}). Review manually.",
+            completed.status, completed.verify_passed
+        )
+    } else {
+        "\n- **Mode:** Applied directly in-place inside your workspace (no extra apply step needed).".to_string()
+    };
+
+    let failure_cat_line = completed
+        .failure_category
+        .map(|cat| format!("\n- Failure category: `{cat:?}`"))
+        .unwrap_or_default();
+
+    let realized_saved = crate::db::realized_work_order_tokens_saved(
+        &completed.status,
+        completed.verify_passed,
+        completed.frontier_tokens_saved,
+    );
+
+    let outcome_section = if completed.status == "failed" {
+        let auth_err = completed
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(no error message recorded)");
+        let prior_summary = completed
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != auth_err);
+        match prior_summary {
+            Some(prev) => format!(
+                "### Authoritative Error\n{auth_err}\n\n### Prior Summary (secondary context)\n{prev}"
+            ),
+            None => format!("### Authoritative Error\n{auth_err}"),
+        }
+    } else {
+        format!(
+            "### Summary\n{}",
+            worker::authoritative_work_order_outcome(completed)
+        )
+    };
+
+    format!(
+        "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}{}\n- Local tokens used: {} | Realized frontier tokens saved: {}{}\n\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
+        completed.id,
+        completed.status,
+        completed.assigned_engine,
+        completed.steps_taken,
+        completed.max_steps,
+        completed.worktree_path.as_deref().unwrap_or("in-place"),
+        completed.branch_name.as_deref().unwrap_or("none"),
+        completed.verify_passed,
+        failure_cat_line,
+        completed.local_tokens_in + completed.local_tokens_out,
+        realized_saved,
+        apply_hint,
+        outcome_section,
+        completed.verify_output.as_deref().unwrap_or("(none)"),
+        completed.git_diff.as_deref().unwrap_or("(no diff)")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1954,6 +2005,66 @@ mod tests {
         let cur_txt = curated["result"]["content"][0]["text"].as_str().unwrap();
         assert!(cur_txt.contains("claude"));
         assert!(cur_txt.contains("JSON de contrato MCP"));
+
+        // M22-01: Failed work orders MUST prioritize authoritative error over stale prior summary
+        // and MUST NOT recommend `equinox_apply_work_order` even when `worktree_path` is present!
+        let mut failed_wt_wo = crate::db::WorkOrder {
+            id: "wo_m22_fail".into(),
+            title: "Corrupt preflight".into(),
+            spec: "fix".into(),
+            repo_path: dir.to_string_lossy().to_string(),
+            files_hint: vec![],
+            verify_cmd: None,
+            use_worktree: true,
+            worktree_path: Some(dir.join("wt").to_string_lossy().to_string()),
+            branch_name: Some("equinox/wo_m22_fail".into()),
+            requested_by: "codex".into(),
+            assigned_engine: "codex".into(),
+            escalate_to: Some("codex".into()),
+            status: "failed".into(),
+            max_steps: 6,
+            steps_taken: 2,
+            local_tokens_in: 100,
+            local_tokens_out: 50,
+            frontier_tokens_saved: 0,
+            verify_passed: Some(false),
+            verify_output: None,
+            git_diff: None,
+            summary: Some("provider reports success".into()),
+            error: Some("post-provider diff failed".into()),
+            local_model: "rnj-1:latest".into(),
+            task_category: "tests".into(),
+            duration_ms: 500,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            tool_errors: 0,
+            quality_score: 0,
+            audit_report: None,
+            verified_patch_sha256: None,
+            failure_category: Some(crate::db::WorkOrderFailureCategory::Infrastructure),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+        };
+        let fail_report = format_completed_work_order_report(&failed_wt_wo);
+        let err_pos = fail_report
+            .find("post-provider diff failed")
+            .expect("authoritative error must appear in failed MCP report");
+        let sum_pos = fail_report
+            .find("provider reports success")
+            .expect("prior summary retained as secondary context");
+        assert!(err_pos < sum_pos, "Authoritative error MUST precede stale prior summary!");
+        assert!(
+            !fail_report.contains("call `equinox_apply_work_order(work_order_id="),
+            "Failed worktree order MUST NOT recommend calling equinox_apply_work_order!"
+        );
+
+        // Eligible verified worktree order DOES recommend calling equinox_apply_work_order
+        failed_wt_wo.status = "succeeded".into();
+        failed_wt_wo.verify_passed = Some(true);
+        failed_wt_wo.error = None;
+        let ok_report = format_completed_work_order_report(&failed_wt_wo);
+        assert!(ok_report.contains("call `equinox_apply_work_order(work_order_id=\"wo_m22_fail\")`"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -107,17 +107,42 @@ fn normalize_repo_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// M19-04: Preserves leading/trailing whitespace verbatim (so `" a.ts"` never collides with `"a.ts"`)
-/// and only normalizes `\` -> `/` on Windows (preserving literal backslashes on Unix!).
-fn normalize_path_key(raw: &str) -> String {
+/// L22-02: Probes whether `repo_path` lives on a case-insensitive filesystem (zero disk writes).
+/// Checks `.git` vs `.GIT` canonical identity when available (handles case-sensitive APFS on macOS
+/// and per-directory case-sensitive NTFS on Windows!), falling back to OS default otherwise.
+pub(crate) fn repo_is_case_insensitive(repo_path: Option<&Path>) -> bool {
+    if let Some(dir) = repo_path.filter(|p| p.is_dir()) {
+        let root = crate::config::resolve_git_toplevel_path(dir).unwrap_or_else(|| dir.to_path_buf());
+        let dot_git = root.join(".git");
+        if dot_git.exists() {
+            let upper = root.join(".GIT");
+            if !upper.exists() {
+                return false;
+            }
+            if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&dot_git), std::fs::canonicalize(&upper)) {
+                return c1 == c2;
+            }
+        }
+    }
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// M19-04 + L22-02: Preserves leading/trailing whitespace verbatim (so `" a.ts"` never collides with `"a.ts"`),
+/// normalizes `\` -> `/` only on Windows, and folds ASCII case ONLY when `case_insensitive` is true
+/// (preserving exact literal case identity on case-sensitive filesystems!).
+fn normalize_path_key_with_case(raw: &str, case_insensitive: bool) -> String {
     #[cfg(windows)]
     let normalized = raw.replace('\\', "/");
     #[cfg(not(windows))]
     let normalized = raw.to_string();
-    normalized
+    let trimmed = normalized
         .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+        .trim_end_matches('/');
+    if case_insensitive {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn is_repo_wide_wildcard(norm: &str) -> bool {
@@ -203,9 +228,9 @@ fn glob_matches_path(pattern: &str, path: &str) -> bool {
     glob_matches_chars(&p_chars, &s_chars)
 }
 
-fn patterns_overlap(a: &str, b: &str) -> bool {
-    let ka = normalize_path_key(a);
-    let kb = normalize_path_key(b);
+fn patterns_overlap_with_case(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let ka = normalize_path_key_with_case(a, case_insensitive);
+    let kb = normalize_path_key_with_case(b, case_insensitive);
     if ka.is_empty() || kb.is_empty() {
         return false;
     }
@@ -247,13 +272,24 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
 
-/// M20-04 + M21-04: Authoritative literal-aware lease overlap matcher shared by lease acquisition
-/// AND parallel collision detection. Two literal filenames match ONLY on exact normalized identity
-/// (never expanding `*` or `?`!), while a glob pattern matches literal filenames one-way and
-/// matches another glob symmetrically.
-pub(crate) fn leases_overlap(a_pat: &str, a_literal: bool, b_pat: &str, b_literal: bool) -> bool {
-    let ka = normalize_path_key(a_pat);
-    let kb = normalize_path_key(b_pat);
+#[cfg(test)]
+fn patterns_overlap(a: &str, b: &str) -> bool {
+    patterns_overlap_with_case(a, b, cfg!(any(windows, target_os = "macos")))
+}
+
+/// M20-04 + M21-04 + L22-02: Authoritative literal-aware, filesystem-case-aware lease overlap matcher
+/// shared by lease acquisition AND parallel collision detection.
+/// Two literal filenames match ONLY on exact normalized identity (never expanding `*`/`?`, and
+/// preserving exact case on case-sensitive filesystems!).
+pub(crate) fn leases_overlap_with_case(
+    a_pat: &str,
+    a_literal: bool,
+    b_pat: &str,
+    b_literal: bool,
+    case_insensitive: bool,
+) -> bool {
+    let ka = normalize_path_key_with_case(a_pat, case_insensitive);
+    let kb = normalize_path_key_with_case(b_pat, case_insensitive);
     if ka.is_empty() || kb.is_empty() {
         return false;
     }
@@ -261,7 +297,7 @@ pub(crate) fn leases_overlap(a_pat: &str, a_literal: bool, b_pat: &str, b_litera
         (true, true) => ka == kb,
         (true, false) => glob_matches_path(&kb, &ka),
         (false, true) => glob_matches_path(&ka, &kb),
-        (false, false) => patterns_overlap(a_pat, b_pat),
+        (false, false) => patterns_overlap_with_case(a_pat, b_pat, case_insensitive),
     }
 }
 
@@ -342,13 +378,15 @@ pub fn acquire_file_leases(
 
     let holder_prov_cmp = req.holder_provider.clone();
     let holder_sess_cmp = holder_session.clone();
+    let case_insensitive = repo_is_case_insensitive(Some(Path::new(&req.repo_path)));
     let (acquired, raw_conflicts) = db.acquire_file_leases_atomic(candidates, |existing, cand| {
         normalize_repo_key(&existing.repo_path) == repo_norm
-            && leases_overlap(
+            && leases_overlap_with_case(
                 &existing.file_pattern,
                 existing.is_literal,
                 &cand.file_pattern,
                 cand.is_literal,
+                case_insensitive,
             )
             && !(existing.holder_provider.eq_ignore_ascii_case(&holder_prov_cmp)
                 && existing.holder_session == holder_sess_cmp)
@@ -2077,6 +2115,25 @@ mod lease_wildcard_tests {
         )
         .unwrap();
         assert_eq!(r_glob_star.conflicts.len(), 1, "Manual glob `*` must still conflict with literal leases");
+
+        // L22-02: Preserve exact literal case identity on case-sensitive filesystems (`A.ts` != `a.ts`),
+        // while keeping case-insensitive matching when `case_insensitive = true`.
+        assert!(
+            !leases_overlap_with_case("src/A.ts", true, "src/a.ts", true, false),
+            "Case-sensitive literal lease for `src/A.ts` MUST NOT cover distinct `src/a.ts`!"
+        );
+        assert!(
+            leases_overlap_with_case("src/A.ts", true, "src/A.ts", true, false),
+            "Case-sensitive literal lease must still match identical case `src/A.ts`"
+        );
+        assert!(
+            !leases_overlap_with_case("src/A*.ts", false, "src/app.ts", true, false),
+            "Case-sensitive glob `src/A*.ts` must not match lowercase `src/app.ts`"
+        );
+        assert!(
+            leases_overlap_with_case("src/A.ts", true, "src/a.ts", true, true),
+            "Case-insensitive filesystem must treat `src/A.ts` and `src/a.ts` as overlapping"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp_dir);

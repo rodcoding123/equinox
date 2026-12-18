@@ -1226,6 +1226,26 @@ pub fn canonical_repo_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// M20-03 + M21-02 + L22-01: Authoritative Git porcelain v1 XY status code validator matching the
+/// documented `git-status(1)` Short Format table (exactly 36 valid combinations, 65,500 rejected).
+pub(crate) fn is_valid_porcelain_v1_xy(x: u8, y: u8) -> bool {
+    matches!(
+        (x, y),
+        (b'?', b'?')
+            | (b'!', b'!')
+            | (b'D', b'D')
+            | (b'A', b'U')
+            | (b'U', b'D')
+            | (b'U', b'A')
+            | (b'D', b'U')
+            | (b'A', b'A')
+            | (b'U', b'U')
+            | (b'D', b' ')
+    ) || (x == b' ' && matches!(y, b'M' | b'T' | b'A' | b'D' | b'R' | b'C'))
+        || (matches!(x, b'M' | b'T' | b'A' | b'R' | b'C')
+            && matches!(y, b' ' | b'M' | b'T' | b'D'))
+}
+
 /// H17-02 + H17-05 + H18-02 + C17-CL-L02: Strictly parses `git status --porcelain=v1 -z -uall`
 /// NUL-delimited output preserving EXACT Git path identity (fails closed on non-UTF-8 paths instead
 /// of lossy replacement, NEVER trims leading/trailing whitespace, NEVER rewrites literal backslashes,
@@ -1249,30 +1269,7 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
         }
         let x = entry[0];
         let y = entry[1];
-        // M20-03 + M21-02: Validate porcelain v1 XY status combinations against the documented
-        // Git specification (`git-status(1)`):
-        // - `??` (untracked), `!!` (ignored)
-        // - Unmerged conflicts: `DD`, `AU`, `UD`, `UA`, `DU`, `AA`, `UU`
-        // - Normal entries:
-        //   - `x == ' '` -> `y` in {M, T, A, D, R, C} (includes intent-to-add ` A`, worktree ` R`/` C`)
-        //   - `x` in {M, T, A, R, C} -> `y` in {' ', M, T, D}
-        //   - `x == 'D'` -> `y == ' '` (rejects impossible `DM`/`DT`)
-        let valid_status = matches!(
-            (x, y),
-            (b'?', b'?')
-                | (b'!', b'!')
-                | (b'D', b'D')
-                | (b'A', b'U')
-                | (b'U', b'D')
-                | (b'U', b'A')
-                | (b'D', b'U')
-                | (b'A', b'A')
-                | (b'U', b'U')
-                | (b'D', b' ')
-        ) || (x == b' ' && matches!(y, b'M' | b'T' | b'A' | b'D' | b'R' | b'C'))
-            || (matches!(x, b'M' | b'T' | b'A' | b'R' | b'C')
-                && matches!(y, b' ' | b'M' | b'T' | b'D'));
-        if !valid_status {
+        if !is_valid_porcelain_v1_xy(x, y) {
             anyhow::bail!(
                 "Invalid git status -z porcelain code ({:#04x}, {:#04x})",
                 x,
@@ -1598,12 +1595,78 @@ mod tests {
             parse_git_porcelain_z(b"R  src/dst.rs\0\0").is_err(),
             "Rename with empty source path MUST fail closed!"
         );
-        // M20-03 + M21-02: Exhaustive positive & negative porcelain v1 XY status validation!
+        // M20-03 + M21-02 + L22-01: TRUE exhaustive 65,536-pair table-driven test against the
+        // documented `git-status(1)` porcelain v1 XY status table (36 valid, 65,500 invalid)!
+        const DOCUMENTED_VALID_XY: [(u8, u8); 36] = [
+            // Untracked & ignored (2)
+            (b'?', b'?'),
+            (b'!', b'!'),
+            // Unmerged conflicts (7)
+            (b'D', b'D'),
+            (b'A', b'U'),
+            (b'U', b'D'),
+            (b'U', b'A'),
+            (b'D', b'U'),
+            (b'A', b'A'),
+            (b'U', b'U'),
+            // Deleted in index (1)
+            (b'D', b' '),
+            // Unmodified in index, changed in worktree (6)
+            (b' ', b'M'),
+            (b' ', b'T'),
+            (b' ', b'A'),
+            (b' ', b'D'),
+            (b' ', b'R'),
+            (b' ', b'C'),
+            // Modified/Type/Added/Renamed/Copied in index × {' ', M, T, D} (20)
+            (b'M', b' '), (b'M', b'M'), (b'M', b'T'), (b'M', b'D'),
+            (b'T', b' '), (b'T', b'M'), (b'T', b'T'), (b'T', b'D'),
+            (b'A', b' '), (b'A', b'M'), (b'A', b'T'), (b'A', b'D'),
+            (b'R', b' '), (b'R', b'M'), (b'R', b'T'), (b'R', b'D'),
+            (b'C', b' '), (b'C', b'M'), (b'C', b'T'), (b'C', b'D'),
+        ];
+        let valid_set: std::collections::HashSet<(u8, u8)> = DOCUMENTED_VALID_XY.into_iter().collect();
+        assert_eq!(valid_set.len(), 36);
+        let mut accepted_count = 0usize;
+        let mut rejected_count = 0usize;
+        for x in 0u8..=255u8 {
+            for y in 0u8..=255u8 {
+                let expected = valid_set.contains(&(x, y));
+                let actual = is_valid_porcelain_v1_xy(x, y);
+                assert_eq!(
+                    actual, expected,
+                    "Mismatch for porcelain XY ({:#04x}, {:#04x})",
+                    x, y
+                );
+                if actual {
+                    accepted_count += 1;
+                    let mut buf = vec![x, y, b' '];
+                    buf.extend_from_slice(b"file.rs\0");
+                    if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+                        buf.extend_from_slice(b"orig.rs\0");
+                    }
+                    assert_eq!(
+                        parse_git_porcelain_z(&buf).unwrap(),
+                        vec!["file.rs".to_string()],
+                        "Documented valid XY ({:?}, {:?}) must parse cleanly",
+                        x as char,
+                        y as char
+                    );
+                } else {
+                    rejected_count += 1;
+                }
+            }
+        }
+        assert_eq!(accepted_count, 36);
+        assert_eq!(rejected_count, 65_500);
+        // Spot-check parser error path for tricky invalid pairs
         for bad in [
             b"ZZ file.rs\0".as_slice(),
             b"   file.rs\0".as_slice(),
             b"DM file.rs\0".as_slice(),
             b"DT file.rs\0".as_slice(),
+            b"DR file.rs\0orig.rs\0".as_slice(),
+            b"DC file.rs\0orig.rs\0".as_slice(),
             b"M? file.rs\0".as_slice(),
             b"?! file.rs\0".as_slice(),
         ] {
@@ -1613,22 +1676,6 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
-        assert_eq!(
-            parse_git_porcelain_z(
-                b"UU conflict.rs\0AM added_mod.rs\0 M worktree.rs\0 A intent.rs\0 R dst_wt.rs\0src_wt.rs\0 C cp_wt.rs\0orig_wt.rs\0D  deleted.rs\0!! ignored.log\0"
-            )
-            .unwrap(),
-            vec![
-                "conflict.rs".to_string(),
-                "added_mod.rs".to_string(),
-                "worktree.rs".to_string(),
-                "intent.rs".to_string(),
-                "dst_wt.rs".to_string(),
-                "cp_wt.rs".to_string(),
-                "deleted.rs".to_string(),
-                "ignored.log".to_string(),
-            ]
-        );
 
         // H17-05: Two sibling subdirectories of one Git checkout share the exact same canonical_repo_key!
         let base = std::env::temp_dir().join(format!("eq_c18_git_{}", uuid::Uuid::new_v4().simple()));

@@ -1531,6 +1531,16 @@ pub async fn set_terse_mode(
     db: &Db,
     tx: &broadcast::Sender<String>,
 ) -> Result<Value> {
+    set_terse_mode_with_protocol_files(mode, cfg_lock, db, tx, protocol_target_files()).await
+}
+
+async fn set_terse_mode_with_protocol_files(
+    mode: &str,
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    protocol_files: Vec<PathBuf>,
+) -> Result<Value> {
     let normalized = match mode.trim().to_ascii_lowercase().as_str() {
         "off" | "normal" | "desligado" => "off",
         "ultra" | "caveman" | "max" => "ultra",
@@ -1550,7 +1560,7 @@ pub async fn set_terse_mode(
 
     let maybe_block = terse_mode_block(normalized);
     let mut touched = 0usize;
-    for path in protocol_target_files() {
+    for path in protocol_files {
         if let Some(parent) = path.parent() {
             if maybe_block.is_none() && !path.exists() {
                 continue;
@@ -3531,6 +3541,52 @@ mod tests {
         assert!(updated_inline.contains("startup_timeout_sec = 45"), "Inline table custom key was dropped!\n{updated_inline}");
         assert!(updated_inline.contains("D:/bin/equinox.exe"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn l22_03_set_terse_mode_setter_advances_epoch_and_blocks_stale_economics_republication() {
+        let dir = std::env::temp_dir().join(format!("eq_c23_terse_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("terse.db")).unwrap();
+        let mut init_cfg = EquinoxConfig::default();
+        init_cfg.routing.terse_mode = "off".into();
+        let cfg_lock = Arc::new(RwLock::new(init_cfg));
+        let (tx, mut rx) = broadcast::channel(8);
+        let proto_md = dir.join("CLAUDE.md");
+
+        // Capture epoch BEFORE invoking the real `set_terse_mode` setter
+        let ep_before = EquinoxConfig::quota_cache_epoch();
+
+        let res = set_terse_mode_with_protocol_files(
+            "ultra",
+            &cfg_lock,
+            &db,
+            &tx,
+            vec![proto_md.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["terse_mode"], "ultra");
+        assert_eq!(cfg_lock.read().await.routing.terse_mode, "ultra");
+        assert!(
+            EquinoxConfig::quota_cache_epoch() > ep_before,
+            "Real `set_terse_mode` setter MUST advance quota cache epoch atomically!"
+        );
+
+        let mut stale_published = false;
+        assert!(
+            !EquinoxConfig::publish_if_quota_epoch(ep_before, || {
+                stale_published = true;
+            }),
+            "Pre-setter in-flight economics computation MUST NOT republish stale terse-mode cache!"
+        );
+        assert!(!stale_published);
+        assert!(std::fs::read_to_string(&proto_md).unwrap().contains(TERSE_BEGIN));
+        let ev = rx.try_recv().expect("SSE setup_updated must be emitted");
+        assert!(ev.contains("\"terse_mode\":\"ultra\""));
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

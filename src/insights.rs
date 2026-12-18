@@ -1900,6 +1900,19 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     let now = Utc::now();
     // Cap to top 10 most recent live sessions so git-status checks stay <1s on Windows
     let live = telemetry::discover_live_sessions(10);
+    let radar = compute_attention_radar_for_sessions(db, &live, now, None);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), radar.clone()));
+    }
+    radar
+}
+
+fn compute_attention_radar_for_sessions(
+    db: &Db,
+    live: &[telemetry::LiveSession],
+    now: DateTime<Utc>,
+    force_case_insensitive: Option<bool>,
+) -> AttentionRadar {
     let active_wos = db
         .list_work_orders(20)
         .unwrap_or_default()
@@ -1970,7 +1983,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     // Count how many distinct canonical checkouts share each project basename so basename-only
     // messages cannot falsely suppress collisions across two identically-named checkouts!
     let mut project_key_counts: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    for s in &live {
+    for s in live {
         if let Some(ref rp) = s.repo_path {
             let k = norm_repo_key(rp);
             let p = s.project.trim().to_ascii_lowercase();
@@ -2028,7 +2041,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         }
     }
 
-    for s in &live {
+    for s in live {
         let last_dt = DateTime::parse_from_rfc3339(&s.last_active_at)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or(now);
@@ -2109,9 +2122,14 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             let first = group[0];
             let has_active_mission = mission_coordinated_keys.contains(&repo_key);
             let has_unknown_git_state = group.iter().any(|s| s.git_discovery_error.is_some());
-            // H16-04 + M21-04 + L21-02: Require COMPLETE dirty-file coverage using the authoritative
-            // literal-aware matcher (`orchestrator::leases_overlap`), and NEVER claim complete lease
-            // coverage when Git dirty-file discovery failed!
+            let case_insensitive = force_case_insensitive.unwrap_or_else(|| {
+                crate::orchestrator::repo_is_case_insensitive(
+                    first.repo_path.as_deref().map(std::path::Path::new),
+                )
+            });
+            // H16-04 + M21-04 + L21-02 + L22-02: Require COMPLETE dirty-file coverage using the
+            // authoritative literal-aware, case-sensitivity-aware matcher, and NEVER claim complete
+            // lease coverage when Git dirty-file discovery failed!
             let leases_cover_collision = !has_unknown_git_state
                 && lease_entries_by_repo
                     .get(&repo_key)
@@ -2126,7 +2144,13 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                             && all_dirty.iter().all(|f| {
                                 entries.iter().any(|(h, pat, is_lit)| {
                                     provs.iter().any(|p| p.eq_ignore_ascii_case(h))
-                                        && crate::orchestrator::leases_overlap(pat, *is_lit, f, true)
+                                        && crate::orchestrator::leases_overlap_with_case(
+                                            pat,
+                                            *is_lit,
+                                            f,
+                                            true,
+                                            case_insensitive,
+                                        )
                                 })
                             })
                     })
@@ -2139,10 +2163,13 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                 .unwrap_or(false);
             let is_coordinated = has_active_mission || leases_cover_collision || msg_covers_participants;
 
-            if is_coordinated {
-                if !coordinated_repos.contains(&repo_key) {
-                    coordinated_repos.push(repo_key);
-                }
+            // Preserve coordination status separately even when Git state is unknown!
+            if is_coordinated && !coordinated_repos.contains(&repo_key) {
+                coordinated_repos.push(repo_key.clone());
+            }
+            // M22-03: Never allow ANY coordination shortcut (active mission, participant messages,
+            // or leases) to suppress a collision alert while Git state is indeterminate!
+            if is_coordinated && !has_unknown_git_state {
                 continue;
             }
 
@@ -2158,7 +2185,11 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                 let preview = if !first.dirty_files_preview.is_empty() {
                     first.dirty_files_preview.clone()
                 } else if has_unknown_git_state {
-                    vec!["(git status indisponível — verifique alterações concorrentes)".to_string()]
+                    if is_coordinated {
+                        vec!["(git status indisponível — coordenação ativa registrada, mas alterações concorrentes não puderam ser verificadas)".to_string()]
+                    } else {
+                        vec!["(git status indisponível — verifique alterações concorrentes)".to_string()]
+                    }
                 } else {
                     vec![]
                 };
@@ -2183,7 +2214,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     let working_count = agents.iter().filter(|a| a.state == "working").count();
     let ready_count = agents.iter().filter(|a| a.state == "ready").count();
 
-    let radar = AttentionRadar {
+    AttentionRadar {
         updated_at: now.to_rfc3339(),
         needs_attention_count,
         working_count,
@@ -2192,11 +2223,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         collisions,
         coordinated_repos,
         agents,
-    };
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((std::time::Instant::now(), radar.clone()));
     }
-    radar
 }
 
 // ============================================================================
@@ -3623,5 +3650,130 @@ mod tests {
         assert!(html.contains("<svg"));
         assert!(html.contains("Zona Ideal"));
         assert!(html.contains("copyRule("));
+    }
+
+    #[test]
+    fn m22_03_and_l22_02_unknown_git_state_never_suppressed_and_case_sensitive_leases_enforced() {
+        let dir = std::env::temp_dir().join(format!("eq_c23_ins_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("ins.db")).unwrap();
+        let now = Utc::now();
+        let repo_str = dir.to_string_lossy().to_string();
+        let repo_key = crate::config::canonical_repo_key(&repo_str);
+
+        let make_session = |id: &str, prov: &str, dirty: Vec<&str>, git_err: Option<&str>| telemetry::LiveSession {
+            id: id.into(),
+            provider: prov.into(),
+            session_id: id.into(),
+            source_path: format!("/tmp/{id}.jsonl"),
+            project: "Demo".into(),
+            repo_path: Some(repo_str.clone()),
+            is_worktree: false,
+            git_branch: Some("main".into()),
+            git_head: None,
+            dirty_files_count: dirty.len(),
+            dirty_files_preview: dirty.iter().map(|s| (*s).to_string()).collect(),
+            dirty_files_all: dirty.iter().map(|s| (*s).to_string()).collect(),
+            git_discovery_error: git_err.map(String::from),
+            title: "Work".into(),
+            recent_user_goal: "implement feature".into(),
+            last_summary: "editing".into(),
+            model: None,
+            billable_tokens: 1000,
+            output_tokens: 200,
+            cache_tokens: 0,
+            last_active_at: now.to_rfc3339(),
+            is_active_now: true,
+        };
+
+        // 1. Unknown Git state + active mission MUST NOT suppress collision alert, AND still records coordination!
+        db.insert_mission(&crate::db::Mission {
+            id: "mis_c23".into(),
+            title: "Active Mission".into(),
+            objective: "Coordinate".into(),
+            repo_path: repo_str.clone(),
+            status: "active".into(),
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        })
+        .unwrap();
+        let unknown_sessions = vec![
+            make_session("s1", "claude", vec![], Some("git status failed")),
+            make_session("s2", "codex", vec![], Some("git status failed")),
+        ];
+        let r_mission = compute_attention_radar_for_sessions(&db, &unknown_sessions, now, Some(false));
+        assert_eq!(
+            r_mission.collisions.len(),
+            1,
+            "Active mission MUST NOT suppress collision alert when Git state is unknown!"
+        );
+        assert!(
+            r_mission.coordinated_repos.contains(&repo_key),
+            "Coordination status must still be preserved separately!"
+        );
+        assert!(
+            r_mission.collisions[0]
+                .dirty_files_preview
+                .iter()
+                .any(|s| s.contains("git status indisponível")),
+            "Preview must disclose unavailable Git state"
+        );
+
+        // 2. Unknown Git state + participant coordination message (no mission) MUST NOT suppress collision alert!
+        db.delete_mission("mis_c23").unwrap();
+        db.insert_agent_message(&crate::db::AgentMessage {
+            id: "msg_c23".into(),
+            thread_id: "thr_c23".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: repo_str.clone(),
+            subject: "Coordenação de escopo".into(),
+            body: "Vamos dividir a frente e arquivos reservados".into(),
+            status: "unread".into(),
+            created_at: now.to_rfc3339(),
+        })
+        .unwrap();
+        let r_msg = compute_attention_radar_for_sessions(&db, &unknown_sessions, now, Some(false));
+        assert_eq!(
+            r_msg.collisions.len(),
+            1,
+            "Participant coordination message MUST NOT suppress collision alert when Git state is unknown!"
+        );
+        assert!(r_msg.coordinated_repos.contains(&repo_key));
+
+        // 3. Known Git state + case-sensitive literal lease `src/A.ts` MUST NOT cover distinct dirty `src/a.ts`!
+        let db_case = Db::open(&dir.join("ins_case.db")).unwrap();
+        db_case
+            .insert_file_lease(&crate::db::AgentFileLease {
+                id: "lse_case".into(),
+                repo_path: repo_str.clone(),
+                file_pattern: "src/A.ts".into(),
+                is_literal: true,
+                holder_provider: "claude".into(),
+                holder_session: "s1".into(),
+                reason: "edit A".into(),
+                expires_at: (now + Duration::minutes(15)).to_rfc3339(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let case_sessions = vec![
+            make_session("s1", "claude", vec!["src/a.ts"], None),
+            make_session("s2", "codex", vec!["src/a.ts"], None),
+        ];
+        let r_cs = compute_attention_radar_for_sessions(&db_case, &case_sessions, now, Some(false));
+        assert_eq!(
+            r_cs.collisions.len(),
+            1,
+            "On case-sensitive filesystem, literal lease `src/A.ts` MUST NOT satisfy collision coverage for `src/a.ts`!"
+        );
+        let r_ci = compute_attention_radar_for_sessions(&db_case, &case_sessions, now, Some(true));
+        assert!(
+            r_ci.collisions.is_empty(),
+            "On case-insensitive filesystem, literal lease `src/A.ts` covers `src/a.ts`"
+        );
+
+        drop(db);
+        drop(db_case);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
