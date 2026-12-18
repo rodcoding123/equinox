@@ -100,6 +100,10 @@ pub struct GitSnapshot {
     pub head: Option<String>,
     pub recent_commits: Vec<String>,
     pub dirty_files: Vec<String>,
+    /// M19-01: Surfaced explicitly when `git status -z` fails or encounters unrepresentable paths,
+    /// so an invalid checkout snapshot is never silently presented as a clean tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty_discovery_error: Option<String>,
     pub diff_stat: Option<String>,
 }
 
@@ -1595,6 +1599,7 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
             head: None,
             recent_commits: vec![],
             dirty_files: vec![],
+            dirty_discovery_error: None,
             diff_stat: None,
         };
     };
@@ -1605,9 +1610,18 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
     let recent_commits = run_git(root_path, &["log", "-n", "4", "--oneline"])
         .map(|s| s.lines().map(String::from).collect())
         .unwrap_or_default();
-    // H17-05: Parse NUL-delimited `git status --porcelain=v1 -z -uall` preserving full dirty count
-    // so untracked directories expand and collision radar never undercounts huge dirty checkouts.
-    let dirty_files = crate::config::collect_git_dirty_paths_z_all(root_path).unwrap_or_default();
+    // H17-05 + M19-01: Parse NUL-delimited `git status --porcelain=v1 -z -uall` preserving full dirty count
+    // and surfacing any discovery/UTF-8 error explicitly instead of silently presenting as clean.
+    let (dirty_files, dirty_discovery_error) = match crate::config::collect_git_dirty_paths_z_all(root_path) {
+        Ok(files) => (files, None),
+        Err(e) => {
+            tracing::warn!(
+                repo = %root_path.display(),
+                "Git dirty-file discovery failed in telemetry snapshot: {e}"
+            );
+            (vec![], Some(e.to_string()))
+        }
+    };
     let diff_stat = run_git(root_path, &["diff", "--stat"]).filter(|s| !s.trim().is_empty());
 
     GitSnapshot {
@@ -1617,6 +1631,7 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
         head,
         recent_commits,
         dirty_files,
+        dirty_discovery_error,
         diff_stat,
     }
 }

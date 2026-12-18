@@ -552,19 +552,21 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
   async function handleAcquireLease(e: React.FormEvent) {
     e.preventDefault();
-    // M17-04: Preserve structured selections verbatim as an array (never split on commas!).
-    // Manual textarea accepts one path/glob per line so comma-containing filenames stay intact!
+    // M17-04 + M19-04: Send structured preview selections verbatim via `literal_files` (never
+    // trimmed or split!) and manual textarea lines/globs via `files` (one per line).
     const manualLines = lFiles
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const files = Array.from(new Set([...lSelectedFiles, ...manualLines]));
-    if (!lRepo.trim() || files.length === 0) return;
+    const literalFiles = Array.from(new Set(lSelectedFiles));
+    const files = Array.from(new Set(manualLines.filter((m) => !literalFiles.includes(m))));
+    if (!lRepo.trim() || (literalFiles.length === 0 && files.length === 0)) return;
     setBusy('lease');
     try {
       const r = await api.orchestratorLeaseAcquire({
         repo_path: lRepo.trim(),
         files,
+        literal_files: literalFiles,
         holder_provider: lProvider,
         ttl_mins: 30,
       });
@@ -1194,9 +1196,15 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                               : pn.state === 'attention'
                                 ? t('Atenção', 'Attention')
                                 : t('Livre', 'Idle');
-                          const pct = Math.min(100, Math.max(0, Math.round(pn.weekly_used_pct ?? 0)));
-                          const isEst = !pn.weekly_data_source || pn.weekly_data_source === 'estimated_api';
-                          const phaseCls = isEst ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                          // Claude L19-02: Route mobile topology through the centralized NaN-safe quota resolver!
+                          const qSnap = resolveProviderQuotaSnapshot(
+                            pn.provider as 'claude' | 'codex' | 'gemini',
+                            null,
+                            topology
+                          );
+                          const pct = qSnap.usedPct ?? 0;
+                          const isEst = qSnap.isEstimate;
+                          const phaseCls = isEst || qSnap.usedPct === null ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
                           return (
                             <div
                               key={`mob-${pn.provider}`}

@@ -32,7 +32,12 @@ pub struct LeaseAcquireResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcquireLeaseReq {
     pub repo_path: String,
+    #[serde(default)]
     pub files: Vec<String>,
+    /// M19-04: Optional structured verbatim filenames (e.g. Studio Git preview chips) kept intact
+    /// without trimming or backslash rewriting.
+    #[serde(default)]
+    pub literal_files: Vec<String>,
     pub holder_provider: String,
     #[serde(default)]
     pub holder_session: Option<String>,
@@ -91,9 +96,22 @@ pub struct CreateMissionReq {
 // 1. ADVISORY FILE LEASES (MCP Agent Mail style)
 // ============================================================================
 
-fn normalize_path_key(raw: &str) -> String {
+fn normalize_repo_key(raw: &str) -> String {
     raw.trim()
         .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// M19-04: Preserves leading/trailing whitespace verbatim (so `" a.ts"` never collides with `"a.ts"`)
+/// and only normalizes `\` -> `/` on Windows (preserving literal backslashes on Unix!).
+fn normalize_path_key(raw: &str) -> String {
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw.to_string();
+    normalized
         .trim_start_matches("./")
         .trim_end_matches('/')
         .to_ascii_lowercase()
@@ -231,19 +249,30 @@ pub fn acquire_file_leases(
     tx: &broadcast::Sender<String>,
     req: AcquireLeaseReq,
 ) -> Result<LeaseAcquireResult> {
-    let cleaned_files: Vec<String> = req
-        .files
-        .into_iter()
-        .map(|f| f.trim().replace('\\', "/"))
-        .filter(|f| !f.is_empty())
-        .collect();
+    // M19-04: Preserve structured literal filenames AND verbatim `files` entries intact (NO `.trim()`,
+    // NO unconditional backslash rewriting!) so `" a.ts"` or Unix literal backslashes persist verbatim!
+    let mut cleaned_files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    for raw in req.literal_files.into_iter().chain(req.files.into_iter()) {
+        if raw.is_empty()
+            || raw.len() > 512
+            || raw.contains('\0')
+            || raw.contains('\r')
+            || raw.contains('\n')
+        {
+            continue;
+        }
+        if seen_files.insert(raw.clone()) {
+            cleaned_files.push(raw);
+        }
+    }
     if cleaned_files.is_empty() {
         return Err(anyhow!("Informe ao menos 1 arquivo ou padrão válido em `files`."));
     }
     let ttl = req.ttl_mins.unwrap_or(15).clamp(2, 180);
     let now = Utc::now();
     let expires_at = (now + Duration::minutes(ttl)).to_rfc3339();
-    let repo_norm = normalize_path_key(&req.repo_path);
+    let repo_norm = normalize_repo_key(&req.repo_path);
     // H3: When `holder_session` is omitted, mint a distinct per-caller synthetic session ID
     // so two independent callers never silently share one identity and bypass each other's file leases!
     let holder_session = req
@@ -275,7 +304,7 @@ pub fn acquire_file_leases(
     let holder_prov_cmp = req.holder_provider.clone();
     let holder_sess_cmp = holder_session.clone();
     let (acquired, raw_conflicts) = db.acquire_file_leases_atomic(candidates, |existing, cand| {
-        normalize_path_key(&existing.repo_path) == repo_norm
+        normalize_repo_key(&existing.repo_path) == repo_norm
             && patterns_overlap(&existing.file_pattern, &cand.file_pattern)
             && !(existing.holder_provider.eq_ignore_ascii_case(&holder_prov_cmp)
                 && existing.holder_session == holder_sess_cmp)
@@ -1050,6 +1079,7 @@ mod tests {
             AcquireLeaseReq {
                 repo_path: "D:/Projects/Equinox".into(),
                 files: vec!["src/api.rs".into()],
+                literal_files: vec![],
                 holder_provider: "claude".into(),
                 holder_session: Some("c1".into()),
                 reason: Some("Adding v3 routes".into()),
@@ -1067,6 +1097,7 @@ mod tests {
             AcquireLeaseReq {
                 repo_path: "D:\\Projects\\Equinox".into(),
                 files: vec!["src/api.rs".into(), "src/other.rs".into()],
+                literal_files: vec![],
                 holder_provider: "codex".into(),
                 holder_session: Some("x1".into()),
                 reason: Some("Refactor".into()),
@@ -1875,5 +1906,65 @@ mod lease_wildcard_tests {
         assert!(!patterns_overlap("src/app.ts", "src/app.ts.bak"));
         // Empty patterns never match
         assert!(!patterns_overlap("", "src/main.rs"));
+
+        // M19-04: Verbatim whitespace-bearing filenames remain distinct from trimmed cousins
+        assert!(!patterns_overlap(" a.ts", "a.ts"));
+        assert!(patterns_overlap(" a.ts", " a.ts"));
+        assert!(patterns_overlap("*", " a.ts"));
+
+        // Verify `acquire_file_leases` persists `" a.ts"` verbatim without trimming or colliding with `"a.ts"`
+        let tmp_dir = std::env::temp_dir().join(format!("eq_c20_lease_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Db::open(&tmp_dir.join("leases.db")).unwrap();
+        let (tx, _rx) = broadcast::channel(8);
+        let r1 = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec![" a.ts".into()],
+                literal_files: vec![],
+                holder_provider: "claude".into(),
+                holder_session: Some("s1".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.acquired.len(), 1);
+        assert_eq!(r1.acquired[0].file_pattern, " a.ts");
+        let r2 = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec!["a.ts".into()],
+                literal_files: vec![],
+                holder_provider: "codex".into(),
+                holder_session: Some("s2".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.acquired.len(), 1);
+        assert!(r2.conflicts.is_empty(), "`a.ts` must NOT falsely collide with ` a.ts`");
+        let r3 = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec![" a.ts".into()],
+                literal_files: vec![],
+                holder_provider: "codex".into(),
+                holder_session: Some("s2".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(r3.conflicts.len(), 1, "Exact ` a.ts` MUST conflict across providers");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

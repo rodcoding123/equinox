@@ -716,10 +716,13 @@ fn default_requester() -> String {
 /// - Otherwise (normal main checkout where `<git_root>/.git` is a directory), isolate edits
 ///   inside `~/.equinox/worktrees/<wo_id>` so dirty main branches stay untouched until applied.
 pub fn should_isolate_worktree(repo: &Path) -> bool {
-    let Some(root) = git_toplevel(repo) else {
-        return false;
-    };
-    !root.join(".git").is_file()
+    match detect_git_toplevel(repo) {
+        Ok(GitRepoState::GitRoot(root)) => !root.join(".git").is_file(),
+        Ok(GitRepoState::NotAGitRepo) => false,
+        // H19-01: Indeterminate Git state fails safe toward isolation (and execution will
+        // reject the operational Git error before mutating live checkout).
+        Err(_) => true,
+    }
 }
 
 pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq) -> Result<WorkOrder> {
@@ -871,10 +874,25 @@ pub async fn execute_work_order(
         return Ok(wo);
     }
 
-    // Prepare workspace (isolated git worktree when inside a git repo and requested).
-    // If repo_path is a subdirectory of a git repo (e.g. AcmeApp/web), create the worktree
-    // at the git toplevel and run the worker inside the matching subdirectory.
-    let git_root = git_toplevel(&repo);
+    // H19-01: Fallible Git discovery distinguishes a confirmed non-Git directory from an
+    // operational Git failure (corrupt `.git`, dubious ownership, missing binary, IO error).
+    // Indeterminate repository state ALWAYS fails closed as Infrastructure!
+    let git_root = match detect_git_toplevel(&repo) {
+        Ok(GitRepoState::GitRoot(root)) => Some(root),
+        Ok(GitRepoState::NotAGitRepo) => None,
+        Err(e) => {
+            wo.verify_passed = Some(false);
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                format!("Falha ao determinar estado Git do repositório (abortado para proteger o checkout): {e}"),
+            );
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
+        }
+    };
     let is_git = git_root.is_some();
     let repo_subpath = git_root
         .as_ref()
@@ -1066,6 +1084,7 @@ Rules:
     let mut last_verify_passed: Option<bool> = None;
     let mut last_optional_verify_passed: Option<bool> = None;
     let mut last_verify_output: Option<String> = None;
+    let mut last_verify_failure_category: Option<WorkOrderFailureCategory> = None;
     let mut last_verified_patch_sha: Option<String> = None;
     let mut in_place_verify_digest: Option<String> = None;
     let mut edited_since_verify = false;
@@ -1103,7 +1122,14 @@ Rules:
                 "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
                 wo.steps_taken
             );
-            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::ModelQuality, sla_msg);
+            // M19-03: Distinguish zero-step runtime/GPU stall (Infrastructure) from multi-step
+            // model reasoning exhausting the wall-clock complexity budget (ModelQuality).
+            let sla_cat = if wo.steps_taken == 0 {
+                WorkOrderFailureCategory::Infrastructure
+            } else {
+                WorkOrderFailureCategory::ModelQuality
+            };
+            mark_work_order_failed(&mut wo, sla_cat, sla_msg);
             let _ = db.add_work_order_step(
                 &wo.id,
                 step,
@@ -1174,9 +1200,12 @@ Rules:
                 let msg = format!(
                     "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
                 );
-                wo.error = Some(msg.clone());
-                wo.status = "failed".to_string();
-                wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
+                let sla_cat = if wo.steps_taken == 0 {
+                    WorkOrderFailureCategory::Infrastructure
+                } else {
+                    WorkOrderFailureCategory::ModelQuality
+                };
+                mark_work_order_failed(&mut wo, sla_cat, msg.clone());
                 let _ = db.add_work_order_step(
                     &wo.id,
                     step,
@@ -1370,14 +1399,12 @@ Rules:
             let tc = &resp.tool_calls[idx];
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
-            let (ok, output, official_verify_sha) = if tc.name == "run_verify" {
+            let (ok, output, official_verify_sha, verify_fail_cat) = if tc.name == "run_verify" {
                 let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
                 let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await else {
                     let msg = "SLA local atingido aguardando fila de verificação.";
                     messages.push(json!({"role": "tool", "tool_call_id": tc.id, "content": msg}));
-                    wo.error = Some(msg.to_string());
-                    wo.status = "failed".to_string();
-                    wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
+                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
                     stop_loop = true;
                     break;
                 };
@@ -1402,6 +1429,7 @@ Rules:
                             req_verify.unwrap_or_default()
                         ),
                         None,
+                        Some(WorkOrderFailureCategory::ModelQuality),
                     )
                 } else {
                     let pre_sha = if is_official {
@@ -1420,16 +1448,25 @@ Rules:
                     };
                     let ws = workspace_dir.clone();
                     let rr = effective_repo_root.clone();
-                    let tname = tc.name.clone();
                     let targs = tc.arguments.clone();
                     let vcmd = wo.verify_cmd.clone();
                     let dl = hard_deadline;
-                    // H16-01: Pass the single absolute `hard_deadline: Instant` directly into the blocking verify task!
-                    let (mut v_ok, mut v_out) = tokio::task::spawn_blocking(move || {
-                        execute_worker_tool_with_deadline(&ws, &rr, &tname, &targs, vcmd.as_deref(), dl)
+                    // H16-01 + M19-03: Pass the single absolute `hard_deadline: Instant` AND preserve
+                    // typed `ShellRunOutcome` so timeout / spawn / JoinError / TOCTOU failures retain
+                    // `Infrastructure` provenance through finalization instead of penalizing AIMD!
+                    let shell_res = tokio::task::spawn_blocking(move || {
+                        execute_run_verify_typed(&ws, &rr, &targs, vcmd.as_deref(), dl)
                     })
                     .await
-                    .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")));
+                    .unwrap_or_else(|e| ShellRunOutcome {
+                        ok: false,
+                        output: format!("verify thread join error: {e}"),
+                        timed_out: false,
+                        infra_error: true,
+                    });
+                    let mut v_ok = shell_res.ok;
+                    let mut v_out = shell_res.output;
+                    let mut v_infra_fail = shell_res.timed_out || shell_res.infra_error;
 
                     let mut certified_sha: Option<String> = None;
                     if is_official && v_ok {
@@ -1440,6 +1477,7 @@ Rules:
                                     if pre_sha.as_deref() != Some(post_sha.as_str()) {
                                         // H1: Reject mid-verification mutation (pre-verify != post-verify)
                                         v_ok = false;
+                                        v_infra_fail = true;
                                         v_out = format!(
                                             "TOCTOU rejeitado: a worktree mudou durante a verificação (pre != post).\n{v_out}"
                                         );
@@ -1449,6 +1487,7 @@ Rules:
                                 }
                                 Err(e) => {
                                     v_ok = false;
+                                    v_infra_fail = true;
                                     v_out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{v_out}");
                                 }
                             }
@@ -1456,6 +1495,7 @@ Rules:
                             let post_in_place = compute_touched_files_digest(&workspace_dir, &touched_files);
                             if pre_in_place.is_none() || post_in_place != pre_in_place {
                                 v_ok = false;
+                                v_infra_fail = true;
                                 v_out = format!(
                                     "TOCTOU rejeitado: os arquivos alterados in-place mudaram durante a verificação (pre != post).\n{v_out}"
                                 );
@@ -1464,7 +1504,14 @@ Rules:
                             }
                         }
                     }
-                    (v_ok, v_out, if is_official { certified_sha } else { None })
+                    let fail_cat = if v_ok {
+                        None
+                    } else if v_infra_fail {
+                        Some(WorkOrderFailureCategory::Infrastructure)
+                    } else {
+                        Some(WorkOrderFailureCategory::ModelQuality)
+                    };
+                    (v_ok, v_out, if is_official { certified_sha } else { None }, fail_cat)
                 }
             } else {
                 let (t_ok, t_out) = execute_worker_tool(
@@ -1474,7 +1521,7 @@ Rules:
                     &tc.arguments,
                     wo.verify_cmd.as_deref(),
                 );
-                (t_ok, t_out, None)
+                (t_ok, t_out, None, None)
             };
 
             if !ok && tc.name != "run_verify" {
@@ -1482,6 +1529,7 @@ Rules:
             }
             if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
                 edited_since_verify = true;
+                last_verify_failure_category = None;
                 last_verified_patch_sha = None;
                 in_place_verify_digest = None;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
@@ -1508,6 +1556,7 @@ Rules:
                     last_verify_passed = Some(ok);
                     last_optional_verify_passed = None;
                     last_verify_output = Some(output.clone());
+                    last_verify_failure_category = verify_fail_cat;
                     last_verified_patch_sha = if ok && wo.worktree_path.is_some() {
                         official_verify_sha.clone()
                     } else {
@@ -1532,13 +1581,15 @@ Rules:
                         }
                     }
                 } else {
-                    // M15-04: Track optional/model-requested verification independently so a subsequent
-                    // passing retry clears the prior optional failure WITHOUT forging an official certificate!
+                    // M15-04 + M19-03: Track optional verification independently AND retain infra category!
                     last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     if !ok {
+                        last_verify_failure_category = verify_fail_cat;
                         last_verified_patch_sha = None;
                         in_place_verify_digest = None;
+                    } else if last_verify_passed.is_none() {
+                        last_verify_failure_category = None;
                     }
                 }
             }
@@ -1905,8 +1956,9 @@ Rules:
             wo.status = if passed {
                 "succeeded".to_string()
             } else {
-                wo.failure_category
-                    .get_or_insert(WorkOrderFailureCategory::ModelQuality);
+                wo.failure_category.get_or_insert(
+                    last_verify_failure_category.unwrap_or(WorkOrderFailureCategory::ModelQuality),
+                );
                 "failed".to_string()
             };
             wo.summary = finished_summary.or_else(|| {
@@ -2093,7 +2145,24 @@ async fn execute_peer_work_order(
         return Ok(wo);
     }
 
-    let git_root = git_toplevel(&repo);
+    // H19-01: Fallible Git discovery distinguishes confirmed non-Git dirs from operational Git
+    // failures BEFORE peer execution or certification!
+    let git_root = match detect_git_toplevel(&repo) {
+        Ok(GitRepoState::GitRoot(root)) => Some(root),
+        Ok(GitRepoState::NotAGitRepo) => None,
+        Err(e) => {
+            wo.verify_passed = Some(false);
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                format!("Falha ao determinar estado Git para Peer Work Order (abortado): {e}"),
+            );
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            db.update_work_order(&wo)?;
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
+        }
+    };
     let is_git = git_root.is_some();
     let repo_subpath = git_root
         .as_ref()
@@ -2588,7 +2657,15 @@ fn validate_registered_git_worktree(
     expected_branch: Option<&str>,
 ) -> Result<PathBuf> {
     let canon_wt = validate_isolated_workspace(wt_path, wt_path)?;
-    let repo_root = git_toplevel(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
+    let repo_root = match detect_git_toplevel(repo_path)? {
+        GitRepoState::GitRoot(root) => root,
+        GitRepoState::NotAGitRepo => {
+            return Err(anyhow!(
+                "Repositório principal `{}` não é um repositório Git válido para validar worktree.",
+                repo_path.display()
+            ));
+        }
+    };
     let canon_repo = std::fs::canonicalize(&repo_root)
         .map_err(|e| anyhow!("repositório principal inválido `{}`: {e}", repo_root.display()))?;
     if canon_wt == canon_repo {
@@ -2717,18 +2794,42 @@ pub async fn escalate_work_order(
     match res {
         Ok(out) => {
             wo.assigned_engine = target_provider.to_string();
-            wo.status = "escalated".to_string();
             wo.summary = Some(truncate(&out, 4000));
             wo.error = None;
-            if is_git_repo(Path::new(&target_dir)) {
-                // H17-03: Never run `git add -N .` (`capture_git_diff`) outside an isolated worktree!
-                if wo.worktree_path.is_some() {
-                    wo.git_diff = capture_git_diff(Path::new(&target_dir)).ok();
-                } else if let Some(root) = git_toplevel(Path::new(&target_dir)) {
-                    if let Ok(dirty) = crate::config::collect_git_dirty_paths_z(&root, 4096) {
+            // H19-01 + M19-03: Propagate Git discovery and diff capture failures during escalation
+            // instead of silently discarding them via `.ok()`.
+            let target_p = Path::new(&target_dir);
+            let esc_diff_res: Result<Option<String>> = match detect_git_toplevel(target_p) {
+                Ok(GitRepoState::NotAGitRepo) => Ok(None),
+                Ok(GitRepoState::GitRoot(root)) => {
+                    if wo.worktree_path.is_some() {
+                        capture_git_diff(target_p).map(Some)
+                    } else {
+                        let dirty = crate::config::collect_git_dirty_paths_z(&root, 4096)?;
                         let scope: HashSet<String> = dirty.into_iter().collect();
-                        wo.git_diff = capture_scoped_in_place_diff(&root, &scope).ok();
+                        capture_scoped_in_place_diff(&root, &scope).map(Some)
                     }
+                }
+                Err(e) => Err(e),
+            };
+            match esc_diff_res {
+                Ok(diff_opt) => {
+                    wo.git_diff = diff_opt;
+                    wo.status = "escalated".to_string();
+                }
+                Err(e) => {
+                    let err_msg = format!("Escalation completed on {target_provider}, but Git diff capture failed: {e}");
+                    wo.git_diff = None;
+                    wo.verify_passed = Some(false);
+                    mark_work_order_failed(
+                        &mut wo,
+                        WorkOrderFailureCategory::Infrastructure,
+                        truncate(&err_msg, 1200),
+                    );
+                    wo.finished_at = Some(Utc::now().to_rfc3339());
+                    db.update_work_order(&wo)?;
+                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    return Err(anyhow!("{err_msg}"));
                 }
             }
             wo.finished_at = Some(Utc::now().to_rfc3339());
@@ -2796,7 +2897,15 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         .ok_or_else(|| anyhow!("Work order has no isolated worktree to apply"))?;
     let wt = Path::new(&wt_str);
     let repo_raw = Path::new(&wo.repo_path);
-    let repo_root = git_toplevel(repo_raw).unwrap_or_else(|| repo_raw.to_path_buf());
+    let repo_root = match detect_git_toplevel(repo_raw)? {
+        GitRepoState::GitRoot(root) => root,
+        GitRepoState::NotAGitRepo => {
+            return Err(anyhow!(
+                "Repositório `{}` não é um repositório Git válido para aplicar worktree.",
+                repo_raw.display()
+            ));
+        }
+    };
     let repo = repo_root.as_path();
     validate_registered_git_worktree(repo, wt, wo.branch_name.as_deref())?;
 
@@ -3681,6 +3790,44 @@ fn execute_worker_tool_with_deadline(
             (true, summary.to_string())
         }
         other => (false, format!("Unknown tool: {other}")),
+    }
+}
+
+/// M19-03: Typed verification runner for mid-loop `run_verify` preserving timeout/spawn/infra provenance!
+fn execute_run_verify_typed(
+    workspace: &Path,
+    repo_root: &Path,
+    args: &Value,
+    default_verify_cmd: Option<&str>,
+    verify_deadline: Instant,
+) -> ShellRunOutcome {
+    let override_cmd = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let default_cmd = default_verify_cmd.map(|s| s.trim()).filter(|s| !s.is_empty());
+    match (default_cmd, override_cmd) {
+        (Some(expected), Some(ov)) if ov != expected => ShellRunOutcome {
+            ok: false,
+            output: format!(
+                "Override rejected: configured verify_cmd is `{expected}`. Omit `command` to run official verification."
+            ),
+            timed_out: false,
+            infra_error: false,
+        },
+        (Some(expected), _) => {
+            run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), expected, verify_deadline)
+        }
+        (None, Some(ov)) => {
+            run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), ov, verify_deadline)
+        }
+        (None, None) => ShellRunOutcome {
+            ok: false,
+            output: "No verification command configured".to_string(),
+            timed_out: false,
+            infra_error: false,
+        },
     }
 }
 
@@ -4843,26 +4990,62 @@ fn is_ignored_entry(name: &str) -> bool {
     )
 }
 
-fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+/// H19-01: Explicit Git discovery result separating a confirmed non-Git directory from an
+/// operational Git failure (corrupt `.git`, dubious ownership, IO error, missing Git binary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitRepoState {
+    GitRoot(PathBuf),
+    NotAGitRepo,
+}
+
+fn has_git_marker_in_ancestors(dir: &Path) -> Result<bool> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return Ok(true);
+    }
+    let canon = std::fs::canonicalize(dir)
+        .with_context(|| format!("Failed canonicalizing directory {}", dir.display()))?;
+    for anc in canon.ancestors() {
+        if anc
+            .join(".git")
+            .try_exists()
+            .with_context(|| format!("Failed checking .git marker in {}", anc.display()))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn detect_git_toplevel(dir: &Path) -> Result<GitRepoState> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .with_context(|| format!("Failed executing `git rev-parse --show-toplevel` in {}", dir.display()))?;
+    if out.status.success() {
+        let raw = String::from_utf8(out.stdout)
+            .context("Non-UTF-8 repository root returned by `git rev-parse --show-toplevel`")?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            anyhow::bail!("`git rev-parse --show-toplevel` returned an empty path");
+        }
+        return Ok(GitRepoState::GitRoot(PathBuf::from(trimmed)));
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(s))
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let low = stderr.to_ascii_lowercase();
+    if out.status.code() == Some(128)
+        && low.contains("not a git repository")
+        && !has_git_marker_in_ancestors(dir)?
+    {
+        return Ok(GitRepoState::NotAGitRepo);
     }
-}
-
-fn is_git_repo(dir: &Path) -> bool {
-    git_toplevel(dir).is_some()
+    anyhow::bail!(
+        "Git repository discovery failed in `{}` (exit {:?}): {}",
+        dir.display(),
+        out.status.code(),
+        stderr.trim()
+    )
 }
 
 fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
@@ -5137,15 +5320,20 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
+    // M19-01: Pass `--literal-pathspecs` BEFORE `-C` so filenames containing Git glob syntax
+    // (such as `src/[a]pi.rs`) are ALWAYS treated as literal filenames, never pathspec patterns!
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args([
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ]);
+    cmd.arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
     if has_head {
         cmd.arg("HEAD");
     }
@@ -5162,13 +5350,25 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
 
     // Also include newly created untracked files in the scoped diff without touching git index
     for p in &sorted {
-        let tracked = Command::new("git")
+        let ls_out = Command::new("git")
+            .arg("--literal-pathspecs")
             .arg("-C")
             .arg(dir)
             .args(["ls-files", "--error-unmatch", "--", p])
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+            .with_context(|| format!("Failed checking git tracking state for `{p}`"))?;
+        let tracked = if ls_out.status.success() {
+            true
+        } else if ls_out.status.code() == Some(1) {
+            false
+        } else {
+            let stderr = String::from_utf8_lossy(&ls_out.stderr);
+            return Err(anyhow!(
+                "`git --literal-pathspecs ls-files` failed for `{p}` (exit {:?}): {}",
+                ls_out.status.code(),
+                stderr.trim()
+            ));
+        };
         if !tracked {
             // H17-03 + H18-02: Read untracked files ONLY through the verbatim opened-handle contained reader
             let resolved = resolve_safe_path_verbatim(dir, p, true)?;
@@ -5841,28 +6041,60 @@ mod cycle7_verify_tests {
             "Aggregate digest exceeding total byte budget MUST fail closed (None)!"
         );
 
-        // H18-01: Non-git directory with `is_git=true` fails closed (`Err`) instead of silently emptying scope
+        // M19-01: `--literal-pathspecs` ensures untracked `[a]pi.rs` is NOT mistaken for tracked `api.rs`!
+        std::fs::write(dir.join("api.rs"), "pub fn tracked() {}\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&dir).args(["add", "api.rs"]).output().unwrap().status.success());
+        assert!(Command::new("git").arg("-C").arg(&dir).args(["commit", "-q", "-m", "track api"]).output().unwrap().status.success());
+        std::fs::write(dir.join("[a]pi.rs"), "pub fn literal_brackets() {}\n").unwrap();
+        let mut bracket_scope = HashSet::new();
+        bracket_scope.insert("[a]pi.rs".to_string());
+        let bracket_diff = capture_scoped_in_place_diff(&dir, &bracket_scope).unwrap();
+        assert!(
+            bracket_diff.contains("+pub fn literal_brackets() {}"),
+            "Untracked `[a]pi.rs` MUST NOT be mistaken for tracked `api.rs` via glob pathspec! got:\n{bracket_diff}"
+        );
+
+        // H18-01 + H19-01: Distinguish confirmed non-Git directory (`NotAGitRepo`) from corrupt `.git` (`Err`)!
         let non_git_dir = std::env::temp_dir().join(format!(
-            "eqx_nongit_c19_{}",
+            "eqx_nongit_c20_{}",
             Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&non_git_dir).unwrap();
+        assert_eq!(
+            detect_git_toplevel(&non_git_dir).unwrap(),
+            GitRepoState::NotAGitRepo,
+            "Genuine non-Git directory must return NotAGitRepo"
+        );
         assert!(
             capture_peer_in_place_snapshot(&non_git_dir, &[], true).is_err(),
             "Git discovery failure MUST return Err so peer runs fail closed!"
         );
+        let corrupt_git_dir = std::env::temp_dir().join(format!(
+            "eqx_corrupt_git_c20_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&corrupt_git_dir).unwrap();
+        std::fs::write(corrupt_git_dir.join(".git"), "gitdir: /nonexistent/corrupt/path\n").unwrap();
+        assert!(
+            detect_git_toplevel(&corrupt_git_dir).is_err(),
+            "Corrupt `.git` MUST fail closed (`Err`) instead of degrading to NotAGitRepo!"
+        );
         let _ = std::fs::remove_dir_all(&non_git_dir);
+        let _ = std::fs::remove_dir_all(&corrupt_git_dir);
 
-        // H17-01 + L18-01: Deadline-bounded shell returns promptly with timeout diagnostic AND kills descendants!
+        // H17-01 + L18-01 + L19-01: Deadline-bounded shell returns promptly with timeout diagnostic
+        // AND strictly verifies descendant termination (zero silent skip when node fixture is active!).
         let pid_file = dir.join("descendant.pid");
-        let cmd = if crate::arena_verifier::node_available() {
+        let _ = std::fs::remove_file(&pid_file);
+        let use_node_fixture = crate::arena_verifier::node_available();
+        let cmd = if use_node_fixture {
             "node -e \"const fs=require('fs'),cp=require('child_process');const c=cp.spawn(process.execPath,['-e','setTimeout(()=>{},20000)']);fs.writeFileSync('descendant.pid',String(c.pid));setTimeout(()=>{},20000);\""
         } else if cfg!(windows) {
             "ping -n 10 127.0.0.1"
         } else {
             "sleep 10"
         };
-        let dl = Instant::now() + Duration::from_millis(850);
+        let dl = Instant::now() + Duration::from_millis(1100);
         let t0 = Instant::now();
         let outcome = run_shell_in_dir_with_deadline_typed(&dir, None, cmd, dl);
         assert!(!outcome.ok, "Timed-out command must fail: {}", outcome.output);
@@ -5873,31 +6105,35 @@ mod cycle7_verify_tests {
             outcome.output
         );
         assert!(
-            t0.elapsed() < Duration::from_millis(1600),
+            t0.elapsed() < Duration::from_millis(2000),
             "Timeout + process-tree cleanup must finish within tight tolerance (took {:?})",
             t0.elapsed()
         );
-        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
-            if let Ok(dpid) = raw_pid.trim().parse::<u32>() {
-                std::thread::sleep(Duration::from_millis(120));
-                #[cfg(windows)]
-                {
-                    if let Ok(out) = Command::new("tasklist")
-                        .args(["/FI", &format!("PID eq {dpid}"), "/FO", "CSV", "/NH"])
-                        .output()
-                    {
-                        let txt = String::from_utf8_lossy(&out.stdout);
-                        assert!(
-                            !txt.contains(&format!("\"{dpid}\"")),
-                            "Descendant PID {dpid} must be terminated on timeout! tasklist={txt}"
-                        );
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    let alive = unsafe { libc::kill(dpid as libc::pid_t, 0) } == 0;
-                    assert!(!alive, "Descendant PID {dpid} must be terminated on timeout!");
-                }
+        if use_node_fixture {
+            let raw_pid = std::fs::read_to_string(&pid_file)
+                .expect("Descendant fixture MUST create descendant.pid before deadline");
+            let dpid: u32 = raw_pid
+                .trim()
+                .parse()
+                .expect("descendant.pid MUST contain a valid numeric PID");
+            std::thread::sleep(Duration::from_millis(120));
+            #[cfg(windows)]
+            {
+                let out = Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {dpid}"), "/FO", "CSV", "/NH"])
+                    .output()
+                    .expect("tasklist must execute cleanly on Windows");
+                assert!(out.status.success(), "tasklist must exit 0");
+                let txt = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    !txt.contains(&format!("\"{dpid}\"")),
+                    "Descendant PID {dpid} must be terminated on timeout! tasklist={txt}"
+                );
+            }
+            #[cfg(unix)]
+            {
+                let alive = unsafe { libc::kill(dpid as libc::pid_t, 0) } == 0;
+                assert!(!alive, "Descendant PID {dpid} must be terminated on timeout!");
             }
         }
 

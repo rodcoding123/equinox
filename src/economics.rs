@@ -22,8 +22,32 @@ pub fn blended_provider_usd_per_mtok(provider: &str) -> f64 {
     }
 }
 
-fn economics_cache() -> &'static Mutex<HashMap<u32, (Instant, EconomicsReport)>> {
-    static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, EconomicsReport)>>> = OnceLock::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EconomicsCacheSig {
+    currency: String,
+    usd_to_brl_milli: i64,
+    claude_cents: i64,
+    codex_cents: i64,
+    gemini_cents: i64,
+    electricity_milli: i64,
+}
+
+impl EconomicsCacheSig {
+    fn from_cfg(cfg: &EquinoxConfig) -> Self {
+        Self {
+            currency: cfg.economics.currency.clone(),
+            usd_to_brl_milli: (cfg.economics.usd_to_brl * 1000.0).round() as i64,
+            claude_cents: crate::config::usd_cents(cfg.economics.claude_monthly_usd),
+            codex_cents: crate::config::usd_cents(cfg.economics.codex_monthly_usd),
+            gemini_cents: crate::config::usd_cents(cfg.economics.gemini_monthly_usd),
+            electricity_milli: (cfg.economics.electricity_kwh_usd * 1000.0).round() as i64,
+        }
+    }
+}
+
+fn economics_cache() -> &'static Mutex<HashMap<u32, (Instant, EconomicsCacheSig, EconomicsReport)>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, EconomicsCacheSig, EconomicsReport)>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -42,13 +66,11 @@ pub fn compute_economics_report_cached_with_epoch(
     start_epoch: u64,
 ) -> EconomicsReport {
     let days = window_days.clamp(1, 90);
+    let sig = EconomicsCacheSig::from_cfg(cfg);
     if EquinoxConfig::quota_cache_epoch() == start_epoch {
         if let Ok(g) = economics_cache().lock() {
-            if let Some((ts, rep)) = g.get(&days) {
-                if ts.elapsed() < StdDuration::from_secs(60)
-                    && rep.currency == cfg.economics.currency
-                    && (rep.usd_to_brl - cfg.economics.usd_to_brl).abs() < 0.001
-                {
+            if let Some((ts, cached_sig, rep)) = g.get(&days) {
+                if ts.elapsed() < StdDuration::from_secs(60) && *cached_sig == sig {
                     return rep.clone();
                 }
             }
@@ -57,7 +79,7 @@ pub fn compute_economics_report_cached_with_epoch(
     let fresh = compute_economics_report(db, cfg, days);
     EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
         if let Ok(mut g) = economics_cache().lock() {
-            g.insert(days, (Instant::now(), fresh.clone()));
+            g.insert(days, (Instant::now(), sig, fresh.clone()));
         }
     });
     fresh

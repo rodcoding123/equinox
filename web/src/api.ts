@@ -2619,6 +2619,7 @@ export const api = {
   orchestratorLeaseAcquire: (body: {
     repo_path: string;
     files: string[];
+    literal_files?: string[];
     holder_provider: string;
     reason?: string;
     ttl_mins?: number;

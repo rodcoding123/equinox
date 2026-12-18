@@ -790,11 +790,17 @@ impl EquinoxConfig {
             .with_context(|| format!("Failed to create Equinox home dir {}", dir.display()))?;
 
         let path = Self::config_path();
-        if path.exists() {
+        if path
+            .try_exists()
+            .with_context(|| format!("Failed checking config file {}", path.display()))?
+        {
             return Self::load_from(&path);
         }
         with_config_file_lock(|| {
-            if path.exists() {
+            if path
+                .try_exists()
+                .with_context(|| format!("Failed checking config file {}", path.display()))?
+            {
                 Self::load_from(&path)
             } else {
                 let cfg = Self::default();
@@ -830,7 +836,10 @@ impl EquinoxConfig {
     {
         let lock_path = path.with_extension("toml.lock");
         with_file_lock(&lock_path, || {
-            let mut candidate = if path.exists() {
+            let exists = path
+                .try_exists()
+                .with_context(|| format!("Failed checking persisted config {}", path.display()))?;
+            let mut candidate = if exists {
                 Self::load_from(path).with_context(|| {
                     format!("Failed reloading persisted config {}", path.display())
                 })?
@@ -1232,7 +1241,11 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
         let entry = &stdout[i..i + rel_nul];
         i += rel_nul + 1;
         if entry.len() < 4 || entry[2] != b' ' {
-            continue;
+            anyhow::bail!(
+                "Malformed record in git status -z output (len={}, valid_sep={})",
+                entry.len(),
+                entry.get(2) == Some(&b' ')
+            );
         }
         let x = entry[0];
         let y = entry[1];
@@ -1242,11 +1255,18 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
         if !path_str.is_empty() && seen.insert(path_str.clone()) {
             out.push(path_str);
         }
-        // In `-z` porcelain v1 format, rename (`R`) and copy (`C`) entries emit a second
-        // NUL-terminated token containing the original path; consume it so it is never parsed
-        // as a status record.
+        // M19-01: In `-z` porcelain v1 format, rename (`R`) and copy (`C`) entries emit a second
+        // NUL-terminated token containing the original path; strictly validate UTF-8 and non-empty
+        // identity instead of blindly skipping past raw bytes!
         if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
             if let Some(orig_nul) = stdout[i..].iter().position(|&b| b == 0) {
+                let orig_bytes = &stdout[i..i + orig_nul];
+                let orig_str = std::str::from_utf8(orig_bytes).context(
+                    "Non-UTF-8 rename/copy source path in git status -z output (cannot safely represent path identity)",
+                )?;
+                if orig_str.is_empty() {
+                    anyhow::bail!("Empty rename/copy source path in git status -z output");
+                }
                 i += orig_nul + 1;
             } else {
                 anyhow::bail!("Truncated rename/copy source record in git status -z output");
@@ -1530,6 +1550,23 @@ mod tests {
         assert!(
             parse_git_porcelain_z(invalid_utf8).is_err(),
             "Non-UTF-8 Git path MUST fail closed instead of lossy replacement!"
+        );
+        // M19-01: Malformed records and non-UTF-8 rename/copy source paths MUST fail closed!
+        assert!(
+            parse_git_porcelain_z(b"BAD\0").is_err(),
+            "Malformed git status -z record MUST return Err!"
+        );
+        assert!(
+            parse_git_porcelain_z(b"M_missing_space.rs\0").is_err(),
+            "Record without space separator at byte 2 MUST return Err!"
+        );
+        assert!(
+            parse_git_porcelain_z(b"R  src/dst.rs\0src/bad_\xFF_src.rs\0").is_err(),
+            "Rename with non-UTF-8 source path MUST fail closed!"
+        );
+        assert!(
+            parse_git_porcelain_z(b"R  src/dst.rs\0\0").is_err(),
+            "Rename with empty source path MUST fail closed!"
         );
 
         // H17-05: Two sibling subdirectories of one Git checkout share the exact same canonical_repo_key!

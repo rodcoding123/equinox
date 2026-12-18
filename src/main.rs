@@ -565,6 +565,7 @@ async fn main() -> Result<()> {
                         orchestrator::AcquireLeaseReq {
                             repo_path,
                             files,
+                            literal_files: vec![],
                             holder_provider: provider,
                             holder_session: None,
                             reason: Some("CLI lease".into()),

@@ -79,7 +79,11 @@ async fn dispatch_tool_call(
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
 ) -> std::result::Result<Value, (i32, String)> {
-    let cfg = cfg_lock.read().await.clone();
+    // H19-02: Capture config snapshot AND quota epoch atomically under the same read lock!
+    let (cfg, start_epoch) = {
+        let g = cfg_lock.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
 
     match name {
         "equinox_get_context" => {
@@ -636,6 +640,11 @@ async fn dispatch_tool_call(
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default(),
+                literal_files: args
+                    .get("literal_files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
                 holder_provider: args
                     .get("holder_provider")
                     .and_then(|v| v.as_str())
@@ -947,69 +956,91 @@ async fn dispatch_tool_call(
             )))
         }
         "equinox_profile_recommend" => {
-            let mut active_cfg = cfg.clone();
-            let mut changed = false;
-            if let Some(r) = args.get("role").and_then(|v| v.as_str()) {
-                let norm = r.trim().to_ascii_lowercase();
-                if matches!(
-                    norm.as_str(),
-                    "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
-                ) {
-                    active_cfg.user_profile.role = norm;
-                    changed = true;
-                }
-            }
-            if let Some(p) = args.get("priority").and_then(|v| v.as_str()) {
-                let norm = p.trim().to_ascii_lowercase();
-                if matches!(
-                    norm.as_str(),
-                    "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
-                ) {
-                    active_cfg.user_profile.priority = norm;
-                    changed = true;
-                }
-            }
-            if let Some(l) = args.get("language").and_then(|v| v.as_str()) {
-                let norm = l.trim().to_ascii_lowercase();
-                if matches!(norm.as_str(), "pt" | "en" | "bilingual") {
-                    active_cfg.user_profile.language = norm;
-                    changed = true;
-                }
-            }
-            if let Some(m) = args.get("multitask_load").and_then(|v| v.as_str()) {
-                let norm = m.trim().to_ascii_lowercase();
-                if matches!(norm.as_str(), "auto" | "light" | "heavy") {
-                    active_cfg.user_profile.multitask_load = norm;
-                    changed = true;
-                }
-            }
-            if let Some(arr) = args.get("stacks").and_then(|v| v.as_array()) {
-                active_cfg.user_profile.stacks = arr
-                    .iter()
+            // M19-02: Parse individual optional request fields and merge ONLY provided fields onto
+            // the freshly reloaded on-disk config inside `mutate_locked` so concurrent field edits
+            // (e.g. `language` vs `role` across processes) NEVER clobber each other!
+            let role_opt = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|norm| {
+                    matches!(
+                        norm.as_str(),
+                        "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
+                    )
+                });
+            let priority_opt = args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|norm| {
+                    matches!(
+                        norm.as_str(),
+                        "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+                    )
+                });
+            let lang_opt = args
+                .get("language")
+                .and_then(|v| v.as_str())
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|norm| matches!(norm.as_str(), "pt" | "en" | "bilingual"));
+            let multi_opt = args
+                .get("multitask_load")
+                .and_then(|v| v.as_str())
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|norm| matches!(norm.as_str(), "auto" | "light" | "heavy"));
+            let stacks_opt: Option<Vec<String>> = args.get("stacks").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
                     .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
                     .filter(|s| !s.is_empty())
                     .take(8)
-                    .collect();
-                changed = true;
-            }
-            if let Some(note) = args.get("focus_note").and_then(|v| v.as_str()) {
-                active_cfg.user_profile.focus_note = note.trim().chars().take(240).collect();
-                changed = true;
-            }
-            if changed {
+                    .collect()
+            });
+            let note_opt: Option<String> = args
+                .get("focus_note")
+                .and_then(|v| v.as_str())
+                .map(|note| note.trim().chars().take(240).collect());
+
+            let changed = role_opt.is_some()
+                || priority_opt.is_some()
+                || lang_opt.is_some()
+                || multi_opt.is_some()
+                || stacks_opt.is_some()
+                || note_opt.is_some();
+
+            let active_cfg = if changed {
                 let mut w = cfg_lock.write().await;
-                let new_profile = active_cfg.user_profile.clone();
-                if let Err(e) = w.mutate_locked(|c| {
-                    c.user_profile = new_profile;
-                    Ok(())
-                }) {
-                    return Err((-32000, format!("Failed saving user profile config: {e}")));
-                }
+                let saved = w
+                    .mutate_locked(|c| {
+                        if let Some(r) = role_opt {
+                            c.user_profile.role = r;
+                        }
+                        if let Some(p) = priority_opt {
+                            c.user_profile.priority = p;
+                        }
+                        if let Some(l) = lang_opt {
+                            c.user_profile.language = l;
+                        }
+                        if let Some(m) = multi_opt {
+                            c.user_profile.multitask_load = m;
+                        }
+                        if let Some(st) = stacks_opt {
+                            c.user_profile.stacks = st;
+                        }
+                        if let Some(note) = note_opt {
+                            c.user_profile.focus_note = note;
+                        }
+                        Ok(c.clone())
+                    })
+                    .map_err(|e| (-32000, format!("Failed saving user profile config: {e}")))?;
                 crate::warm_cache::evict_prefix("models:");
                 crate::warm_cache::evict_prefix("profile:");
                 crate::warm_cache::evict_prefix("agora");
                 let _ = tx.send(json!({"type": "profile_updated"}).to_string());
-            }
+                saved
+            } else {
+                cfg.clone()
+            };
 
             let hw = crate::config::detect_hardware();
             let ollama_models = if crate::config::which_binary("ollama").is_some() {
@@ -1082,7 +1113,7 @@ async fn dispatch_tool_call(
                 .get("caller_provider")
                 .and_then(|v| v.as_str())
                 .unwrap_or("gemini");
-            let dash = crate::adaptive::build_adaptive_dashboard(db, &cfg);
+            let dash = crate::adaptive::build_adaptive_dashboard_with_epoch(db, &cfg, start_epoch);
             let directive = crate::adaptive::build_provider_directive(db, &cfg, caller);
             let mut md = format!(
                 "## Equinox Economia Adaptativa & Relay Semanal\n- **Diretiva para `{caller}`:** {directive}\n- **Envelope de Recursos:** {} (RAM livre {:.1} GB / piso {:.1} GB · CPU {}% / teto {}% · GPU ociosa disponível: {}%)\n- **Coordenação Semanal:** {}\n\n### Cotas Semanais (Resets Escalonados)\n| Provedor | Plano | Reset | Usado Semanal | Status | Ação |\n|----------|-------|-------|---------------|--------|------|\n",

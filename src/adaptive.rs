@@ -2244,6 +2244,7 @@ pub fn collect_model_real_world_roi(db: &Db) -> HashMap<String, ModelRealWorldRo
 
 /// Builds the full `/api/adaptive` dashboard payload (envelope + per-provider profiles +
 /// applied Complexity × Net ROI frontier curve + trajectory log + Portuguese insights).
+#[cfg(test)]
 pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboard {
     let start_epoch = EquinoxConfig::quota_cache_epoch();
     build_adaptive_dashboard_with_epoch(db, cfg, start_epoch)
@@ -2495,7 +2496,12 @@ pub fn build_adaptive_dashboard_with_epoch(
     let rework_events_caught = summary_totals.rework_events_caught;
 
     let weekly_coordinator = compute_weekly_coordinator_with_epoch(db, cfg, start_epoch);
-    let portfolio_optimizer = crate::portfolio::compute_plan_portfolio_optimizer(db, cfg, !cfg!(test));
+    let portfolio_optimizer = crate::portfolio::compute_plan_portfolio_optimizer_with_epoch(
+        db,
+        cfg,
+        !cfg!(test),
+        start_epoch,
+    );
     let mut insights_pt = build_adaptive_insights(&envelope, &profiles, &curve, rework_events_caught);
     insights_pt.insert(0, weekly_coordinator.coordinator_headline_pt.clone());
 

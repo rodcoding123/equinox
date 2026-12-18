@@ -668,6 +668,7 @@ pub async fn install_or_activate_model(
         }
 
         // Activate freshly pulled model!
+        // M19-02: Propagate config persistence errors into InstallJobState instead of reporting false success!
         {
             let mut cfg = cfg_lock.write().await;
             if let Err(e) = cfg.mutate_locked(|c| {
@@ -676,7 +677,26 @@ pub async fn install_or_activate_model(
                 c.local_engine.model = spec.source_ref.clone();
                 Ok(())
             }) {
-                tracing::warn!("Failed persisting activated Ollama model: {e}");
+                let failed = InstallJobState {
+                    state: "error".to_string(),
+                    percent: 95,
+                    step: "Erro ao salvar configuração".to_string(),
+                    message: format!(
+                        "{} foi baixado, mas falhou ao persistir a ativação em config.toml: {e}",
+                        spec.name
+                    ),
+                };
+                *job.write().await = failed.clone();
+                let _ = db.log_event(
+                    "engine",
+                    "local",
+                    &format!("Falha ao ativar {}", spec.name),
+                    &failed.message,
+                    0,
+                    0,
+                );
+                let _ = tx.send(json!({"type": "setup_updated", "data": failed}).to_string());
+                return;
             }
         }
         let cfg_now = cfg_lock.read().await.clone();
@@ -838,7 +858,7 @@ pub async fn uninstall_model(
     let next_active = {
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
-            if let Err(e) = cfg.mutate_locked(|c| {
+            cfg.mutate_locked(|c| {
                 if c.local_engine.model.trim().is_empty() {
                     if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
                         c.local_engine.mode = "auto".to_string();
@@ -851,9 +871,8 @@ pub async fn uninstall_model(
                     }
                 }
                 Ok(())
-            }) {
-                tracing::warn!("Failed persisting fallback local model after uninstall: {e}");
-            }
+            })
+            .context("Modelo removido, mas falhou ao persistir o modelo reserva em config.toml")?;
         }
         cfg.local_engine.model.clone()
     };
@@ -1111,7 +1130,25 @@ pub async fn start_qwen4_install(
                     c.local_engine.extra_args = vec![];
                     Ok(())
                 }) {
-                    tracing::warn!("Failed persisting Qwen4 Fable-5 config: {e}");
+                    let failed = InstallJobState {
+                        state: "error".to_string(),
+                        percent: 90,
+                        step: "Erro ao salvar configuração".to_string(),
+                        message: format!(
+                            "Qwen4-35B foi baixado, mas falhou ao persistir a configuração em config.toml: {e}"
+                        ),
+                    };
+                    *job.write().await = failed.clone();
+                    let _ = db.log_event(
+                        "engine",
+                        "local",
+                        "Falha ao ativar Qwen4-35B Coding (Fable-5)",
+                        &failed.message,
+                        0,
+                        0,
+                    );
+                    let _ = tx.send(json!({"type": "setup_updated", "data": failed}).to_string());
+                    return;
                 }
             }
 

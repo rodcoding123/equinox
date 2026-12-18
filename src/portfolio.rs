@@ -946,10 +946,23 @@ pub fn apply_ask_providers_for_quota(
 /// Evaluates ALL 48 real tier combinations (`4 Claude × 3 Codex × 4 Gemini`) against the user's
 /// REAL 30-day API-equivalent demand + Local GPU offload absorption + cross-provider spillover
 /// + staggered weekly reset synergy to find the highest-value plan combinations for ANY budget!
+#[cfg(test)]
 pub fn compute_plan_portfolio_optimizer(
     db: &Db,
     cfg: &EquinoxConfig,
     allow_disk_scan: bool,
+) -> PlanPortfolioOptimizer {
+    let start_epoch = EquinoxConfig::quota_cache_epoch();
+    compute_plan_portfolio_optimizer_with_epoch(db, cfg, allow_disk_scan, start_epoch)
+}
+
+/// H19-02: Requires the caller's original `start_epoch` (captured atomically alongside `cfg`)
+/// so nested economics evaluation can NEVER recapture a newer epoch and publish stale prices!
+pub fn compute_plan_portfolio_optimizer_with_epoch(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    allow_disk_scan: bool,
+    start_epoch: u64,
 ) -> PlanPortfolioOptimizer {
     let tiers = all_plan_tiers();
     let claude_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "claude").collect();
@@ -959,9 +972,8 @@ pub fn compute_plan_portfolio_optimizer(
     // Real 30d demand per provider (from fresh warm economics cache or epoch-guarded computation; zero disk scan in unit tests)
     let mut demand_by_prov: HashMap<&str, (f64, u64)> = HashMap::new();
     if allow_disk_scan {
-        let start_epoch = EquinoxConfig::quota_cache_epoch();
         let econ_30 = crate::warm_cache::get("economics:30")
-            .filter(|h| !h.stale)
+            .filter(|h| !h.stale && EquinoxConfig::quota_cache_epoch() == start_epoch)
             .and_then(|h| serde_json::from_value::<crate::economics::EconomicsReport>(h.value).ok())
             .unwrap_or_else(|| {
                 crate::economics::compute_economics_report_cached_with_epoch(db, cfg, 30, start_epoch)
@@ -1518,6 +1530,132 @@ mod tests {
         }));
         assert!(published_fresh);
 
+        // L19-02: Real 2-OS-process competing quota writers synchronized on an isolated config.toml:
+        // both capture revision 0 BEFORE barrier, race under `with_file_lock`, proving 1 commits
+        // cleanly and 1 hits `Conflict`, refreshes in-memory state, and succeeds on retry!
+        let race_cfg_path = dir.join("race_config.toml");
+        let base_race_cfg = EquinoxConfig::default();
+        base_race_cfg.save_to(&race_cfg_path).unwrap();
+        let ready_a = dir.join("race_ready_a.flag");
+        let ready_b = dir.join("race_ready_b.flag");
+        let go_flag = dir.join("race_go.flag");
+        let res_a = dir.join("race_res_a.txt");
+        let res_b = dir.join("race_res_b.txt");
+        let exe = std::env::current_exe().expect("current test exe");
+        let spawn_racer = |pct: &str, ready: &std::path::Path, out: &std::path::Path| {
+            std::process::Command::new(&exe)
+                .args(["--exact", "portfolio::tests::cycle20_quota_race_worker", "--nocapture"])
+                .env("EQUINOX_TEST_QUOTA_RACE_CFG", &race_cfg_path)
+                .env("EQUINOX_TEST_QUOTA_RACE_READY", ready)
+                .env("EQUINOX_TEST_QUOTA_RACE_GO", &go_flag)
+                .env("EQUINOX_TEST_QUOTA_RACE_OUT", out)
+                .env("EQUINOX_TEST_QUOTA_RACE_PCT", pct)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn quota race worker process")
+        };
+        let mut child_a = spawn_racer("44", &ready_a, &res_a);
+        let mut child_b = spawn_racer("66", &ready_b, &res_b);
+        let t_wait = std::time::Instant::now();
+        while (!ready_a.exists() || !ready_b.exists())
+            && t_wait.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(ready_a.exists() && ready_b.exists(), "Both OS racer processes must reach barrier");
+        std::fs::write(&go_flag, "go").unwrap();
+        assert!(child_a.wait().unwrap().success(), "Racer A must exit cleanly");
+        assert!(child_b.wait().unwrap().success(), "Racer B must exit cleanly");
+        let oa = std::fs::read_to_string(&res_a).unwrap();
+        let ob = std::fs::read_to_string(&res_b).unwrap();
+        let mut outcomes = vec![oa.trim().to_string(), ob.trim().to_string()];
+        outcomes.sort();
+        assert_eq!(
+            outcomes,
+            vec!["CONFLICT_THEN_RETRY_OK".to_string(), "FIRST_COMMIT_OK".to_string()],
+            "Exactly one OS process must commit first and the other must hit Conflict, refresh, and succeed on retry!"
+        );
+        let final_race_cfg = EquinoxConfig::load_from(&race_cfg_path).unwrap();
+        assert_eq!(
+            final_race_cfg.weekly_quota.provider_revision("codex"),
+            2,
+            "Both serialized quota transactions must persist monotonically (revision 2)"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle20_quota_race_worker() {
+        let Ok(cfg_str) = std::env::var("EQUINOX_TEST_QUOTA_RACE_CFG") else {
+            return;
+        };
+        let cfg_path = std::path::PathBuf::from(cfg_str);
+        let lock_path = cfg_path.with_extension("toml.lock");
+        let ready_path = std::env::var("EQUINOX_TEST_QUOTA_RACE_READY").unwrap();
+        let go_path = std::path::PathBuf::from(std::env::var("EQUINOX_TEST_QUOTA_RACE_GO").unwrap());
+        let out_path = std::env::var("EQUINOX_TEST_QUOTA_RACE_OUT").unwrap();
+        let pct: f32 = std::env::var("EQUINOX_TEST_QUOTA_RACE_PCT").unwrap().parse().unwrap();
+
+        let mut local_cfg = EquinoxConfig::load_from(&cfg_path).unwrap();
+        let expected_rev = capture_provider_quota_revision(&local_cfg, "codex");
+        let validated = validate_quota_report(&ReportQuotaReq {
+            provider: "codex".into(),
+            weekly_used_pct: Some(pct),
+            remaining_pct: None,
+            reset_at: None,
+            reset_in_hours: None,
+            reset_weekday: None,
+            plan_tier: None,
+            monthly_usd: None,
+            source: Some("mcp_report".into()),
+            note: None,
+        })
+        .unwrap();
+
+        std::fs::write(&ready_path, "ready").unwrap();
+        let t0 = std::time::Instant::now();
+        while !go_path.exists() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(go_path.exists(), "Barrier go signal must arrive");
+
+        let first = crate::config::with_file_lock(&lock_path, || {
+            Ok(apply_validated_quota_report_inner(
+                &mut local_cfg,
+                Some(&cfg_path),
+                validated.clone(),
+                25.0,
+                &expected_rev,
+            ))
+        })
+        .unwrap();
+
+        match first {
+            Ok(_) => {
+                std::fs::write(&out_path, "FIRST_COMMIT_OK").unwrap();
+            }
+            Err(QuotaReportError::Conflict(_)) => {
+                let refreshed_rev = capture_provider_quota_revision(&local_cfg, "codex");
+                assert_ne!(
+                    refreshed_rev, expected_rev,
+                    "In-memory config MUST have refreshed on disk Conflict!"
+                );
+                crate::config::with_file_lock(&lock_path, || {
+                    apply_validated_quota_report_inner(
+                        &mut local_cfg,
+                        Some(&cfg_path),
+                        validated,
+                        25.0,
+                        &refreshed_rev,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+                })
+                .expect("Retry after Conflict refresh MUST succeed!");
+                std::fs::write(&out_path, "CONFLICT_THEN_RETRY_OK").unwrap();
+            }
+            Err(other) => panic!("Unexpected quota race error: {other:?}"),
+        }
     }
 }
