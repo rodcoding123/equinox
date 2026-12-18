@@ -220,6 +220,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [mObj, setMObj] = useState('');
 
   const [leaseModal, setLeaseModal] = useState(false);
+  const leaseModalGenRef = useRef(0);
+  const leaseReqGenRef = useRef(0);
   const [lRepo, setLRepo] = useState('');
   const [lFiles, setLFiles] = useState('');
   const [lProvider, setLProvider] = useState('claude');
@@ -234,6 +236,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   // Any unsupported preview entry (empty, control newline/NUL, or > 512 chars) is reported explicitly.
   useEffect(() => {
     if (!coordIntent) return;
+    leaseModalGenRef.current += 1;
     setSub('map');
     setLRepo(coordIntent.repoPath || '');
     if (coordIntent.provider && ['claude', 'codex', 'gemini'].includes(coordIntent.provider)) {
@@ -554,9 +557,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
-  // L25-01: Clear ALL collision-derived & manual form state atomically so canceling and
-  // reopening the lease modal manually can NEVER retain stale filenames without their warnings!
+  // L25-01 + L26-01: Clear ALL collision-derived & manual form state atomically AND advance
+  // `leaseModalGenRef` so any in-flight earlier acquisition response cannot close/wipe a newer draft!
   function resetLeaseModalState() {
+    leaseModalGenRef.current += 1;
     setLRepo('');
     setLProvider('claude');
     setLFiles('');
@@ -584,6 +588,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     const literalFiles = Array.from(new Set(lSelectedFiles));
     const files = Array.from(new Set(manualLines));
     if (!lRepo.trim() || (literalFiles.length === 0 && files.length === 0)) return;
+    const modalGen = leaseModalGenRef.current;
+    const reqGen = ++leaseReqGenRef.current;
     setBusy('lease');
     try {
       const r = await api.orchestratorLeaseAcquire({
@@ -593,8 +599,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         holder_provider: lProvider,
         ttl_mins: 30,
       });
-      setLeaseModal(false);
-      resetLeaseModalState();
+      if (leaseModalGenRef.current === modalGen) {
+        setLeaseModal(false);
+        resetLeaseModalState();
+      }
       const rejCount = r.rejected?.length ?? 0;
       const rejSuffix =
         rejCount > 0
@@ -618,7 +626,9 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao reservar arquivo.', 'Failed to lock file.'));
     } finally {
-      setBusy(null);
+      if (leaseReqGenRef.current === reqGen) {
+        setBusy((cur) => (cur === 'lease' ? null : cur));
+      }
     }
   }
 

@@ -1979,6 +1979,7 @@ pub async fn generate_adversarial_council_review(
                 subject: format!("[Conselho Adversarial] {safe_project}: {consensus}"),
                 body,
                 thread_id: format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                kind: "note".to_string(),
                 status: "unread".to_string(),
                 created_at: Utc::now().to_rfc3339(),
             };
@@ -2052,6 +2053,7 @@ pub fn request_fix_from_review_card(
         subject: format!("[Corrigir] {} ({})", card.project, card.verdict),
         body,
         thread_id: format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8]),
+        kind: "note".to_string(),
         status: "unread".to_string(),
         created_at: Utc::now().to_rfc3339(),
     };

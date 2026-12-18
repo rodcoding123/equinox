@@ -665,6 +665,7 @@ async fn dispatch_tool_call(
                     .ok_or((-32602, "Missing `body`".to_string()))?
                     .to_string(),
                 thread_id: args.get("thread_id").and_then(|v| v.as_str()).map(String::from),
+                kind: args.get("kind").and_then(|v| v.as_str()).map(String::from),
             };
             let saved = crate::orchestrator::send_agent_message(db, tx, req)
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -1534,7 +1535,12 @@ fn mcp_tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
-                    "thread_id": { "type": "string" }
+                    "thread_id": { "type": "string" },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["note", "coordination", "handoff"],
+                        "description": "Structured message kind: use 'coordination' or 'handoff' (with exact checkout repo_path in `project`) to declare active cross-AI coordination; defaults to 'note'."
+                    }
                 },
                 "required": ["from_provider", "to_provider", "subject", "body"]
             }

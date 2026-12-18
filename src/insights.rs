@@ -2016,85 +2016,6 @@ fn compute_attention_radar_for_sessions(
             }
         }
     }
-    fn message_mentions_checkout_path(raw_text: &str, checkout_key: &str, case_insensitive: bool) -> bool {
-        if checkout_key.is_empty() {
-            return false;
-        }
-        let hay_norm = raw_text.replace('\\', "/");
-        let (hay, needle) = if case_insensitive {
-            (hay_norm.to_ascii_lowercase(), checkout_key.to_ascii_lowercase())
-        } else {
-            (hay_norm, checkout_key.to_string())
-        };
-        // M25-01: Punctuation-aware token boundary checks (UTF-8 safe) so sentence-ending
-        // punctuation (`.`, `!`, `?`, `...`, `.)`, `."`) cleanly terminates a checkout mention
-        // while still rejecting path-prefix extensions (`/projects/example.bak`, `-2`, `_v2`, `/sub`, `/..`).
-        let is_before_boundary = |ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';' | '“' | '‘' | '—' | '–' | '·'
-                )
-        };
-        let is_hard_after_boundary = |ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '”' | '’' | '—' | '–' | '·' | '…'
-                )
-        };
-        let mut offset = 0usize;
-        while let Some(rel) = hay[offset..].find(&needle) {
-            let start = offset + rel;
-            let end = start + needle.len();
-            let before_ok = hay[..start].chars().next_back().map_or(true, is_before_boundary);
-            let rest = &hay[end..];
-            // Never treat parent traversal (`/..`) as a bare reference to this checkout.
-            let after_ok = if rest.starts_with("/..") {
-                false
-            } else {
-                let after_slice = rest.strip_prefix('/').unwrap_or(rest);
-                let mut chars = after_slice.chars().peekable();
-                match chars.peek().copied() {
-                    None => true,
-                    Some(ch) if is_hard_after_boundary(ch) => true,
-                    Some('.' | '!' | '?') => {
-                        while matches!(chars.peek(), Some('.' | '!' | '?')) {
-                            chars.next();
-                        }
-                        match chars.peek().copied() {
-                            None => true,
-                            Some(ch) => is_hard_after_boundary(ch),
-                        }
-                    }
-                    Some(_) => false,
-                }
-            };
-            if before_ok && after_ok {
-                return true;
-            }
-            offset = start + hay[start..].chars().next().map_or(1, char::len_utf8);
-        }
-        false
-    }
-    fn contains_word_phrase(hay: &str, phrase: &str) -> bool {
-        if phrase.is_empty() {
-            return false;
-        }
-        let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
-        let mut offset = 0usize;
-        while let Some(rel) = hay[offset..].find(phrase) {
-            let start = offset + rel;
-            let end = start + phrase.len();
-            let before_ok = hay[..start].chars().next_back().map_or(true, |ch| !is_word_char(ch));
-            let after_ok = hay[end..].chars().next().map_or(true, |ch| !is_word_char(ch));
-            if before_ok && after_ok {
-                return true;
-            }
-            offset = start + hay[start..].chars().next().map_or(1, char::len_utf8);
-        }
-        false
-    }
     let msg_cutoff = (now - Duration::minutes(60)).to_rfc3339();
     let mut coordinated_msg_keys: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     if let Ok(msgs) = db.list_agent_messages(None, false, 40) {
@@ -2103,46 +2024,16 @@ fn compute_attention_radar_for_sessions(
                 && !m.from_provider.eq_ignore_ascii_case("equinox")
                 && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
             {
-                let raw_text = format!("{} {}", m.subject, m.body);
-                let text_lower = raw_text.to_lowercase();
-                // M25-02: Require explicit coordination terms with strict word boundaries
-                // so ordinary conversation (`please`, `release`, `coordenadas`, `travando`,
-                // `enfrentei`) NEVER qualifies as active multi-AI coordination!
-                let is_coord_msg = [
-                    "handoff",
-                    "hand-off",
-                    "hand off",
-                    "lease",
-                    "leases",
-                    "leased",
-                    "leasing",
-                    "file lock",
-                    "file locks",
-                    "coordination",
-                    "coordinating",
-                    "coordinated",
-                    "equinox_lease_files",
-                    "equinox_handoff_session",
-                    "bastão",
-                    "coordenação",
-                    "coordenando",
-                    "coordenar",
-                    "coordenado",
-                    "coordenados",
-                    "arquivos reservados",
-                    "arquivo reservado",
-                    "reservar arquivos",
-                    "reserva de arquivos",
-                    "trava de arquivo",
-                    "travas de arquivo",
-                ]
-                .iter()
-                .any(|kw| contains_word_phrase(&text_lower, kw));
-                if is_coord_msg {
+                // M26-01 + M26-02: Require EXPLICIT structured coordination metadata (`kind` in
+                // `{"coordination", "handoff"}`) AND an unambiguous structured `project` checkout
+                // target (exact canonical checkout path OR exact case-matching single active
+                // checkout basename). NEVER scrape free-text `subject`/`body` prose for keywords
+                // or quoted/formatted checkout paths!
+                let kind_norm = m.kind.trim().to_ascii_lowercase();
+                let is_structured_coord = matches!(kind_norm.as_str(), "coordination" | "handoff");
+                if is_structured_coord {
                     let p_raw = m.project.trim();
                     let p_low = p_raw.to_ascii_lowercase();
-                    // M24-02: Resolve message target to a canonical checkout key ONLY when
-                    // strictly unambiguous under the checkout's filesystem case sensitivity!
                     let target_key = if p_raw.contains('/') || p_raw.contains('\\') {
                         Some(norm_repo_key(p_raw))
                     } else if let Some(keys) = project_key_counts.get(&p_low) {
@@ -2156,20 +2047,9 @@ fn compute_attention_radar_for_sessions(
                                 None
                             }
                         } else {
-                            // Multiple checkouts share this basename: preserve original case of message
-                            // text and require an UNAMBIGUOUS single checkout path match!
-                            let matched: Vec<&String> = keys
-                                .iter()
-                                .filter(|k| {
-                                    let ci = *key_case_insensitive.get(*k).unwrap_or(&true);
-                                    message_mentions_checkout_path(&raw_text, k, ci)
-                                })
-                                .collect();
-                            if matched.len() == 1 {
-                                Some(matched[0].clone())
-                            } else {
-                                None
-                            }
+                            // Multiple active checkouts share this basename: strictly ambiguous
+                            // without an explicit structured checkout path in `m.project`.
+                            None
                         }
                     } else {
                         None
@@ -3890,7 +3770,7 @@ mod tests {
             "M24-03: Warning prose MUST NEVER leak into structured dirty_files_preview!"
         );
 
-        // 2. Unknown Git state + participant coordination message (no mission) MUST NOT suppress collision alert!
+        // 2. Unknown Git state + explicit structured coordination message (no mission) MUST NOT suppress collision alert!
         db.delete_mission("mis_c23").unwrap();
         db.insert_agent_message(&crate::db::AgentMessage {
             id: "msg_c23".into(),
@@ -3900,6 +3780,7 @@ mod tests {
             project: repo_str.clone(),
             subject: "Coordenação de escopo".into(),
             body: "Vamos dividir a frente e arquivos reservados".into(),
+            kind: "coordination".into(),
             status: "unread".into(),
             created_at: now.to_rfc3339(),
         })
@@ -4001,8 +3882,8 @@ mod tests {
             );
         }
 
-        // 6. L23-02 + M24-02 + M25-01 + M25-02: Case-sensitive checkout keys, punctuation-aware
-        // ambiguity rejection, and strict word-boundary coordination classification!
+        // 6. L23-02 + M24-02 + M26-01 + M26-02: Pure explicit structured coordination metadata
+        // (`kind` in `{"coordination", "handoff"}` + unambiguous structured `project` checkout target).
         let make_checkout_pair = |proj: &str, path: &str, prefix: &str| {
             let mut s1 = make_session(&format!("{prefix}1"), "claude", vec!["src/x.rs"], None);
             s1.project = proj.into();
@@ -4016,17 +3897,18 @@ mod tests {
         let (el1, el2) = make_checkout_pair("example", "/projects/example", "el");
         let both_checkouts = vec![eu1.clone(), eu2.clone(), el1.clone(), el2.clone()];
 
-        // Direction A: message mentions `/projects/Example` -> credits ONLY `/projects/Example`, leaves `/projects/example` uncoordinated!
-        let db_dir_a = Db::open(&dir.join("ins_m24_02a.db")).unwrap();
+        // Direction A: explicit structured `coordination` targeting `/projects/Example` -> credits ONLY `/projects/Example`!
+        let db_dir_a = Db::open(&dir.join("ins_m26_dir_a.db")).unwrap();
         db_dir_a
             .insert_agent_message(&crate::db::AgentMessage {
                 id: "msg_dir_a".into(),
                 thread_id: "thr_a".into(),
                 from_provider: "claude".into(),
                 to_provider: "codex".into(),
-                project: "Example".into(),
-                subject: "handoff /projects/Example".into(),
-                body: "coordenando escopo em /projects/Example".into(),
+                project: "/projects/Example".into(),
+                subject: "Scope split".into(),
+                body: "Claude owns backend, Codex owns tests".into(),
+                kind: "coordination".into(),
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4038,17 +3920,18 @@ mod tests {
         assert_eq!(r_dir_a.collisions[0].repo_path, "/projects/example");
         assert!(!r_dir_a.collisions[0].partial_lease_coverage);
 
-        // Direction B: message mentions `/projects/example` -> credits ONLY `/projects/example`, leaves `/projects/Example` uncoordinated!
-        let db_dir_b = Db::open(&dir.join("ins_m24_02b.db")).unwrap();
+        // Direction B: explicit structured `handoff` targeting `/projects/example` -> credits ONLY `/projects/example`!
+        let db_dir_b = Db::open(&dir.join("ins_m26_dir_b.db")).unwrap();
         db_dir_b
             .insert_agent_message(&crate::db::AgentMessage {
                 id: "msg_dir_b".into(),
                 thread_id: "thr_b".into(),
                 from_provider: "claude".into(),
                 to_provider: "codex".into(),
-                project: "example".into(),
-                subject: "handoff /projects/example".into(),
-                body: "coordenando escopo em /projects/example".into(),
+                project: "/projects/example".into(),
+                subject: "Handoff".into(),
+                body: "Passing baton for UI polish".into(),
+                kind: "handoff".into(),
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4059,26 +3942,30 @@ mod tests {
         assert_eq!(r_dir_b.collisions.len(), 1);
         assert_eq!(r_dir_b.collisions[0].repo_path, "/projects/Example");
 
-        // M25-01 (1/3): Sentence-ending punctuation in BOTH directions MUST reject ambiguous two-checkout attribution!
-        for (idx, body) in [
-            "handoff from /projects/Example to /projects/example.",
-            "handoff from /projects/example to /projects/Example.",
-            "handoff from /projects/Example to /projects/example!",
-            "handoff from /projects/example to \"/projects/Example.\"",
+        // M26-01: Ambiguous basename (`project: "Example"` or `"example"`) with 2 active checkouts MUST
+        // reject attribution even with `kind: "coordination"` and ANY prose quoting/formatting (`«»`, `**`, `.`)!
+        for (idx, (proj, body)) in [
+            ("Example", "handoff from /projects/Example to /projects/example."),
+            ("example", "handoff from /projects/example to /projects/Example."),
+            ("Example", "handoff from /projects/Example to «/projects/example»."),
+            ("example", "handoff from /projects/example to «/projects/Example»."),
+            ("Example", "handoff from /projects/Example to **/projects/example**."),
+            ("Example", "handoff /projects/Example"),
         ]
         .iter()
         .enumerate()
         {
-            let db_amb = Db::open(&dir.join(format!("ins_m25_01_{idx}.db"))).unwrap();
+            let db_amb = Db::open(&dir.join(format!("ins_m26_01_{idx}.db"))).unwrap();
             db_amb
                 .insert_agent_message(&crate::db::AgentMessage {
                     id: format!("msg_amb_{idx}"),
                     thread_id: format!("thr_amb_{idx}"),
                     from_provider: "claude".into(),
                     to_provider: "codex".into(),
-                    project: "Example".into(),
+                    project: (*proj).into(),
                     subject: "handoff".into(),
                     body: (*body).into(),
+                    kind: "coordination".into(),
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })
@@ -4086,48 +3973,73 @@ mod tests {
             let r_amb = compute_attention_radar_for_sessions(&db_amb, &both_checkouts, now, Some(false));
             assert!(
                 r_amb.coordinated_repos.is_empty(),
-                "M25-01: Ambiguous message `{body}` MUST NOT credit either checkout!"
+                "M26-01: Ambiguous basename `{proj}` with body `{body}` MUST NOT credit either checkout!"
             );
             assert_eq!(
                 r_amb.collisions.len(),
                 2,
-                "M25-01: Ambiguous message `{body}` MUST keep BOTH collision alerts active!"
+                "M26-01: Ambiguous basename `{proj}` MUST keep BOTH collision alerts active!"
             );
         }
 
-        // M25-01 (2/3): Path-prefix non-matches (`.bak`, `-2`, `/sub`, `/..`) MUST NOT pollute attribution!
-        let db_prefix = Db::open(&dir.join("ins_m25_01_prefix.db")).unwrap();
-        db_prefix
+        // Single active checkout: unambiguous exact-case basename works, wrong-case basename rejected on CS FS!
+        let single_checkout = vec![eu1.clone(), eu2.clone()];
+        let db_single_ok = Db::open(&dir.join("ins_m26_single_ok.db")).unwrap();
+        db_single_ok
             .insert_agent_message(&crate::db::AgentMessage {
-                id: "msg_prefix".into(),
-                thread_id: "thr_prefix".into(),
+                id: "msg_s_ok".into(),
+                thread_id: "thr_s_ok".into(),
                 from_provider: "claude".into(),
                 to_provider: "codex".into(),
                 project: "Example".into(),
-                subject: "handoff".into(),
-                body: "handoff /projects/Example. Ignore /projects/example.bak, /projects/example-2, /projects/example/sub, /projects/example/..".into(),
+                subject: "Coordinated".into(),
+                body: "Splitting work".into(),
+                kind: "coordination".into(),
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
             .unwrap();
-        let r_prefix = compute_attention_radar_for_sessions(&db_prefix, &both_checkouts, now, Some(false));
-        assert!(r_prefix.coordinated_repos.contains(&"/projects/Example".to_string()));
-        assert!(!r_prefix.coordinated_repos.contains(&"/projects/example".to_string()));
-        assert_eq!(r_prefix.collisions.len(), 1);
-        assert_eq!(r_prefix.collisions[0].repo_path, "/projects/example");
+        let r_s_ok = compute_attention_radar_for_sessions(&db_single_ok, &single_checkout, now, Some(false));
+        assert!(r_s_ok.coordinated_repos.contains(&"/projects/Example".to_string()));
+        assert!(r_s_ok.collisions.is_empty());
 
-        // M25-02: Ordinary conversational messages (`please`, `release`, `coordenadas`, `travando`)
-        // MUST NEVER qualify as active coordination or suppress a genuine collision!
-        for (idx, (subj, body)) in [
-            ("Question", "Please explain the failing test for /projects/example"),
-            ("Changelog", "Prepare release v2.1 notes for /projects/example"),
-            ("Map bug", "Check x/y coordenadas for /projects/example"),
-            ("UI freeze", "App travando ao abrir /projects/example"),
+        let db_single_bad = Db::open(&dir.join("ins_m26_single_bad.db")).unwrap();
+        db_single_bad
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_s_bad".into(),
+                thread_id: "thr_s_bad".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "example".into(),
+                subject: "Coordinated".into(),
+                body: "Wrong case".into(),
+                kind: "coordination".into(),
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_s_bad = compute_attention_radar_for_sessions(&db_single_bad, &single_checkout, now, Some(false));
+        assert!(r_s_bad.coordinated_repos.is_empty());
+        assert_eq!(r_s_bad.collisions.len(), 1);
+
+        // M26-02: Ordinary `note` (and empty legacy `""`) messages MUST NEVER qualify as coordination,
+        // even when mentioning filenames (`src/lease.rs`, `docs/handoff.md`, `/projects/lease-service`),
+        // negative statements (`No lease or handoff exists`), or conversational words (`please`, `release`)!
+        for (idx, (kind, subj, body)) in [
+            ("note", "Question", "Please explain the failing test for /projects/example"),
+            ("note", "Changelog", "Prepare release v2.1 notes for /projects/example"),
+            ("note", "Map bug", "Check x/y coordenadas for /projects/example"),
+            ("note", "UI freeze", "App travando ao abrir /projects/example"),
+            ("note", "Bug", "Please explain the failing test in src/lease.rs for /projects/example"),
+            ("note", "Docs", "Please explain /projects/example/docs/handoff.md"),
+            ("note", "Release", "Please review the release notes for /projects/lease-service."),
+            ("note", "Status", "No lease or handoff exists for /projects/example."),
+            ("", "Legacy", "handoff lease coordination for /projects/example"),
         ]
         .iter()
         .enumerate()
         {
-            let db_ord = Db::open(&dir.join(format!("ins_m25_02_{idx}.db"))).unwrap();
+            let db_ord = Db::open(&dir.join(format!("ins_m26_02_{idx}.db"))).unwrap();
             db_ord
                 .insert_agent_message(&crate::db::AgentMessage {
                     id: format!("msg_ord_{idx}"),
@@ -4137,6 +4049,7 @@ mod tests {
                     project: "/projects/example".into(),
                     subject: (*subj).into(),
                     body: (*body).into(),
+                    kind: (*kind).into(),
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })
@@ -4144,16 +4057,17 @@ mod tests {
             let r_ord = compute_attention_radar_for_sessions(&db_ord, &both_checkouts, now, Some(false));
             assert!(
                 r_ord.coordinated_repos.is_empty(),
-                "M25-02: Ordinary message `{subj}: {body}` MUST NOT qualify as coordination!"
+                "M26-02: Non-coordination message (kind=`{kind}`) `{subj}: {body}` MUST NOT qualify as coordination!"
             );
             assert_eq!(
                 r_ord.collisions.len(),
                 2,
-                "M25-02: Ordinary message `{subj}: {body}` MUST NOT suppress any collision!"
+                "M26-02: Non-coordination message (kind=`{kind}`) `{subj}: {body}` MUST NOT suppress any collision!"
             );
         }
 
-        drop(db_prefix);
+        drop(db_single_ok);
+        drop(db_single_bad);
         drop(db_dir_a);
         drop(db_dir_b);
         drop(db_m24_04);

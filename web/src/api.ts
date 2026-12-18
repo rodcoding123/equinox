@@ -694,6 +694,7 @@ export interface AgentMessage {
   subject: string;
   body: string;
   thread_id: string;
+  kind?: 'note' | 'coordination' | 'handoff' | string;
   status: string;
   created_at: string;
 }
@@ -2654,6 +2655,7 @@ export const api = {
     project?: string;
     subject: string;
     body: string;
+    kind?: 'note' | 'coordination' | 'handoff';
   }) =>
     req<AgentMessage>('/api/orchestrator/messages', {
       method: 'POST',

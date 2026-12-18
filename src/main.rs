@@ -632,6 +632,7 @@ async fn main() -> Result<()> {
                             subject: subj,
                             body: text,
                             thread_id: None,
+                            kind: None,
                         },
                     )?,
                 };

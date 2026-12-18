@@ -60,6 +60,9 @@ pub struct SendAgentMsgReq {
     pub body: String,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Explicit structured message kind: `"note"` (default) | `"coordination"` | `"handoff"`.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +425,16 @@ pub fn send_agent_message(
     if req.subject.trim().is_empty() || req.body.trim().is_empty() {
         return Err(anyhow!("Assunto e mensagem são obrigatórios."));
     }
+    let norm_kind = match req
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("coordination") => "coordination".to_string(),
+        Some("handoff") => "handoff".to_string(),
+        _ => "note".to_string(),
+    };
     let msg = AgentMessage {
         id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..10]),
         from_provider: req.from_provider.trim().to_ascii_lowercase(),
@@ -433,6 +446,7 @@ pub fn send_agent_message(
             .thread_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8])),
+        kind: norm_kind,
         status: "unread".into(),
         created_at: Utc::now().to_rfc3339(),
     };

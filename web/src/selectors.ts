@@ -488,7 +488,7 @@ export function buildNeeds(
                 `${aName} and ${bName} in ${pName}: file lease coverage is incomplete.`
               )
             : t(
-                `${aName} e ${bName} estão editando ${pName} sem coordenação.`,
+                `${aName} e ${bName} estão editando ${pName} sem travas de arquivo.`,
                 `${aName} and ${bName} are editing ${pName} without file leases.`
               );
         cards.push({
@@ -536,8 +536,8 @@ export function buildNeeds(
                   `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} in ${pName}: file lease coverage is incomplete.`
                 )
               : t(
-                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} abertas em ${pName}.`,
-                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} open in ${pName}.`
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'pt')} de ${aiLabel} estão editando ${pName} sem travas de arquivo.`,
+                  `${tn(cnt, ['sessão', 'sessões'], ['session', 'sessions'], 'en')} of ${aiLabel} are editing ${pName} without file leases.`
                 ),
           actionLabel: hasUnknownGit
             ? t('Coordenar no Fluxo', 'Coordinate in Flow')

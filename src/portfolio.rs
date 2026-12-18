@@ -922,6 +922,7 @@ pub fn apply_ask_providers_for_quota(
                 subject: "Solicitação de cota real (chame equinox_report_quota)".into(),
                 body,
                 thread_id: id,
+                kind: "note".into(),
                 status: "unread".into(),
                 created_at: Utc::now().to_rfc3339(),
             });

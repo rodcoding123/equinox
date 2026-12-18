@@ -638,6 +638,7 @@ pub async fn spawn_provider_session(
                 subject: format!("[Spawn {sid}] {}", req.title.trim()),
                 body: full_prompt,
                 thread_id: Some(sid.clone()),
+                kind: Some("coordination".into()),
             },
         );
         sync_urgent_inbox_disk_cache(&db);
@@ -721,6 +722,7 @@ pub async fn spawn_provider_session(
                             subject: format!("[Concluído {}] {}", sess_bg.id, sess_bg.title),
                             body: summary,
                             thread_id: Some(sess_bg.id.clone()),
+                            kind: None,
                         },
                     );
                 }
@@ -745,6 +747,7 @@ pub async fn spawn_provider_session(
                             subject: format!("[Falha {}] {}", sess_bg.id, sess_bg.title),
                             body: format!("A sessão autônoma falhou: {err_s}"),
                             thread_id: Some(sess_bg.id.clone()),
+                            kind: None,
                         },
                     );
                 }
@@ -1151,6 +1154,7 @@ mod tests {
             subject: "Onda 1".into(),
             body: "Faca audio".into(),
             thread_id: "thr_1".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: t1,
         })
@@ -1163,6 +1167,7 @@ mod tests {
             subject: "ACK Onda 1".into(),
             body: "Confirmado".into(),
             thread_id: "thr_1".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: t2,
         })
@@ -1190,6 +1195,7 @@ mod tests {
             subject: "Old broadcast".into(),
             body: "Old info".into(),
             thread_id: "thr_2".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: (Utc::now() - chrono::Duration::minutes(90)).to_rfc3339(),
         })
@@ -1202,6 +1208,7 @@ mod tests {
             subject: "Fresh order".into(),
             body: "Run Onda 2".into(),
             thread_id: "thr_3".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
@@ -1217,6 +1224,7 @@ mod tests {
             subject: "[Lote K] ACK Onda 9 — 4 frentes iniciadas".into(),
             body: "Recebido".into(),
             thread_id: "thr_4".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })
@@ -1236,6 +1244,7 @@ mod tests {
             subject: "[Lote K] Revisão final pronta".into(),
             body: "Pode revisar".into(),
             thread_id: "thr_5".into(),
+            kind: "note".into(),
             status: "unread".into(),
             created_at: Utc::now().to_rfc3339(),
         })

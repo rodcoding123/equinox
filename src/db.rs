@@ -246,6 +246,10 @@ pub struct AgentFileLease {
     pub created_at: String,
 }
 
+fn default_agent_msg_kind() -> String {
+    "note".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub id: String,
@@ -255,6 +259,11 @@ pub struct AgentMessage {
     pub subject: String,
     pub body: String,
     pub thread_id: String,
+    /// M26-01 + M26-02: Explicit structured message kind (`"note"` | `"coordination"` | `"handoff"`).
+    /// Only `"coordination"` and `"handoff"` represent intentional cross-AI coordination;
+    /// ordinary `"note"` messages never suppress concurrent-edit collision alerts.
+    #[serde(default = "default_agent_msg_kind")]
+    pub kind: String,
     pub status: String, // "unread" | "read" | "ack"
     pub created_at: String,
 }
@@ -824,6 +833,7 @@ impl Db {
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
                 thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'note',
                 status TEXT NOT NULL DEFAULT 'unread',
                 created_at TEXT NOT NULL
             );
@@ -1038,6 +1048,7 @@ impl Db {
             "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
             "ALTER TABLE events ADD COLUMN work_order_id TEXT",
             "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -3040,9 +3051,14 @@ impl Db {
 
     pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let kind = if msg.kind.trim().is_empty() {
+            "note"
+        } else {
+            msg.kind.trim()
+        };
         conn.execute(
-            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 msg.id,
                 msg.from_provider,
@@ -3051,6 +3067,7 @@ impl Db {
                 msg.subject,
                 msg.body,
                 msg.thread_id,
+                kind,
                 msg.status,
                 msg.created_at
             ],
@@ -3066,7 +3083,7 @@ impl Db {
     ) -> Result<Vec<AgentMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, status, created_at
+            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
              FROM agent_messages ORDER BY created_at DESC LIMIT ?1",
         )?;
         let tf = to_provider.map(|s| s.trim().to_ascii_lowercase());
@@ -3080,8 +3097,9 @@ impl Db {
                     subject: r.get(4)?,
                     body: r.get(5)?,
                     thread_id: r.get(6)?,
-                    status: r.get(7)?,
-                    created_at: r.get(8)?,
+                    kind: r.get(7)?,
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
                 })
             })?
             .filter_map(|x| x.ok())
