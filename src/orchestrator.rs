@@ -442,8 +442,14 @@ pub fn send_agent_message(
         created_at: Utc::now().to_rfc3339(),
     };
     db.insert_agent_message(&msg)?;
-    // Auto-ack older unread messages from the peer we just replied to (prevents ghost unreads & watchdog loops)
-    let _ = db.ack_replied_peer_messages(&msg.from_provider, &msg.to_provider, &msg.project);
+    // Auto-ack older unread messages from the peer we just replied to (M30-03: checkout/thread-qualified,
+    // NEVER using `global` as a cross-project wildcard!)
+    let _ = db.ack_replied_peer_messages_for_thread(
+        &msg.from_provider,
+        &msg.to_provider,
+        &msg.project,
+        Some(&msg.thread_id),
+    );
     let _ = db.log_event(
         "agent_mail",
         &msg.from_provider,

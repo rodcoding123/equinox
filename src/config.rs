@@ -1271,20 +1271,19 @@ pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
-/// H16-04 + H17-05 + L23-02 + M29-02: Canonical checkout identity preserving exact case on
-/// case-sensitive filesystems while folding ASCII case on case-insensitive filesystems, AND
-/// preserving literal POSIX backslashes so distinct checkouts (`/repos/global` vs `/repos\global`)
-/// never collide during canonicalization!
+/// H16-04 + H17-05 + L23-02 + M29-02 + M30-01: Canonical checkout identity preserving exact case
+/// on case-sensitive filesystems while folding ASCII case on case-insensitive filesystems, AND
+/// preserving native POSIX bytes (both literal backslashes AND leading/trailing spaces!) so
+/// distinct checkouts (`/repos/global`, `/repos/global `, and `/repos\global`) NEVER collide!
 pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return String::new();
     }
-    let is_posix_abs = trimmed.starts_with('/') && !trimmed.starts_with("//?/");
+    let is_posix_abs = raw.starts_with('/') && !raw.starts_with("//?/");
     let canon_path = if is_posix_abs && cfg!(windows) {
-        PathBuf::from(trimmed)
+        PathBuf::from(raw)
     } else {
-        std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed))
+        std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw))
     };
     let checkout_root = if is_posix_abs && cfg!(windows) {
         canon_path
@@ -1315,7 +1314,7 @@ pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String
         }
         norm.trim_start_matches("./").to_string()
     } else {
-        // Native POSIX path: NEVER convert `\` to `/` (literal filename char!)
+        // Native POSIX path: NEVER convert `\` to `/` and NEVER trim native filename whitespace!
         let mut norm = resolved;
         while norm.len() > 1 && norm.ends_with('/') {
             norm.pop();
@@ -1329,22 +1328,26 @@ pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String
     }
 }
 
-/// H16-04 + H17-05 + L23-02: Single canonical checkout identity shared across collision radar
-/// (`insights.rs`), orchestrator (`orchestrator.rs`), Agora (`agora.rs`), and telemetry.
+/// H16-04 + H17-05 + L23-02 + M30-01: Single canonical checkout identity shared across collision
+/// radar (`insights.rs`), orchestrator (`orchestrator.rs`), Agora (`agora.rs`), and watchdog.
 /// Subdirectories of a Git checkout resolve to their canonical Git toplevel root, preserving
-/// exact case whenever the underlying filesystem is case-sensitive.
+/// native path bytes and exact case whenever the underlying filesystem is case-sensitive.
 pub fn canonical_repo_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return String::new();
     }
-    let p = Path::new(trimmed);
-    let ci = if p.exists() {
-        path_is_case_insensitive(p)
+    let is_posix_abs = raw.starts_with('/') && !raw.starts_with("//?/");
+    let ci = if is_posix_abs && cfg!(windows) {
+        false
     } else {
-        cfg!(any(windows, target_os = "macos"))
+        let p = Path::new(raw);
+        if p.exists() {
+            path_is_case_insensitive(p)
+        } else {
+            cfg!(any(windows, target_os = "macos"))
+        }
     };
-    canonical_repo_key_with_case(trimmed, ci)
+    canonical_repo_key_with_case(raw, ci)
 }
 
 /// M20-03 + M21-02 + L22-01: Authoritative Git porcelain v1 XY status code validator matching the

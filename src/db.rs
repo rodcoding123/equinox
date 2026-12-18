@@ -327,6 +327,8 @@ pub struct SpawnedSession {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub delivered_msg_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,7 +667,8 @@ impl Db {
                 error TEXT,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
-                finished_at TEXT
+                finished_at TEXT,
+                delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS work_order_steps (
@@ -895,7 +898,8 @@ impl Db {
                 error TEXT,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
-                finished_at TEXT
+                finished_at TEXT,
+                delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -1068,6 +1072,7 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_insights_created ON insight_reports(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_leases_expires ON agent_file_leases(expires_at);
             CREATE INDEX IF NOT EXISTS idx_agent_msgs_to ON agent_messages(to_provider, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_spawned_sessions_status ON spawned_sessions(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_mission_nodes_mid ON mission_nodes(mission_id, position_idx);
             CREATE INDEX IF NOT EXISTS idx_adaptive_traj_pm ON adaptive_trajectory(provider, local_model, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_adaptive_traj_created ON adaptive_trajectory(created_at DESC);
@@ -1090,6 +1095,7 @@ impl Db {
             "ALTER TABLE events ADD COLUMN work_order_id TEXT",
             "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
+            "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -3165,46 +3171,130 @@ impl Db {
         )? > 0)
     }
 
-    /// Auto-acknowledges older unread peer messages from `recipient` -> `replier` on the same
-    /// project (case-insensitive) whenever `replier` sends a reply, eliminating ghost unreads.
+    /// M30-03: Auto-acknowledges older unread peer messages from `recipient` -> `replier` on the
+    /// exact/canonical project identity (NEVER using `'global'` as a cross-project wildcard!).
+    #[cfg(test)]
     pub fn ack_replied_peer_messages(
         &self,
         replier: &str,
         recipient: &str,
         project: &str,
     ) -> Result<usize> {
+        self.ack_replied_peer_messages_for_thread(replier, recipient, project, None)
+    }
+
+    /// M30-03 + M30-04: Thread- & checkout-qualified acknowledgement.
+    /// - When `thread_id` matches a spawned session that explicitly delivered `delivered_msg_ids`,
+    ///   acknowledges ONLY those delivered messages from `recipient` -> `replier` (leaving
+    ///   unrelated projects AND undelivered overflow messages untouched!).
+    /// - Otherwise matches ONLY exact/canonical project identity with ZERO `'global'` wildcard!
+    pub fn ack_replied_peer_messages_for_thread(
+        &self,
+        replier: &str,
+        recipient: &str,
+        project: &str,
+        thread_id: Option<&str>,
+    ) -> Result<usize> {
         let r_from = replier.trim().to_ascii_lowercase();
         let r_to = recipient.trim().to_ascii_lowercase();
-        let proj = project.trim().to_ascii_lowercase();
         if r_from.is_empty()
             || r_to.is_empty()
             || r_from == r_to
             || r_from == "local_gpu"
             || r_to == "all"
+            || project.trim().is_empty()
         {
             return Ok(0);
         }
         let conn = self.conn.lock().unwrap();
-        let updated = conn.execute(
-            "UPDATE agent_messages
-             SET status = 'read'
+
+        // 1. If replying to a specific spawned session with tracked delivered message IDs,
+        //    acknowledge ONLY those specific delivered messages (never wiping overflow or other repos).
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let sess_info: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT target_provider, COALESCE(delivered_msg_ids, '[]')
+                     FROM spawned_sessions WHERE id = ?1",
+                    params![tid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok();
+            if let Some((target_prov, ids_json)) = sess_info {
+                if target_prov.trim().eq_ignore_ascii_case(&r_from) {
+                    let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+                    if !ids.is_empty() {
+                        let mut updated = 0usize;
+                        for mid in &ids {
+                            updated += conn.execute(
+                                "UPDATE agent_messages
+                                 SET status = 'read'
+                                 WHERE id = ?1
+                                   AND status = 'unread'
+                                   AND LOWER(from_provider) = ?2
+                                   AND (LOWER(to_provider) = ?3 OR LOWER(to_provider) = 'all')",
+                                params![mid, r_to, r_from],
+                            )?;
+                        }
+                        return Ok(updated);
+                    }
+                }
+            }
+        }
+
+        // 2. Otherwise match strictly by exact/canonical project identity — NEVER treat `global`
+        //    as a wildcard over other checkouts!
+        let reply_is_path = project.contains('/') || project.contains('\\');
+        let reply_canon = if reply_is_path {
+            crate::config::canonical_repo_key(project)
+        } else {
+            project.trim().to_ascii_lowercase()
+        };
+        if reply_canon.is_empty() {
+            return Ok(0);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, project
+             FROM agent_messages
              WHERE status = 'unread'
                AND LOWER(from_provider) = ?1
-               AND (LOWER(to_provider) = ?2 OR LOWER(to_provider) = 'all')
-               AND (LOWER(project) = ?3 OR ?3 = 'global')",
-            params![r_to, r_from, proj],
+               AND (LOWER(to_provider) = ?2 OR LOWER(to_provider) = 'all')",
         )?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map(params![r_to, r_from], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        drop(stmt);
+
+        let mut updated = 0usize;
+        for (mid, msg_proj) in candidates {
+            let msg_is_path = msg_proj.contains('/') || msg_proj.contains('\\');
+            let matched = if reply_is_path {
+                msg_proj == project
+                    || (msg_is_path && crate::config::canonical_repo_key(&msg_proj) == reply_canon)
+            } else {
+                !msg_is_path && msg_proj.trim().eq_ignore_ascii_case(&reply_canon)
+            };
+            if matched {
+                updated += conn.execute(
+                    "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
+                    params![mid],
+                )?;
+            }
+        }
         Ok(updated)
     }
 
     pub fn insert_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                created_at, started_at, finished_at, delivered_msg_ids
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 s.id,
                 s.target_provider,
@@ -3221,7 +3311,8 @@ impl Db {
                 s.error,
                 s.created_at,
                 s.started_at,
-                s.finished_at
+                s.finished_at,
+                delivered_json
             ],
         )?;
         Ok(())
@@ -3247,34 +3338,39 @@ impl Db {
         Ok(())
     }
 
+    fn row_to_spawned_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpawnedSession> {
+        let delivered_raw: String = r.get(16).unwrap_or_else(|_| "[]".into());
+        let delivered_msg_ids: Vec<String> = serde_json::from_str(&delivered_raw).unwrap_or_default();
+        Ok(SpawnedSession {
+            id: r.get(0)?,
+            target_provider: r.get(1)?,
+            requested_by: r.get(2)?,
+            model: r.get(3)?,
+            repo_path: r.get(4)?,
+            project: r.get(5)?,
+            title: r.get(6)?,
+            prompt: r.get(7)?,
+            mode: r.get(8)?,
+            status: r.get(9)?,
+            external_session_id: r.get(10)?,
+            output_summary: r.get(11)?,
+            error: r.get(12)?,
+            created_at: r.get(13)?,
+            started_at: r.get(14)?,
+            finished_at: r.get(15)?,
+            delivered_msg_ids,
+        })
+    }
+
     pub fn get_spawned_session(&self, id: &str) -> Result<Option<SpawnedSession>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
              FROM spawned_sessions WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |r| {
-            Ok(SpawnedSession {
-                id: r.get(0)?,
-                target_provider: r.get(1)?,
-                requested_by: r.get(2)?,
-                model: r.get(3)?,
-                repo_path: r.get(4)?,
-                project: r.get(5)?,
-                title: r.get(6)?,
-                prompt: r.get(7)?,
-                mode: r.get(8)?,
-                status: r.get(9)?,
-                external_session_id: r.get(10)?,
-                output_summary: r.get(11)?,
-                error: r.get(12)?,
-                created_at: r.get(13)?,
-                started_at: r.get(14)?,
-                finished_at: r.get(15)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], Self::row_to_spawned_session)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -3283,47 +3379,68 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
              FROM spawned_sessions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                Ok(SpawnedSession {
-                    id: r.get(0)?,
-                    target_provider: r.get(1)?,
-                    requested_by: r.get(2)?,
-                    model: r.get(3)?,
-                    repo_path: r.get(4)?,
-                    project: r.get(5)?,
-                    title: r.get(6)?,
-                    prompt: r.get(7)?,
-                    mode: r.get(8)?,
-                    status: r.get(9)?,
-                    external_session_id: r.get(10)?,
-                    output_summary: r.get(11)?,
-                    error: r.get(12)?,
-                    created_at: r.get(13)?,
-                    started_at: r.get(14)?,
-                    finished_at: r.get(15)?,
-                })
-            })?
+            .query_map(params![limit as i64], Self::row_to_spawned_session)?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    /// M30-06: Queries ALL active (`queued` | `running` | `dispatched_to_app`) spawned sessions
+    /// directly via SQLite index without applying any completed-history row cap!
+    pub fn list_active_spawned_sessions(&self) -> Result<Vec<SpawnedSession>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                    mode, status, external_session_id, output_summary, error,
+                    created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+             FROM spawned_sessions
+             WHERE status IN ('queued', 'running', 'dispatched_to_app')
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_spawned_session)?
             .filter_map(|x| x.ok())
             .collect();
         Ok(rows)
     }
 
     pub fn list_queued_dispatches(&self, provider: Option<&str>, limit: usize) -> Result<Vec<SpawnedSession>> {
-        let all = self.list_spawned_sessions(limit.max(40))?;
-        let pf = provider.map(|s| s.trim().to_ascii_lowercase());
-        Ok(all
-            .into_iter()
-            .filter(|s| s.status == "queued")
-            .filter(|s| match pf.as_deref() {
-                None | Some("all") => true,
-                Some(p) => s.target_provider.eq_ignore_ascii_case(p),
-            })
-            .take(limit)
-            .collect())
+        let conn = self.conn.lock().unwrap();
+        let pf = provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let rows: Vec<SpawnedSession> = if let Some(p) = pf {
+            let mut stmt = conn.prepare(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                 FROM spawned_sessions
+                 WHERE status = 'queued' AND LOWER(target_provider) = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![p, limit as i64], Self::row_to_spawned_session)?
+                .filter_map(|x| x.ok())
+                .collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]')
+                 FROM spawned_sessions
+                 WHERE status = 'queued'
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit as i64], Self::row_to_spawned_session)?
+                .filter_map(|x| x.ok())
+                .collect()
+        };
+        Ok(rows)
     }
 
     pub fn insert_mission(&self, m: &Mission) -> Result<()> {

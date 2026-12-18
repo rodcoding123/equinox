@@ -2050,7 +2050,7 @@ fn compute_attention_radar_for_sessions(
             let k = norm_repo_key(rp);
             if !k.is_empty() {
                 if let Some((exact_rp, _)) = format_exact_path(rp) {
-                    let p = std::path::Path::new(rp.trim());
+                    let p = std::path::Path::new(rp);
                     if p.exists() {
                         if let Ok(canon) = std::fs::canonicalize(p) {
                             if let Some(git_root) = crate::config::resolve_git_toplevel_path(&canon) {
@@ -4122,6 +4122,76 @@ mod tests {
         );
         assert_eq!(r_posix_iso.collisions.len(), 1);
         assert_eq!(r_posix_iso.collisions[0].repo_path, "/repos/global");
+
+        // M30-01: Two simultaneously active POSIX checkouts differing ONLY by a trailing space
+        // (`/repos/global` vs `/repos/global `) MUST keep distinct repository keys so coordination
+        // targeting `/repos/global` NEVER suppresses collisions inside `/repos/global `!
+        assert_ne!(
+            crate::config::canonical_repo_key_with_case("/repos/global", false),
+            crate::config::canonical_repo_key_with_case("/repos/global ", false)
+        );
+        assert_ne!(
+            crate::config::canonical_repo_key_with_case("/repos/global", true),
+            crate::config::canonical_repo_key_with_case("/repos/global ", true)
+        );
+        assert_ne!(
+            crate::config::canonical_repo_key("/repos/global"),
+            crate::config::canonical_repo_key("/repos/global ")
+        );
+        let (ts_a1, ts_a2) = make_checkout_pair("global", "/repos/global", "tsa");
+        let (ts_b1, ts_b2) = make_checkout_pair("global ", "/repos/global ", "tsb");
+        let trailing_space_dual = vec![ts_a1, ts_a2, ts_b1, ts_b2];
+        let db_ts = Db::open(&dir.join("ins_m30_01_trailing_space.db")).unwrap();
+        db_ts
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_ts_clean".into(),
+                thread_id: "thr_ts_clean".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "/repos/global".into(),
+                subject: "coord".into(),
+                body: "coordinating /repos/global only".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_ts = compute_attention_radar_for_sessions(&db_ts, &trailing_space_dual, now, Some(false));
+        assert!(
+            r_ts.coordinated_repos.contains(&"/repos/global".to_string()),
+            "M30-01: Exact `/repos/global` checkout should remain coordinated"
+        );
+        assert!(
+            !r_ts.coordinated_repos.contains(&"/repos/global ".to_string()),
+            "M30-01: Coordination on `/repos/global` MUST NOT suppress `/repos/global `!"
+        );
+        assert_eq!(
+            r_ts.collisions.len(),
+            1,
+            "M30-01: Uncoordinated `/repos/global ` checkout MUST still surface its collision!"
+        );
+        assert_eq!(r_ts.collisions[0].repo_path, "/repos/global ");
+
+        // Surrounding-whitespace message targets MUST still be rejected at the validation boundary!
+        let db_ts_spoof = Db::open(&dir.join("ins_m30_01_spoof.db")).unwrap();
+        db_ts_spoof
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_ts_spoof".into(),
+                thread_id: "thr_ts_spoof".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: "/repos/global ".into(),
+                subject: "coord".into(),
+                body: "whitespace padded target rejected".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_ts_spoof =
+            compute_attention_radar_for_sessions(&db_ts_spoof, &trailing_space_dual, now, Some(false));
+        assert!(r_ts_spoof.coordinated_repos.is_empty());
+        assert_eq!(r_ts_spoof.collisions.len(), 2);
 
         // M26-02: Ordinary `Note` (and parsed legacy `""`) messages MUST NEVER qualify as coordination!
         for (idx, (raw_kind, subj, body)) in [

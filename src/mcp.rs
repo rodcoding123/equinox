@@ -1239,6 +1239,7 @@ async fn dispatch_tool_call(
                     .ok_or((-32602, "Missing `prompt`".to_string()))?
                     .to_string(),
                 keep_listening: args.get("keep_listening").and_then(|v| v.as_bool()).unwrap_or(false),
+                delivered_msg_ids: Vec::new(),
             };
             let sess = crate::master_relay::spawn_provider_session(
                 db.clone(),
