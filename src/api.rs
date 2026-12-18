@@ -2206,20 +2206,15 @@ async fn get_master_dispatch_queue(
     }
 }
 
-/// H39-02 + CL-L39-03: Explicit operator recovery endpoint to re-arm a message whose prior
-/// Relay delivery ended in `'uncertain_timeout'` or `'failed_after_handoff'` (NEVER re-arming
-/// `'active'` or `'completed'` deliveries!).
+/// H39-02 + H40-01 + CL-L39-03: Explicit operator recovery endpoint to re-arm a message whose prior
+/// Relay delivery ended in `'uncertain_timeout'` or `'failed_after_handoff'`, persisting durable
+/// rearm provenance AND clearing live Watchdog promotion/cooldown state immediately after commit!
 async fn rearm_orchestrator_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.db.rearm_message_delivery(&id) {
-        Ok(true) => {
-            let _ = state
-                .tx
-                .send(json!({"type": "orchestrator_updated", "data": {"rearmed_message_id": id}}).to_string());
-            Json(json!({ "ok": true, "rearmed": true, "message_id": id })).into_response()
-        }
+    match crate::master_relay::rearm_message_delivery_and_clear_watchdog(&state.db, &state.tx, &id) {
+        Ok(true) => Json(json!({ "ok": true, "rearmed": true, "message_id": id })).into_response(),
         Ok(false) => err_json(
             StatusCode::CONFLICT,
             "Mensagem não está em estado elegível para rearmamento (`uncertain_timeout` ou `failed_after_handoff`).".to_string(),

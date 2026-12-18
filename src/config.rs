@@ -1385,6 +1385,35 @@ pub fn validate_persisted_session_checkout(
     live_ck == exp_ck
 }
 
+/// M40-02: Verifies that `path` itself is NOT a symlink or Windows reparse-point/junction
+/// redirecting to another directory (e.g., missing `/P/Child` replaced by symlink `/P/Child -> /P`),
+/// while allowing ordinary OS ancestor symlinks such as macOS `/var -> /private/var`.
+pub fn path_resolves_without_leaf_redirect(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let (Ok(parent_canon), Ok(actual_canon)) =
+        (std::fs::canonicalize(parent), std::fs::canonicalize(path))
+    else {
+        return false;
+    };
+    actual_canon == parent_canon.join(name)
+}
+
 /// M38-04 + M39-04: Validates real Git `HEAD` syntax matching `git-check-ref-format(1)`:
 /// - Rejects multi-line `HEAD` files (only ONE non-empty line permitted)
 /// - Symbolic refs (`ref: refs/...`) must have >=2 non-empty `/`-separated components, no `//`,
@@ -1438,32 +1467,56 @@ enum CoreWorktreeConfig {
     Ambiguous,
 }
 
-/// M38-04 + M39-04 + CL-L38-04: Parses ALL `[core] worktree = <path>` declarations in
-/// `<git_dir>/config` and rejects conflicting/ambiguous multi-declarations!
-fn parse_git_config_core_worktree(git_dir: &Path) -> CoreWorktreeConfig {
-    let Ok(raw) = std::fs::read_to_string(git_dir.join("config")) else {
-        return CoreWorktreeConfig::None;
-    };
-    let mut in_core = false;
-    let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+/// M40-04: Strips unquoted inline Git config comments (`#` or `;`) matching git-config(1) syntax.
+fn strip_git_config_inline_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            let section = t[1..t.len() - 1].trim();
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' | ';' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// M38-04 + M39-04 + M40-04 + CL-L38-04: Parses ALL `[core] worktree = <path>` declarations (and
+/// `[core] bare = true`) in `<git_dir>/config`, honoring inline `#`/`;` comments on section
+/// headers & values and rejecting conflicting/ambiguous multi-declarations!
+fn parse_git_config_core_worktree_and_bare(git_dir: &Path) -> (CoreWorktreeConfig, bool) {
+    let Ok(raw) = std::fs::read_to_string(git_dir.join("config")) else {
+        return (CoreWorktreeConfig::None, false);
+    };
+    let mut in_core = false;
+    let mut is_bare = false;
+    let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
+    for line in raw.lines() {
+        let stripped = strip_git_config_inline_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with('[') && stripped.ends_with(']') {
+            let section = stripped[1..stripped.len() - 1].trim();
             in_core = section.eq_ignore_ascii_case("core");
             continue;
         }
         if !in_core {
             continue;
         }
-        if let Some((k, v)) = t.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("worktree") {
-                let val = v.trim().trim_matches('"');
+        if let Some((k, v)) = stripped.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if key.eq_ignore_ascii_case("bare") {
+                is_bare = val.eq_ignore_ascii_case("true") || val == "1" || val.eq_ignore_ascii_case("yes");
+            } else if key.eq_ignore_ascii_case("worktree") {
                 if val.is_empty() {
-                    return CoreWorktreeConfig::Ambiguous;
+                    return (CoreWorktreeConfig::Ambiguous, is_bare);
                 }
                 let wp = Path::new(val);
                 let resolved = if wp.is_absolute() {
@@ -1480,17 +1533,22 @@ fn parse_git_config_core_worktree(git_dir: &Path) -> CoreWorktreeConfig {
                             _ => prev_raw == &resolved,
                         };
                         if !same {
-                            return CoreWorktreeConfig::Ambiguous;
+                            return (CoreWorktreeConfig::Ambiguous, is_bare);
                         }
                     }
                 }
             }
         }
     }
-    match found {
+    let wt_cfg = match found {
         Some((p, _)) => CoreWorktreeConfig::Unique(p),
         None => CoreWorktreeConfig::None,
-    }
+    };
+    (wt_cfg, is_bare)
+}
+
+fn parse_git_config_core_worktree(git_dir: &Path) -> CoreWorktreeConfig {
+    parse_git_config_core_worktree_and_bare(git_dir).0
 }
 
 /// CL-L39-02 + M39-04: Validates directory `.git` entries, enforcing ownership when `.git` is a
@@ -1568,6 +1626,11 @@ fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
 /// checkout's `.git` file) AND submodule / separate-git-dir pointers (matching `core.worktree`
 /// in `<git_dir>/config`, rejecting pointers hijacking another checkout's main `.git` dir!).
 fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
+    // M40-04: Reject symlinked `.git` files so `/Fake/.git -> /Real/.git` can never satisfy
+    // canonicalized back-pointer ownership checks!
+    if !path_resolves_without_leaf_redirect(dot_git_file) {
+        return false;
+    }
     let Ok(raw) = std::fs::read_to_string(dot_git_file) else {
         return false;
     };
@@ -1587,7 +1650,7 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
         return false;
     }
     // Case A: Linked worktree admin dir (`commondir` or `gitdir` back-pointer must reference THIS
-    // checkout's `.git` file!).
+    // non-symlink checkout `.git` file!).
     let back_ptr_file = resolved.join("gitdir");
     if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
         let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
@@ -1610,19 +1673,36 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
         };
         return actual_canon == expected_canon;
     }
-    // Case B (M38-04 + M39-04 + CL-L38-04): Submodule or separate-git-dir `.git` pointer MUST prove
-    // unambiguous ownership via `[core] worktree = ...` resolving back to `worktree_root` —
-    // rejecting conflicting multi-declarations and arbitrary foreign main `.git` directories!
-    let CoreWorktreeConfig::Unique(cfg_wt) = parse_git_config_core_worktree(&resolved) else {
-        return false;
-    };
-    let (Ok(expected_wt), Ok(actual_wt)) = (
-        std::fs::canonicalize(worktree_root),
-        std::fs::canonicalize(&cfg_wt),
-    ) else {
-        return false;
-    };
-    actual_wt == expected_wt
+    // Case B (M38-04 + M39-04 + M40-04 + CL-L38-04):
+    // - If `[core] worktree` is configured, it MUST uniquely resolve back to `worktree_root`.
+    // - If `[core] worktree` is absent (e.g. `git init --separate-git-dir=/path/sep.git`), allow
+    //   ONLY genuine non-bare separate git directories (NOT another checkout's main `.git` dir and
+    //   NOT inside another checkout's `.git/` admin tree!).
+    let (wt_cfg, is_bare) = parse_git_config_core_worktree_and_bare(&resolved);
+    match wt_cfg {
+        CoreWorktreeConfig::Unique(cfg_wt) => {
+            let (Ok(expected_wt), Ok(actual_wt)) = (
+                std::fs::canonicalize(worktree_root),
+                std::fs::canonicalize(&cfg_wt),
+            ) else {
+                return false;
+            };
+            actual_wt == expected_wt
+        }
+        CoreWorktreeConfig::Ambiguous => false,
+        CoreWorktreeConfig::None => {
+            if is_bare {
+                return false;
+            }
+            let Ok(canon_git) = std::fs::canonicalize(&resolved) else {
+                return false;
+            };
+            let touches_dot_git_dir = canon_git
+                .components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"));
+            !touches_dot_git_dir
+        }
+    }
 }
 
 /// H34-01 + M38-04: Distinguishes healthy Git checkouts & confirmed non-Git directories from

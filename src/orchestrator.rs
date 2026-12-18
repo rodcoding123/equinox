@@ -460,18 +460,10 @@ pub fn send_agent_message(
     // peer acknowledgement so `[Spawn ...]`, `[Falha ...]`, and `[Concluído ...]` NEVER wipe
     // unrelated pending tasks on the same checkout!
     if !crate::master_relay::is_synthetic_dispatch_subject(&msg.subject) {
-        let _ = db.ack_replied_peer_messages_for_thread_at(
-            &msg.from_provider,
-            &msg.to_provider,
-            &msg.project,
-            Some(&msg.thread_id),
-            Some(&msg.created_at),
-            Some(&msg.id),
-        );
-        // M33-03 + M34-01 + M34-04 + H39-04: Complete active claimed `antigravity_queue` sessions
-        // ONLY when the reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`)
-        // AND execution-ownership proof (`session_claim_token` matching the active collector claim
-        // on a `dispatched_to_app`/`running` session, or pre-Cycle 38 `legacy_unclaimed`)!
+        // M33-03 + M34-01 + M34-04 + H39-04 + H40-02: Authenticate & complete active claimed
+        // `antigravity_queue` sessions FIRST (persisting `execution_verified = 1` on success) BEFORE
+        // acknowledging delivered source missions so unauthenticated terminal reports can NEVER
+        // consume source missions!
         if db
             .complete_relay_session_on_verified_reply_with_checkout(
                 &msg.from_provider,
@@ -494,6 +486,15 @@ pub fn send_agent_message(
                 json!({"type": "master_relay_updated", "session_id": msg.thread_id}).to_string(),
             );
         }
+        let _ = db.ack_replied_peer_messages_for_thread_at_with_token(
+            &msg.from_provider,
+            &msg.to_provider,
+            &msg.project,
+            Some(&msg.thread_id),
+            Some(&msg.created_at),
+            Some(&msg.id),
+            req.session_claim_token.as_deref(),
+        );
     }
     let _ = db.log_event(
         "agent_mail",

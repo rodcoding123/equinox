@@ -738,20 +738,29 @@ fn push_json_objects_recursive(val: serde_json::Value, out: &mut Vec<serde_json:
     }
 }
 
-/// M35-05 + M36-06: Strictly parses top-level complete JSON values from Claude `--output-format json`
-/// stdout using `serde_json::StreamDeserializer` WITHOUT skipping into nested braces on parse
-/// error — so truncated outer error envelopes (e.g. `{"is_error":true,"data":{"result":"inner"}`)
-/// or trailing truncated JSON ALWAYS fail cleanly instead of promoting inner fields!
-fn extract_claude_json_objects_strict(stdout: &str) -> Result<Vec<serde_json::Value>> {
+/// M35-05 + M36-06 + L40-02: Strictly parses top-level complete JSON values from Claude
+/// `--output-format json` stdout using `serde_json::StreamDeserializer` WITHOUT skipping into
+/// nested braces on parse error, returning `(objects, is_standalone_single_object)` where
+/// `is_standalone_single_object` is `true` ONLY when stdout contains exactly ONE top-level JSON
+/// Object (NEVER arrays like `[{"result":"legacy"}]` or scalar+object streams!).
+fn extract_claude_json_objects_strict(stdout: &str) -> Result<(Vec<serde_json::Value>, bool)> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("Saída JSON vazia do Claude CLI"));
     }
     let mut out = Vec::new();
+    let mut top_level_count = 0usize;
+    let mut single_top_level_is_object = false;
     let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
     for item in stream {
         match item {
-            Ok(val) => push_json_objects_recursive(val, &mut out),
+            Ok(val) => {
+                top_level_count += 1;
+                if top_level_count == 1 {
+                    single_top_level_is_object = val.is_object();
+                }
+                push_json_objects_recursive(val, &mut out);
+            }
             Err(e) => {
                 return Err(anyhow!(
                     "Stream JSON malformado ou truncado do Claude CLI: {e}"
@@ -762,7 +771,7 @@ fn extract_claude_json_objects_strict(stdout: &str) -> Result<Vec<serde_json::Va
     if out.is_empty() {
         return Err(anyhow!("Saída JSON do Claude CLI sem objetos válidos"));
     }
-    Ok(out)
+    Ok((out, top_level_count == 1 && single_top_level_is_object))
 }
 
 fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
@@ -826,11 +835,11 @@ fn parse_claude_structured_envelope(
     stdout: &str,
     wall_ms: u64,
 ) -> Result<(CloudPromptResult, Option<String>)> {
-    let objs = extract_claude_json_objects_strict(stdout)?;
+    let (objs, is_standalone_single_object) = extract_claude_json_objects_strict(stdout)?;
     if let Some(err_msg) = find_claude_explicit_error(&objs) {
         return Err(anyhow!("{err_msg}"));
     }
-    let allow_legacy_untyped = objs.len() == 1;
+    let allow_legacy_untyped = is_standalone_single_object;
     for v in &objs {
         let declares_result_field =
             v.get("type").and_then(|t| t.as_str()) == Some("result")
@@ -1647,6 +1656,21 @@ mod tests {
             )
             .is_err(),
             "M39-08: Multi-object Claude stream MUST require explicit `type == \"result\"`!"
+        );
+        // L40-02: Array-wrapped or scalar-prefixed untyped legacy objects MUST NOT pass!
+        assert!(
+            parse_claude_json_output(r#"[{"result":"legacy"}]"#, 100).is_err(),
+            "L40-02: Array-wrapped legacy envelope MUST be rejected!"
+        );
+        assert!(
+            parse_claude_json_output("\"ok\"\n{\"result\":\"legacy\"}", 100).is_err(),
+            "L40-02: Scalar-prefixed untyped object MUST be rejected!"
+        );
+        assert_eq!(
+            parse_claude_json_output(r#"{"result":"standalone ok"}"#, 100)
+                .unwrap()
+                .content,
+            "standalone ok"
         );
         assert!(
             parse_codex_jsonl_output(
