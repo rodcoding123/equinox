@@ -849,6 +849,10 @@ fn resolve_latest_read_only_mode(path: &Path, is_codex: bool) -> bool {
     }
 
     let inspect_line = |raw_line: &[u8]| -> Option<bool> {
+        // M29-01: Enforce MAX_LINE_BYTES on EVERY completed raw record BEFORE trimming or parsing!
+        if raw_line.len() > MAX_LINE_BYTES {
+            return Some(false);
+        }
         let mut line = raw_line;
         while matches!(line.last(), Some(b'\r' | b'\n' | b' ' | b'\t')) {
             line = &line[..line.len() - 1];
@@ -887,8 +891,35 @@ fn resolve_latest_read_only_mode(path: &Path, is_codex: bool) -> bool {
         None
     };
 
+    // L29-01 + M29-01: Scan each newly read 64 KiB chunk ONCE in O(N) total time without ever
+    // rescanning accumulated fragments; enforce MAX_LINE_BYTES on every completed & partial record!
     let mut pos = file_len;
-    let mut carry: Vec<u8> = Vec::new();
+    let mut rev_fragments: Vec<Vec<u8>> = Vec::new();
+    let mut acc_len: usize = 0;
+
+    let assemble_and_inspect = |prefix: &[u8],
+                                rev_frags: &mut Vec<Vec<u8>>,
+                                acc: &mut usize|
+     -> Option<bool> {
+        let total_len = prefix.len().saturating_add(*acc);
+        if total_len > MAX_LINE_BYTES {
+            rev_frags.clear();
+            *acc = 0;
+            return Some(false);
+        }
+        if rev_frags.is_empty() {
+            return inspect_line(prefix);
+        }
+        let mut full = Vec::with_capacity(total_len);
+        full.extend_from_slice(prefix);
+        for frag in rev_frags.iter().rev() {
+            full.extend_from_slice(frag);
+        }
+        rev_frags.clear();
+        *acc = 0;
+        inspect_line(&full)
+    };
+
     while pos > 0 {
         let read_size = (pos as usize).min(CHUNK_SIZE);
         pos -= read_size as u64;
@@ -899,30 +930,31 @@ fn resolve_latest_read_only_mode(path: &Path, is_codex: bool) -> bool {
         if file.read_exact(&mut chunk).is_err() {
             return false;
         }
-        if !carry.is_empty() {
-            chunk.extend_from_slice(&carry);
-            carry.clear();
-        }
         let mut end = chunk.len();
         let mut idx = end;
         while idx > 0 {
             idx -= 1;
             if chunk[idx] == b'\n' {
-                if let Some(decision) = inspect_line(&chunk[idx + 1..end]) {
+                if let Some(decision) =
+                    assemble_and_inspect(&chunk[idx + 1..end], &mut rev_fragments, &mut acc_len)
+                {
                     return decision;
                 }
                 end = idx;
             }
         }
         if pos == 0 {
-            if let Some(decision) = inspect_line(&chunk[..end]) {
+            if let Some(decision) =
+                assemble_and_inspect(&chunk[..end], &mut rev_fragments, &mut acc_len)
+            {
                 return decision;
             }
-        } else {
-            if end > MAX_LINE_BYTES {
+        } else if end > 0 {
+            acc_len = acc_len.saturating_add(end);
+            if acc_len > MAX_LINE_BYTES {
                 return false;
             }
-            carry = chunk[..end].to_vec();
+            rev_fragments.push(chunk[..end].to_vec());
         }
     }
     false
@@ -3505,6 +3537,58 @@ mod tests {
         assert!(
             !inspect_codex_session(&cx_corrupt_tail, mtime, active_cut).unwrap().is_read_only,
             "M28-01: Malformed trailing JSON newer than read-only record MUST fail safe to writable!"
+        );
+
+        // M29-01 + L29-01: Exact 8 MiB (8,388,608) vs 8 MiB + 1 (8,388,609) boundary regressions
+        // with and without terminal newlines, plus single-line oversized Claude plan record!
+        const EIGHT_MIB: usize = 8 * 1024 * 1024;
+        let make_sized_json = |prefix: &str, suffix: &str, exact_len: usize| -> String {
+            let fill = exact_len - prefix.len() - suffix.len();
+            let mut s = String::with_capacity(exact_len);
+            s.push_str(prefix);
+            for _ in 0..fill {
+                s.push('x');
+            }
+            s.push_str(suffix);
+            assert_eq!(s.len(), exact_len);
+            s
+        };
+        let cx_head = "{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"lim\",\"cwd\":\"/tmp/demo\"}}\n\
+                       {\"type\":\"turn_context\",\"payload\":{\"sandbox_policy\":{\"type\":\"read-only\"}}}\n";
+
+        let ev_exact = make_sized_json("{\"type\":\"event_msg\",\"payload\":{\"d\":\"", "\"}}", EIGHT_MIB);
+        let cx_exact_nl = dir.join("codex_8mib_exact.jsonl");
+        std::fs::write(&cx_exact_nl, format!("{cx_head}{ev_exact}\n")).unwrap();
+        assert!(
+            resolve_latest_read_only_mode(&cx_exact_nl, true),
+            "M29-01: Event of exact 8 MiB (8,388,608 bytes) remains within safety limit"
+        );
+
+        let ev_over = make_sized_json("{\"type\":\"event_msg\",\"payload\":{\"d\":\"", "\"}}", EIGHT_MIB + 1);
+        let cx_over_nl = dir.join("codex_8mib_over_nl.jsonl");
+        std::fs::write(&cx_over_nl, format!("{cx_head}{ev_over}\n")).unwrap();
+        assert!(
+            !resolve_latest_read_only_mode(&cx_over_nl, true),
+            "M29-01: Event of 8 MiB + 1 byte WITH trailing newline MUST fail closed to writable!"
+        );
+
+        let cx_over_nonl = dir.join("codex_8mib_over_nonl.jsonl");
+        std::fs::write(&cx_over_nonl, format!("{cx_head}{ev_over}")).unwrap();
+        assert!(
+            !resolve_latest_read_only_mode(&cx_over_nonl, true),
+            "M29-01: Event of 8 MiB + 1 byte WITHOUT trailing newline MUST fail closed to writable!"
+        );
+
+        let cl_over_single = make_sized_json(
+            "{\"type\":\"user\",\"cwd\":\"/tmp/demo\",\"permissionMode\":\"plan\",\"message\":{\"role\":\"user\",\"content\":\"",
+            "\"}}",
+            EIGHT_MIB + 1,
+        );
+        let cl_over_path = dir.join("claude_8mib_over_single.jsonl");
+        std::fs::write(&cl_over_path, &cl_over_single).unwrap();
+        assert!(
+            !resolve_latest_read_only_mode(&cl_over_path, false),
+            "M29-01: Single 8 MiB + 1 byte Claude plan record at byte 0 MUST fail closed to writable!"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

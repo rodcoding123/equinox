@@ -1939,18 +1939,19 @@ fn compute_attention_radar_for_sessions(
         None => crate::config::canonical_repo_key(rp),
     };
 
-    // M27-01 + M27-02 + M28-02: Validate native absolute-path semantics BEFORE any separator
-    // conversion:
+    // M27-01 + M27-02 + M28-02 + M29-02: Validate native absolute-path semantics BEFORE any
+    // separator conversion AND reject surrounding whitespace verbatim (never trimming `" /repos/global"`
+    // into `"/repos/global"`!):
     // - Windows drive-rooted paths (`X:\...`, `X:/...`, or `\\?\X:\...`): normalize `\` -> `/` and
     //   uppercase drive letter while preserving exact directory casing.
     // - POSIX absolute paths (`/...`): MUST start with `/` (never `\`) and preserve `\` literally
-    //   as a valid filename character (never turning `\repos\App`, `/repos\App`, or `/repos/App\`
-    //   into `/repos/App`!).
+    //   as a valid filename character.
     fn format_exact_path(raw: &str) -> Option<(String, bool)> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("global")
-            || trimmed.contains(['\0', '\r', '\n'])
+        if raw.is_empty()
+            || raw.starts_with(char::is_whitespace)
+            || raw.ends_with(char::is_whitespace)
+            || raw.eq_ignore_ascii_case("global")
+            || raw.contains(['\0', '\r', '\n'])
         {
             return None;
         }
@@ -1958,11 +1959,11 @@ fn compute_attention_radar_for_sessions(
             let b = s.as_bytes();
             b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
         };
-        let win_candidate = trimmed
+        let win_candidate = raw
             .strip_prefix(r"\\?\")
-            .or_else(|| trimmed.strip_prefix("//?/"))
+            .or_else(|| raw.strip_prefix("//?/"))
             .filter(|s| is_win_drive_root(s))
-            .unwrap_or(trimmed);
+            .unwrap_or(raw);
         if is_win_drive_root(win_candidate) {
             let mut norm = win_candidate.replace('\\', "/");
             while norm.len() > 3 && norm.ends_with('/') {
@@ -1975,8 +1976,8 @@ fn compute_attention_radar_for_sessions(
             }
             return Some((norm, true));
         }
-        if trimmed.starts_with('/') && !trimmed.starts_with("//") && trimmed.len() > 1 {
-            let mut norm = trimmed.to_string();
+        if raw.starts_with('/') && !raw.starts_with("//") && raw.len() > 1 {
+            let mut norm = raw.to_string();
             while norm.len() > 1 && norm.ends_with('/') {
                 norm.pop();
             }
@@ -1991,14 +1992,12 @@ fn compute_attention_radar_for_sessions(
 
     fn normalize_strict_absolute_checkout_root(raw: &str) -> Option<String> {
         let (norm, is_win_abs) = format_exact_path(raw)?;
-        let trimmed = raw.trim();
         let disk_str = if is_win_abs {
-            trimmed
-                .strip_prefix(r"\\?\")
-                .or_else(|| trimmed.strip_prefix("//?/"))
-                .unwrap_or(trimmed)
+            raw.strip_prefix(r"\\?\")
+                .or_else(|| raw.strip_prefix("//?/"))
+                .unwrap_or(raw)
         } else {
-            trimmed
+            raw
         };
         let p = std::path::Path::new(disk_str);
         if p.exists() {
@@ -3996,6 +3995,8 @@ mod tests {
             r"/repos\global",
             r"/repos/global\",
             r"\\?\repos\global",
+            " /repos/global",
+            "/repos/global ",
         ]
         .iter()
         .enumerate()
@@ -4090,6 +4091,38 @@ mod tests {
         assert_eq!(r_rg_ok.coordinated_repos.len(), 1);
         assert!(r_rg_ok.collisions.is_empty());
 
+        // M29-02: Two simultaneously discovered POSIX checkouts differing only by a literal backslash
+        // (`/repos/global` vs `/repos\global`) MUST remain completely isolated throughout canonicalization!
+        let (px1, px2) = make_checkout_pair("global", "/repos/global", "px");
+        let (bs1, bs2) = make_checkout_pair(r"repos\global", r"/repos\global", "bs");
+        let posix_dual = vec![px1, px2, bs1, bs2];
+        let db_posix_iso = Db::open(&dir.join("ins_m29_02_posix_iso.db")).unwrap();
+        db_posix_iso
+            .insert_agent_message(&crate::db::AgentMessage {
+                id: "msg_posix_bs".into(),
+                thread_id: "thr_posix_bs".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: r"/repos\global".into(),
+                subject: "coord".into(),
+                body: "coordinating backslash checkout only".into(),
+                kind: crate::db::AgentMessageKind::Coordination,
+                status: "unread".into(),
+                created_at: now.to_rfc3339(),
+            })
+            .unwrap();
+        let r_posix_iso = compute_attention_radar_for_sessions(&db_posix_iso, &posix_dual, now, Some(false));
+        assert!(
+            r_posix_iso.coordinated_repos.contains(&r"/repos\global".to_string()),
+            "M29-02: Backslash checkout `/repos\\global` should receive its own coordination"
+        );
+        assert!(
+            !r_posix_iso.coordinated_repos.contains(&"/repos/global".to_string()),
+            "M29-02: Coordination on `/repos\\global` MUST NOT cross-suppress `/repos/global`!"
+        );
+        assert_eq!(r_posix_iso.collisions.len(), 1);
+        assert_eq!(r_posix_iso.collisions[0].repo_path, "/repos/global");
+
         // M26-02: Ordinary `Note` (and parsed legacy `""`) messages MUST NEVER qualify as coordination!
         for (idx, (raw_kind, subj, body)) in [
             ("note", "Question", "Please explain the failing test for /projects/example"),
@@ -4152,6 +4185,7 @@ mod tests {
             "M27-04: Session with authoritative structured `is_read_only = true` is safely excluded."
         );
 
+        drop(db_posix_iso);
         drop(db_ro);
         drop(db_rg_sub);
         drop(db_rg_ok);

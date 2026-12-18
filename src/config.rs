@@ -1271,25 +1271,61 @@ pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
-/// H16-04 + H17-05 + L23-02: Canonical checkout identity preserving exact case on case-sensitive
-/// filesystems while folding ASCII case on case-insensitive filesystems.
+/// H16-04 + H17-05 + L23-02 + M29-02: Canonical checkout identity preserving exact case on
+/// case-sensitive filesystems while folding ASCII case on case-insensitive filesystems, AND
+/// preserving literal POSIX backslashes so distinct checkouts (`/repos/global` vs `/repos\global`)
+/// never collide during canonicalization!
 pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let canon_path = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
-    let checkout_root = resolve_git_toplevel_path(&canon_path)
-        .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
-        .unwrap_or(canon_path);
+    let is_posix_abs = trimmed.starts_with('/') && !trimmed.starts_with("//?/");
+    let canon_path = if is_posix_abs && cfg!(windows) {
+        PathBuf::from(trimmed)
+    } else {
+        std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed))
+    };
+    let checkout_root = if is_posix_abs && cfg!(windows) {
+        canon_path
+    } else {
+        resolve_git_toplevel_path(&canon_path)
+            .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
+            .unwrap_or(canon_path)
+    };
     let resolved = checkout_root.to_string_lossy().into_owned();
-    let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-    let normalized = stripped.replace('\\', "/");
-    let clean = normalized.trim_start_matches("./").trim_end_matches('/');
+    let is_win_style = resolved.starts_with(r"\\?\")
+        || resolved.starts_with("//?/")
+        || {
+            let b = resolved.as_bytes();
+            b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'/' | b'\\')
+        }
+        || (cfg!(windows) && !is_posix_abs);
+    let clean = if is_win_style {
+        let stripped = resolved
+            .strip_prefix(r"\\?\")
+            .or_else(|| resolved.strip_prefix("//?/"))
+            .unwrap_or(&resolved);
+        let mut norm = stripped.replace('\\', "/");
+        while norm.len() > 3 && norm.ends_with('/') {
+            norm.pop();
+        }
+        norm.trim_start_matches("./").to_string()
+    } else {
+        // Native POSIX path: NEVER convert `\` to `/` (literal filename char!)
+        let mut norm = resolved;
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        norm.trim_start_matches("./").to_string()
+    };
     if case_insensitive {
         clean.to_ascii_lowercase()
     } else {
-        clean.to_string()
+        clean
     }
 }
 

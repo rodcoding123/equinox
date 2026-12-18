@@ -897,33 +897,33 @@ pub async fn run_watchdog_patrol_once(
         return;
     }
 
-    // Read active sessions from warm Agora cache + live SQLite signals to NEVER collide with active sessions
+    // Read active sessions from warm Agora cache + live SQLite signals to NEVER collide with active sessions.
+    // M29-03: Build authoritative `repo_by_project` FIRST across Agora, Leases, and Work Orders so
+    // EVERY downstream liveness check, message group, active-spawn check, and cooldown uses the
+    // single canonical checkout identity (`canonical_repo_key(repo_path)`) — preventing duplicate
+    // wake-ups across display/basename aliases and exact absolute paths!
     let mut working_providers_by_project: HashSet<(String, String)> = HashSet::new();
     let mut active_providers_any_project: HashSet<String> = HashSet::new();
     let mut repo_by_project: HashMap<String, String> = HashMap::new();
+    let mut pending_working_agora: Vec<(String, Option<String>, String)> = Vec::new();
     if let Some(hit) = crate::warm_cache::get("agora") {
         if let Ok(ag) = serde_json::from_value::<crate::agora::AgoraSnapshot>(hit.value) {
             for proj in ag.projects {
-                let pk = proj.project.trim().to_ascii_lowercase();
                 if let Some(ref rp) = proj.repo_path {
                     index_watchdog_repo(&mut repo_by_project, Some(&proj.project), rp);
                 }
                 for s in proj.sessions {
-                    let s_canon = s
-                        .repo_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|r| !r.is_empty())
-                        .map(|rp| {
+                    if let Some(ref rp) = s.repo_path {
+                        if !rp.trim().is_empty() {
                             index_watchdog_repo(&mut repo_by_project, Some(&proj.project), rp);
-                            crate::config::canonical_repo_key(rp)
-                        });
-                    if s.state == "working" || s.state == "attention" {
-                        let prov = norm_provider(&s.provider);
-                        working_providers_by_project.insert((prov.clone(), pk.clone()));
-                        if let Some(ck) = s_canon.filter(|c| !c.is_empty()) {
-                            working_providers_by_project.insert((prov, ck));
                         }
+                    }
+                    if s.state == "working" || s.state == "attention" {
+                        pending_working_agora.push((
+                            norm_provider(&s.provider),
+                            s.repo_path.clone().or_else(|| proj.repo_path.clone()),
+                            proj.project.clone(),
+                        ));
                     }
                 }
             }
@@ -931,6 +931,7 @@ pub async fn run_watchdog_patrol_once(
     }
 
     // Signal 2: Active leases give both authoritative repo_path AND recent provider liveness!
+    let mut pending_working_leases: Vec<(String, String)> = Vec::new();
     if let Ok(leases) = db.list_active_leases(None) {
         for l in leases {
             let rp = l.repo_path.trim().to_string();
@@ -940,17 +941,7 @@ pub async fn run_watchdog_patrol_once(
                     .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
                     .unwrap_or(9999);
                 if age <= ACTIVE_PEER_WINDOW_SECS {
-                    let prov = norm_provider(&l.holder_provider);
-                    let ck = crate::config::canonical_repo_key(&rp);
-                    if !ck.is_empty() {
-                        working_providers_by_project.insert((prov.clone(), ck));
-                    }
-                    if let Some(name) = Path::new(&rp).file_name().and_then(|s| s.to_str()) {
-                        let pk = name.trim().to_ascii_lowercase();
-                        if !pk.is_empty() {
-                            working_providers_by_project.insert((prov, pk));
-                        }
-                    }
+                    pending_working_leases.push((norm_provider(&l.holder_provider), rp));
                 }
             }
         }
@@ -966,6 +957,38 @@ pub async fn run_watchdog_patrol_once(
         }
     }
 
+    // M29-03: Unified alias -> (canonical_checkout_key, authoritative_repo_path) resolver!
+    let resolve_canonical_checkout = |raw: &str| -> Option<(String, String)> {
+        let lookup = watchdog_project_key(raw);
+        if lookup.is_empty() {
+            return None;
+        }
+        let rp = repo_by_project.get(&lookup)?;
+        let ck = crate::config::canonical_repo_key(rp);
+        if ck.is_empty() {
+            None
+        } else {
+            Some((ck, rp.clone()))
+        }
+    };
+
+    for (prov, rp_opt, proj_name) in pending_working_agora {
+        if let Some(ck) = rp_opt
+            .as_deref()
+            .map(crate::config::canonical_repo_key)
+            .filter(|k| !k.is_empty())
+            .or_else(|| resolve_canonical_checkout(&proj_name).map(|(ck, _)| ck))
+        {
+            working_providers_by_project.insert((prov, ck));
+        }
+    }
+    for (prov, rp) in pending_working_leases {
+        let ck = crate::config::canonical_repo_key(&rp);
+        if !ck.is_empty() {
+            working_providers_by_project.insert((prov, ck));
+        }
+    }
+
     // Signal 4: Recent messages sent by a provider (<=5m) mean it is actively conversing
     if let Ok(recent_all) = db.list_agent_messages(None, false, 40) {
         for m in recent_all {
@@ -976,10 +999,12 @@ pub async fn run_watchdog_patrol_once(
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
                 .unwrap_or(9999);
             if age <= ACTIVE_PEER_WINDOW_SECS {
-                working_providers_by_project.insert((
-                    norm_provider(&m.from_provider),
-                    watchdog_project_key(&m.project),
-                ));
+                let ck = resolve_canonical_checkout(&m.project)
+                    .map(|(k, _)| k)
+                    .unwrap_or_else(|| watchdog_project_key(&m.project));
+                if !ck.is_empty() {
+                    working_providers_by_project.insert((norm_provider(&m.from_provider), ck));
+                }
             }
         }
     }
@@ -999,9 +1024,10 @@ pub async fn run_watchdog_patrol_once(
         }
     }
 
-    // Group genuinely unanswered actionable peer-to-peer messages (>8m old, <4h old) by (to_provider, project)
+    // Group genuinely unanswered actionable peer-to-peer messages (>8m old, <4h old) by
+    // (to_provider, canonical_checkout_key) so mixed basename + absolute aliases coalesce into 1 wake-up!
     let unread = db.list_agent_messages(None, true, 40).unwrap_or_default();
-    let mut grouped: HashMap<(String, String), Vec<AgentMessage>> = HashMap::new();
+    let mut grouped: HashMap<(String, String), (String, Vec<AgentMessage>)> = HashMap::new();
     for m in unread {
         if m.status != "unread" || !is_peer_provider(&m.from_provider) {
             continue;
@@ -1021,17 +1047,24 @@ pub async fn run_watchdog_patrol_once(
         if !(AUTO_WAKE_MIN_AGE_SECS..=AUTO_WAKE_MAX_AGE_SECS).contains(&age) {
             continue;
         }
-        let proj_key = watchdog_project_key(&m.project);
-        if working_providers_by_project.contains(&(to_p.clone(), proj_key.clone()))
+        let Some((canon_key, repo_path)) = resolve_canonical_checkout(&m.project) else {
+            // Never auto-spawn in a blind "." cwd when no authoritative repo_path is known
+            continue;
+        };
+        if working_providers_by_project.contains(&(to_p.clone(), canon_key.clone()))
             || active_providers_any_project.contains(&to_p)
         {
             // Target provider is ALREADY actively working/conversing (mid-turn hook handles it safely!)
             continue;
         }
-        grouped.entry((to_p, proj_key)).or_default().push(m);
+        grouped
+            .entry((to_p, canon_key))
+            .or_insert_with(|| (repo_path, Vec::new()))
+            .1
+            .push(m);
     }
 
-    // Also skip if there is already a queued/running spawned session for that (target, project)
+    // Also skip if there is already a queued/running spawned session for that (target, canonical_checkout_key)
     let mut active_spawns: HashSet<(String, String)> = HashSet::new();
     for s in db
         .list_spawned_sessions(30)
@@ -1040,22 +1073,24 @@ pub async fn run_watchdog_patrol_once(
         .filter(|s| matches!(s.status.as_str(), "queued" | "running" | "dispatched_to_app"))
     {
         let prov = norm_provider(&s.target_provider);
-        active_spawns.insert((prov.clone(), watchdog_project_key(&s.project)));
-        let rpk = watchdog_project_key(&s.repo_path);
+        let rpk = crate::config::canonical_repo_key(&s.repo_path);
         if !rpk.is_empty() {
-            active_spawns.insert((prov, rpk));
+            active_spawns.insert((prov.clone(), rpk));
+        }
+        if let Some((ck, _)) = resolve_canonical_checkout(&s.project) {
+            active_spawns.insert((prov, ck));
         }
     }
 
-    for ((to_p, proj_key), msgs) in grouped {
-        if active_spawns.contains(&(to_p.clone(), proj_key.clone())) {
+    for ((to_p, canon_key), (repo_path, msgs)) in grouped {
+        if active_spawns.contains(&(to_p.clone(), canon_key.clone())) {
             continue;
         }
         let should_wake = {
             let g = state().lock().unwrap();
             let cd_ok = g
                 .last_wake_by_key
-                .get(&(to_p.clone(), proj_key.clone()))
+                .get(&(to_p.clone(), canon_key.clone()))
                 .map(|t| t.elapsed() >= Duration::from_secs(AUTO_WAKE_COOLDOWN_SECS))
                 .unwrap_or(true);
             let has_new_msg = msgs.iter().any(|m| !g.promoted_msg_ids.contains(&m.id));
@@ -1064,15 +1099,19 @@ pub async fn run_watchdog_patrol_once(
         if !should_wake {
             continue;
         }
+        // M29-03: Reserve canonical checkout key IMMEDIATELY before dispatch!
+        active_spawns.insert((to_p.clone(), canon_key.clone()));
 
-        let display_proj = msgs
-            .first()
-            .map(|m| m.project.clone())
-            .unwrap_or_else(|| proj_key.clone());
-        let Some(repo_path) = repo_by_project.get(&proj_key).cloned() else {
-            // Never auto-spawn in a blind "." cwd when no authoritative repo_path is known
-            continue;
-        };
+        let display_proj = Path::new(&repo_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(String::from)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                msgs.first()
+                    .map(|m| m.project.clone())
+                    .unwrap_or_else(|| canon_key.clone())
+            });
         let from_lbl = msgs
             .first()
             .map(|m| norm_provider(&m.from_provider))
@@ -1086,7 +1125,7 @@ pub async fn run_watchdog_patrol_once(
 
         {
             let mut g = state().lock().unwrap();
-            g.last_wake_by_key.insert((to_p.clone(), proj_key.clone()), Instant::now());
+            g.last_wake_by_key.insert((to_p.clone(), canon_key.clone()), Instant::now());
             for m in &msgs {
                 g.promoted_msg_ids.insert(m.id.clone());
             }
@@ -1370,6 +1409,102 @@ mod tests {
             repo_map.get(&watchdog_project_key("DisplayAlias")).map(String::as_str),
             Some(repo_path.as_str()),
             "L28-01: Display name MUST still resolve in watchdog repo_by_project!"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m29_03_watchdog_deduplicates_mixed_alias_and_absolute_path_messages() {
+        let unique_name = format!("EquinoxAlias_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let dir = std::env::temp_dir().join(&unique_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("patrol.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        let repo_path = dir.to_string_lossy().to_string();
+        let ten_mins_ago = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let expires_soon = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+
+        // Register authoritative repo via an active lease held by `claude` (leaving `codex` idle!)
+        db.insert_file_lease(&crate::db::AgentFileLease {
+            id: "lse_m29_03".into(),
+            repo_path: repo_path.clone(),
+            file_pattern: "src/lib.rs".into(),
+            is_literal: true,
+            holder_provider: "claude".into(),
+            holder_session: "s_claude".into(),
+            reason: "work".into(),
+            expires_at: expires_soon,
+            created_at: ten_mins_ago.clone(),
+        })
+        .unwrap();
+
+        // Insert TWO eligible unread messages to idle `codex`: one via basename alias, one via exact path!
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_alias_1".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: unique_name.clone(),
+            subject: "Task via basename".into(),
+            body: "Please inspect module A".into(),
+            thread_id: "thr_m29_1".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            status: "unread".into(),
+            created_at: ten_mins_ago.clone(),
+        })
+        .unwrap();
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_abs_2".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: repo_path.clone(),
+            subject: "Task via absolute path".into(),
+            body: "Please inspect module B".into(),
+            thread_id: "thr_m29_2".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            status: "unread".into(),
+            created_at: ten_mins_ago.clone(),
+        })
+        .unwrap();
+
+        run_watchdog_patrol_once(&db, &cfg, &engine, &tx).await;
+        let spawns_after_first = db.list_spawned_sessions(10).unwrap();
+        assert_eq!(
+            spawns_after_first.len(),
+            1,
+            "M29-03: Mixed basename + absolute-path messages for the same checkout MUST coalesce into EXACTLY ONE wake-up!"
+        );
+
+        // Even if cooldown clears, an existing active spawn targeting the absolute checkout MUST block
+        // a new basename-targeted wake-up for the same checkout!
+        let canon_k = crate::config::canonical_repo_key(&repo_path);
+        {
+            let mut g = state().lock().unwrap();
+            g.last_wake_by_key.remove(&("codex".to_string(), canon_k));
+        }
+        db.insert_agent_message(&AgentMessage {
+            id: "msg_alias_3".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: unique_name,
+            subject: "Follow-up via basename".into(),
+            body: "Follow-up task".into(),
+            thread_id: "thr_m29_3".into(),
+            kind: crate::db::AgentMessageKind::Note,
+            status: "unread".into(),
+            created_at: ten_mins_ago,
+        })
+        .unwrap();
+        run_watchdog_patrol_once(&db, &cfg, &engine, &tx).await;
+        let spawns_after_second = db.list_spawned_sessions(10).unwrap();
+        assert_eq!(
+            spawns_after_second.len(),
+            1,
+            "M29-03: Existing active spawn on canonical checkout MUST block subsequent basename-alias wake-up!"
         );
 
         drop(db);
