@@ -1005,7 +1005,7 @@ pub fn launch_autonomous_provider_process(
     prompt: &str,
 ) -> Result<LaunchedAutonomousProcess> {
     let repo_dir = std::path::Path::new(repo_path);
-    if repo_path.trim().is_empty() || !repo_dir.is_dir() {
+    if repo_path.trim().is_empty() || !repo_dir.is_absolute() || !repo_dir.is_dir() {
         return Err(anyhow::Error::new(PreLaunchError(format!(
             "Diretório de checkout ausente ou inválido (`{repo_path}`) — execução autônoma abortada."
         ))));
@@ -1138,6 +1138,131 @@ pub fn launch_autonomous_provider_process(
     }
 }
 
+/// M33-04: Strict outcome classifier for autonomous CLI sessions.
+/// Never records a nonzero exit, stdin delivery error, or explicit Claude `is_error=true` JSON
+/// payload as `Ok`, while preserving stderr & partial stdout excerpts for diagnostics.
+pub(crate) fn classify_autonomous_cli_outcome(
+    provider: &str,
+    ok: bool,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    file_msg: Option<&str>,
+    model_clean: &str,
+    stdin_err: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let exit_lbl = exit_code
+        .map(|c| format!("exit={c}"))
+        .unwrap_or_else(|| "exit=signal".into());
+    let format_diag = |partial: &str| -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(se) = stdin_err.filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("stdin: {}", se.chars().take(160).collect::<String>()));
+        }
+        if !stderr.trim().is_empty() {
+            parts.push(format!("stderr: {}", stderr.trim().chars().take(240).collect::<String>()));
+        }
+        if !partial.trim().is_empty() {
+            parts.push(format!("partial_out: {}", partial.trim().chars().take(200).collect::<String>()));
+        }
+        if parts.is_empty() {
+            exit_lbl.clone()
+        } else {
+            format!("{exit_lbl}; {}", parts.join(" | "))
+        }
+    };
+
+    match provider {
+        "claude" => {
+            if let Some(se) = stdin_err.filter(|s| !s.trim().is_empty()) {
+                return Err(anyhow!(
+                    "Claude falhou ao receber prompt via stdin ({se}): {}",
+                    format_diag(stdout)
+                ));
+            }
+            match parse_claude_json_output(stdout, 1000) {
+                Ok(parsed) => {
+                    if !ok {
+                        return Err(anyhow!("Claude falhou ({})", format_diag(&parsed.content)));
+                    }
+                    let sid = serde_json::from_str::<serde_json::Value>(stdout.trim())
+                        .or_else(|_| {
+                            stdout
+                                .lines()
+                                .rev()
+                                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+                                .ok_or_else(|| anyhow!("no json"))
+                        })
+                        .ok()
+                        .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
+                    Ok((parsed.content, sid))
+                }
+                Err(parse_err) => {
+                    let explicit_json_error = serde_json::from_str::<serde_json::Value>(stdout.trim())
+                        .or_else(|_| {
+                            stdout
+                                .lines()
+                                .rev()
+                                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+                                .ok_or_else(|| anyhow!("no json"))
+                        })
+                        .ok()
+                        .and_then(|v| v.get("is_error").and_then(|b| b.as_bool()))
+                        == Some(true);
+                    if explicit_json_error {
+                        return Err(anyhow!("Claude retornou is_error=true: {parse_err}"));
+                    }
+                    if !ok {
+                        return Err(anyhow!("Claude falhou ({})", format_diag(stdout)));
+                    }
+                    Ok((stdout.to_string(), None))
+                }
+            }
+        }
+        "codex" => {
+            let parsed = parse_codex_jsonl_output(stdout, file_msg, model_clean, 1000);
+            let tid = stdout.lines().find_map(|l| {
+                serde_json::from_str::<serde_json::Value>(l.trim())
+                    .ok()
+                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
+            });
+            let explicit_stream_err = stdout.lines().rev().find_map(|l| {
+                let v = serde_json::from_str::<serde_json::Value>(l.trim()).ok()?;
+                let typ = v.get("type").and_then(|t| t.as_str())?;
+                if typ == "error" || typ == "turn.failed" {
+                    let msg = v
+                        .get("message")
+                        .or_else(|| v.pointer("/error/message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or(typ);
+                    Some(msg.to_string())
+                } else {
+                    None
+                }
+            });
+            if !ok || stdin_err.is_some() {
+                return Err(anyhow!("Codex falhou ({})", format_diag(&parsed.content)));
+            }
+            if let Some(stream_err) = explicit_stream_err {
+                return Err(anyhow!(
+                    "Codex retornou erro no stream ({stream_err}; {})",
+                    format_diag(&parsed.content)
+                ));
+            }
+            Ok((parsed.content, tid))
+        }
+        "gemini" => {
+            if !ok || stdin_err.is_some() {
+                return Err(anyhow!("AGY/Gemini falhou ({})", format_diag(stdout)));
+            }
+            Ok((stdout.to_string(), None))
+        }
+        other => Err(anyhow!(
+            "Provedor `{other}` não suportado para sessão autônoma."
+        )),
+    }
+}
+
 /// Awaits completion of an already-launched autonomous provider CLI child process (1200s cap).
 pub async fn finish_autonomous_provider_process(
     mut proc: LaunchedAutonomousProcess,
@@ -1145,16 +1270,21 @@ pub async fn finish_autonomous_provider_process(
     let payload_bytes = proc.prompt.into_bytes();
     let timeout_secs = 1200u64;
     let out_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let mut stdin_err: Option<String> = None;
         if let Some(mut stdin) = proc.child.stdin.take() {
-            let _ = stdin.write_all(&payload_bytes).await;
-            let _ = stdin.shutdown().await;
+            if let Err(e) = stdin.write_all(&payload_bytes).await {
+                stdin_err = Some(e.to_string());
+            } else if let Err(e) = stdin.shutdown().await {
+                stdin_err = Some(e.to_string());
+            }
         }
-        proc.child.wait_with_output().await
+        let wait_res = proc.child.wait_with_output().await;
+        (wait_res, stdin_err)
     })
     .await;
-    let output = match out_res {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
+    let (output, stdin_err) = match out_res {
+        Ok((Ok(out), se)) => (out, se),
+        Ok((Err(e), _)) => {
             if let Some(p) = proc.out_tmp.as_ref() {
                 let _ = std::fs::remove_file(p);
             }
@@ -1171,59 +1301,32 @@ pub async fn finish_autonomous_provider_process(
     };
 
     let ok = output.status.success();
+    let exit_code = output.status.code();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let file_msg = if proc.provider == "codex" {
+        let content = proc
+            .out_tmp
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        if let Some(p) = proc.out_tmp.as_ref() {
+            let _ = std::fs::remove_file(p);
+        }
+        content
+    } else {
+        None
+    };
 
-    match proc.provider.as_str() {
-        "claude" => {
-            if let Ok(parsed) = parse_claude_json_output(&stdout, 1000) {
-                let sid = serde_json::from_str::<serde_json::Value>(&stdout)
-                    .ok()
-                    .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
-                return Ok((parsed.content, sid));
-            }
-            if !ok && stdout.is_empty() {
-                return Err(anyhow!(
-                    "Claude falhou: {}",
-                    stderr.chars().take(300).collect::<String>()
-                ));
-            }
-            Ok((stdout, None))
-        }
-        "codex" => {
-            let file_msg = proc
-                .out_tmp
-                .as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok());
-            if let Some(p) = proc.out_tmp.as_ref() {
-                let _ = std::fs::remove_file(p);
-            }
-            let parsed =
-                parse_codex_jsonl_output(&stdout, file_msg.as_deref(), &proc.model_clean, 1000);
-            let tid = stdout.lines().find_map(|l| {
-                serde_json::from_str::<serde_json::Value>(l.trim())
-                    .ok()
-                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
-            });
-            if !ok && parsed.content.trim().is_empty() {
-                return Err(anyhow!(
-                    "Codex falhou: {}",
-                    stderr.chars().take(300).collect::<String>()
-                ));
-            }
-            Ok((parsed.content, tid))
-        }
-        "gemini" => {
-            if !ok && stdout.is_empty() {
-                return Err(anyhow!(
-                    "AGY/Gemini falhou: {}",
-                    stderr.chars().take(300).collect::<String>()
-                ));
-            }
-            Ok((stdout, None))
-        }
-        other => Err(anyhow!("Provedor `{other}` não suportado para sessão autônoma.")),
-    }
+    classify_autonomous_cli_outcome(
+        &proc.provider,
+        ok,
+        exit_code,
+        &stdout,
+        &stderr,
+        file_msg.as_deref(),
+        &proc.model_clean,
+        stdin_err.as_deref(),
+    )
 }
 
 #[cfg(test)]

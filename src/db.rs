@@ -316,6 +316,50 @@ pub enum SessionAckScope {
     ProjectFallback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTransitionActor {
+    /// External HTTP relay client (`POST /api/orchestrator/sessions/{id}/ack`).
+    /// Restricted strictly to externally managed `antigravity_queue` sessions (M33-02).
+    ExternalRelay,
+    /// Owning internal daemon execution paths (CLI autonomous, local worker, watchdog timeout, verified reply).
+    InternalDaemon,
+}
+
+/// CL-L33-02 + M33-02: Typed session lifecycle error for unambiguous HTTP status mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTransitionError {
+    NotFound(String),
+    InvalidStatus(String),
+    IllegalTransition { id: String, from: String, to: String },
+    ExternallyUnmanaged { id: String, mode: String },
+    Database(String),
+}
+
+impl std::fmt::Display for SessionTransitionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "Sessão `{id}` não encontrada."),
+            Self::InvalidStatus(s) => write!(f, "Status de sessão inválido: `{s}`."),
+            Self::IllegalTransition { id, from, to } => {
+                write!(f, "Transição de estado ilegal para sessão `{id}`: `{from}` -> `{to}`.")
+            }
+            Self::ExternallyUnmanaged { id, mode } => write!(
+                f,
+                "Sessão `{id}` (`{mode}`) é gerenciada internamente pelo daemon Equinox e não aceita ACK externo."
+            ),
+            Self::Database(msg) => write!(f, "Erro de banco de dados na transição de sessão: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionTransitionError {}
+
+impl From<rusqlite::Error> for SessionTransitionError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnedSession {
     pub id: String,
@@ -3276,8 +3320,28 @@ impl Db {
         Self::classify_session_ack_scope_conn(&conn, replier, project, thread_id)
     }
 
+    /// H33-01: Byte-safe ASCII prefix check so arbitrary multi-byte Unicode thread IDs (e.g. `"ação"`,
+    /// `"🚀a"`) NEVER slice mid-codepoint or panic while holding the shared SQLite mutex!
     fn is_session_shaped_thread_id(tid: &str) -> bool {
-        tid.len() >= 4 && tid[..4].eq_ignore_ascii_case("ses_")
+        tid.as_bytes()
+            .get(..4)
+            .map(|prefix| prefix.eq_ignore_ascii_case(b"ses_"))
+            .unwrap_or(false)
+    }
+
+    fn norm_session_provider(p: &str) -> String {
+        let l = p.trim().to_ascii_lowercase();
+        if l.contains("claude") {
+            "claude".into()
+        } else if l.contains("codex") || l.contains("openai") {
+            "codex".into()
+        } else if l.contains("gemini") || l.contains("antigravity") || l.contains("agy") {
+            "gemini".into()
+        } else if l.contains("local") {
+            "local".into()
+        } else {
+            l
+        }
     }
 
     fn classify_session_ack_scope_conn(
@@ -3330,7 +3394,8 @@ impl Db {
         } else {
             String::new()
         };
-        let target_matches = target_prov.trim().eq_ignore_ascii_case(replier.trim());
+        let target_matches =
+            Self::norm_session_provider(&target_prov) == Self::norm_session_provider(replier);
         let checkout_matches = !sess_canon.is_empty() && reply_is_path && reply_canon == sess_canon;
         if target_matches && checkout_matches && !ids.is_empty() {
             SessionAckScope::DeliveredIds(ids)
@@ -3577,9 +3642,169 @@ impl Db {
         }
     }
 
-    /// M32-05: Atomically validates monotonic session lifecycle transitions AND active-session
-    /// exclusivity inside one SQLite `BEGIN IMMEDIATE` transaction so delayed ACKs or stale
-    /// timeout sweeps can NEVER resurrect a completed session or violate active uniqueness!
+    /// M33-01: Activates `delivery_trusted = 1` ONLY after the owning autonomous process or local
+    /// work order has confirmed launch, eliminating any window where a pre-launch failure holds
+    /// trusted delivery authority!
+    pub fn activate_session_delivery_trust(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE spawned_sessions
+             SET delivery_trusted = 1
+             WHERE id = ?1
+               AND status IN ('queued', 'running', 'dispatched_to_app')",
+            params![id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// M33-01: Atomically marks a confirmed pre-launch failure as terminal `failed` AND revokes
+    /// delivery authority (`delivery_trusted = 0`, `delivered_msg_ids = '[]'`) inside one
+    /// `BEGIN IMMEDIATE` transaction so undelivered messages can NEVER be acknowledged via that ID!
+    pub fn fail_prelaunch_session_atomic(
+        &self,
+        id: &str,
+        output_summary: Option<String>,
+        error: Option<String>,
+        now_iso: &str,
+    ) -> std::result::Result<SpawnedSession, SessionTransitionError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut cur: SpawnedSession = tx
+            .query_row(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
+                 FROM spawned_sessions WHERE id = ?1",
+                params![id],
+                Self::row_to_spawned_session,
+            )
+            .optional()?
+            .ok_or_else(|| SessionTransitionError::NotFound(id.to_string()))?;
+
+        if !Self::is_legal_session_transition(&cur.status, "failed") {
+            tx.rollback()?;
+            return Err(SessionTransitionError::IllegalTransition {
+                id: id.to_string(),
+                from: cur.status,
+                to: "failed".into(),
+            });
+        }
+        cur.status = "failed".into();
+        if let Some(out) = output_summary {
+            cur.output_summary = Some(out);
+        }
+        if let Some(err) = error {
+            cur.error = Some(err);
+        }
+        cur.finished_at = Some(now_iso.to_string());
+        cur.delivered_msg_ids.clear();
+        cur.delivery_trusted = false;
+
+        tx.execute(
+            "UPDATE spawned_sessions
+             SET status = 'failed', output_summary = ?2, error = ?3, finished_at = ?4,
+                 delivered_msg_ids = '[]', delivery_trusted = 0
+             WHERE id = ?1",
+            params![cur.id, cur.output_summary, cur.error, cur.finished_at],
+        )?;
+        tx.commit()?;
+        Ok(cur)
+    }
+
+    /// M33-03: Completes an active `antigravity_queue` session (`queued` / `dispatched_to_app` /
+    /// `running`) when the target provider sends a verified, checkout-matched non-synthetic reply
+    /// referencing that session's `thread_id`, preventing abandoned relay reservations from wedging
+    /// the checkout! Never alters daemon-managed `cli_autonomous` or `local_worker` sessions.
+    pub fn complete_relay_session_on_verified_reply(
+        &self,
+        replier: &str,
+        recipient: &str,
+        project: &str,
+        thread_id: &str,
+        summary: &str,
+        reply_at_iso: &str,
+    ) -> Result<bool> {
+        let tid = thread_id.trim();
+        if tid.is_empty() || !Self::is_session_shaped_thread_id(tid) {
+            return Ok(false);
+        }
+        let r_from = Self::norm_session_provider(replier);
+        let r_to = Self::norm_session_provider(recipient);
+        if r_from.is_empty() || r_to.is_empty() || r_from == r_to || r_to == "all" {
+            return Ok(false);
+        }
+        let reply_is_path = project.contains('/') || project.contains('\\');
+        if !reply_is_path {
+            return Ok(false);
+        }
+        let reply_canon = crate::config::canonical_repo_key(project);
+        if reply_canon.is_empty() {
+            return Ok(false);
+        }
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(cur) = tx
+            .query_row(
+                "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                        mode, status, external_session_id, output_summary, error,
+                        created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
+                        COALESCE(delivery_trusted, 0)
+                 FROM spawned_sessions WHERE id = ?1",
+                params![tid],
+                Self::row_to_spawned_session,
+            )
+            .optional()?
+        else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+
+        if cur.mode != "antigravity_queue"
+            || !matches!(cur.status.as_str(), "queued" | "dispatched_to_app" | "running")
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let target_matches = Self::norm_session_provider(&cur.target_provider) == r_from;
+        let requester_matches = cur.requested_by.trim().is_empty()
+            || Self::norm_session_provider(&cur.requested_by) == r_to;
+        let sess_canon = crate::config::canonical_repo_key(&cur.repo_path);
+        let checkout_matches = !sess_canon.is_empty() && reply_canon == sess_canon;
+        let reply_not_older = match (
+            chrono::DateTime::parse_from_rfc3339(reply_at_iso),
+            chrono::DateTime::parse_from_rfc3339(&cur.created_at),
+        ) {
+            (Ok(r_dt), Ok(s_dt)) => r_dt >= s_dt,
+            _ => true,
+        };
+        if !(target_matches && requester_matches && checkout_matches && reply_not_older) {
+            tx.rollback()?;
+            return Ok(false);
+        }
+
+        let clean_summary: String = summary.trim().chars().take(1800).collect();
+        let out_summary = if clean_summary.is_empty() {
+            cur.output_summary.clone()
+        } else {
+            Some(clean_summary)
+        };
+        tx.execute(
+            "UPDATE spawned_sessions
+             SET status = 'succeeded', output_summary = ?2, finished_at = ?3
+             WHERE id = ?1",
+            params![cur.id, out_summary, reply_at_iso],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// M32-05 + M33-02 + CL-L33-01 + CL-L33-02: Atomically validates execution ownership and
+    /// monotonic forward-only session lifecycle transitions inside one SQLite `BEGIN IMMEDIATE`
+    /// transaction. Because `is_legal_session_transition` strictly forbids every terminal/non-active
+    /// -> active transition, active-session uniqueness established at insertion is preserved
+    /// inductively without dead re-activation branches.
     pub fn transition_spawned_session_atomic(
         &self,
         id: &str,
@@ -3588,13 +3813,16 @@ impl Db {
         output_summary: Option<String>,
         error: Option<String>,
         now_iso: &str,
-    ) -> Result<SpawnedSession> {
+        actor: SessionTransitionActor,
+    ) -> std::result::Result<SpawnedSession, SessionTransitionError> {
         let next_status = next_status_raw.trim().to_ascii_lowercase();
         if !matches!(
             next_status.as_str(),
             "queued" | "dispatched_to_app" | "running" | "succeeded" | "failed"
         ) {
-            anyhow::bail!("Status de sessão inválido: `{next_status_raw}`.");
+            return Err(SessionTransitionError::InvalidStatus(
+                next_status_raw.to_string(),
+            ));
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -3609,43 +3837,26 @@ impl Db {
                 Self::row_to_spawned_session,
             )
             .optional()?
-            .ok_or_else(|| anyhow::anyhow!("Sessão `{id}` não encontrada."))?;
+            .ok_or_else(|| SessionTransitionError::NotFound(id.to_string()))?;
+
+        // M33-02: External HTTP ACKs may ONLY transition externally managed `antigravity_queue`
+        // sessions — daemon-managed `cli_autonomous` & `local_worker` sessions are owned solely
+        // by their internal execution tasks and watchdog timeout sweep!
+        if actor == SessionTransitionActor::ExternalRelay && cur.mode != "antigravity_queue" {
+            tx.rollback()?;
+            return Err(SessionTransitionError::ExternallyUnmanaged {
+                id: id.to_string(),
+                mode: cur.mode,
+            });
+        }
 
         if !Self::is_legal_session_transition(&cur.status, &next_status) {
             tx.rollback()?;
-            anyhow::bail!(
-                "Transição de estado ilegal para sessão `{id}`: `{}` -> `{next_status}`.",
-                cur.status
-            );
-        }
-
-        let entering_active_from_inactive =
-            matches!(next_status.as_str(), "queued" | "dispatched_to_app" | "running")
-                && !matches!(cur.status.as_str(), "queued" | "dispatched_to_app" | "running");
-        if entering_active_from_inactive {
-            let prov_lower = cur.target_provider.trim().to_ascii_lowercase();
-            let cur_canon = crate::config::canonical_repo_key(&cur.repo_path);
-            let other_repos: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT repo_path
-                     FROM spawned_sessions
-                     WHERE id != ?1
-                       AND status IN ('queued', 'running', 'dispatched_to_app')
-                       AND LOWER(target_provider) = ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![id, prov_lower], |r| r.get::<_, String>(0))?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                rows
-            };
-            if other_repos.iter().any(|rp| {
-                let ck = crate::config::canonical_repo_key(rp);
-                !ck.is_empty() && ck == cur_canon
-            }) {
-                tx.rollback()?;
-                anyhow::bail!("Conflito de sessão ativa para `{}` em `{}`.", cur.target_provider, cur.repo_path);
-            }
+            return Err(SessionTransitionError::IllegalTransition {
+                id: id.to_string(),
+                from: cur.status,
+                to: next_status,
+            });
         }
 
         cur.status = next_status;

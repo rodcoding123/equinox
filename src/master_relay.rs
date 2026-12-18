@@ -256,6 +256,17 @@ pub fn sweep_replied_peer_messages(db: &Db) -> usize {
         let from_p = norm_provider(&m.from_provider);
         let to_p = norm_provider(&m.to_provider);
 
+        // M33-03: Verified non-synthetic replies referencing an active `antigravity_queue` session
+        // also complete that relay session so abandoned `dispatched_to_app` rows never stay wedged!
+        let _ = db.complete_relay_session_on_verified_reply(
+            &m.from_provider,
+            &m.to_provider,
+            &m.project,
+            &m.thread_id,
+            &format!("Concluído via resposta inbox: {}", m.subject),
+            &m.created_at,
+        );
+
         // M31-03 + M31-04: Share ONE exact checkout-validated classifier with immediate ack!
         match db.classify_session_ack_scope(&from_p, &m.project, Some(&m.thread_id)) {
             crate::db::SessionAckScope::DeliveredIds(ids) => {
@@ -423,6 +434,41 @@ pub fn sync_urgent_inbox_disk_cache(db: &Db) -> usize {
     count
 }
 
+/// L33-02: Selects up to 3 urgent whisper hits for `provider_id` while guaranteeing direct
+/// peer instructions are NEVER displaced by a burst of newer `"all"` broadcasts (reserves up to
+/// 2 slots for newest direct messages before filling remaining slots from broadcasts/directs).
+pub fn select_urgent_whisper_hits<'a>(
+    entries: &'a [UrgentInboxEntry],
+    provider_id: &str,
+) -> Vec<&'a UrgentInboxEntry> {
+    let p_norm = norm_provider(provider_id);
+    let direct: Vec<&UrgentInboxEntry> = entries
+        .iter()
+        .filter(|e| e.to_provider == p_norm)
+        .collect();
+    let broadcasts: Vec<&UrgentInboxEntry> = entries
+        .iter()
+        .filter(|e| e.to_provider == "all")
+        .collect();
+    let mut hits: Vec<&UrgentInboxEntry> = Vec::with_capacity(3);
+    for d in direct.iter().take(2) {
+        hits.push(*d);
+    }
+    for b in broadcasts.iter() {
+        if hits.len() >= 3 {
+            break;
+        }
+        hits.push(*b);
+    }
+    for d in direct.iter().skip(2) {
+        if hits.len() >= 3 {
+            break;
+        }
+        hits.push(*d);
+    }
+    hits
+}
+
 /// Fast (<0.2ms) mid-turn hook whisper for unread peer-to-peer messages targeting `provider_id`.
 /// Rate-limited to once every 90s per provider so active sessions receive live peer instructions
 /// without ever spamming or blocking edits.
@@ -433,11 +479,7 @@ pub fn pop_urgent_inbox_whisper(provider_id: &str) -> Option<String> {
     let raw = std::fs::read_to_string(urgent_inbox_disk_path()).ok()?;
     let entries: Vec<UrgentInboxEntry> = serde_json::from_str(&raw).ok()?;
     let p_norm = norm_provider(provider_id);
-    let hits: Vec<&UrgentInboxEntry> = entries
-        .iter()
-        .filter(|e| e.to_provider == p_norm || e.to_provider == "all")
-        .take(3)
-        .collect();
+    let hits = select_urgent_whisper_hits(&entries, &p_norm);
     if hits.is_empty() {
         return None;
     }
@@ -492,7 +534,7 @@ pub fn set_auto_wake_enabled(enabled: bool) -> bool {
 }
 
 pub fn build_antigravity_relay_prompt() -> String {
-    "Atue como o Equinox Antigravity Relay Daemon (standing background automation). Arme um `schedule(CronExpression=\"*/2 * * * *\", IsDaemon=true, Prompt=\"Verifique GET http://127.0.0.1:7420/api/orchestrator/dispatch-queue?provider=gemini. Para cada item com status=queued, abra uma nova conversa via ConversationService/CreateConversation no projeto correspondente usando o modelo solicitado (padrão gemini-4-neon-xhigh) passando o prompt da missão + instrução de responder ao remetente via equinox_agent_send, e confirme com POST http://127.0.0.1:7420/api/orchestrator/sessions/{id}/ack {status:'dispatched_to_app', external_session_id:'<conv_id>'}.\")` e rode a primeira checagem imediatamente agora.".to_string()
+    "Atue como o Equinox Antigravity Relay Daemon (standing background automation). Arme um `schedule(CronExpression=\"*/2 * * * *\", IsDaemon=true, Prompt=\"Verifique GET http://127.0.0.1:7420/api/orchestrator/dispatch-queue?provider=gemini. Para cada item com status=queued, abra uma nova conversa via ConversationService/CreateConversation no projeto correspondente usando o modelo solicitado (padrão gemini-4-neon-xhigh) passando o prompt da missão + instrução de responder ao remetente via equinox_agent_send usando exatamente o project e thread_id fornecidos (a resposta verificada conclui a sessão automaticamente), confirme a abertura com POST http://127.0.0.1:7420/api/orchestrator/sessions/{id}/ack {status:'dispatched_to_app', external_session_id:'<conv_id>'}, e se a conversa falhar sem responder na inbox finalize com {status:'failed', error:'<motivo>'} (ou {status:'succeeded'} ao concluir).\")` e rode a primeira checagem imediatamente agora.".to_string()
 }
 
 fn cached_cli_channels(cfg: &EquinoxConfig) -> (bool, bool, bool, bool) {
@@ -596,6 +638,71 @@ pub fn get_status(db: &Db, cfg: &EquinoxConfig) -> MasterRelayStatus {
     }
 }
 
+/// H33-02: Revalidates that the target checkout directory AND every explicit origin checkout path
+/// STILL exist as absolute directories AND still resolve to `expected_canon_key` (blocking any
+/// concurrent worktree deletion or stripped `.git` marker from redirecting into a live parent repo!).
+fn checkout_identity_intact(
+    repo_path: &str,
+    expected_canon_key: &str,
+    explicit_origins: &[String],
+) -> bool {
+    if expected_canon_key.is_empty() {
+        return false;
+    }
+    let rp = Path::new(repo_path);
+    if !rp.is_absolute() || !rp.is_dir() {
+        return false;
+    }
+    if crate::config::canonical_repo_key(repo_path) != expected_canon_key {
+        return false;
+    }
+    for orig in explicit_origins {
+        let op = Path::new(orig);
+        if !op.is_absolute() || !op.is_dir() {
+            return false;
+        }
+        if crate::config::canonical_repo_key(orig) != expected_canon_key {
+            return false;
+        }
+    }
+    true
+}
+
+/// M33-06: Maps terminal `WorkOrder` outcomes (including successful automatic escalation!) onto
+/// canonical `SpawnedSession` terminal states while preserving escalation metadata in summary.
+fn map_local_work_order_outcome(
+    done: &crate::db::WorkOrder,
+) -> (&'static str, Option<String>, Option<String>) {
+    match done.status.as_str() {
+        "succeeded" | "applied" => (
+            "succeeded",
+            done.summary.clone().or_else(|| done.error.clone()),
+            None,
+        ),
+        "escalated" => {
+            let esc_target = done.escalate_to.as_deref().unwrap_or("frontier");
+            let detail = done
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Concluído via escalonamento automático.");
+            (
+                "succeeded",
+                Some(format!("Escalonado com sucesso ({esc_target}): {detail}")),
+                None,
+            )
+        }
+        other => (
+            "failed",
+            done.summary.clone().or_else(|| done.error.clone()),
+            done.error
+                .clone()
+                .or_else(|| Some(format!("Work Order terminou com status `{other}`."))),
+        ),
+    }
+}
+
 /// Universal Master Orchestrator spawner: launches a cross-provider session on Claude, Codex,
 /// Antigravity/Gemini (via `agy`/`gemini` CLI OR the native Antigravity Dispatch Queue), or Local GPU.
 /// External HTTP/MCP callers NEVER supply `delivered_msg_ids` (M31-03).
@@ -606,17 +713,19 @@ pub async fn spawn_provider_session(
     tx: broadcast::Sender<String>,
     req: SpawnSessionReq,
 ) -> Result<SpawnedSession> {
-    spawn_provider_session_internal(db, cfg, engine, tx, req, Vec::new(), false, false).await
+    spawn_provider_session_internal(db, cfg, engine, tx, req, Vec::new(), false, false, None, &[]).await
 }
 
 /// Trusted internal spawner used by both `spawn_provider_session` and `run_watchdog_patrol_once`.
 /// Enforces:
-/// - `H31-01` + `H32-01`: Checkout directory MUST exist on disk (rejects missing/invalid paths).
-/// - `M31-03` + `M32-02`: Delivery metadata (`delivered_msg_ids`) + `delivery_trusted = true` are
-///   supplied exclusively by trusted internal watchdog deliveries.
+/// - `H31-01` + `H32-01` + `H33-02` + `M33-05`: Absolute existing checkout directory validated and
+///   re-verified against `expected_canon_key` & explicit origin paths right before process launch.
+/// - `M31-03` + `M32-02` + `M33-01`: Delivery metadata (`delivered_msg_ids`) is supplied exclusively
+///   by trusted internal watchdog deliveries and `delivery_trusted` is activated ONLY AFTER launch!
 /// - `M31-07`: Coordinates manual and watchdog dispatches via shared reservation + atomic SQLite
 ///   `BEGIN IMMEDIATE` conflict check unless caller explicitly passes `allow_parallel = true`.
 /// - `M32-01`: CLI autonomous branch spawns the child process synchronously BEFORE returning `Ok`.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_provider_session_internal(
     db: Db,
     cfg: EquinoxConfig,
@@ -626,6 +735,8 @@ async fn spawn_provider_session_internal(
     delivered_msg_ids: Vec<String>,
     trusted_delivery: bool,
     reservation_already_held: bool,
+    expected_canon_key: Option<&str>,
+    explicit_origins: &[String],
 ) -> Result<SpawnedSession> {
     let target = norm_provider(&req.target_provider);
     if !matches!(target.as_str(), "claude" | "codex" | "gemini" | "local") {
@@ -638,17 +749,25 @@ async fn spawn_provider_session_internal(
         return Err(anyhow!("`title` e `prompt` são obrigatórios."));
     }
 
-    // H31-01 + M31-01: Preserve authoritative checkout path bytes verbatim and reject missing/invalid
-    // directories immediately BEFORE creating any session or launching any CLI!
+    // H31-01 + M31-01 + M33-05: Preserve authoritative checkout path bytes verbatim and reject
+    // missing, relative, or non-directory paths BEFORE creating any session or launching any CLI!
     let repo_clean = req.repo_path.clone();
-    if repo_clean.trim().is_empty() || !Path::new(&repo_clean).is_dir() {
+    let repo_path_obj = Path::new(&repo_clean);
+    if repo_clean.trim().is_empty() || !repo_path_obj.is_absolute() || !repo_path_obj.is_dir() {
         return Err(anyhow!(
-            "Diretório de checkout ausente ou inválido (`{repo_clean}`) — despacho autônomo recusado."
+            "Diretório de checkout ausente, relativo ou inválido (`{repo_clean}`) — despacho autônomo recusado."
         ));
     }
     let canon_key = crate::config::canonical_repo_key(&repo_clean);
     if canon_key.is_empty() {
         return Err(anyhow!("Caminho de checkout inválido (`{repo_clean}`)."));
+    }
+    if let Some(exp_ck) = expected_canon_key {
+        if !checkout_identity_intact(&repo_clean, exp_ck, explicit_origins) {
+            return Err(anyhow!(
+                "Identidade do checkout `{repo_clean}` mudou ou desapareceu durante o despacho — execução abortada."
+            ));
+        }
     }
 
     // M31-07: Coordinate manual and watchdog dispatches through the shared in-process reservation
@@ -751,7 +870,8 @@ async fn spawn_provider_session_internal(
             started_at: Some(now),
             finished_at: None,
             delivered_msg_ids,
-            delivery_trusted,
+            // M33-01: Activate delivery trust ONLY AFTER work-order creation succeeds!
+            delivery_trusted: false,
         };
         // Persist atomically BEFORE creating the Work Order so conflicting calls never leak an orphan WO!
         persist_session(&sess)?;
@@ -773,10 +893,8 @@ async fn spawn_provider_session_internal(
         ) {
             Ok(w) => w,
             Err(e) => {
-                let _ = db.transition_spawned_session_atomic(
+                let _ = db.fail_prelaunch_session_atomic(
                     &sess.id,
-                    "failed",
-                    None,
                     None,
                     Some(e.to_string()),
                     &Utc::now().to_rfc3339(),
@@ -784,6 +902,10 @@ async fn spawn_provider_session_internal(
                 return Err(e);
             }
         };
+        if delivery_trusted {
+            let _ = db.activate_session_delivery_trust(&sess.id);
+            sess.delivery_trusted = true;
+        }
         let wo_id = wo.id.clone();
         sess.external_session_id = Some(wo_id.clone());
         sess.output_summary = Some(format!("Work Order `{wo_id}` enfileirado na GPU local."));
@@ -794,6 +916,7 @@ async fn spawn_provider_session_internal(
             sess.output_summary.clone(),
             None,
             &Utc::now().to_rfc3339(),
+            crate::db::SessionTransitionActor::InternalDaemon,
         );
         let db_c = db.clone();
         let cfg_c = cfg.clone();
@@ -805,18 +928,15 @@ async fn spawn_provider_session_internal(
             let now_done = Utc::now().to_rfc3339();
             match res {
                 Ok(done) => {
-                    let final_status = if matches!(done.status.as_str(), "succeeded" | "applied") {
-                        "succeeded"
-                    } else {
-                        "failed"
-                    };
+                    let (final_status, out_summary, err_opt) = map_local_work_order_outcome(&done);
                     let _ = db_c.transition_spawned_session_atomic(
                         &sess_id_bg,
                         final_status,
                         None,
-                        done.summary.clone().or(done.error.clone()),
-                        done.error.clone(),
+                        out_summary,
+                        err_opt,
                         &now_done,
+                        crate::db::SessionTransitionActor::InternalDaemon,
                     );
                 }
                 Err(e) => {
@@ -827,6 +947,7 @@ async fn spawn_provider_session_internal(
                         None,
                         Some(e.to_string()),
                         &now_done,
+                        crate::db::SessionTransitionActor::InternalDaemon,
                     );
                 }
             }
@@ -902,7 +1023,7 @@ async fn spawn_provider_session_internal(
     }
 
     // 4. Native CLI Autonomous Execution (Claude / Codex / AGY / Gemini CLI)
-    let sess = SpawnedSession {
+    let mut sess = SpawnedSession {
         id: sid.clone(),
         target_provider: target.clone(),
         requested_by: requester.clone(),
@@ -920,12 +1041,30 @@ async fn spawn_provider_session_internal(
         started_at: Some(now),
         finished_at: None,
         delivered_msg_ids,
-        delivery_trusted,
+        // M33-01: Activate delivery trust ONLY AFTER child OS process launches cleanly!
+        delivery_trusted: false,
     };
     persist_session(&sess)?;
-    // M32-01: Validate checkout directory, resolve binary, and spawn the OS child process
-    // SYNCHRONOUSLY BEFORE returning `Ok(sess)` so pre-launch failures transition the row to
-    // `failed` and return `Err`, preserving full watchdog retry eligibility without cooldown!
+    // H33-02: Re-verify checkout identity immediately before OS process spawn so concurrent
+    // worktree removal or `.git` stripping can never launch into an unintended parent repo!
+    let check_ck = expected_canon_key.unwrap_or(&canon_key);
+    if !checkout_identity_intact(&repo_clean, check_ck, explicit_origins) {
+        let err_msg = format!(
+            "Identidade do checkout `{repo_clean}` mudou antes do lançamento do CLI `{target}`."
+        );
+        let _ = db.fail_prelaunch_session_atomic(
+            &sess.id,
+            Some(format!("Falha ao iniciar CLI `{target}`: {err_msg}")),
+            Some(err_msg.clone()),
+            &Utc::now().to_rfc3339(),
+        );
+        let _ = tx.send(json!({"type": "master_relay_updated", "session_id": sid}).to_string());
+        return Err(anyhow!(err_msg));
+    }
+    // M32-01 + M33-01: Validate checkout directory, resolve binary, and spawn the OS child process
+    // SYNCHRONOUSLY BEFORE activating delivery trust or returning `Ok(sess)` so pre-launch failures
+    // atomically revoke delivery authority (`delivery_trusted=0`, `delivered_msg_ids=[]`) and return
+    // `Err`, preserving full watchdog retry eligibility without cooldown!
     let launched = match providers::launch_autonomous_provider_process(
         &cfg,
         &target,
@@ -936,10 +1075,8 @@ async fn spawn_provider_session_internal(
         Ok(proc) => proc,
         Err(e) => {
             let err_s = e.to_string();
-            let _ = db.transition_spawned_session_atomic(
+            let _ = db.fail_prelaunch_session_atomic(
                 &sess.id,
-                "failed",
-                None,
                 Some(format!("Falha ao iniciar CLI `{target}`: {err_s}")),
                 Some(err_s),
                 &Utc::now().to_rfc3339(),
@@ -948,6 +1085,10 @@ async fn spawn_provider_session_internal(
             return Err(e);
         }
     };
+    if delivery_trusted {
+        let _ = db.activate_session_delivery_trust(&sess.id);
+        sess.delivery_trusted = true;
+    }
     let _ = db.log_event(
         "master_relay",
         &target,
@@ -979,6 +1120,7 @@ async fn spawn_provider_session_internal(
                     Some(out_summary),
                     None,
                     &now_done,
+                    crate::db::SessionTransitionActor::InternalDaemon,
                 );
                 // Proactively send result back to coordinator for explicit spawns (skip noisy auto-wake echoes)
                 let is_auto_wake = sess_bg.title.starts_with("[Auto-Wake]");
@@ -1015,6 +1157,7 @@ async fn spawn_provider_session_internal(
                     Some(format!("Falhou: {err_s}")),
                     Some(err_s.clone()),
                     &now_done,
+                    crate::db::SessionTransitionActor::InternalDaemon,
                 );
                 let is_auto_wake = sess_bg.title.starts_with("[Auto-Wake]");
                 if !is_auto_wake
@@ -1054,9 +1197,9 @@ pub fn ack_spawned_session(
     tx: &broadcast::Sender<String>,
     id: &str,
     req: AckSpawnedSessionReq,
-) -> Result<SpawnedSession> {
-    // M32-05: Enforce legal monotonic transitions + active-session uniqueness inside one SQLite
-    // `BEGIN IMMEDIATE` transaction so delayed ACKs can NEVER resurrect a finished session!
+) -> std::result::Result<SpawnedSession, crate::db::SessionTransitionError> {
+    // M32-05 + M33-02 + CL-L33-02: Enforce external-relay ownership (`antigravity_queue` ONLY)
+    // and legal monotonic forward transitions inside one SQLite `BEGIN IMMEDIATE` transaction!
     let now = Utc::now().to_rfc3339();
     let sess = db.transition_spawned_session_atomic(
         id,
@@ -1065,6 +1208,7 @@ pub fn ack_spawned_session(
         req.output_summary,
         req.error,
         &now,
+        crate::db::SessionTransitionActor::ExternalRelay,
     )?;
     record_antigravity_relay_heartbeat();
     let _ = tx.send(json!({"type": "master_relay_updated", "session_id": sess.id}).to_string());
@@ -1131,7 +1275,7 @@ impl WatchdogRepoIndex {
     }
 
     fn index_repo(&mut self, display_name: Option<&str>, repo_path: &str) {
-        if repo_path.trim().is_empty() {
+        if repo_path.trim().is_empty() || !Path::new(repo_path).is_absolute() {
             return;
         }
         let canon = crate::config::canonical_repo_key(repo_path);
@@ -1266,25 +1410,37 @@ async fn run_watchdog_patrol_core(
     let pruned = db.prune_expired_leases().unwrap_or(0);
     let _urgent_n = sync_urgent_inbox_disk_cache(db);
 
-    // M30-06 + M32-05: Guard stale active spawned CLI sessions (>25m) using the indexed
-    // active-status query and atomic monotonic transition rather than raw overwrites!
+    // M30-06 + M32-05 + M33-03: Bounded timeout recovery across ALL active session states:
+    // - `running` (>25m): stuck CLI/local worker
+    // - `dispatched_to_app` (>45m): abandoned external relay dispatch with no reply/completion ACK
+    // - `queued` (>60m): uncollected relay queue entry
     if let Ok(sessions) = db.list_active_spawned_sessions() {
         for s in sessions {
-            if s.status != "running" {
-                continue;
-            }
+            let (max_age_secs, timeout_msg) = match s.status.as_str() {
+                "running" => (1500, "Timeout proativo do Watchdog (>25m sem retorno)."),
+                "dispatched_to_app" => (
+                    2700,
+                    "Timeout proativo do Watchdog (>45m em `dispatched_to_app` sem conclusão).",
+                ),
+                "queued" => (
+                    3600,
+                    "Timeout proativo do Watchdog (>60m na fila sem coleta do Relay).",
+                ),
+                _ => continue,
+            };
             let ref_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
             let age_secs = chrono::DateTime::parse_from_rfc3339(ref_ts)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
                 .unwrap_or(0);
-            if age_secs > 1500 {
+            if age_secs > max_age_secs {
                 let _ = db.transition_spawned_session_atomic(
                     &s.id,
                     "failed",
                     None,
                     None,
-                    Some("Timeout proativo do Watchdog (>25m sem retorno).".into()),
+                    Some(timeout_msg.into()),
                     &now.to_rfc3339(),
+                    crate::db::SessionTransitionActor::InternalDaemon,
                 );
             }
         }
@@ -1438,10 +1594,13 @@ async fn run_watchdog_patrol_core(
         if !(AUTO_WAKE_MIN_AGE_SECS..=AUTO_WAKE_MAX_AGE_SECS).contains(&age) {
             continue;
         }
-        // H32-01: Reject missing or non-directory explicit checkout paths BEFORE Git-root
-        // traversal or alias substitution so a deleted nested worktree NEVER redirects to its parent!
-        if (m.project.contains('/') || m.project.contains('\\')) && !Path::new(&m.project).is_dir() {
-            continue;
+        // H32-01 + H33-02 + M33-05: Reject missing, relative, or non-directory explicit checkout
+        // paths BEFORE Git-root traversal or alias substitution!
+        if m.project.contains('/') || m.project.contains('\\') {
+            let mp = Path::new(&m.project);
+            if !mp.is_absolute() || !mp.is_dir() {
+                continue;
+            }
         }
         let Some((canon_key, repo_path)) = repo_index.resolve(&m.project) else {
             // Never auto-spawn in a blind "." cwd, for `"global"`, or through an Ambiguous basename alias!
@@ -1536,6 +1695,18 @@ async fn run_watchdog_patrol_core(
             continue;
         }
 
+        // H33-02: Preserve and revalidate live checkout identity for BOTH `repo_path` and every
+        // explicit origin path in `delivered_msgs` AFTER reservation so concurrent worktree
+        // removal or `.git` stripping can NEVER redirect dispatch into a live parent repository!
+        let explicit_origins: Vec<String> = delivered_msgs
+            .iter()
+            .filter(|m| m.project.contains('/') || m.project.contains('\\'))
+            .map(|m| m.project.clone())
+            .collect();
+        if !checkout_identity_intact(&repo_path, &canon_key, &explicit_origins) {
+            continue;
+        }
+
         let display_proj = Path::new(&repo_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1588,6 +1759,8 @@ async fn run_watchdog_patrol_core(
             delivered_ids.clone(),
             true,
             true,
+            Some(&canon_key),
+            &explicit_origins,
         )
         .await;
 
@@ -2441,9 +2614,12 @@ mod tests {
         )
         .await
         .expect_err("H31-01/L32-02: Autonomous CLI runner MUST reject missing checkout directory!");
-        assert!(
-            cli_err.to_string().contains("Diretório de checkout ausente ou inválido"),
-            "L32-02: Expected explicit missing-checkout error, got: {cli_err}"
+        assert_eq!(
+            cli_err.to_string(),
+            format!(
+                "Diretório de checkout ausente ou inválido (`{missing_str}`) — execução autônoma abortada."
+            ),
+            "L32-02 / L33-01: Expected exact missing-checkout error message!"
         );
 
         // 2) Manual spawn MUST fail closed without inserting any row!
@@ -3227,6 +3403,22 @@ mod tests {
         let hist = db.list_spawned_sessions(10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].status, "failed");
+        // M33-01: Confirmed pre-launch failure MUST revoke delivery trust & clear delivered IDs
+        // so a matching reply referencing that failed session acknowledges 0 undelivered messages!
+        assert!(
+            !hist[0].delivery_trusted,
+            "M33-01: Failed pre-launch session MUST NOT retain delivery_trusted=true!"
+        );
+        assert!(
+            hist[0].delivered_msg_ids.is_empty(),
+            "M33-01: Failed pre-launch session MUST clear delivered_msg_ids!"
+        );
+        assert_eq!(
+            db.ack_replied_peer_messages_for_thread("codex", "claude", &repo_s, Some(&hist[0].id))
+                .unwrap(),
+            0,
+            "M33-01: Reply referencing failed pre-launch session MUST acknowledge 0 messages!"
+        );
         let wake_key = ("codex".to_string(), crate::config::canonical_repo_key(&repo_s));
         {
             let g = state().lock().unwrap();
@@ -3269,9 +3461,11 @@ mod tests {
         let repo_b_s = repo_b.to_string_lossy().to_string();
         let repo_atlas_s = repo_atlas.to_string_lossy().to_string();
 
-        // L32-03: Simulate a Cycle 31 fresh DB where `work_orders` accidentally had `delivered_msg_ids`
-        // AND `spawned_sessions` lacked `delivery_trusted` -> `Db::open` heals both cleanly!
+        // L32-03 + L33-03: Simulate a real Cycle 31 fresh DB containing BOTH `work_orders`
+        // (with accidental `delivered_msg_ids`) AND `spawned_sessions` (WITHOUT `delivery_trusted`,
+        // holding a pre-existing legacy row with forged `delivered_msg_ids`) -> `Db::open` heals both!
         let db_path = base.join("c33_migrated.db");
+        let t_base = Utc::now() - chrono::Duration::minutes(20);
         {
             let raw = rusqlite::Connection::open(&db_path).unwrap();
             raw.execute_batch(
@@ -3303,7 +3497,39 @@ mod tests {
                     started_at TEXT,
                     finished_at TEXT,
                     delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE spawned_sessions (
+                    id TEXT PRIMARY KEY,
+                    target_provider TEXT NOT NULL,
+                    requested_by TEXT NOT NULL,
+                    model TEXT,
+                    repo_path TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    external_session_id TEXT,
+                    output_summary TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    delivered_msg_ids TEXT NOT NULL DEFAULT '[]'
                 );",
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO spawned_sessions (
+                    id, target_provider, requested_by, model, repo_path, project, title, prompt,
+                    mode, status, external_session_id, output_summary, error,
+                    created_at, started_at, finished_at, delivered_msg_ids
+                 ) VALUES (
+                    'ses_c31_upgraded', 'codex', 'claude', NULL, ?1, 'CheckoutA',
+                    'Legacy C31 row', 'p', 'antigravity_queue', 'succeeded', NULL, NULL, NULL,
+                    ?2, NULL, ?2, '[\"msg_checkout_b\"]'
+                 )",
+                rusqlite::params![repo_a_s, t_base.to_rfc3339()],
             )
             .unwrap();
         }
@@ -3329,15 +3555,20 @@ mod tests {
             assert!(ss_cols.iter().any(|c| c == "delivered_msg_ids"));
             assert!(ss_cols.iter().any(|c| c == "delivery_trusted"));
         }
+        // L33-03: Existing upgraded Cycle 31 row MUST default to `delivery_trusted = false`!
+        let upgraded_c31 = db.get_spawned_session("ses_c31_upgraded").unwrap().unwrap();
+        assert!(
+            !upgraded_c31.delivery_trusted,
+            "L33-03: Historical Cycle 31 spawned_sessions row MUST migrate with delivery_trusted=false!"
+        );
 
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
-        let t_base = Utc::now() - chrono::Duration::minutes(20);
 
-        // M32-02: Unverified legacy session (`delivery_trusted = false`) for Checkout A carrying
-        // forged message ID from Checkout B MUST acknowledge 0 messages (immediate ack AND sweep)!
+        // M32-02 + L33-03: Both the real upgraded Cycle 31 row AND an untrusted row for Checkout A
+        // carrying forged Checkout B msg ID MUST acknowledge 0 messages (immediate ack AND sweep)!
         db.insert_agent_message(&AgentMessage {
             id: "msg_checkout_b".into(),
             from_provider: "claude".into(),
@@ -3351,6 +3582,12 @@ mod tests {
             created_at: t_base.to_rfc3339(),
         })
         .unwrap();
+        assert_eq!(
+            db.ack_replied_peer_messages_for_thread("codex", "claude", &repo_a_s, Some("ses_c31_upgraded"))
+                .unwrap(),
+            0,
+            "L33-03 / M32-02: Upgraded Cycle 31 session row MUST NOT ack forged Checkout B message!"
+        );
         db.insert_spawned_session(&SpawnedSession {
             id: "ses_legacy_untrusted".into(),
             target_provider: "codex".into(),
@@ -3731,6 +3968,590 @@ mod tests {
         drop(db03);
         drop(db05);
         drop(db06);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cycle34_h33_01_02_m33_02_06_l33_01_02_hardening_suite() {
+        let base = std::env::temp_dir().join(format!("eq_c34_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let parent_repo = base.join("ParentGit");
+        std::fs::create_dir_all(parent_repo.join(".git")).unwrap();
+        let parent_s = parent_repo.to_string_lossy().to_string();
+
+        // H33-01: Multi-byte Unicode thread identifiers (`ação`, `🚀a`, `éé`) MUST NEVER panic
+        // or poison the shared SQLite mutex in immediate ack OR sweep!
+        let db_u = Db::open(&base.join("h33_01_unicode.db")).unwrap();
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        let t_old = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
+        for (idx, tid) in ["ação", "🚀a", "éé"].iter().enumerate() {
+            let dir_i = base.join(format!("UnicodeRepo_{idx}"));
+            std::fs::create_dir_all(&dir_i).unwrap();
+            let dir_s = dir_i.to_string_lossy().to_string();
+            db_u.insert_agent_message(&AgentMessage {
+                id: format!("msg_uni_req_{idx}"),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: dir_s.clone(),
+                subject: format!("Unicode req {idx}"),
+                body: "work".into(),
+                thread_id: (*tid).into(),
+                kind: crate::db::AgentMessageKind::Note,
+                status: "unread".into(),
+                created_at: t_old.clone(),
+            })
+            .unwrap();
+            let _ = orchestrator::send_agent_message(
+                &db_u,
+                &tx,
+                SendAgentMsgReq {
+                    from_provider: "codex".into(),
+                    to_provider: "claude".into(),
+                    project: Some(dir_s.clone()),
+                    subject: format!("Unicode reply {idx}"),
+                    body: "done".into(),
+                    thread_id: Some((*tid).into()),
+                    kind: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(sweep_replied_peer_messages(&db_u), 0);
+            assert!(
+                !db_u
+                    .list_agent_messages(Some("codex"), true, 20)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.id == format!("msg_uni_req_{idx}")),
+                "H33-01: Unicode thread_id `{tid}` must NOT panic and must ack ordinary peer thread cleanly!"
+            );
+        }
+
+        // H33-02 (a): Half-deleted nested worktree inside `.claude/worktrees/wt_half` (dir still
+        // exists, its `.git` file was just removed mid-delete!) MUST NOT walk upward into `ParentGit`!
+        let wt_half = parent_repo.join(".claude").join("worktrees").join("wt_half");
+        std::fs::create_dir_all(&wt_half).unwrap();
+        let wt_half_s = wt_half.to_string_lossy().to_string();
+        assert!(
+            crate::config::resolve_git_toplevel_path(&wt_half).is_none(),
+            "H33-02: Half-deleted worktree inside `.claude/worktrees` must NOT walk into parent `.git`!"
+        );
+        assert_ne!(
+            crate::config::canonical_repo_key(&wt_half_s),
+            crate::config::canonical_repo_key(&parent_s)
+        );
+
+        // H33-02 (b): Concurrent deletion of an arbitrary nested worktree (outside `.claude/worktrees`)
+        // AFTER Watchdog enters `PatrolReservePause` MUST abort dispatch (0 spawns in parent, unpromoted)!
+        let wt_live = parent_repo.join("nested_ephemeral_wt");
+        std::fs::create_dir_all(&wt_live).unwrap();
+        std::fs::write(wt_live.join(".git"), "gitdir: ../.git/worktrees/nested_ephemeral_wt\n").unwrap();
+        let wt_live_s = wt_live.to_string_lossy().to_string();
+        let db_h2 = Db::open(&base.join("h33_02.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        for rp in [&parent_s, &wt_live_s] {
+            let _ = worker::create_work_order(
+                &db_h2,
+                &cfg,
+                DispatchWorkOrderReq {
+                    title: "Index WO".into(),
+                    spec: "s".into(),
+                    repo_path: rp.clone(),
+                    files_hint: vec![],
+                    verify_cmd: None,
+                    use_worktree: Some(false),
+                    requested_by: "claude".into(),
+                    max_steps: None,
+                    escalate_to: None,
+                    target_engine: Some("local".into()),
+                },
+            )
+            .unwrap();
+        }
+        db_h2
+            .insert_agent_message(&AgentMessage {
+                id: "msg_h33_02_concurrent".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: wt_live_s.clone(),
+                subject: "Edit ephemeral nested worktree".into(),
+                body: "Must abort if wt_live loses .git or disappears".into(),
+                thread_id: "thr_h33_02".into(),
+                kind: crate::db::AgentMessageKind::Note,
+                status: "unread".into(),
+                created_at: t_old.clone(),
+            })
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let pause = PatrolReservePause {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let db_w = db_h2.clone();
+        let cfg_w = cfg.clone();
+        let eng_w = engine.clone();
+        let tx_w = tx.clone();
+        let tw = tokio::spawn(async move {
+            run_watchdog_patrol_with_pause(&db_w, &cfg_w, &eng_w, &tx_w, Some(pause)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("H33-02: Watchdog must enter reservation pause");
+        // Strip `.git` marker mid-dispatch (leaving empty directory!) — identity shifts from wt_live -> ParentGit!
+        std::fs::remove_file(wt_live.join(".git")).unwrap();
+        release.notify_one();
+        tw.await.unwrap();
+        assert!(
+            db_h2.list_spawned_sessions(10).unwrap().is_empty(),
+            "H33-02: Watchdog MUST abort when nested worktree loses `.git` mid-dispatch!"
+        );
+        assert!(
+            !state().lock().unwrap().promoted_msg_ids.contains("msg_h33_02_concurrent"),
+            "H33-02: Aborted concurrent-deletion message MUST stay unpromoted!"
+        );
+
+        // M33-02 + CL-L33-02: External relay ACK MUST reject daemon-managed `cli_autonomous` AND
+        // `local_worker` sessions with typed `ExternallyUnmanaged` while preserving active reservation!
+        let db_m2 = Db::open(&base.join("m33_02.db")).unwrap();
+        let now_s = Utc::now().to_rfc3339();
+        for (sid, mode) in [("ses_cli_owned", "cli_autonomous"), ("ses_loc_owned", "local_worker")] {
+            db_m2
+                .insert_spawned_session(&SpawnedSession {
+                    id: sid.into(),
+                    target_provider: if mode == "local_worker" { "local".into() } else { "codex".into() },
+                    requested_by: "claude".into(),
+                    model: None,
+                    repo_path: parent_s.clone(),
+                    project: "ParentGit".into(),
+                    title: "Owned".into(),
+                    prompt: "p".into(),
+                    mode: mode.into(),
+                    status: "running".into(),
+                    external_session_id: None,
+                    output_summary: None,
+                    error: None,
+                    created_at: now_s.clone(),
+                    started_at: Some(now_s.clone()),
+                    finished_at: None,
+                    delivered_msg_ids: Vec::new(),
+                    delivery_trusted: false,
+                })
+                .unwrap();
+            let err = ack_spawned_session(
+                &db_m2,
+                &tx,
+                sid,
+                AckSpawnedSessionReq {
+                    status: "succeeded".into(),
+                    external_session_id: None,
+                    output_summary: Some("Spoofed".into()),
+                    error: None,
+                },
+            )
+            .expect_err("M33-02: External ACK must NEVER complete daemon-managed session!");
+            assert_eq!(
+                err,
+                crate::db::SessionTransitionError::ExternallyUnmanaged {
+                    id: sid.into(),
+                    mode: mode.into(),
+                }
+            );
+        }
+        assert_eq!(
+            db_m2.list_active_spawned_sessions().unwrap().len(),
+            2,
+            "M33-02: Rejected external ACKs must keep live daemon reservations intact!"
+        );
+        // InternalDaemon CAN transition daemon-managed sessions cleanly
+        let done_cli = db_m2
+            .transition_spawned_session_atomic(
+                "ses_cli_owned",
+                "succeeded",
+                None,
+                Some("Finished".into()),
+                None,
+                &Utc::now().to_rfc3339(),
+                crate::db::SessionTransitionActor::InternalDaemon,
+            )
+            .unwrap();
+        assert_eq!(done_cli.status, "succeeded");
+
+        // M33-03: Relay-dispatched (`dispatched_to_app`) session completes cleanly on verified peer
+        // reply (releasing the slot for subsequent spawns) AND stale abandoned `dispatched_to_app`
+        // (>45m) + `queued` (>60m) sessions are recovered by watchdog!
+        let db_m3 = Db::open(&base.join("m33_03.db")).unwrap();
+        let relay_sess = spawn_provider_session(
+            db_m3.clone(),
+            cfg.clone(),
+            engine.clone(),
+            tx.clone(),
+            SpawnSessionReq {
+                target_provider: "codex".into(),
+                requested_by: "claude".into(),
+                model: None,
+                repo_path: parent_s.clone(),
+                project: None,
+                title: "Relay task 1".into(),
+                prompt: "Do work".into(),
+                keep_listening: false,
+                allow_parallel: false,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = ack_spawned_session(
+            &db_m3,
+            &tx,
+            &relay_sess.id,
+            AckSpawnedSessionReq {
+                status: "dispatched_to_app".into(),
+                external_session_id: Some("conv_ext_1".into()),
+                output_summary: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        // Agent replies referencing `relay_sess.id` on `parent_s` -> session auto-completes!
+        let _ = orchestrator::send_agent_message(
+            &db_m3,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "claude".into(),
+                project: Some(parent_s.clone()),
+                subject: "Relay task 1 finished".into(),
+                body: "All checks green".into(),
+                thread_id: Some(relay_sess.id.clone()),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db_m3.get_spawned_session(&relay_sess.id).unwrap().unwrap().status,
+            "succeeded",
+            "M33-03: Verified peer reply MUST complete active `dispatched_to_app` relay session!"
+        );
+        assert!(
+            db_m3.list_active_spawned_sessions().unwrap().is_empty(),
+            "M33-03: Active slot MUST be released after verified reply completion!"
+        );
+        // Subsequent same-checkout spawn without `allow_parallel` now succeeds immediately!
+        let relay_sess_2 = spawn_provider_session(
+            db_m3.clone(),
+            cfg.clone(),
+            engine.clone(),
+            tx.clone(),
+            SpawnSessionReq {
+                target_provider: "codex".into(),
+                requested_by: "claude".into(),
+                model: None,
+                repo_path: parent_s.clone(),
+                project: None,
+                title: "Relay task 2".into(),
+                prompt: "Follow-up".into(),
+                keep_listening: false,
+                allow_parallel: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay_sess_2.status, "queued");
+        // Seed stale abandoned `dispatched_to_app` (50m ago) and `queued` (70m ago) -> watchdog fails both!
+        let fifty_m_ago = (Utc::now() - chrono::Duration::minutes(50)).to_rfc3339();
+        let seventy_m_ago = (Utc::now() - chrono::Duration::minutes(70)).to_rfc3339();
+        db_m3
+            .insert_spawned_session(&SpawnedSession {
+                id: "ses_stale_dispatched".into(),
+                target_provider: "gemini".into(),
+                requested_by: "claude".into(),
+                model: None,
+                repo_path: parent_s.clone(),
+                project: "ParentGit".into(),
+                title: "Abandoned dispatch".into(),
+                prompt: "p".into(),
+                mode: "antigravity_queue".into(),
+                status: "dispatched_to_app".into(),
+                external_session_id: Some("conv_old".into()),
+                output_summary: None,
+                error: None,
+                created_at: fifty_m_ago.clone(),
+                started_at: Some(fifty_m_ago),
+                finished_at: None,
+                delivered_msg_ids: Vec::new(),
+                delivery_trusted: false,
+            })
+            .unwrap();
+        db_m3
+            .insert_spawned_session(&SpawnedSession {
+                id: "ses_stale_queued".into(),
+                target_provider: "claude".into(),
+                requested_by: "codex".into(),
+                model: None,
+                repo_path: parent_s.clone(),
+                project: "ParentGit".into(),
+                title: "Abandoned queue".into(),
+                prompt: "p".into(),
+                mode: "antigravity_queue".into(),
+                status: "queued".into(),
+                external_session_id: None,
+                output_summary: None,
+                error: None,
+                created_at: seventy_m_ago,
+                started_at: None,
+                finished_at: None,
+                delivered_msg_ids: Vec::new(),
+                delivery_trusted: false,
+            })
+            .unwrap();
+        run_watchdog_patrol_once(&db_m3, &cfg, &engine, &tx).await;
+        assert_eq!(
+            db_m3.get_spawned_session("ses_stale_dispatched").unwrap().unwrap().status,
+            "failed",
+            "M33-03: Abandoned `dispatched_to_app` (>45m) MUST time out to `failed`!"
+        );
+        assert_eq!(
+            db_m3.get_spawned_session("ses_stale_queued").unwrap().unwrap().status,
+            "failed",
+            "M33-03: Abandoned `queued` (>60m) MUST time out to `failed`!"
+        );
+
+        // M33-04: Strict autonomous CLI failure classification (Claude `is_error=true`, nonzero
+        // exits with partial output across Claude/Codex/Gemini, Codex stream error, stdin failure)!
+        let claude_is_err = providers::classify_autonomous_cli_outcome(
+            "claude",
+            true,
+            Some(0),
+            r#"{"is_error":true,"result":"Rate limit exceeded"}"#,
+            "",
+            None,
+            "",
+            None,
+        );
+        assert!(claude_is_err.is_err(), "M33-04: Claude is_error=true MUST return Err!");
+        assert!(
+            providers::classify_autonomous_cli_outcome(
+                "claude",
+                false,
+                Some(1),
+                "partial stdout before crash",
+                "fatal boom",
+                None,
+                "",
+                None,
+            )
+            .is_err(),
+            "M33-04: Claude nonzero exit with stdout MUST return Err!"
+        );
+        let codex_partial_err = providers::classify_autonomous_cli_outcome(
+            "codex",
+            false,
+            Some(1),
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Half-done"}}"#,
+            "sandbox crash",
+            None,
+            "gpt-6.3-astra",
+            None,
+        )
+        .expect_err("M33-04: Codex nonzero exit with partial agent output MUST return Err!");
+        assert!(
+            codex_partial_err.to_string().contains("Half-done"),
+            "M33-04: Codex failure diagnostic should preserve partial output excerpt!"
+        );
+        assert!(
+            providers::classify_autonomous_cli_outcome(
+                "gemini",
+                false,
+                Some(2),
+                "partial gemini text",
+                "auth expired",
+                None,
+                "",
+                None,
+            )
+            .is_err(),
+            "M33-04: Gemini nonzero exit with stdout MUST return Err!"
+        );
+        assert!(
+            providers::classify_autonomous_cli_outcome(
+                "gemini",
+                true,
+                Some(0),
+                "ignored prompt",
+                "",
+                None,
+                "",
+                Some("broken pipe"),
+            )
+            .is_err(),
+            "M33-04: Stdin delivery error MUST return Err even when process exits 0!"
+        );
+
+        // M33-05: Relative existing directory (`"src"`) MUST be rejected consistently!
+        assert!(
+            spawn_provider_session(
+                db_m3.clone(),
+                cfg.clone(),
+                engine.clone(),
+                tx.clone(),
+                SpawnSessionReq {
+                    target_provider: "codex".into(),
+                    requested_by: "dashboard".into(),
+                    model: None,
+                    repo_path: "src".into(),
+                    project: None,
+                    title: "Relative path test".into(),
+                    prompt: "Should reject relative checkout".into(),
+                    keep_listening: false,
+                    allow_parallel: false,
+                },
+            )
+            .await
+            .is_err(),
+            "M33-05: Relative checkout path `src` MUST be rejected!"
+        );
+        assert!(
+            providers::launch_autonomous_provider_process(&cfg, "codex", None, "src", "edit").is_err(),
+            "M33-05: Direct launcher MUST also reject relative checkout path `src`!"
+        );
+
+        // M33-06: `escalated` Work Order maps to `succeeded` with escalation metadata preserved!
+        let escalated_wo = crate::db::WorkOrder {
+            id: "wo_esc_1".into(),
+            title: "Esc test".into(),
+            spec: "s".into(),
+            repo_path: parent_s.clone(),
+            files_hint: vec![],
+            verify_cmd: None,
+            use_worktree: false,
+            worktree_path: None,
+            branch_name: None,
+            requested_by: "codex".into(),
+            assigned_engine: "local".into(),
+            escalate_to: Some("claude".into()),
+            status: "escalated".into(),
+            max_steps: 6,
+            steps_taken: 4,
+            local_tokens_in: 100,
+            local_tokens_out: 50,
+            frontier_tokens_saved: 0,
+            verify_passed: Some(true),
+            verify_output: None,
+            git_diff: None,
+            summary: Some("Aplicado pelo Claude com sucesso".into()),
+            error: None,
+            local_model: String::new(),
+            task_category: "coding".into(),
+            duration_ms: 1200,
+            diff_lines_added: 10,
+            diff_lines_removed: 2,
+            tool_errors: 0,
+            quality_score: 90,
+            audit_report: None,
+            verified_patch_sha256: None,
+            failure_category: None,
+            created_at: now_s.clone(),
+            started_at: Some(now_s.clone()),
+            finished_at: Some(now_s.clone()),
+        };
+        let (st, sum, err) = map_local_work_order_outcome(&escalated_wo);
+        assert_eq!(st, "succeeded", "M33-06: Escalated work order MUST map to succeeded!");
+        assert!(sum.unwrap_or_default().contains("claude"));
+        assert!(err.is_none());
+
+        // L33-01: Clean small-DB sweep-ONLY synthetic failure test (well within `LIMIT 120`!)
+        let db_sw = Db::open(&base.join("l33_01_sweep.db")).unwrap();
+        db_sw
+            .insert_agent_message(&AgentMessage {
+                id: "msg_sw_delivered".into(),
+                from_provider: "claude".into(),
+                to_provider: "codex".into(),
+                project: parent_s.clone(),
+                subject: "Delivered task".into(),
+                body: "work".into(),
+                thread_id: "thr_sw_1".into(),
+                kind: crate::db::AgentMessageKind::Note,
+                status: "unread".into(),
+                created_at: t_old.clone(),
+            })
+            .unwrap();
+        db_sw
+            .insert_agent_message(&AgentMessage {
+                id: "msg_sw_other".into(),
+                from_provider: "gemini".into(),
+                to_provider: "codex".into(),
+                project: parent_s.clone(),
+                subject: "Other task".into(),
+                body: "work".into(),
+                thread_id: "thr_sw_2".into(),
+                kind: crate::db::AgentMessageKind::Note,
+                status: "unread".into(),
+                created_at: t_old.clone(),
+            })
+            .unwrap();
+        db_sw
+            .insert_agent_message(&AgentMessage {
+                id: "msg_sw_synth_fail".into(),
+                from_provider: "codex".into(),
+                to_provider: "claude".into(),
+                project: parent_s.clone(),
+                subject: "[Falha ses_dummy01] Falhou".into(),
+                body: "boom".into(),
+                thread_id: "ses_dummy01".into(),
+                kind: crate::db::AgentMessageKind::Note,
+                status: "unread".into(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        assert_eq!(
+            db_sw.list_agent_messages(None, false, 120).unwrap().len(),
+            3,
+            "L33-01: Both target messages MUST be inside sweep's 120-row window!"
+        );
+        assert_eq!(sweep_replied_peer_messages(&db_sw), 0);
+        let sw_unread: HashSet<String> = db_sw
+            .list_agent_messages(Some("codex"), true, 20)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(sw_unread.contains("msg_sw_delivered"));
+        assert!(sw_unread.contains("msg_sw_other"));
+
+        // L33-02: Broadcast burst (3+ newer `"all"` messages) MUST NOT hide direct Codex instruction!
+        let mut entries: Vec<UrgentInboxEntry> = Vec::new();
+        for i in 1..=3 {
+            entries.push(UrgentInboxEntry {
+                id: format!("msg_bcast_{i}"),
+                from_provider: "claude".into(),
+                to_provider: "all".into(),
+                project: parent_s.clone(),
+                subject: format!("Broadcast #{i}"),
+                body_preview: "FYI".into(),
+                created_at: Utc::now().to_rfc3339(),
+            });
+        }
+        entries.push(UrgentInboxEntry {
+            id: "msg_direct_codex".into(),
+            from_provider: "claude".into(),
+            to_provider: "codex".into(),
+            project: parent_s.clone(),
+            subject: "Direct Codex mission".into(),
+            body_preview: "Must not be buried by broadcasts".into(),
+            created_at: t_old,
+        });
+        let hits = select_urgent_whisper_hits(&entries, "codex");
+        assert_eq!(hits.len(), 3);
+        assert!(
+            hits.iter().any(|h| h.id == "msg_direct_codex"),
+            "L33-02: Direct Codex instruction MUST survive 3 newer broadcasts!"
+        );
+
+        drop(db_u);
+        drop(db_h2);
+        drop(db_m2);
+        drop(db_m3);
+        drop(db_sw);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

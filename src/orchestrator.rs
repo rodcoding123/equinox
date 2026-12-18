@@ -457,6 +457,23 @@ pub fn send_agent_message(
             &msg.project,
             Some(&msg.thread_id),
         );
+        // M33-03: Automatically complete active `antigravity_queue` sessions on verified,
+        // checkout-matched peer reply so dispatched relay slots never stay wedged!
+        if db
+            .complete_relay_session_on_verified_reply(
+                &msg.from_provider,
+                &msg.to_provider,
+                &msg.project,
+                &msg.thread_id,
+                &format!("Concluído via resposta inbox: {}", msg.subject),
+                &msg.created_at,
+            )
+            .unwrap_or(false)
+        {
+            let _ = tx.send(
+                json!({"type": "master_relay_updated", "session_id": msg.thread_id}).to_string(),
+            );
+        }
     }
     let _ = db.log_event(
         "agent_mail",

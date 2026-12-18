@@ -2192,18 +2192,18 @@ async fn ack_master_session(
     Path(id): Path<String>,
     Json(req): Json<crate::master_relay::AckSpawnedSessionReq>,
 ) -> impl IntoResponse {
+    use crate::db::SessionTransitionError;
     match crate::master_relay::ack_spawned_session(&state.db, &state.tx, &id, req) {
         Ok(sess) => (StatusCode::OK, Json(sess)).into_response(),
         Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.contains("não encontrada") {
-                StatusCode::NOT_FOUND
-            } else if msg.contains("Transição de estado ilegal") || msg.contains("Conflito de sessão ativa") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
+            let status = match &e {
+                SessionTransitionError::NotFound(_) => StatusCode::NOT_FOUND,
+                SessionTransitionError::InvalidStatus(_) => StatusCode::BAD_REQUEST,
+                SessionTransitionError::ExternallyUnmanaged { .. } => StatusCode::FORBIDDEN,
+                SessionTransitionError::IllegalTransition { .. } => StatusCode::CONFLICT,
+                SessionTransitionError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            err_json(status, msg)
+            err_json(status, e.to_string())
         }
     }
 }

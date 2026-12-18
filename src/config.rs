@@ -1178,30 +1178,68 @@ pub fn usd_cents(v: f64) -> i64 {
     (v * 100.0).round() as i64
 }
 
-/// H17-05 + H32-01: Fast, subprocess-free checkout root resolver (supports both main `.git`
-/// directories and linked worktree `.git` gitdir pointer files) so two subdirectories of one
-/// existing checkout resolve to the exact same Git root while separate linked worktrees keep their
-/// distinct roots — AND a missing/deleted nested path NEVER walks upward into a parent Git repo!
+fn is_worktree_container_dir(dir: &Path) -> bool {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(name.as_deref(), Some(".worktrees")) {
+        return true;
+    }
+    if name.as_deref() == Some("worktrees") {
+        if let Some(parent_name) = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        {
+            if matches!(
+                parent_name.as_str(),
+                ".claude" | ".git" | ".equinox" | ".codex"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// H17-05 + H32-01 + H33-02: Fast, subprocess-free checkout root resolver (supports both main
+/// `.git` directories and linked worktree `.git` gitdir pointer files) so two subdirectories of
+/// one existing checkout resolve to the exact same Git root while separate linked worktrees keep
+/// their distinct roots — AND a missing, deleted, or half-deleted nested worktree NEVER walks
+/// upward past a worktree container boundary or after disappearance into a parent Git repo!
 pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
         return None;
     }
-    let mut cur = if path.is_file() {
+    let start_dir = if path.is_file() {
         path.parent()?.to_path_buf()
     } else {
         path.to_path_buf()
     };
-    for _ in 0..32 {
-        let dot_git = cur.join(".git");
-        if dot_git.is_dir() {
-            return Some(cur);
+    let mut cur = start_dir.clone();
+    for step in 0..32 {
+        if step > 0 && is_worktree_container_dir(&cur) {
+            return None;
         }
-        if dot_git.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
-                if raw.trim_start().starts_with("gitdir:") {
-                    return Some(cur);
-                }
+        let dot_git = cur.join(".git");
+        let found = if dot_git.is_dir() {
+            true
+        } else if dot_git.is_file() {
+            std::fs::read_to_string(&dot_git)
+                .map(|raw| raw.trim_start().starts_with("gitdir:"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if found {
+            // H33-02: Re-verify the original requested path still exists before accepting any
+            // ancestor substitution so concurrent deletion during traversal cannot redirect to parent!
+            if step > 0 && !path.exists() {
+                return None;
             }
+            return Some(cur);
         }
         if !cur.pop() {
             break;
