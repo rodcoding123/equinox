@@ -1028,6 +1028,7 @@ export interface LocalEngineConfig {
   mode: string;
   endpoint: string;
   model: string;
+  primary_backend?: string | null;
   coder_model: string | null;
   coder_endpoint: string | null;
   coder_backend: string | null;
@@ -1121,6 +1122,7 @@ export interface SetupStatus {
   local_ready: boolean;
   active_local_model: string;
   active_local_endpoint: string;
+  configured_local_endpoint?: string;
   install_job: InstallJobState;
 }
 

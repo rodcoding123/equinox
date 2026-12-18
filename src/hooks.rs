@@ -761,25 +761,16 @@ fn probe_hook_env(
     let coder_cfg = cfg.local_engine.for_coder_role();
     let coder_is_magnitude = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let local_endpoint_online = is_coder_endpoint_model_ready(&coder_cfg);
-    // M-04: Managed cold-start readiness requires `managed_llama_server` mode, a valid non-empty GGUF
-    // model file on disk (> 1 MiB), AND a present `llama-server` executable!
+    // M-04: Managed cold-start readiness requires `managed_llama_server` mode, a valid GGUF header
+    // (`b"GGUF"` magic bytes + > 1 MiB) on `model_path`, AND a resolved `llama-server` executable
+    // consistent with startup (`find_llama_server_bin`)!
     let local_model_on_disk = coder_cfg.mode == "managed_llama_server"
         && coder_cfg
             .model_path
             .as_deref()
-            .and_then(|p| {
-                let trimmed = p.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                std::fs::metadata(trimmed).ok().filter(|m| m.is_file() && m.len() > 1024 * 1024)
-            })
-            .is_some()
-        && coder_cfg
-            .llama_server_bin
-            .as_deref()
-            .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
-            .is_some();
+            .map(is_valid_gguf_file)
+            .unwrap_or(false)
+        && crate::setup::find_llama_server_bin(cfg).is_some();
 
     // C2-M05: Always evaluate RAM admission when endpoint is offline OR coder is Magnitude/unconfirmed-resident!
     let (available_ram_mb, required_free_ram_mb) = {
@@ -920,6 +911,27 @@ fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -
     })
     .join()
     .unwrap_or(false)
+}
+
+/// M-04: Verifies `model_path` is a real GGUF weight file (`b"GGUF"` 4-byte magic header + > 1 MiB)
+/// so an arbitrary file on disk can NEVER spoof managed llama-server cold-start readiness!
+fn is_valid_gguf_file(raw_path: &str) -> bool {
+    use std::io::Read;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(trimmed) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= 1024 * 1024 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(trimmed) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
 pub fn is_protected_or_non_code_path(raw: &str) -> bool {

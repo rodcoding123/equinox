@@ -1024,7 +1024,8 @@ async fn trigger_task_run(
 
 async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
     // Always serve live uncached status while an install download is actively streaming progress
-    let installing = state.install_job.read().await.state == "running";
+    let live_job = state.install_job.read().await.clone();
+    let installing = live_job.state == "running";
     if !installing {
         if let Some(hit) = warm_cache::get("setup:status") {
             if hit.stale && warm_cache::try_begin_refresh("setup:status") {
@@ -1042,7 +1043,15 @@ async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
                     }
                 });
             }
-            return Json(hit.value);
+            // M-08: Always overlay live `install_job` onto cached setup payloads so completed/errored
+            // jobs can NEVER regress to stale `"running"` state from a prewarmer snapshot!
+            let mut val = hit.value;
+            if let Ok(job_val) = serde_json::to_value(&live_job) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("install_job".to_string(), job_val);
+                }
+            }
+            return Json(val);
         }
     }
     warm_cache::record_miss();
@@ -1432,22 +1441,18 @@ async fn update_local_engine_config(
     let saved_le = {
         let mut cfg = state.cfg.write().await;
         match cfg.mutate_locked(|c| {
-            // Preserve existing secret keys ONLY when omitted by redacted UI AND origin did not change (`H-01`).
+            // Preserve existing secret keys ONLY when omitted by redacted UI AND EFFECTIVE origin did not change (`H-01`).
             let old_primary_origin = LocalEngineConfig::endpoint_origin(&c.local_engine.endpoint);
             let new_primary_origin = LocalEngineConfig::endpoint_origin(&new_le.endpoint);
             if new_le.api_key.is_none() && old_primary_origin.is_some() && old_primary_origin == new_primary_origin {
                 new_le.api_key = c.local_engine.api_key.clone();
             }
-            let old_coder_origin = c
-                .local_engine
-                .coder_endpoint
-                .as_deref()
-                .and_then(LocalEngineConfig::endpoint_origin);
-            let new_coder_origin = new_le
-                .coder_endpoint
-                .as_deref()
-                .and_then(LocalEngineConfig::endpoint_origin);
-            if new_le.coder_api_key.is_none() && old_coder_origin.is_some() && old_coder_origin == new_coder_origin {
+            let old_eff_coder_origin = c.local_engine.effective_coder_origin();
+            let new_eff_coder_origin = new_le.effective_coder_origin();
+            if new_le.coder_api_key.is_none()
+                && old_eff_coder_origin.is_some()
+                && old_eff_coder_origin == new_eff_coder_origin
+            {
                 new_le.coder_api_key = c.local_engine.coder_api_key.clone();
             }
             c.local_engine = new_le;

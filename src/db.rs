@@ -5055,9 +5055,9 @@ impl Db {
         Ok(rows)
     }
 
-    /// C2-H02: Detects whether ANY OTHER distinct checkout/lease/work-order path in Equinox shares
-    /// the same basename as `filter_norm`, making a bare single-segment mail alias (e.g. `"Equinox"`)
-    /// ambiguous between two different repositories (`D:/CompanyA/Equinox` vs `D:/CompanyB/Equinox`)!
+    /// C2-H02 + H-02: Detects whether ANY OTHER distinct checkout/lease/work-order/mail identity in
+    /// Equinox shares the same basename as `filter_norm` — handling BOTH filesystem paths AND canonical
+    /// `repo:<hash>:<basename>` keys, and failing CLOSED (`true`) if SQLite cannot verify uniqueness!
     pub fn has_distinct_repos_with_basename(
         &self,
         basename: &str,
@@ -5066,28 +5066,56 @@ impl Db {
     ) -> bool {
         let base_trimmed = basename.trim();
         if base_trimmed.is_empty() || filter_norm.trim().is_empty() {
-            return false;
+            return true;
         }
-        let conn = self.conn.lock().unwrap();
+        let target_canonical_scope = crate::config::canonical_repo_scope(filter_norm);
+        let Ok(conn) = self.conn.lock() else {
+            return true; // fail closed
+        };
         let queries = [
             "SELECT DISTINCT repo_path FROM agent_file_leases",
             "SELECT DISTINCT repo_path FROM work_orders",
             "SELECT DISTINCT repo_path FROM known_checkouts",
-            "SELECT DISTINCT project FROM agent_messages WHERE project LIKE '%/%' OR project LIKE '%\\%' OR project LIKE '%:%'",
+            "SELECT DISTINCT project FROM agent_messages WHERE project LIKE 'repo:%' OR project LIKE '%/%' OR project LIKE '%\\%' OR project LIKE '%:%'",
         ];
         for sql in queries {
             let Ok(mut stmt) = conn.prepare(sql) else {
-                continue;
+                return true; // H-02 fail closed: cannot prove uniqueness if query fails!
             };
             let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-                continue;
+                return true;
             };
-            for rp in rows.flatten() {
-                let norm = crate::config::normalize_raw_dir_identity(&rp);
+            for row_res in rows {
+                let Ok(rp) = row_res else {
+                    return true;
+                };
+                let trimmed = rp.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // H-02: Explicitly parse canonical `repo:<hash>:<basename>` scopes!
+                if let Some(rest) = trimmed.strip_prefix("repo:") {
+                    if trimmed == target_canonical_scope {
+                        continue;
+                    }
+                    if let Some((_hash, canon_base)) = rest.split_once(':') {
+                        let cb = canon_base.trim();
+                        let same_base = if case_insensitive {
+                            cb.eq_ignore_ascii_case(base_trimmed)
+                        } else {
+                            cb == base_trimmed
+                        };
+                        if same_base {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                let norm = crate::config::normalize_raw_dir_identity(trimmed);
                 if norm.is_empty() || norm == filter_norm {
                     continue;
                 }
-                let other_base = std::path::Path::new(&rp)
+                let other_base = std::path::Path::new(trimmed)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")

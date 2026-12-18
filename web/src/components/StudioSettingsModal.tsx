@@ -115,12 +115,17 @@ export function StudioSettingsModal({
     }
     const fromCoderEp = classifyEndpointToBackend(s.coder_endpoint);
     if (fromCoderEp) return fromCoderEp;
-    // M-07: Model-only coder configurations inherit the primary engine endpoint instead of forcing Ollama!
+    // M-07: Model-only coder configurations inherit the CONFIGURED primary endpoint (NOT runtime fallback `active_local_endpoint`)!
     if (s.coder_model) {
-      return classifyEndpointToBackend(s.active_local_endpoint) ?? 'ollama';
+      return classifyEndpointToBackend(s.configured_local_endpoint || s.active_local_endpoint) ?? 'ollama';
     }
     return 'same';
   }
+
+  // Track whether this coder lane originally inherited primary endpoint (`coder_endpoint == null && coder_backend == null`)
+  const isOriginallyInherited = Boolean(
+    setup?.coder_model && !setup.coder_endpoint?.trim() && !setup.coder_backend?.trim()
+  );
 
   // M-11 + M-07: Never overwrite unsaved user edits on background setup refresh, and preserve inherited primary endpoints!
   useEffect(() => {
@@ -128,12 +133,19 @@ export function StudioSettingsModal({
     const derivedBackend = deriveBackendFromSetup(setup);
     const effectiveEp =
       setup.coder_endpoint?.trim() ||
-      (setup.coder_model ? setup.active_local_endpoint?.trim() || '' : '');
+      (setup.coder_model ? (setup.configured_local_endpoint || setup.active_local_endpoint || '').trim() : '');
     setCoderBackend(derivedBackend);
     setCoderModelInput(setup.coder_model ?? '');
     setCoderEndpointInput(effectiveEp);
     setAllowRemoteEndpoint(Boolean(effectiveEp) && !isLoopbackEndpointUrl(effectiveEp));
-  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model, setup?.active_local_endpoint, dualDirty]);
+  }, [
+    setup?.coder_backend,
+    setup?.coder_endpoint,
+    setup?.coder_model,
+    setup?.configured_local_endpoint,
+    setup?.active_local_endpoint,
+    dualDirty,
+  ]);
 
   function defaultEndpointForBackend(b: CoderBackendChoice): string {
     switch (b) {
@@ -242,9 +254,26 @@ export function StudioSettingsModal({
     }
     setBusy('dual_lane');
     try {
+      const configuredPrimaryEp = (setup?.configured_local_endpoint || setup?.active_local_endpoint || '').trim();
+      const keptInheritedRouting =
+        isOriginallyInherited &&
+        coderBackend === deriveBackendFromSetup(setup!) &&
+        chosenEp.toLowerCase() === configuredPrimaryEp.toLowerCase();
       if (coderBackend === 'same') {
         await api.setupDualLane({ clear_coder_lane: true });
         onToast(t('Faixa única restaurada (mesmo modelo para tudo).', 'Single-lane restored (same model for all roles).'));
+      } else if (keptInheritedRouting) {
+        // M-07: Submit ONLY the edited model so inherited primary routing is preserved without pinning a fallback endpoint!
+        const chosenModel = coderModelInput.trim();
+        await api.setupDualLane({
+          coder_model: chosenModel || undefined,
+        });
+        onToast(
+          t(
+            `Modelo da faixa Coder salvo (${chosenModel || 'padrão'}, herdando o endpoint principal).`,
+            `Coder lane model saved (${chosenModel || 'default'}, inheriting primary endpoint).`
+          )
+        );
       } else if (coderBackend === 'magnitude') {
         const chosenModel =
           coderModelInput.trim() ||
@@ -846,7 +875,14 @@ equinox filter -- git status`
                             placeholder={defaultEndpointForBackend(coderBackend) || 'https://inference.example/v1'}
                             value={coderEndpointInput}
                             onChange={(e) => {
-                              setCoderEndpointInput(e.target.value);
+                              const nextVal = e.target.value;
+                              // H-07: Reset remote HTTPS consent whenever the destination origin changes!
+                              const prevOrigin = deriveOriginFromEndpoint(coderEndpointInput, '').url;
+                              const nextOrigin = deriveOriginFromEndpoint(nextVal, '').url;
+                              if (prevOrigin !== nextOrigin) {
+                                setAllowRemoteEndpoint(false);
+                              }
+                              setCoderEndpointInput(nextVal);
                               setDualDirty(true);
                             }}
                           />

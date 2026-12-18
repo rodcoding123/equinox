@@ -89,6 +89,9 @@ pub struct SetupStatus {
     pub local_ready: bool,
     pub active_local_model: String,
     pub active_local_endpoint: String,
+    /// M-07: Persisted primary `config.toml` endpoint (separate from runtime fallback `active_local_endpoint`)!
+    #[serde(default)]
+    pub configured_local_endpoint: String,
     pub install_job: InstallJobState,
 }
 
@@ -190,11 +193,7 @@ pub async fn configure_dual_lane(
     let saved = {
         let mut cfg = cfg_lock.write().await;
         cfg.mutate_locked(|c| {
-            let prev_coder_origin = c
-                .local_engine
-                .coder_endpoint
-                .as_deref()
-                .and_then(config::LocalEngineConfig::endpoint_origin);
+            let prev_eff_coder_origin = c.local_engine.effective_coder_origin();
 
             if let Some(ref ep) = norm_primary_ep {
                 let next_mode = if config::LocalEngineConfig::is_magnitude_endpoint(ep) {
@@ -264,12 +263,8 @@ pub async fn configure_dual_lane(
                 ) {
                     validate_backend_endpoint_consistency(b, cep)?;
                 }
-                let next_coder_origin = c
-                    .local_engine
-                    .coder_endpoint
-                    .as_deref()
-                    .and_then(config::LocalEngineConfig::endpoint_origin);
-                if next_coder_origin != prev_coder_origin {
+                let next_eff_coder_origin = c.local_engine.effective_coder_origin();
+                if next_eff_coder_origin != prev_eff_coder_origin {
                     c.local_engine.coder_api_key = None;
                 }
             }
@@ -383,6 +378,7 @@ pub async fn get_setup_status(
         local_ready: eng_status.status == "ready",
         active_local_model: eng_status.active_model,
         active_local_endpoint: eng_status.active_endpoint,
+        configured_local_endpoint: cfg.local_engine.endpoint.clone(),
         install_job: job.read().await.clone(),
     }
 }
@@ -705,8 +701,39 @@ pub async fn install_or_activate_model(
     install_or_activate_model_with_backend(model_id, None, None, cfg_lock, engine, job, db, tx).await
 }
 
-/// C2-M11: Publishes an instant config activation result WITHOUT overwriting an unrelated
-/// actively running download job in shared `InstallJobState`!
+/// H-06: Component-aware, case-normalized path containment check rejecting sibling directories
+/// (e.g. `qwen4-fable5-backup`) AND unrelated identically named directories outside `dir_root`!
+pub(crate) fn is_path_inside_dir(candidate: &std::path::Path, dir_root: &std::path::Path) -> bool {
+    let norm_comps = |p: &std::path::Path| -> Vec<String> {
+        let mut out = Vec::new();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => {
+                    let s = other.as_os_str().to_string_lossy().replace('\\', "/");
+                    let normalized = if cfg!(windows) {
+                        s.to_ascii_lowercase()
+                    } else {
+                        s
+                    };
+                    if !normalized.is_empty() && normalized != "/" {
+                        out.push(normalized);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let root_c = norm_comps(dir_root);
+    let cand_c = norm_comps(candidate);
+    !root_c.is_empty() && cand_c.len() >= root_c.len() && cand_c[..root_c.len()] == root_c[..]
+}
+
+/// C2-M11 + M-08: Publishes an instant config activation result WITHOUT overwriting an unrelated
+/// actively running download job in shared `InstallJobState`, and always invalidates cached setup status!
 async fn publish_instant_activation_result(
     job: &Arc<RwLock<InstallJobState>>,
     tx: &broadcast::Sender<String>,
@@ -716,9 +743,11 @@ async fn publish_instant_activation_result(
     if j.state != "running" {
         *j = done.clone();
         drop(j);
+        crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
     } else {
         drop(j);
+        crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(
             json!({"type": "setup_updated", "data": {"activated_while_downloading": true}}).to_string(),
         );
@@ -749,8 +778,8 @@ pub async fn install_or_activate_model_with_backend(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    // C2-H06: ALWAYS resolve catalog specs BEFORE dispatching by backend hint so catalog IDs
-    // (`qwen3-coder-30b-a3b-magnitude`, `qwen4`) map to executable `source_ref` & proper install method!
+    // C2-H06 + M-06: Resolve catalog specs strictly WITHIN the requested backend so an LM Studio or
+    // Custom winner sharing a Magnitude `source_ref` NEVER gets misrouted into the Magnitude branch!
     let catalog_spec = catalog::all_models().into_iter().find(|m| {
         let id_match = m.id.eq_ignore_ascii_case(trimmed) || m.source_ref.eq_ignore_ascii_case(trimmed);
         if !id_match {
@@ -760,7 +789,8 @@ pub async fn install_or_activate_model_with_backend(
             Some("ollama") => m.install_method == "ollama",
             Some("magnitude") => m.install_method == "magnitude",
             Some("llama-server" | "llama_server_qwen4") => m.install_method == "llama_server_qwen4",
-            _ => true,
+            Some(_) => false,
+            None => true,
         }
     });
 
@@ -914,8 +944,12 @@ pub async fn install_or_activate_model_with_backend(
             {
                 let mut cfg = cfg_lock.write().await;
                 cfg.mutate_locked(|c| {
-                    // C2-H01 + C2-M08 + M-06: Central origin-safe endpoint setter + honor shootout Ollama endpoint & coder lane!
-                    c.local_engine.set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
+                    // C2-H01 + C2-M08 + M-06: Origin-safe setter persisting explicit `ollama` primary_backend!
+                    c.local_engine.set_primary_endpoint_with_backend(
+                        target_ollama_ep.clone(),
+                        Some("auto"),
+                        Some("ollama"),
+                    );
                     c.local_engine.model = matched.clone();
                     if should_reconcile_coder_to_ollama {
                         c.local_engine.clear_coder_lane();
@@ -1047,8 +1081,12 @@ pub async fn install_or_activate_model_with_backend(
         {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                // C2-H01 + C2-M08 + M-06: Clear stale primary credentials on origin change & reconcile coder lane when Ollama explicitly selected!
-                c.local_engine.set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
+                // C2-H01 + C2-M08 + M-06: Origin-safe setter persisting explicit `ollama` primary_backend!
+                c.local_engine.set_primary_endpoint_with_backend(
+                    target_ollama_ep.clone(),
+                    Some("auto"),
+                    Some("ollama"),
+                );
                 c.local_engine.model = matched.clone();
                 if should_reconcile_coder_to_ollama {
                     c.local_engine.clear_coder_lane();
@@ -1089,6 +1127,7 @@ pub async fn install_or_activate_model_with_backend(
 
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -1111,58 +1150,94 @@ pub async fn install_or_activate_model_with_backend(
             }
         };
 
+        const MAX_PULL_FRAME_BYTES: usize = 64 * 1024;
+        const PULL_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         let mut buf = String::new();
         let mut last_emit = Instant::now();
-        let mut saw_success = false;
+        let mut last_meaningful_status: Option<String> = None;
 
-        // M-10: Explicitly handle stream chunk errors & require a terminal `status == "success"` frame!
+        // M-10: Strict NDJSON validation — bounded per-chunk inactivity timeout, 64 KiB frame cap,
+        // reject ANY malformed JSON line or trailing garbage, and require the FINAL meaningful frame
+        // to be `status == "success"` (NOT sticky across subsequent nonterminal frames)!
         loop {
-            match resp.chunk().await {
-                Ok(Some(bytes)) => {
+            match tokio::time::timeout(PULL_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
                     buf.push_str(&String::from_utf8_lossy(&bytes));
+                    if buf.len() > MAX_PULL_FRAME_BYTES && !buf.contains('\n') {
+                        set_job_error_owned(
+                            &job,
+                            &tx,
+                            my_job_id,
+                            "Resposta NDJSON do Ollama excedeu limite de tamanho de frame (64 KiB).".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
                     while let Some(nl) = buf.find('\n') {
                         let line = buf[..nl].trim().to_string();
                         buf = buf[nl + 1..].to_string();
                         if line.is_empty() {
                             continue;
                         }
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                                set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+                        if line.len() > MAX_PULL_FRAME_BYTES {
+                            set_job_error_owned(
+                                &job,
+                                &tx,
+                                my_job_id,
+                                "Frame NDJSON do Ollama excedeu 64 KiB.".to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let v: Value = match serde_json::from_str(&line) {
+                            Ok(val) => val,
+                            Err(e) => {
+                                set_job_error_owned(
+                                    &job,
+                                    &tx,
+                                    my_job_id,
+                                    format!("Frame JSON inválido durante download do Ollama: {e}"),
+                                )
+                                .await;
                                 return;
                             }
-                            let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("Baixando…");
-                            if status == "success" {
-                                saw_success = true;
-                            }
-                            let total = v.get("total").and_then(|n| n.as_u64()).unwrap_or(0);
-                            let completed = v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0);
-                            let pct = if total > 0 {
-                                ((completed as f64 / total as f64) * 95.0).clamp(3.0, 96.0) as u8
-                            } else if status == "success" {
-                                99
+                        };
+                        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                            set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+                            return;
+                        }
+                        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                        if !status.is_empty() {
+                            last_meaningful_status = Some(status.to_string());
+                        }
+                        let total = v.get("total").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let completed = v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let pct = if total > 0 {
+                            ((completed as f64 / total as f64) * 95.0).clamp(3.0, 96.0) as u8
+                        } else if status == "success" {
+                            99
+                        } else {
+                            5
+                        };
+                        if last_emit.elapsed() > Duration::from_millis(650) || status == "success" {
+                            last_emit = Instant::now();
+                            let display_st = if status.is_empty() { "Baixando…" } else { status };
+                            let msg = if total > 0 {
+                                format!(
+                                    "{:.1} GB de {:.1} GB — {}",
+                                    completed as f64 / 1e9,
+                                    total as f64 / 1e9,
+                                    display_st
+                                )
                             } else {
-                                5
+                                display_st.to_string()
                             };
-                            if last_emit.elapsed() > Duration::from_millis(650) || status == "success" {
-                                last_emit = Instant::now();
-                                let msg = if total > 0 {
-                                    format!(
-                                        "{:.1} GB de {:.1} GB — {}",
-                                        completed as f64 / 1e9,
-                                        total as f64 / 1e9,
-                                        status
-                                    )
-                                } else {
-                                    status.to_string()
-                                };
-                                set_job_progress_owned(&job, &tx, my_job_id, pct, &format!("Baixando {}…", spec.name), &msg).await;
-                            }
+                            set_job_progress_owned(&job, &tx, my_job_id, pct, &format!("Baixando {}…", spec.name), &msg).await;
                         }
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     set_job_error_owned(
                         &job,
                         &tx,
@@ -1172,28 +1247,50 @@ pub async fn install_or_activate_model_with_backend(
                     .await;
                     return;
                 }
+                Err(_) => {
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        "Timeout por inatividade (>120s) durante o download do Ollama.".to_string(),
+                    )
+                    .await;
+                    return;
+                }
             }
         }
         let trailing = buf.trim();
         if !trailing.is_empty() {
-            if let Ok(v) = serde_json::from_str::<Value>(trailing) {
-                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                    set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+            let v: Value = match serde_json::from_str(trailing) {
+                Ok(val) => val,
+                Err(e) => {
+                    set_job_error_owned(
+                        &job,
+                        &tx,
+                        my_job_id,
+                        format!("Stream do Ollama terminou com JSON truncado/inválido: {e}"),
+                    )
+                    .await;
                     return;
                 }
-                if v.get("status").and_then(|s| s.as_str()) == Some("success") {
-                    saw_success = true;
-                }
+            };
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                set_job_error_owned(&job, &tx, my_job_id, format!("Erro no Ollama: {err}")).await;
+                return;
+            }
+            if let Some(st) = v.get("status").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                last_meaningful_status = Some(st.to_string());
             }
         }
-        if !saw_success {
+        if last_meaningful_status.as_deref() != Some("success") {
             set_job_error_owned(
                 &job,
                 &tx,
                 my_job_id,
                 format!(
-                    "Download de {} terminou sem confirmação `success` do Ollama em {target_ollama_origin} — ativação cancelada.",
-                    spec.name
+                    "Download de {} não encerrou com frame terminal `success` (último status: {:?}) — ativação cancelada.",
+                    spec.name,
+                    last_meaningful_status.as_deref().unwrap_or("nenhum")
                 ),
             )
             .await;
@@ -1224,12 +1321,15 @@ pub async fn install_or_activate_model_with_backend(
             return;
         };
 
-        // Activate freshly pulled model on the EXACT winning origin & reconcile coder lane (`M-06`)!
+        // Activate freshly pulled model on the EXACT winning origin & persist `primary_backend = "ollama"` (`M-06`)!
         {
             let mut cfg = cfg_lock.write().await;
             if let Err(e) = cfg.mutate_locked(|c| {
-                c.local_engine
-                    .set_primary_endpoint(target_ollama_ep.clone(), Some("auto"));
+                c.local_engine.set_primary_endpoint_with_backend(
+                    target_ollama_ep.clone(),
+                    Some("auto"),
+                    Some("ollama"),
+                );
                 c.local_engine.model = final_model_tag.clone();
                 if should_reconcile_coder_to_ollama {
                     c.local_engine.clear_coder_lane();
@@ -1411,39 +1511,45 @@ pub async fn uninstall_model_with_backend(
         UninstallTargetBackend::Auto => is_exact_qwen4_record && ollama_spec.is_none(),
     };
 
-    let (removed_label, freed_gb) = if is_qwen4_managed {
+    let (removed_label, freed_gb, primary_was_removed) = if is_qwen4_managed {
         if endpoint_hint.map(str::trim).filter(|s| !s.is_empty()).is_some() {
             return Err(anyhow!(
                 "Remoção do modelo gerenciado Qwen4 não aceita endpoint personalizado."
             ));
         }
-        let _ = engine.unload_managed().await;
         let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
-        let models_dir_norm = models_dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        // H-06: Only stop the managed child if its launched GGUF actually resides inside `models_dir`!
+        let _ = engine.unload_managed_if_under_dir(&models_dir).await;
         let bytes = dir_size_bytes(&models_dir);
         if models_dir.exists() {
             std::fs::remove_dir_all(&models_dir)
                 .with_context(|| format!("Não foi possível remover {}", models_dir.display()))?;
         }
-        {
+        let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                // H-06: Match ONLY exact managed Qwen4 paths/records — NEVER substring `contains("fable-5")`!
-                let path_in_removed_dir = |opt: Option<&str>| -> bool {
-                    opt.map(|p| {
-                        let norm = p.replace('\\', "/").to_ascii_lowercase();
-                        norm.starts_with(&models_dir_norm) || norm.contains("/models/qwen4-fable5/")
-                    })
-                    .unwrap_or(false)
-                };
-                let model_path_matches = path_in_removed_dir(c.local_engine.model_path.as_deref());
-                let ple_path_matches = path_in_removed_dir(c.local_engine.ple_path.as_deref());
+                // H-06: Component-aware containment check against the ACTUAL `models_dir` — NEVER
+                // matches sibling `qwen4-fable5-backup` or external `/other/models/qwen4-fable5/`!
+                let model_path_matches = c
+                    .local_engine
+                    .model_path
+                    .as_deref()
+                    .map(|p| is_path_inside_dir(std::path::Path::new(p), &models_dir))
+                    .unwrap_or(false);
+                let ple_path_matches = c
+                    .local_engine
+                    .ple_path
+                    .as_deref()
+                    .map(|p| is_path_inside_dir(std::path::Path::new(p), &models_dir))
+                    .unwrap_or(false);
                 let primary_is_managed_qwen4 = c.local_engine.mode == "managed_llama_server"
                     && (model_path_matches
-                        || c.local_engine
-                            .model
-                            .eq_ignore_ascii_case("Qwen4-35B-A3B-Fable-5-Coding-Distilled")
-                        || c.local_engine.model.eq_ignore_ascii_case("qwen4-fable5"));
+                        || (c.local_engine.model_path.is_none()
+                            && (c
+                                .local_engine
+                                .model
+                                .eq_ignore_ascii_case("Qwen4-35B-A3B-Fable-5-Coding-Distilled")
+                                || c.local_engine.model.eq_ignore_ascii_case("qwen4-fable5"))));
                 if model_path_matches {
                     c.local_engine.model_path = None;
                 }
@@ -1451,8 +1557,11 @@ pub async fn uninstall_model_with_backend(
                     c.local_engine.ple_path = None;
                 }
                 if primary_is_managed_qwen4 {
-                    c.local_engine
-                        .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
+                    c.local_engine.set_primary_endpoint_with_backend(
+                        "http://127.0.0.1:11434/v1".to_string(),
+                        Some("auto"),
+                        Some("ollama"),
+                    );
                     c.local_engine.model.clear();
                 }
                 let coder_is_managed_qwen4 = c
@@ -1472,13 +1581,14 @@ pub async fn uninstall_model_with_backend(
                 if coder_is_managed_qwen4 {
                     c.local_engine.clear_coder_lane();
                 }
-                Ok(())
-            })?;
-        }
+                Ok(primary_is_managed_qwen4)
+            })?
+        };
         crate::warm_cache::evict_local_engine_caches();
         (
             "Qwen4 35B Coding (Fable-5)".to_string(),
             (bytes as f64 / 1e9 * 10.0).round() / 10.0,
+            primary_cleared,
         )
     } else {
         // H-06: Honor explicit loopback Ollama endpoint or reject incompatible endpoint-qualified deletion!
@@ -1555,7 +1665,7 @@ pub async fn uninstall_model_with_backend(
             .map(|s| s.name.clone())
             .unwrap_or_else(|| exact_tag.clone());
 
-        {
+        let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
                 // H-06: Reconcile primary ONLY if primary's active origin + backend ACTUALLY match the deleted Ollama target!
@@ -1568,7 +1678,8 @@ pub async fn uninstall_model_with_backend(
                 let primary_model_matches = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
                     || c.local_engine.model.eq_ignore_ascii_case(trimmed)
                     || c.local_engine.model.eq_ignore_ascii_case(target_ref);
-                if primary_is_target_ollama && primary_model_matches {
+                let did_clear_primary = primary_is_target_ollama && primary_model_matches;
+                if did_clear_primary {
                     c.local_engine.model.clear();
                 }
 
@@ -1599,27 +1710,31 @@ pub async fn uninstall_model_with_backend(
                 if coder_matched {
                     c.local_engine.clear_coder_lane();
                 }
-                Ok(())
-            })?;
-        }
+                Ok(did_clear_primary)
+            })?
+        };
         crate::warm_cache::evict_local_engine_caches();
-        (friendly, (est_gb * 10.0).round() / 10.0)
+        (friendly, (est_gb * 10.0).round() / 10.0, primary_cleared)
     };
 
-    // If active model was cleared, fall back smoothly to the best remaining installed model (`H-01`: origin-safe setter!)
-    let remaining_ollama = if which_binary("ollama").is_some() {
-        detect_ollama_models().await
-    } else {
-        vec![]
-    };
-    let next_active = {
+    // H-06: Fall back to another installed model ONLY if THIS uninstall actually removed the primary model
+    // (NEVER mutate an unrelated already-empty primary configuration)!
+    let next_active = if primary_was_removed {
+        let remaining_ollama = if which_binary("ollama").is_some() {
+            detect_ollama_models().await
+        } else {
+            vec![]
+        };
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
             cfg.mutate_locked(|c| {
                 if c.local_engine.model.trim().is_empty() {
                     if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
-                        c.local_engine
-                            .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
+                        c.local_engine.set_primary_endpoint_with_backend(
+                            "http://127.0.0.1:11434/v1".to_string(),
+                            Some("auto"),
+                            Some("ollama"),
+                        );
                         c.local_engine.model = best;
                     } else if has_qwen4_fable_files() {
                         c.local_engine.set_primary_endpoint(
@@ -1634,6 +1749,8 @@ pub async fn uninstall_model_with_backend(
             .context("Modelo removido, mas falhou ao persistir o modelo reserva em config.toml")?;
         }
         cfg.local_engine.model.clone()
+    } else {
+        cfg_lock.read().await.local_engine.model.clone()
     };
 
     let space_note = if freed_gb > 0.1 {
@@ -2178,16 +2295,19 @@ pub(crate) async fn detect_ollama_models() -> Vec<String> {
     detect_ollama_models_at("http://127.0.0.1:11434").await
 }
 
-/// M-06 + H-06: Origin-qualified Ollama inventory lookup using redirect-disabled, proxy-disabled
-/// loopback HTTP `/api/tags`. Falls back to local `~/.ollama/models/manifests` ONLY when targeting
-/// the default `http://127.0.0.1:11434` daemon!
+/// M-06 + H-06 + L-05: Origin-qualified Ollama inventory lookup using parsed-URL port check
+/// (hermetic in `cfg!(test)` for ALL default `:11434` aliases — `127.0.0.1`, `localhost`, `[::1]` —
+/// AND skips real `~/.ollama/models/manifests` under `cfg!(test)`!).
 pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let base = origin_base.trim_end_matches('/');
-    let is_default = base.eq_ignore_ascii_case("http://127.0.0.1:11434");
+    let parsed_port = config::LocalEngineConfig::parse_http_endpoint_url(base)
+        .ok()
+        .and_then(|u| u.port_or_known_default());
+    let is_default_port = parsed_port == Some(11434);
 
-    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests ONLY for default local Ollama
-    if is_default {
+    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests ONLY for default local Ollama (never in tests!)
+    if is_default_port && !cfg!(test) {
         if let Some(home) = dirs::home_dir() {
             let lib_dir = home
                 .join(".ollama")
@@ -2217,8 +2337,8 @@ pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
         }
     }
 
-    // 2. Query live Ollama HTTP /api/tags at the exact `origin_base` (hermetic in tests for default `:11434`)
-    if !(cfg!(test) && is_default) {
+    // 2. Query live Ollama HTTP /api/tags at the exact `origin_base` (hermetic in tests for ALL `:11434` aliases!)
+    if !(cfg!(test) && is_default_port) {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
             .redirect(reqwest::redirect::Policy::none())
@@ -3803,6 +3923,8 @@ async fn set_job_error_owned(
     if cur.job_id == owner_job_id {
         *cur = st.clone();
         drop(cur);
+        // M-08: Always evict cached setup status on terminal job error so UI never regresses to `"running"`!
+        crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
     }
 }
@@ -3817,6 +3939,8 @@ async fn set_job_done_owned(
     if cur.job_id == owner_job_id {
         *cur = done.clone();
         drop(cur);
+        // M-08: Always evict cached setup status on terminal job completion!
+        crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
     }
 }
@@ -4958,6 +5082,120 @@ mod tests {
                 "M-10: Incomplete pull MUST NOT activate the model!"
             );
             pull_srv.abort();
+        }
+
+        // H-06 (Cycle 5): Component-aware path containment MUST reject sibling `qwen4-fable5-backup`
+        // AND external `/other/models/qwen4-fable5/`!
+        let root_q4 = std::path::Path::new("C:/Users/Test/.equinox/models/qwen4-fable5");
+        assert!(is_path_inside_dir(
+            std::path::Path::new("C:/Users/Test/.equinox/models/qwen4-fable5/model.gguf"),
+            root_q4
+        ));
+        assert!(
+            !is_path_inside_dir(
+                std::path::Path::new("C:/Users/Test/.equinox/models/qwen4-fable5-backup/model.gguf"),
+                root_q4
+            ),
+            "H-06: Sibling directory `qwen4-fable5-backup` MUST NOT match `qwen4-fable5`!"
+        );
+        assert!(
+            !is_path_inside_dir(
+                std::path::Path::new("D:/Backup/models/qwen4-fable5/model.gguf"),
+                root_q4
+            ),
+            "H-06: Identically named directory outside Equinox root MUST NOT match!"
+        );
+
+        // M-10 (Cycle 5): Nonterminal `{"status":"success"}` followed by `{"status":"pulling manifest"}`
+        // MUST fail closed instead of sticking to `saw_success = true`!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let nt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let nt_addr = nt_listener.local_addr().unwrap();
+            let nt_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = nt_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /api/tags") {
+                            let body = r#"{"models":[{"name":"nonterm-model:7b"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("POST /api/pull") {
+                            let body = "{\"status\":\"success\"}\n{\"status\":\"pulling manifest\"}\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let mut nt_cfg = EquinoxConfig::default();
+            nt_cfg.local_engine.endpoint = format!("http://{}/v1", nt_addr);
+            nt_cfg.local_engine.model = "keep-me:latest".into();
+            let nt_cfg_lock = Arc::new(RwLock::new(nt_cfg));
+            let nt_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let nt_ep = format!("http://{}/v1", nt_addr);
+            let started = install_or_activate_model_with_backend(
+                "different-nonterm:7b",
+                Some("ollama"),
+                Some(&nt_ep),
+                nt_cfg_lock.clone(),
+                engine.clone(),
+                nt_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(started.state, "running");
+            for _ in 0..40 {
+                if nt_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(
+                nt_job.read().await.state,
+                "error",
+                "M-10: Nonterminal `success` followed by another status MUST fail closed!"
+            );
+            assert_eq!(nt_cfg_lock.read().await.local_engine.model, "keep-me:latest");
+            nt_srv.abort();
+        }
+
+        // M-06 (Cycle 5): LM Studio winner sharing a Magnitude catalog `source_ref` (`qwen3-coder-30b-a3b`)
+        // MUST save `coder_backend = "lm-studio"` (NOT hijacked into Magnitude)!
+        {
+            let lm_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let _ = install_or_activate_model_with_backend(
+                "qwen3-coder-30b-a3b",
+                Some("lm-studio"),
+                Some("http://127.0.0.1:1234/v1"),
+                cfg_lock.clone(),
+                engine.clone(),
+                lm_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                cfg_lock.read().await.local_engine.coder_backend.as_deref(),
+                Some("lm-studio"),
+                "M-06: LM Studio winner sharing a Magnitude source_ref MUST NOT route to Magnitude!"
+            );
         }
 
         drop(db);

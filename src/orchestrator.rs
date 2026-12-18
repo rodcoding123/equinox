@@ -1517,6 +1517,44 @@ mod tests {
             "H-02: Path-qualified mail in agent_messages MUST block ambiguous bare alias!"
         );
 
+        // H-02 (Cycle 5): Canonical `repo:<different-hash>:CanonRepo` mail identity MUST ALSO block bare `"CanonRepo"`!
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "local".into(),
+                project: Some("repo:deadbeef1234:CanonRepo".into()),
+                subject: "CANON_B_DIRECTIVE".into(),
+                body: "Canonical scope for different repo".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        let _ = send_agent_message(
+            &db,
+            &tx,
+            SendAgentMsgReq {
+                from_provider: "codex".into(),
+                to_provider: "local".into(),
+                project: Some("CanonRepo".into()),
+                subject: "BARE_CANON_ALIAS_LEAK".into(),
+                body: "Must not leak into D:/A/CanonRepo".into(),
+                thread_id: None,
+                kind: None,
+                session_outcome: None,
+                session_claim_token: None,
+            },
+        );
+        let canon_snip =
+            build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/A/CanonRepo"));
+        assert!(
+            !canon_snip.contains("BARE_CANON_ALIAS_LEAK"),
+            "H-02: Canonical repo:<hash>:<name> mail MUST block ambiguous bare alias!"
+        );
+
         assert_eq!(r2.conflicts.len(), 1);
         assert_eq!(r2.conflicts[0].held_by_provider, "claude");
         assert_eq!(r2.acquired.len(), 1);

@@ -295,10 +295,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('topology');
       const isMagBackend = opts?.backend === 'magnitude';
       const fallbackDoneMsg = isMagBackend
-        ? setup?.magnitude_online
+        ? res.step?.toLowerCase().includes('pronta')
           ? t(
-              `Configuração da faixa Coder salva (Magnitude · ${displayName}).`,
-              `Coder lane configuration saved (Magnitude · ${displayName}).`
+              `Configuração da faixa Coder salva (Magnitude · ${displayName} · pronto).`,
+              `Coder lane configuration saved (Magnitude · ${displayName} · ready).`
             )
           : t(
               `Configuração da faixa Coder salva (Magnitude · ${displayName} — offline até rodar magnitude serve).`,
@@ -439,8 +439,9 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   const duo = catalog?.local_duo ?? null;
   const squad = catalog?.ai_squad ?? [];
 
-  // M-02 + C2-M03 + C2-L03: Structured hardware-fit formatter evaluating `fit === 'too_heavy'` FIRST
-  // so incompatible models on CPU-only or smaller GPUs NEVER display "Fits RAM (CPU)" or "VRAM + RAM"!
+  // M-02 + C2-M03 + C2-L03: Structured hardware-fit formatter evaluating `fit === 'too_heavy'`,
+  // structured VRAM availability, and structured `placement` BEFORE any text heuristics so a valid
+  // GPU+RAM hybrid (`GPU + RAM (híbrido)`, `vram_ram`) NEVER renders as CPU-only!
   const localizedFit = (fit: string | undefined, fitLabel: string, placement?: string) => {
     const lower = fitLabel.toLowerCase();
     const isTooHeavy =
@@ -454,11 +455,10 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       if (lower.includes('vram/ram') || lower.includes('ram')) return t(fitLabel, 'Exceeds GPU/RAM');
       return t(fitLabel, 'Exceeds GPU');
     }
-    const isCpuOnly =
+    const isCpuOnlyHardware =
       (catalog?.effective_vram_gb ?? 0) <= 0 ||
-      lower.includes('cpu') ||
-      (lower.includes('ram') && !lower.includes('vram'));
-    if (isCpuOnly) {
+      lower.includes('cpu');
+    if (isCpuOnlyHardware) {
       return fit === 'tight'
         ? t(fitLabel, 'Tight RAM fit (CPU)')
         : t(fitLabel, 'Fits RAM (CPU)');
@@ -466,7 +466,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     if (placement === 'vram_ram_nvme' || lower.includes('tier') || lower.includes('nvme')) {
       return t(fitLabel, 'VRAM + RAM/NVMe');
     }
-    if (placement === 'vram_ram' || lower.includes('híbrido') || lower.includes('ram')) {
+    if (placement === 'vram_ram' || lower.includes('híbrido') || lower.includes('gpu + ram')) {
       return t(fitLabel, 'VRAM + RAM');
     }
     if (fit === 'tight' || lower.includes('justo') || lower.includes('tight')) {
@@ -1062,9 +1062,13 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               )}
                             </div>
 
-                            {/* Personalized reason or concise tagline */}
+                            {/* Personalized reason or concise tagline (`L-04` localized in EN!) */}
                             <div className="st-row-sub" style={{ marginTop: 2 }}>
-                              {useCase === 'for_you' ? m.why_for_you_pt : m.tagline}
+                              {locale === 'en'
+                                ? `${m.params_label} · ${m.architecture} · ${localizedFit(m.fit, m.fit_label, m.placement)} · Code ${m.scores.code}/100`
+                                : useCase === 'for_you'
+                                  ? m.why_for_you_pt
+                                  : m.tagline}
                             </div>
 
                             <div

@@ -582,6 +582,10 @@ pub struct LocalEngineConfig {
     pub mode: String,
     pub endpoint: String,
     pub model: String,
+    /// M-06: Explicit primary backend identity (`"ollama" | "magnitude" | "llama-server" | "lm-studio" | "custom"`)
+    /// so custom-port Ollama/Magnitude primaries keep native dispatch & GPU residency tracking!
+    #[serde(default)]
+    pub primary_backend: Option<String>,
     /// Optional dedicated heavier local coding model for Work Orders (`equinox_offload_task`),
     /// while `model` stays fast & resident for context compression, Shadow Copilot, and triage.
     #[serde(default)]
@@ -616,6 +620,7 @@ pub struct PublicLocalEngineConfig {
     pub mode: String,
     pub endpoint: String,
     pub model: String,
+    pub primary_backend: Option<String>,
     pub coder_model: Option<String>,
     pub coder_endpoint: Option<String>,
     pub coder_backend: Option<String>,
@@ -650,6 +655,7 @@ impl LocalEngineConfig {
             mode: self.mode.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
+            primary_backend: self.primary_backend.clone(),
             coder_model: self.coder_model.clone(),
             coder_endpoint: self.coder_endpoint.clone(),
             coder_backend: self.coder_backend.clone(),
@@ -735,16 +741,24 @@ impl LocalEngineConfig {
         Some((url.scheme().to_ascii_lowercase(), host, port))
     }
 
-    /// H-01 + M-06: Strict URL validation + normalization for local presets and config updates.
+    /// H-01 + H-07 + M-06: Strict URL validation + normalization for local presets and config updates.
+    /// Non-loopback remote endpoints STRICTLY require `https://` (plaintext remote `http://` rejected)!
     pub fn parse_and_validate_endpoint(
         raw: &str,
         mode: &str,
         require_loopback: bool,
     ) -> Result<String> {
         let mut url = Self::parse_http_endpoint_url(raw)?;
-        if require_loopback && !Self::is_loopback_url(&url) {
+        let is_loop = Self::is_loopback_url(&url);
+        if require_loopback && !is_loop {
             return Err(anyhow!(
                 "Endpoint `{}` não é loopback — presets locais aceitam apenas `127.0.0.1`, `[::1]` ou `localhost`.",
+                raw.trim()
+            ));
+        }
+        if !is_loop && !url.scheme().eq_ignore_ascii_case("https") {
+            return Err(anyhow!(
+                "Endpoint remoto `{}` exige `https://` — conexões remotas em `http://` puro não são permitidas.",
                 raw.trim()
             ));
         }
@@ -826,44 +840,78 @@ impl LocalEngineConfig {
         }
     }
 
-    /// C2-H01: Centralized primary-endpoint setter — normalizes endpoint and AUTOMATICALLY clears
-    /// `api_key` whenever the canonical `(scheme, host, port)` origin changes!
+    /// Effective resolved origin of the coder lane (explicit `coder_endpoint` if set, otherwise
+    /// preset default for `coder_backend`, otherwise inherited primary `endpoint`).
+    pub fn effective_coder_origin(&self) -> Option<(String, String, u16)> {
+        let coder = self.for_coder_role();
+        Self::endpoint_origin(&coder.endpoint)
+    }
+
+    /// C2-H01 + H-01: Centralized primary-endpoint setter — normalizes endpoint and AUTOMATICALLY clears
+    /// `api_key` whenever the primary origin changes AND clears `coder_api_key` whenever the coder lane
+    /// implicitly inherits the primary endpoint (so inherited coder credentials NEVER cross origins)!
     pub fn set_primary_endpoint(&mut self, new_endpoint: String, new_mode: Option<&str>) {
-        let prev_origin = Self::endpoint_origin(&self.endpoint);
+        self.set_primary_endpoint_with_backend(new_endpoint, new_mode, None);
+    }
+
+    /// M-06 + H-01: Origin-safe primary-endpoint setter that also persists explicit `primary_backend`
+    /// identity (e.g. `Some("ollama")` for a custom-port loopback Ollama daemon)!
+    pub fn set_primary_endpoint_with_backend(
+        &mut self,
+        new_endpoint: String,
+        new_mode: Option<&str>,
+        new_backend: Option<&str>,
+    ) {
+        let prev_primary_origin = Self::endpoint_origin(&self.endpoint);
+        let prev_eff_coder_origin = self.effective_coder_origin();
         let eff_mode = new_mode.unwrap_or(&self.mode).to_string();
         let norm = EquinoxConfig::normalize_local_endpoint(&new_endpoint, &eff_mode);
-        let next_origin = Self::endpoint_origin(&norm);
-        if next_origin != prev_origin {
+        let next_primary_origin = Self::endpoint_origin(&norm);
+        if next_primary_origin != prev_primary_origin {
             self.api_key = None;
         }
         self.endpoint = norm;
         if let Some(m) = new_mode {
             self.mode = m.to_string();
         }
+        self.primary_backend = new_backend
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let inferred = Self::backend_kind_for_endpoint(&self.endpoint, &self.mode);
+                if inferred == "custom" {
+                    None
+                } else {
+                    Some(inferred.to_string())
+                }
+            });
+        // H-01: If the coder lane inherits the primary endpoint (no explicit coder_endpoint/preset),
+        // changing the primary origin also changes the effective coder origin -> clear `coder_api_key`!
+        let next_eff_coder_origin = self.effective_coder_origin();
+        if next_eff_coder_origin != prev_eff_coder_origin {
+            self.coder_api_key = None;
+        }
     }
 
-    /// C2-H01: Centralized coder-endpoint setter — clears `coder_api_key` whenever the coder origin changes!
+    /// C2-H01 + H-01: Centralized coder-endpoint setter — compares EFFECTIVE coder origin before & after!
     pub fn set_coder_endpoint(
         &mut self,
         new_endpoint: Option<String>,
         new_backend: Option<String>,
     ) {
-        let prev_origin = self
-            .coder_endpoint
-            .as_deref()
-            .and_then(Self::endpoint_origin);
+        let prev_eff_origin = self.effective_coder_origin();
         let norm_ep = new_endpoint
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(|s| EquinoxConfig::normalize_local_endpoint(&s, "external"));
-        let next_origin = norm_ep.as_deref().and_then(Self::endpoint_origin);
-        if next_origin != prev_origin {
-            self.coder_api_key = None;
-        }
         self.coder_endpoint = norm_ep;
         self.coder_backend = new_backend
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let next_eff_origin = self.effective_coder_origin();
+        if next_eff_origin != prev_eff_origin {
+            self.coder_api_key = None;
+        }
     }
 
     /// Clears the entire dedicated coder lane including any coder-scoped credential (`C2-H01`).
@@ -1068,6 +1116,7 @@ impl Default for EquinoxConfig {
                 mode: "auto".to_string(),
                 endpoint: "http://127.0.0.1:8080/v1".to_string(),
                 model: "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string(),
+                primary_backend: None,
                 coder_model: None,
                 coder_endpoint: None,
                 coder_backend: None,
@@ -1299,31 +1348,36 @@ impl EquinoxConfig {
         format!("http://{}:{}", self.server.host, self.server.port)
     }
 
-    /// P2 + H-05: Catalog-first + parameter-count weight footprint (in MiB, weights + KV overhead) for external
-    /// models (Ollama / Magnitude / LM Studio) where local GGUF file metadata is not directly owned.
-    /// Ensures large catalog models without a `<num>b` suffix (e.g. `qwen4:latest` = 34.4 GB) get accurate spill!
+    /// P2 + H-05: Exact-catalog -> parameter-size -> tagless-family footprint estimator (in MiB).
+    /// Ensures BOTH exact catalog models without `<num>b` (e.g. `qwen4:latest` = ~36.8 GB) AND
+    /// explicitly tagged larger variants (e.g. `deepseek-r1:70b` = ~44.4 GB, NEVER inheriting `14b`!)
+    /// receive safe, conservative footprints!
     pub fn estimate_external_model_footprint_mb(model_name: &str) -> Option<u64> {
         let lower = model_name.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
         }
-        // 1. Check curated catalog FIRST (exact id, source_ref, or tagless base name like `qwen4:latest` -> `qwen4` = 34.4 GB!)
+        let catalog = crate::catalog::all_models();
+        let is_unqualified = !lower.contains(':') || lower.ends_with(":latest");
         let base_no_tag = lower.split(':').next().unwrap_or(&lower);
-        let mut catalog_match_gb: Option<f64> = None;
-        for spec in crate::catalog::all_models() {
+
+        // 1. EXACT catalog match first (exact id, exact source_ref, or `<tagless-source-ref>:latest`)
+        let mut exact_gb: Option<f64> = None;
+        for spec in &catalog {
             let id_l = spec.id.to_ascii_lowercase();
             let ref_l = spec.source_ref.to_ascii_lowercase();
-            let ref_base = ref_l.split(':').next().unwrap_or(&ref_l);
-            if lower == id_l || lower == ref_l || base_no_tag == id_l || base_no_tag == ref_base {
+            let exact_latest = !ref_l.contains(':') && lower == format!("{ref_l}:latest");
+            if lower == id_l || lower == ref_l || exact_latest {
                 let total_gb = (spec.size_gb as f64) + (spec.kv_cache_gb as f64).min(2.5);
-                // Conservative: take largest matching variant when tagless (e.g. `qwen4:latest` -> full 34.4 GB)
-                catalog_match_gb = Some(catalog_match_gb.map_or(total_gb, |cur| cur.max(total_gb)));
+                exact_gb = Some(exact_gb.map_or(total_gb, |cur| cur.max(total_gb)));
             }
         }
-        if let Some(gb) = catalog_match_gb {
+        if let Some(gb) = exact_gb {
             return Some((gb * 1024.0).round() as u64);
         }
-        // 2. Extract largest `<num>b` token (e.g. `30b`, `32b`, `70b`, `120b`, `235b`, `8b`, `14b`, `20b`, `3.8b`).
+
+        // 2. Explicit parameter-size `<num>b` token BEFORE tagless family matching so `deepseek-r1:70b`
+        // NEVER inherits a smaller `deepseek-r1:14b` catalog entry (`H-05`)!
         let bytes = lower.as_bytes();
         let mut best_b: Option<f64> = None;
         let mut i = 0usize;
@@ -1338,7 +1392,6 @@ impl EquinoxConfig {
                         || matches!(bytes[start - 1], b'-' | b'_' | b':' | b'/' | b' ' | b'.');
                     let next_ok = i + 1 >= bytes.len()
                         || !bytes[i + 1].is_ascii_alphanumeric();
-                    // Ignore active-param tags like `a3b` / `a10b` so `qwen3-coder-30b-a3b` reads 30B!
                     let is_active_tag = start > 0 && bytes[start - 1] == b'a';
                     if prev_ok && next_ok && !is_active_tag {
                         if let Ok(val) = lower[start..i].parse::<f64>() {
@@ -1353,9 +1406,25 @@ impl EquinoxConfig {
             }
         }
         if let Some(params_b) = best_b {
-            // ~0.62 GiB per billion params at Q4/Q4_K_M + 1.0 GiB KV/runtime overhead
             let gb = (params_b * 0.62) + 1.0;
             return Some((gb * 1024.0).round() as u64);
+        }
+
+        // 3. Tagless family catalog fallback ONLY for genuinely unqualified references (no explicit tag or `:latest`)
+        if is_unqualified {
+            let mut family_gb: Option<f64> = None;
+            for spec in &catalog {
+                let id_l = spec.id.to_ascii_lowercase();
+                let ref_l = spec.source_ref.to_ascii_lowercase();
+                let ref_base = ref_l.split(':').next().unwrap_or(&ref_l);
+                if base_no_tag == id_l || base_no_tag == ref_base {
+                    let total_gb = (spec.size_gb as f64) + (spec.kv_cache_gb as f64).min(2.5);
+                    family_gb = Some(family_gb.map_or(total_gb, |cur| cur.max(total_gb)));
+                }
+            }
+            if let Some(gb) = family_gb {
+                return Some((gb * 1024.0).round() as u64);
+            }
         }
         if lower.contains("tiny") || lower.contains("mini") || lower.contains("nano") {
             return Some(5120);
@@ -1524,7 +1593,13 @@ fn kill_process_tree_and_reap(mut child: std::process::Child) {
                         Ok(Some(_)) | Err(_) => break,
                         Ok(None) if std::time::Instant::now() >= tk_deadline => {
                             let _ = tk.kill();
-                            let _ = tk.wait();
+                            let kill_wait = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                            while std::time::Instant::now() < kill_wait {
+                                if matches!(tk.try_wait(), Ok(Some(_)) | Err(_)) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
                             break;
                         }
                         Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
@@ -4419,6 +4494,39 @@ mod tests {
         assert!(
             unk_cfg.estimated_ram_spill_mb(Some(16_384)) > 0,
             "H-05: Unrecognized non-catalog model MUST get conservative positive spill on 16 GiB GPU!"
+        );
+        // H-05 (Cycle 5): Explicitly tagged larger variant (`deepseek-r1:70b`) MUST NOT inherit `deepseek-r1:14b`!
+        let mut ds70 = EquinoxConfig::default();
+        ds70.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        ds70.local_engine.model = "deepseek-r1:70b".into();
+        assert!(
+            ds70.estimated_ram_spill_mb(Some(16_384)) >= 25_000,
+            "H-05: deepseek-r1:70b MUST estimate ~44 GB (heavy spill on 16 GiB GPU), NOT deepseek-r1:14b! got={}",
+            ds70.estimated_ram_spill_mb(Some(16_384))
+        );
+
+        // H-01 (Cycle 5): Model-only coder inheriting primary origin MUST lose `coder_api_key` when primary origin changes!
+        let mut inh_cred = EquinoxConfig::default().local_engine;
+        inh_cred.endpoint = "https://origin-a.example/v1".into();
+        inh_cred.mode = "external".into();
+        inh_cred.coder_model = Some("coder-m".into());
+        inh_cred.coder_endpoint = None;
+        inh_cred.coder_backend = None;
+        inh_cred.coder_api_key = Some("sk-coder-origin-a".into());
+        inh_cred.set_primary_endpoint("https://origin-b.example/v1".into(), Some("external"));
+        assert_eq!(
+            inh_cred.coder_api_key, None,
+            "H-01: Inherited coder_api_key MUST be cleared when primary origin changes!"
+        );
+        assert_eq!(inh_cred.for_coder_role().api_key, None);
+
+        // H-07 (Cycle 5): Non-loopback plaintext HTTP endpoint MUST be rejected even when `require_loopback = false`!
+        assert!(
+            LocalEngineConfig::parse_and_validate_endpoint("http://remote.example.com/v1", "external", false).is_err(),
+            "H-07: Remote non-loopback endpoint MUST require https://!"
+        );
+        assert!(
+            LocalEngineConfig::parse_and_validate_endpoint("https://remote.example.com/v1", "external", false).is_ok()
         );
         // llama-server backend default route (`M-06`)
         cred_cfg.coder_endpoint = None;
