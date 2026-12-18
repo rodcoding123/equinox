@@ -1537,6 +1537,9 @@ impl Db {
         let mut added_legacy_unclaimed = false;
         let mut added_legacy_unclaimed_verified = false;
         let mut added_known_source = false;
+        let mut added_rearm_after_rowid = false;
+        let mut added_delivery_generation = false;
+        let mut added_md_generation = false;
         for (table, col, ddl) in [
             ("work_orders", "local_model", "ALTER TABLE work_orders ADD COLUMN local_model TEXT NOT NULL DEFAULT ''"),
             ("work_orders", "task_category", "ALTER TABLE work_orders ADD COLUMN task_category TEXT NOT NULL DEFAULT 'other'"),
@@ -1592,6 +1595,15 @@ impl Db {
             if table == "known_checkouts" && col == "had_own_git_root_source" && added {
                 added_known_source = true;
             }
+            if table == "agent_messages" && col == "rearm_after_rowid" && added {
+                added_rearm_after_rowid = true;
+            }
+            if table == "agent_messages" && col == "delivery_generation" && added {
+                added_delivery_generation = true;
+            }
+            if table == "message_deliveries" && col == "delivery_generation" && added {
+                added_md_generation = true;
+            }
         }
 
         // M39-02 + M39-07: Create sargable nanosecond-timestamp indexes AFTER ensuring columns exist!
@@ -1641,6 +1653,16 @@ impl Db {
                 }
             }
         }
+
+        // Capture prior `legacy_unclaimed_provenance` BEFORE this migration stamps `fresh_c42` so
+        // staged Cycle 41 -> Cycle 43 upgrades are never misclassified as native Cycle 42 origins!
+        let prior_legacy_prov: Option<String> = tx
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'legacy_unclaimed_provenance'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
 
         // M39-06 + H40-03 + M41-05: Explicit schema provenance for legacy unclaimed exemptions:
         // - Direct pre-Cycle 38 upgrade (`added_claim_token && added_legacy_unclaimed`): grant BOTH
@@ -1894,6 +1916,8 @@ impl Db {
                 std::collections::HashMap::new();
             let mut has_legacy_gen0_tombstone: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
+            let mut max_explicit_tomb_gen_by_msg: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
             let rearm_rows: Vec<(String, String, i64, i64)> = rearm_stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1902,6 +1926,15 @@ impl Db {
                 rearmed_pairs.insert((mid.clone(), sid));
                 if r_gen == 0 {
                     has_legacy_gen0_tombstone.insert(mid.clone());
+                } else if r_gen > 0 {
+                    max_explicit_tomb_gen_by_msg
+                        .entry(mid.clone())
+                        .and_modify(|cur| {
+                            if r_gen > *cur {
+                                *cur = r_gen;
+                            }
+                        })
+                        .or_insert(r_gen);
                 }
                 if r_ns > 0 {
                     rearmed_msg_max_ns
@@ -2060,12 +2093,21 @@ impl Db {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(md_stmt);
 
-            // H43-03 + H44-01 + M44-03: Give EVERY consistent, non-tombstoned durable
+            // H43-03 + H44-01 + M44-03 + M45-03: Give EVERY consistent, non-tombstoned durable
             // `message_deliveries` reservation (INCLUDING protected failure states
-            // `uncertain_timeout` and `failed_after_handoff`!) strict precedence during legacy
-            // conversion, validating `md_gen` and `gens_map` against impossible/stale generations!
+            // `uncertain_timeout` and `failed_after_handoff`!) strict precedence during conversion:
+            // - Generation-0 ledger promotion (`md_gen == 0`) is permitted ONLY when
+            //   `added_md_generation == true` (verified pre-Cycle-43 upgrade, NEVER on modern DBs!).
+            // - When the durable ledger row itself is valid (`md_gen == eff_msg_gen`, or legacy
+            //   `added_md_generation && md_gen == 0`) but session JSON (`delivered_msg_generations`)
+            //   disagrees, PRESERVE/QUARANTINE the protected reservation instead of deleting it,
+            //   reconciling session JSON to the authoritative ledger generation and recording the
+            //   metadata conflict in `schema_meta`!
             let mut authoritative_live_owners: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            let mut quarantined_meta_conflicts: Vec<String> = Vec::new();
+            let mut dirty_gen_sessions: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (mid, sid, md_st, md_gen) in &md_rows {
                 if rearmed_pairs.contains(&(mid.clone(), sid.clone())) {
                     continue;
@@ -2091,23 +2133,38 @@ impl Db {
                 }
                 let eff_msg_gen = msg_gen_map.get(mid).copied().unwrap_or(0);
                 if eff_msg_gen > 0 {
-                    // Reject stale non-zero OR impossible future ledger generation (`md_gen > eff_msg_gen`);
-                    // `md_gen == 0` is permitted ONLY for pre-Cycle-43 legacy conversion!
-                    if *md_gen != 0 && *md_gen != eff_msg_gen {
+                    let md_gen_valid = *md_gen == eff_msg_gen
+                        || (added_md_generation && *md_gen == 0);
+                    if !md_gen_valid {
                         continue;
                     }
                     if let Some(&rec_gen) = gens_map.get(mid) {
                         if rec_gen != eff_msg_gen {
-                            continue;
+                            // M45-03: Valid protected ledger reservation disagrees with session JSON —
+                            // preserve reservation, reconcile JSON to `eff_msg_gen`, and record conflict!
+                            quarantined_meta_conflicts.push(mid.clone());
+                            dirty_gen_sessions.insert(sid.clone());
                         }
                     }
                 }
                 authoritative_live_owners.insert(mid.clone(), sid.clone());
             }
 
-            // H42-02 + H43-02 + H43-03 + H44-01 + H44-02: Durable migration provenance (`schema_meta`)
-            // + targeted reconciliation for BOTH direct Cycle 41 AND staged Cycle 41 -> Cycle 43 -> Cycle 45
-            // upgrades inside ONE atomic transaction!
+            // H42-02 + H43-02 + H43-03 + H44-01 + H44-02 + H45-01 + H45-02:
+            // Strict predecessor-schema provenance classification BEFORE applying recovery updates:
+            // 1. Direct Cycle 41 (`added_rearm_after_rowid == true`): `rearm_after_rowid` did NOT
+            //    exist; ALWAYS capture `migration_max_msg_rowid` (even if an owner currently exists)
+            //    and restore any consumed status when no live owner exists.
+            // 2. Direct Cycle 42 (`!added_rearm_after_rowid && added_delivery_generation`): Cycle 42
+            //    boundaries & acknowledgements are AUTHORITATIVE -> NEVER reopen `'ack'` and NEVER
+            //    elevate `rearm_after_rowid`; only backfill generation metadata (`H45-01` A!).
+            // 3. Staged Cycle 41 -> Cycle 43/44 -> Cycle 46 (`!added_rearm_after_rowid &&
+            //    !added_delivery_generation && rearm_recon_ver != c46_authoritative`): ONLY targets
+            //    missions with legacy `gen=0` tombstones AND zero newer explicit tombstones
+            //    (`max_explicit_tomb_gen == 0 && cur_gen <= 1`, excluding mixed `[0, 2]` — `H45-01` B!),
+            //    AND repairs `rearm_after_rowid` INDEPENDENTLY of whether a queued/active owner is
+            //    currently attached (`H45-02` A!), while preserving questionable resurrected owners
+            //    with explicit provenance evidence (`H45-02` B!).
             let rearm_recon_ver: Option<String> = tx
                 .query_row(
                     "SELECT value FROM schema_meta WHERE key = 'rearm_reconciliation_version'",
@@ -2115,14 +2172,22 @@ impl Db {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let needs_c45_rearm_provenance_pass =
-                rearm_recon_ver.as_deref() != Some("c45_authoritative");
+            let is_direct_c41_schema = added_rearm_after_rowid;
+            let is_direct_c42_schema = !added_rearm_after_rowid && added_delivery_generation;
+            let is_fresh_c42_origin = prior_legacy_prov.as_deref() == Some("fresh_c42");
+            let is_staged_c43_c44_upgrade = !added_rearm_after_rowid
+                && !added_delivery_generation
+                && !is_fresh_c42_origin
+                && rearm_recon_ver.is_none();
+            let needs_c46_provenance_stamp =
+                rearm_recon_ver.as_deref() != Some("c46_authoritative");
             let mut ambiguous_c43_rearm_ids: Vec<String> = Vec::new();
-            let mut dirty_gen_sessions: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut questionable_staged_owner_ids: Vec<String> = Vec::new();
+
             for (mid, &tomb_gen) in &rearmed_msg_max_gen {
                 let tomb_ns = rearmed_msg_max_ns.get(mid).copied().unwrap_or(0);
                 let is_legacy_gen0_tomb = has_legacy_gen0_tombstone.contains(mid);
+                let max_explicit_tomb_gen = max_explicit_tomb_gen_by_msg.get(mid).copied().unwrap_or(0);
                 let msg_state_opt: Option<(String, Option<i64>, Option<i64>, i64)> = tx
                     .query_row(
                         "SELECT status, rearmed_at_ns, rearm_after_rowid, COALESCE(delivery_generation, 0)
@@ -2135,38 +2200,44 @@ impl Db {
                     let target_gen = cur_gen.max(tomb_gen).max(1);
                     msg_gen_map.insert(mid.clone(), target_gen);
                     let live_owner_opt = authoritative_live_owners.get(mid).cloned();
-                    let is_direct_c41_upgrade = cur_r_rowid.is_none();
-                    // H44-02: Cycle 43 migrated Cycle 41 tombstones leaving `rearmed_generation = 0`,
-                    // an un-restored `'ack'` status, and a timestamp-derived defective `rearm_after_rowid`.
-                    let is_staged_legacy_repair = needs_c45_rearm_provenance_pass
+                    // H45-01: Exclude Direct Cycle 42 AND any mission with newer explicit tombstones (`max_explicit_tomb_gen > 0`)!
+                    let is_direct_c41_row = is_direct_c41_schema || cur_r_rowid.is_none();
+                    let is_staged_c43_repair = is_staged_c43_c44_upgrade
+                        && !is_direct_c42_schema
                         && is_legacy_gen0_tomb
-                        && live_owner_opt.is_none();
-                    if is_direct_c41_upgrade
-                        || is_staged_legacy_repair
+                        && max_explicit_tomb_gen == 0
+                        && cur_gen <= 1;
+
+                    if is_direct_c41_row
+                        || is_staged_c43_repair
                         || cur_r_ns.is_none()
                         || cur_gen < target_gen
                     {
                         let eff_r_ns = cur_r_ns.unwrap_or(if tomb_ns > 0 { tomb_ns } else { now_ns });
-                        let conservative_floor_rowid = if is_direct_c41_upgrade {
+                        // H45-02 A: Repair `rearm_after_rowid` INDEPENDENTLY of current ownership so
+                        // subsequent revocation of a queued/active owner can NEVER re-expose skewed replies!
+                        let conservative_floor_rowid = if is_direct_c41_row {
                             migration_max_msg_rowid
-                        } else if is_staged_legacy_repair
-                            && matches!(m_status.as_str(), "unread" | "ack")
-                        {
+                        } else if is_staged_c43_repair {
                             cur_r_rowid.unwrap_or(0).max(migration_max_msg_rowid)
                         } else {
+                            // Direct Cycle 42 or explicit-gen mission: preserve authoritative floor!
                             cur_r_rowid.unwrap_or(migration_max_msg_rowid)
                         };
                         let next_status = if live_owner_opt.is_none()
-                            && ((is_direct_c41_upgrade && m_status != "unread")
-                                || (is_staged_legacy_repair && m_status == "ack"))
+                            && ((is_direct_c41_row && m_status != "unread")
+                                || (is_staged_c43_repair && m_status == "ack"))
                         {
                             "unread"
                         } else {
-                            if is_staged_legacy_repair
-                                && !is_direct_c41_upgrade
-                                && m_status == "read"
-                            {
-                                ambiguous_c43_rearm_ids.push(mid.clone());
+                            if is_staged_c43_repair && !is_direct_c41_row {
+                                if live_owner_opt.is_none() && m_status == "read" {
+                                    ambiguous_c43_rearm_ids.push(mid.clone());
+                                } else if live_owner_opt.is_some() && m_status != "unread" {
+                                    // H45-02 B: Preserve questionable Cycle 43 resurrected reservation
+                                    // with explicit operator review evidence!
+                                    questionable_staged_owner_ids.push(mid.clone());
+                                }
                             }
                             m_status.as_str()
                         };
@@ -2181,11 +2252,14 @@ impl Db {
                         )?;
                     }
                     if is_legacy_gen0_tomb {
+                        // H45-01 B: When a newer explicit generation (> 1) already exists, normalize
+                        // historical gen-0 tombstones strictly to `1` (NEVER rewriting history to `2`!).
+                        let tomb_norm_gen = if max_explicit_tomb_gen > 0 { 1 } else { target_gen };
                         tx.execute(
                             "UPDATE message_delivery_rearms
                              SET rearmed_generation = ?2
                              WHERE msg_id = ?1 AND COALESCE(rearmed_generation, 0) = 0",
-                            params![mid, target_gen],
+                            params![mid, tomb_norm_gen],
                         )?;
                     }
                     if let Some(owner_sid) = live_owner_opt {
@@ -2202,7 +2276,22 @@ impl Db {
                     }
                 }
             }
-            if needs_c45_rearm_provenance_pass {
+            if !quarantined_meta_conflicts.is_empty() {
+                quarantined_meta_conflicts.sort();
+                quarantined_meta_conflicts.dedup();
+                let q_json =
+                    serde_json::to_string(&quarantined_meta_conflicts).unwrap_or_else(|_| "[]".into());
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                     VALUES ('c46_quarantined_metadata_conflicts', ?1, ?2)",
+                    params![q_json, now_iso],
+                )?;
+                tracing::warn!(
+                    msg_ids = ?quarantined_meta_conflicts,
+                    "Preserved protected ledger reservation(s) with contradictory session generation JSON and reconciled session metadata"
+                );
+            }
+            if needs_c46_provenance_stamp {
                 if !ambiguous_c43_rearm_ids.is_empty() {
                     ambiguous_c43_rearm_ids.sort();
                     let ev_json =
@@ -2214,12 +2303,26 @@ impl Db {
                     )?;
                     tracing::warn!(
                         msg_ids = ?ambiguous_c43_rearm_ids,
-                        "Preserved evidence of legacy rearmed mission(s) already marked `read` prior to Cycle 45 upgrade; explicit operator review/rearm required"
+                        "Preserved evidence of legacy rearmed mission(s) already marked `read` prior to Cycle 46 upgrade; operator may invoke `/rearm` explicitly"
+                    );
+                }
+                if !questionable_staged_owner_ids.is_empty() {
+                    questionable_staged_owner_ids.sort();
+                    let ev_json = serde_json::to_string(&questionable_staged_owner_ids)
+                        .unwrap_or_else(|_| "[]".into());
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                         VALUES ('c46_questionable_staged_rearm_ids', ?1, ?2)",
+                        params![ev_json, now_iso],
+                    )?;
+                    tracing::warn!(
+                        msg_ids = ?questionable_staged_owner_ids,
+                        "Preserved questionable Cycle 43 staged reservation(s) with non-unread status for explicit operator review/rearm"
                     );
                 }
                 tx.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
-                     VALUES ('rearm_reconciliation_version', 'c45_authoritative', ?1)",
+                     VALUES ('rearm_reconciliation_version', 'c46_authoritative', ?1)",
                     params![now_iso],
                 )?;
             }
@@ -5783,16 +5886,73 @@ impl Db {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
+        let now_iso = Utc::now().to_rfc3339();
+        let now_ns = parse_rfc3339_utc_nanos(&now_iso).unwrap_or(0);
         let Some((session_id, status)) = row_opt else {
-            tx.rollback()?;
-            return Ok(None);
+            // H45-02 operational completion: Also permit explicit operator `/rearm` on ownerless
+            // missions explicitly quarantined in `schema_meta('c45_ambiguous_legacy_rearm_ids')`!
+            let amb_raw_opt: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'c45_ambiguous_legacy_rearm_ids'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut amb_list: Vec<String> = amb_raw_opt
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if !amb_list.iter().any(|x| x == msg_id) {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let msg_meta_opt: Option<(String, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT to_provider, checkout_canon_key, COALESCE(delivery_generation, 0)
+                     FROM agent_messages WHERE id = ?1",
+                    params![msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((tp, ck_opt, prev_gen)) = msg_meta_opt else {
+                tx.rollback()?;
+                return Ok(None);
+            };
+            let new_gen = prev_gen.saturating_add(1);
+            let max_msg_rowid: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM agent_messages",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO message_delivery_rearms
+                 (msg_id, session_id, rearmed_at, rearmed_at_ns, rearmed_generation)
+                 VALUES (?1, 'operator_legacy_recovery', ?2, ?3, ?4)",
+                params![msg_id, now_iso, now_ns, new_gen],
+            )?;
+            tx.execute(
+                "UPDATE agent_messages
+                 SET status = 'unread',
+                     rearmed_at_ns = ?2,
+                     rearm_after_rowid = ?3,
+                     delivery_generation = ?4
+                 WHERE id = ?1",
+                params![msg_id, now_ns, max_msg_rowid, new_gen],
+            )?;
+            amb_list.retain(|x| x != msg_id);
+            let updated_amb = serde_json::to_string(&amb_list).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                 VALUES ('c45_ambiguous_legacy_rearm_ids', ?1, ?2)",
+                params![updated_amb, now_iso],
+            )?;
+            tx.commit()?;
+            return Ok(Some((tp, ck_opt.unwrap_or_default())));
         };
         if !matches!(status.as_str(), "uncertain_timeout" | "failed_after_handoff") {
             tx.rollback()?;
             return Ok(None);
         }
-        let now_iso = Utc::now().to_rfc3339();
-        let now_ns = parse_rfc3339_utc_nanos(&now_iso).unwrap_or(0);
         let prev_gen: i64 = tx
             .query_row(
                 "SELECT COALESCE(delivery_generation, 0) FROM agent_messages WHERE id = ?1",

@@ -12350,17 +12350,17 @@ mod tests {
                 rusqlite::params![repo_c41_s, t_r, ck_c41, t_r_ns],
             )
             .unwrap();
-            // Historical failed session A still retaining `["msg_c41_rearm"]` and `delivery_trusted = 1`!
+            // Historical failed session A (`execution_started = 1`) still retaining `["msg_c41_rearm"]` and `delivery_trusted = 1`!
             raw.execute(
-                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns)
-                 VALUES ('ses_c41_hist_a', 'codex', 'claude', ?1, 'RepoC41', 'Hist A', 'p', 'antigravity_queue', 'failed', 'conv_a', ?2, ?2, ?2, '[\"msg_c41_rearm\"]', 1, ?3, 0, 'clm_a', ?4)",
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns, execution_started)
+                 VALUES ('ses_c41_hist_a', 'codex', 'claude', ?1, 'RepoC41', 'Hist A', 'p', 'antigravity_queue', 'failed', 'conv_a', ?2, ?2, ?2, '[\"msg_c41_rearm\"]', 1, ?3, 0, 'clm_a', ?4, 1)",
                 rusqlite::params![repo_c41_s, t_a, ck_c41, t_a_ns],
             )
             .unwrap();
-            // Session B rearmed in Cycle 41
+            // Session B (`execution_started = 0`) rearmed in Cycle 41
             raw.execute(
-                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns)
-                 VALUES ('ses_c41_rearm_b', 'codex', 'claude', ?1, 'RepoC41', 'Rearm B', 'p', 'antigravity_queue', 'failed', 'conv_b', ?2, ?2, ?2, '[]', 0, ?3, 0, 'clm_b', ?4)",
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns, execution_started)
+                 VALUES ('ses_c41_rearm_b', 'codex', 'claude', ?1, 'RepoC41', 'Rearm B', 'p', 'antigravity_queue', 'failed', 'conv_b', ?2, ?2, ?2, '[]', 0, ?3, 0, 'clm_b', ?4, 0)",
                 rusqlite::params![repo_c41_s, t_b, ck_c41, t_b_ns],
             )
             .unwrap();
@@ -12956,10 +12956,10 @@ mod tests {
                 rusqlite::params![repo_h2_s, t_skew, ck_h2, t_skew_ns],
             )
             .unwrap();
-            // Historical session A NOT in `message_deliveries` with clock-skewed future timestamp > `t_tomb`!
+            // Historical session A (`execution_started = 1`) NOT in `message_deliveries` with clock-skewed future timestamp > `t_tomb`!
             raw.execute(
-                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns)
-                 VALUES ('ses_skew_hist_a', 'codex', 'claude', ?1, 'RepoH4302', 'Skew A', 'p', 'antigravity_queue', 'failed', 'conv_sa', ?2, ?2, ?2, '[\"msg_c41_ack\"]', 1, ?3, 0, 'clm_sa', ?4)",
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, checkout_canon_key, checkout_requires_git, claim_token, created_at_ns, execution_started)
+                 VALUES ('ses_skew_hist_a', 'codex', 'claude', ?1, 'RepoH4302', 'Skew A', 'p', 'antigravity_queue', 'failed', 'conv_sa', ?2, ?2, ?2, '[\"msg_c41_ack\"]', 1, ?3, 0, 'clm_sa', ?4, 1)",
                 rusqlite::params![repo_h2_s, t_skew, ck_h2, t_skew_ns],
             )
             .unwrap();
@@ -13449,17 +13449,17 @@ mod tests {
                 rusqlite::params![repo_h2_s, t_m, ck_h2, t_m_ns, t_rearm_ns],
             )
             .unwrap();
-            // rowid=2: Cycle 43 flipped `'read'` -> `'unread'` with defective floor=1
+            // rowid=2: Cycle 43 flipped `'read'` -> `'unread'` with defective floor=2 (its own rowid, below skewed reply rowid=4!)
             raw.execute(
                 "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_canon_key, checkout_requires_git, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
-                 VALUES ('msg_s_unread', 'claude', 'codex', ?1, 'Staged unread', 'b', 't2', 'coordination', 'unread', ?2, ?3, 0, 'resolved', ?4, ?5, 1, 1)",
+                 VALUES ('msg_s_unread', 'claude', 'codex', ?1, 'Staged unread', 'b', 't2', 'coordination', 'unread', ?2, ?3, 0, 'resolved', ?4, ?5, 2, 1)",
                 rusqlite::params![repo_h2_s, t_m, ck_h2, t_m_ns, t_rearm_ns],
             )
             .unwrap();
-            // rowid=3: Ambiguous `'read'` row with floor=1
+            // rowid=3: Ambiguous `'read'` row with Cycle 43 floor=3 (its own rowid, below skewed reply rowid=4!)
             raw.execute(
                 "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_canon_key, checkout_requires_git, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
-                 VALUES ('msg_s_ambig', 'claude', 'codex', ?1, 'Staged ambig', 'b', 't3', 'coordination', 'read', ?2, ?3, 0, 'resolved', ?4, ?5, 1, 1)",
+                 VALUES ('msg_s_ambig', 'claude', 'codex', ?1, 'Staged ambig', 'b', 't3', 'coordination', 'read', ?2, ?3, 0, 'resolved', ?4, ?5, 3, 1)",
                 rusqlite::params![repo_h2_s, t_m, ck_h2, t_m_ns, t_rearm_ns],
             )
             .unwrap();
@@ -13511,6 +13511,8 @@ mod tests {
                 )
                 .unwrap();
             assert!(amb_meta.contains("msg_s_ambig"), "H44-02: Evidence MUST be recorded in schema_meta! Got: {amb_meta}");
+            // L45-02: Verify Cycle 43 predecessor floors (`rowid` of message itself: 1, 2, 3),
+            // tombstone normalization, AND repeated double-open idempotence!
             let ver: String = raw
                 .query_row(
                     "SELECT value FROM schema_meta WHERE key = 'rearm_reconciliation_version'",
@@ -13518,8 +13520,43 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(ver, "c45_authoritative");
+            assert_eq!(ver, "c46_authoritative");
+            for mid in ["msg_s_ack", "msg_s_unread", "msg_s_ambig"] {
+                let tg: i64 = raw
+                    .query_row(
+                        "SELECT rearmed_generation FROM message_delivery_rearms WHERE msg_id = ?1",
+                        rusqlite::params![mid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(tg, 1, "L45-02: Tombstone generation for {mid} MUST be normalized to 1!");
+            }
         }
+        // Double reopen idempotence check (`L45-02`)!
+        drop(db_h2);
+        let db_h2 = Db::open(&h2_path).unwrap();
+        drop(db_h2);
+        let db_h2 = Db::open(&h2_path).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&h2_path).unwrap();
+            let st_ack_2: String = raw
+                .query_row("SELECT status FROM agent_messages WHERE id = 'msg_s_ack'", [], |r| r.get(0))
+                .unwrap();
+            let fl_unr_2: i64 = raw
+                .query_row("SELECT rearm_after_rowid FROM agent_messages WHERE id = 'msg_s_unread'", [], |r| r.get(0))
+                .unwrap();
+            let st_amb_2: String = raw
+                .query_row("SELECT status FROM agent_messages WHERE id = 'msg_s_ambig'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(st_ack_2, "unread");
+            assert_eq!(fl_unr_2, 4);
+            assert_eq!(st_amb_2, "read");
+        }
+        // Verify operator CAN explicitly `/rearm` the ownerless ambiguous `msg_s_ambig`!
+        assert!(
+            db_h2.rearm_message_delivery("msg_s_ambig").unwrap().is_some(),
+            "H45-02 operational: Explicit `/rearm` MUST work on ownerless ambiguous legacy mission!"
+        );
         assert_eq!(
             sweep_replied_peer_messages(&db_h2),
             0,
@@ -13616,6 +13653,425 @@ mod tests {
         }
 
         drop(db_h1);
+        drop(db_h2);
+        drop(db_m3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Cycle 46 hardening regression suite closing EVERY Cycle 45 Codex audit finding:
+    /// - H45-01 A: Direct Cycle 42 -> Cycle 46 preserves legitimate `'ack'` AND preserves Cycle 42
+    ///   `rearm_after_rowid` so a valid Cycle 42 post-rearm reply remains eligible!
+    /// - H45-01 B: Mixed tombstone generations `[0, 2]` NEVER reopen legitimate gen-2 `'ack'`, NEVER
+    ///   elevate floor, and normalize gen-0 tombstone conservatively to `1` (NOT `2`)!
+    /// - H45-02 A: Staged Cycle 41 -> Cycle 43 -> Cycle 46 with a `queued` owner repairs defective
+    ///   `rearm_after_rowid` BEFORE revocation so revoking the queued owner NEVER exposes skewed reply!
+    /// - H45-02 B: Staged Cycle 43 resurrected failed owner with `status = 'ack'` preserves the
+    ///   reservation, raises the floor, AND records explicit review evidence in `schema_meta`!
+    /// - M45-03: Contradictory session JSON (`recorded_gen = 2`) against a valid protected ledger row
+    ///   (`msg_gen = 1, md_gen = 1, failed_after_handoff`) PRESERVES the reservation and reconciles
+    ///   session JSON to `1` (instead of deleting it!), AND a modern DB rejects stale `md_gen = 0`!
+    #[tokio::test]
+    async fn cycle46_h45_01_02_m45_03_hardening_suite() {
+        use rusqlite::OptionalExtension;
+        let base = std::env::temp_dir().join(format!(
+            "equinox_c46_hardening_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let t0 = Utc::now() - chrono::Duration::minutes(25);
+        let t_m = t0.to_rfc3339();
+        let t_m_ns = crate::db::parse_rfc3339_utc_nanos(&t_m).unwrap();
+        let t_rearm = (t0 + chrono::Duration::minutes(2)).to_rfc3339();
+        let t_rearm_ns = crate::db::parse_rfc3339_utc_nanos(&t_rearm).unwrap();
+        let t_rep = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
+        let t_rep_ns = crate::db::parse_rfc3339_utc_nanos(&t_rep).unwrap();
+
+        // -----------------------------------------------------------------------
+        // H45-01 A: Direct Cycle 42 -> Cycle 46 MUST preserve legitimate `ack` AND
+        // keep Cycle 42 `rearm_after_rowid = 1` so valid reply at rowid = 3 stays eligible!
+        // -----------------------------------------------------------------------
+        let c42_path = base.join("h4501a_direct_c42.db");
+        {
+            let raw = rusqlite::Connection::open(&c42_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE agent_messages (
+                    id TEXT PRIMARY KEY, from_provider TEXT NOT NULL, to_provider TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'global', subject TEXT NOT NULL, body TEXT NOT NULL,
+                    thread_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note',
+                    session_outcome TEXT, status TEXT NOT NULL DEFAULT 'unread', created_at TEXT NOT NULL,
+                    checkout_canon_key TEXT, checkout_requires_git INTEGER,
+                    checkout_state TEXT, created_at_ns INTEGER,
+                    execution_verified INTEGER NOT NULL DEFAULT 0,
+                    rearmed_at_ns INTEGER, rearm_after_rowid INTEGER
+                );
+                CREATE TABLE message_delivery_rearms (
+                    msg_id TEXT NOT NULL, session_id TEXT NOT NULL, rearmed_at TEXT NOT NULL,
+                    rearmed_at_ns INTEGER,
+                    PRIMARY KEY (msg_id, session_id)
+                );",
+            )
+            .unwrap();
+            // rowid=1: legitimately acked in Cycle 42
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid)
+                 VALUES ('msg_c42_acked', 'claude', 'codex', 'C42Proj', 'Acked', 'b', 't1', 'coordination', 'ack', ?1, 'alias', ?2, ?3, 1)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            // rowid=2: unread rearmed in Cycle 42 with authoritative floor = 2
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid)
+                 VALUES ('msg_c42_unr', 'claude', 'codex', 'C42Proj', 'Unread', 'b', 't2', 'coordination', 'unread', ?1, 'alias', ?2, ?3, 2)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            // rowid=3: valid Cycle 42 post-rearm reply (`rowid 3 > floor 2`)!
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns)
+                 VALUES ('rep_c42_valid', 'codex', 'claude', 'C42Proj', 'Done', 'b', 't3', 'note', 'unread', ?1, 'alias', ?2)",
+                rusqlite::params![t_rep, t_rep_ns],
+            )
+            .unwrap();
+            for mid in ["msg_c42_acked", "msg_c42_unr"] {
+                raw.execute(
+                    "INSERT INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns)
+                     VALUES (?1, 'ses_c42_prev', ?2, ?3)",
+                    rusqlite::params![mid, t_rearm, t_rearm_ns],
+                )
+                .unwrap();
+            }
+        }
+        let db_c42 = Db::open(&c42_path).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&c42_path).unwrap();
+            let st_acked: String = raw
+                .query_row("SELECT status FROM agent_messages WHERE id = 'msg_c42_acked'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(st_acked, "ack", "H45-01 A: Legitimate Cycle 42 `ack` MUST NOT be reopened!");
+            let fl_unr: i64 = raw
+                .query_row("SELECT rearm_after_rowid FROM agent_messages WHERE id = 'msg_c42_unr'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fl_unr, 2, "H45-01 A: Authoritative Cycle 42 floor (2) MUST NOT be raised to 3!");
+        }
+        assert_eq!(
+            sweep_replied_peer_messages(&db_c42),
+            1,
+            "H45-01 A: Valid Cycle 42 post-rearm reply (rowid=3 > floor=2) MUST still acknowledge msg_c42_unr!"
+        );
+
+        // -----------------------------------------------------------------------
+        // H45-01 B: Mixed tombstone generations `[0, 2]` MUST NOT reopen gen-2 `ack`
+        // AND must normalize gen-0 tombstone conservatively to `1` (NOT `2`)!
+        // -----------------------------------------------------------------------
+        let mix_path = base.join("h4501b_mixed_gens.db");
+        {
+            let raw = rusqlite::Connection::open(&mix_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE agent_messages (
+                    id TEXT PRIMARY KEY, from_provider TEXT NOT NULL, to_provider TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'global', subject TEXT NOT NULL, body TEXT NOT NULL,
+                    thread_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note',
+                    session_outcome TEXT, status TEXT NOT NULL DEFAULT 'unread', created_at TEXT NOT NULL,
+                    checkout_canon_key TEXT, checkout_requires_git INTEGER,
+                    checkout_state TEXT, created_at_ns INTEGER,
+                    execution_verified INTEGER NOT NULL DEFAULT 0,
+                    rearmed_at_ns INTEGER, rearm_after_rowid INTEGER,
+                    delivery_generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE message_delivery_rearms (
+                    msg_id TEXT NOT NULL, session_id TEXT NOT NULL, rearmed_at TEXT NOT NULL,
+                    rearmed_at_ns INTEGER, rearmed_generation INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (msg_id, session_id)
+                );",
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
+                 VALUES ('msg_mix_g2', 'claude', 'codex', 'MixProj', 'Mixed', 'b', 'tm', 'coordination', 'ack', ?1, 'alias', ?2, ?3, 2, 2)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns)
+                 VALUES ('msg_other_row2', 'claude', 'codex', 'MixProj', 'Filler', 'b', 'tf', 'note', 'read', ?1, 'alias', ?2)",
+                rusqlite::params![t_m, t_m_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns)
+                 VALUES ('msg_other_row3', 'claude', 'codex', 'MixProj', 'Filler3', 'b', 'tf3', 'note', 'read', ?1, 'alias', ?2)",
+                rusqlite::params![t_rep, t_rep_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns, rearmed_generation)
+                 VALUES ('msg_mix_g2', 'ses_old_g0', ?1, ?2, 0)",
+                rusqlite::params![t_m, t_m_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns, rearmed_generation)
+                 VALUES ('msg_mix_g2', 'ses_new_g2', ?1, ?2, 2)",
+                rusqlite::params![t_rearm, t_rearm_ns],
+            )
+            .unwrap();
+        }
+        let db_mix = Db::open(&mix_path).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&mix_path).unwrap();
+            let (st, fl, gen_v): (String, i64, i64) = raw
+                .query_row(
+                    "SELECT status, rearm_after_rowid, delivery_generation FROM agent_messages WHERE id = 'msg_mix_g2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((st.as_str(), fl, gen_v), ("ack", 2, 2), "H45-01 B: Mixed [0,2] gen-2 ack and floor=2 MUST be preserved!");
+            let old_tomb_gen: i64 = raw
+                .query_row(
+                    "SELECT rearmed_generation FROM message_delivery_rearms WHERE msg_id = 'msg_mix_g2' AND session_id = 'ses_old_g0'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_tomb_gen, 1, "H45-01 B: Historical gen-0 tombstone MUST normalize to 1, NOT overwrite to 2!");
+        }
+
+        // -----------------------------------------------------------------------
+        // H45-02 A & B: Staged Cycle 41 -> Cycle 43 -> Cycle 46 with:
+        // (A) Queued owner `ses_q_own` -> floor repaired BEFORE revocation -> revoking `ses_q_own`
+        //     leaves floor >= skewed historical reply -> sweep returns 0!
+        // (B) Questionable Cycle 43 resurrected failed owner `ses_resur_b` on `status='ack'` ->
+        //     reservation preserved, floor raised, and recorded in `c46_questionable_staged_rearm_ids`!
+        // -----------------------------------------------------------------------
+        let h2_path = base.join("h4502_staged_with_owners.db");
+        {
+            let raw = rusqlite::Connection::open(&h2_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE agent_messages (
+                    id TEXT PRIMARY KEY, from_provider TEXT NOT NULL, to_provider TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'global', subject TEXT NOT NULL, body TEXT NOT NULL,
+                    thread_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note',
+                    session_outcome TEXT, status TEXT NOT NULL DEFAULT 'unread', created_at TEXT NOT NULL,
+                    checkout_canon_key TEXT, checkout_requires_git INTEGER,
+                    checkout_state TEXT, created_at_ns INTEGER,
+                    execution_verified INTEGER NOT NULL DEFAULT 0,
+                    rearmed_at_ns INTEGER, rearm_after_rowid INTEGER,
+                    delivery_generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE spawned_sessions (
+                    id TEXT PRIMARY KEY, target_provider TEXT NOT NULL, requested_by TEXT NOT NULL,
+                    model TEXT, repo_path TEXT NOT NULL, project TEXT NOT NULL DEFAULT 'global',
+                    title TEXT NOT NULL, prompt TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'cli_autonomous',
+                    status TEXT NOT NULL DEFAULT 'queued', external_session_id TEXT, output_summary TEXT,
+                    error TEXT, created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+                    delivered_msg_ids TEXT NOT NULL DEFAULT '[]',
+                    delivered_msg_generations TEXT NOT NULL DEFAULT '{}',
+                    delivery_trusted INTEGER NOT NULL DEFAULT 0,
+                    state_updated_at TEXT, checkout_canon_key TEXT, checkout_requires_git INTEGER,
+                    claim_token TEXT, claim_expires_at TEXT, spawn_notification_msg_id TEXT,
+                    created_at_ns INTEGER, legacy_unclaimed INTEGER NOT NULL DEFAULT 0,
+                    legacy_unclaimed_verified INTEGER NOT NULL DEFAULT 0,
+                    execution_started INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE message_deliveries (
+                    msg_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                    updated_at TEXT NOT NULL, delivery_generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE message_delivery_rearms (
+                    msg_id TEXT NOT NULL, session_id TEXT NOT NULL, rearmed_at TEXT NOT NULL,
+                    rearmed_at_ns INTEGER, rearmed_generation INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (msg_id, session_id)
+                );",
+            )
+            .unwrap();
+            // rowid=1: queued owner on Cycle 43 defective floor=1
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
+                 VALUES ('msg_q_staged', 'claude', 'codex', 'H4502Proj', 'Queued staged', 'b', 'tq', 'coordination', 'unread', ?1, 'alias', ?2, ?3, 1, 1)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            // rowid=2: Cycle 43 resurrected failed owner on `status='ack'` with defective floor=2
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
+                 VALUES ('msg_resur_b', 'claude', 'codex', 'H4502Proj', 'Resur B', 'b', 'tb', 'coordination', 'ack', ?1, 'alias', ?2, ?3, 2, 1)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            // rowid=3: skewed historical reply (`rowid=3 > 1` and `created_at_ns > rearmed_at_ns`)
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, checkout_state, created_at_ns)
+                 VALUES ('rep_h4502_skew', 'codex', 'claude', 'H4502Proj', 'Skew', 'b', 'tr', 'note', 'unread', ?1, 'alias', ?2)",
+                rusqlite::params![t_rep, t_rep_ns],
+            )
+            .unwrap();
+            for mid in ["msg_q_staged", "msg_resur_b"] {
+                raw.execute(
+                    "INSERT INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns, rearmed_generation)
+                     VALUES (?1, 'ses_c41_orig', ?2, ?3, 0)",
+                    rusqlite::params![mid, t_rearm, t_rearm_ns],
+                )
+                .unwrap();
+            }
+            raw.execute(
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, created_at, delivered_msg_ids, delivered_msg_generations, delivery_trusted, created_at_ns)
+                 VALUES ('ses_q_own', 'codex', 'claude', '/tmp/q', 'H4502Proj', 'Q', 'p', 'antigravity_queue', 'queued', ?1, '[\"msg_q_staged\"]', '{\"msg_q_staged\":1}', 0, ?2)",
+                rusqlite::params![t_rep, t_rep_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_deliveries (msg_id, session_id, status, updated_at, delivery_generation)
+                 VALUES ('msg_q_staged', 'ses_q_own', 'active', ?1, 1)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivered_msg_generations, delivery_trusted, created_at_ns, execution_started)
+                 VALUES ('ses_resur_b', 'codex', 'claude', '/tmp/q', 'H4502Proj', 'RB', 'p', 'antigravity_queue', 'failed', 'conv_rb', ?1, ?1, ?1, '[\"msg_resur_b\"]', '{\"msg_resur_b\":1}', 1, ?2, 1)",
+                rusqlite::params![t_rep, t_rep_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_deliveries (msg_id, session_id, status, updated_at, delivery_generation)
+                 VALUES ('msg_resur_b', 'ses_resur_b', 'failed_after_handoff', ?1, 1)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+        }
+        let db_h2 = Db::open(&h2_path).unwrap();
+        // Now revoke `ses_q_own` (simulating prelaunch failure / queue expiration AFTER migration!)
+        let _ = db_h2
+            .fail_prelaunch_session_atomic("ses_q_own", None, Some("expired".into()), &Utc::now().to_rfc3339())
+            .unwrap();
+        // Reopen again to confirm stability & idempotence!
+        drop(db_h2);
+        let db_h2 = Db::open(&h2_path).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&h2_path).unwrap();
+            let fl_q: i64 = raw
+                .query_row("SELECT rearm_after_rowid FROM agent_messages WHERE id = 'msg_q_staged'", [], |r| r.get(0))
+                .unwrap();
+            assert!(fl_q >= 3, "H45-02 A: Floor MUST have been repaired >= 3 BEFORE queued owner revocation (got {fl_q})!");
+            let md_b: Option<String> = raw
+                .query_row("SELECT status FROM message_deliveries WHERE msg_id = 'msg_resur_b'", [], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(md_b.as_deref(), Some("failed_after_handoff"), "H45-02 B: Resurrected failed reservation MUST stay preserved!");
+            let q_meta: String = raw
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'c46_questionable_staged_rearm_ids'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(q_meta.contains("msg_resur_b"), "H45-02 B: Questionable staged owner MUST be flagged in schema_meta! Got: {q_meta}");
+        }
+        assert_eq!(
+            sweep_replied_peer_messages(&db_h2),
+            0,
+            "H45-02 A: After revoking queued owner, skewed historical reply MUST STILL be blocked!"
+        );
+
+        // -----------------------------------------------------------------------
+        // M45-03: Contradictory session JSON (`recorded_gen = 2`) on valid protected ledger
+        // row (`msg_gen = 1, md_gen = 1, failed_after_handoff`) MUST preserve reservation &
+        // reconcile session JSON to `1`, while modern DB rejects stale `md_gen = 0`!
+        // -----------------------------------------------------------------------
+        let m3_path = base.join("m4503_meta_conflict.db");
+        let db_m3_init = Db::open(&m3_path).unwrap();
+        drop(db_m3_init);
+        {
+            let raw = rusqlite::Connection::open(&m3_path).unwrap();
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
+                 VALUES ('msg_conflict_fh', 'claude', 'codex', 'M4503Proj', 'Conflict FH', 'b', 't1', 'coordination', 'unread', ?1, ?2, ?3, 1, 1)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivered_msg_generations, delivery_trusted, execution_started)
+                 VALUES ('ses_conflict_fh', 'codex', 'claude', '/tmp/m', 'M4503Proj', 'CFH', 'p', 'antigravity_queue', 'failed', 'conv_c', ?1, ?1, ?1, '[\"msg_conflict_fh\"]', '{\"msg_conflict_fh\":2}', 1, 1)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_deliveries (msg_id, session_id, status, updated_at, delivery_generation)
+                 VALUES ('msg_conflict_fh', 'ses_conflict_fh', 'failed_after_handoff', ?1, 1)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+            // Stale `md_gen = 0` on a modern DB (`!added_md_generation`) MUST be rejected!
+            raw.execute(
+                "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at, created_at_ns, rearmed_at_ns, rearm_after_rowid, delivery_generation)
+                 VALUES ('msg_stale_md0', 'claude', 'codex', 'M4503Proj', 'Stale md0', 'b', 't2', 'coordination', 'unread', ?1, ?2, ?3, 2, 1)",
+                rusqlite::params![t_m, t_m_ns, t_rearm_ns],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO spawned_sessions (id, target_provider, requested_by, repo_path, project, title, prompt, mode, status, external_session_id, created_at, started_at, finished_at, delivered_msg_ids, delivered_msg_generations, delivery_trusted, execution_started)
+                 VALUES ('ses_stale_md0', 'codex', 'claude', '/tmp/m', 'M4503Proj', 'SM0', 'p', 'antigravity_queue', 'failed', 'conv_s', ?1, ?1, ?1, '[\"msg_stale_md0\"]', '{\"msg_stale_md0\":1}', 1, 1)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_deliveries (msg_id, session_id, status, updated_at, delivery_generation)
+                 VALUES ('msg_stale_md0', 'ses_stale_md0', 'failed_after_handoff', ?1, 0)",
+                rusqlite::params![t_rep],
+            )
+            .unwrap();
+        }
+        let db_m3 = Db::open(&m3_path).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&m3_path).unwrap();
+            let cfh_md: Option<(String, String, i64)> = raw
+                .query_row(
+                    "SELECT session_id, status, delivery_generation FROM message_deliveries WHERE msg_id = 'msg_conflict_fh'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(
+                cfh_md,
+                Some(("ses_conflict_fh".into(), "failed_after_handoff".into(), 1)),
+                "M45-03: Valid protected ledger row MUST be preserved despite contradictory session JSON!"
+            );
+            let cfh_gens: String = raw
+                .query_row(
+                    "SELECT delivered_msg_generations FROM spawned_sessions WHERE id = 'ses_conflict_fh'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                cfh_gens.contains("\"msg_conflict_fh\":1"),
+                "M45-03: Session JSON MUST be reconciled to authoritative ledger gen 1! Got: {cfh_gens}"
+            );
+            let q_conf: String = raw
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'c46_quarantined_metadata_conflicts'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(q_conf.contains("msg_conflict_fh"));
+            let stale_md0: Option<String> = raw
+                .query_row(
+                    "SELECT session_id FROM message_deliveries WHERE msg_id = 'msg_stale_md0'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(
+                stale_md0, None,
+                "M45-03: Modern DB MUST NOT promote stale md_gen=0 ledger row into generation 1!"
+            );
+        }
+
+        drop(db_c42);
+        drop(db_mix);
         drop(db_h2);
         drop(db_m3);
         let _ = std::fs::remove_dir_all(&base);

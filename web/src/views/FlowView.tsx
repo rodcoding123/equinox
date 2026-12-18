@@ -2083,7 +2083,15 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                         type="button"
                         className="eq-btn ghost sm"
                         onClick={async () => {
-                          await api.orchestratorMessageAck(m.id);
+                          try {
+                            await api.orchestratorMessageAck(m.id, m.delivery_generation);
+                          } catch (err) {
+                            onToast(
+                              err instanceof Error
+                                ? err.message
+                                : t('A mensagem mudou — recarregando.', 'Message changed — refreshing.')
+                            );
+                          }
                           await loadAll(true);
                         }}
                       >

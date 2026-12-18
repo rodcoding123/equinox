@@ -697,6 +697,7 @@ export interface AgentMessage {
   kind?: 'note' | 'coordination' | 'handoff';
   status: string;
   created_at: string;
+  delivery_generation?: number;
 }
 
 export interface Mission {
@@ -2661,10 +2662,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  orchestratorMessageAck: (id: string) =>
+  orchestratorMessageAck: (id: string, expectedGeneration?: number) =>
     req<{ ok: boolean }>(`/api/orchestrator/messages/${id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ status: 'ack' }),
+      body: JSON.stringify(
+        expectedGeneration !== undefined
+          ? { status: 'ack', expected_generation: expectedGeneration }
+          : { status: 'ack' }
+      ),
     }),
   orchestratorMissionPlan: (body: { title: string; objective: string; repo_path: string }) =>
     req<MissionWithNodes>('/api/orchestrator/missions/plan', {
