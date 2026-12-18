@@ -1274,7 +1274,8 @@ pub fn validate_persisted_session_checkout(
     expected_canon_key: Option<&str>,
     requires_git: Option<bool>,
 ) -> bool {
-    let Some(exp_ck) = expected_canon_key.map(str::trim).filter(|s| !s.is_empty()) else {
+    // M37-07: Use `.trim()` exclusively for emptiness checks — preserve verbatim POSIX path bytes!
+    let Some(exp_ck) = expected_canon_key.filter(|s| !s.trim().is_empty()) else {
         return false;
     };
     let Some(req_git) = requires_git else {
@@ -1288,6 +1289,86 @@ pub fn validate_persisted_session_checkout(
         return false;
     }
     canonical_repo_key(repo_path) == exp_ck
+}
+
+/// M37-01: Validates that `git_dir` contains real Git administrative structure:
+/// - Must be an existing directory with a `HEAD` file
+/// - Either a main/submodule Git dir (`objects/` directory present) OR a linked worktree Git dir
+///   whose `commondir` file resolves to an existing directory containing `objects/`!
+fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
+    if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
+        return false;
+    }
+    if git_dir.join("objects").is_dir() {
+        return true;
+    }
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
+            if let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                let common_p = Path::new(first);
+                let resolved_common = if common_p.is_absolute() {
+                    common_p.to_path_buf()
+                } else {
+                    git_dir.join(common_p)
+                };
+                if resolved_common.join("objects").is_dir() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// M37-01: Validates a `.git` gitdir pointer file AND ensures linked-worktree metadata belongs
+/// specifically to `worktree_root` (verifying `commondir` + `gitdir` back-pointer ownership!).
+fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dot_git_file) else {
+        return false;
+    };
+    let Some(first) = raw.lines().next().map(str::trim) else {
+        return false;
+    };
+    let Some(target) = first.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        worktree_root.join(target_path)
+    };
+    if !is_valid_git_admin_dir(&resolved) {
+        return false;
+    }
+    // Linked worktrees carry a `commondir` file and a `gitdir` back-pointer referencing THIS
+    // checkout's `.git` file (rejects metadata belonging to a different checkout!).
+    let back_ptr_file = resolved.join("gitdir");
+    if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
+        let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
+            return false;
+        };
+        let Some(back_first) = back_raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let bp = Path::new(back_first);
+        let resolved_back = if bp.is_absolute() {
+            bp.to_path_buf()
+        } else {
+            resolved.join(bp)
+        };
+        let (Ok(expected_canon), Ok(actual_canon)) = (
+            std::fs::canonicalize(dot_git_file),
+            std::fs::canonicalize(&resolved_back),
+        ) else {
+            return false;
+        };
+        if actual_canon != expected_canon {
+            return false;
+        }
+    }
+    true
 }
 
 /// H34-01: Distinguishes invalidated worktrees (inside a worktree container whose `.git` marker
@@ -1324,32 +1405,20 @@ pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
             return None;
         }
         let dot_git = cur.join(".git");
-        let found = if dot_git.is_dir() {
-            true
-        } else if dot_git.is_file() {
-            // M36-02: Validate that a linked-worktree `.git` file's `gitdir:` target actually
-            // resolves to an existing Git directory rather than accepting dangling/broken markers!
-            std::fs::read_to_string(&dot_git)
-                .ok()
-                .and_then(|raw| {
-                    let first = raw.lines().next()?.trim();
-                    let target = first.strip_prefix("gitdir:")?.trim();
-                    if target.is_empty() {
-                        return None;
-                    }
-                    let target_path = Path::new(target);
-                    let resolved = if target_path.is_absolute() {
-                        target_path.to_path_buf()
-                    } else {
-                        cur.join(target_path)
-                    };
-                    Some(resolved.is_dir())
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if found {
+        if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
+            // M37-01: When a `.git` entry exists, validate real Git administrative metadata AND
+            // linked-worktree ownership — reject corrupt/empty/mismatched `.git` immediately
+            // instead of silently walking upward into a parent repository!
+            let valid_marker = if dot_git.is_dir() {
+                is_valid_git_admin_dir(&dot_git)
+            } else if dot_git.is_file() {
+                validate_linked_gitdir_file(&cur, &dot_git)
+            } else {
+                false
+            };
+            if !valid_marker {
+                return None;
+            }
             // H33-02: Re-verify the original requested path still exists before accepting any
             // ancestor substitution so concurrent deletion during traversal cannot redirect to parent!
             if step > 0 && !path.exists() {

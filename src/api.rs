@@ -2202,7 +2202,10 @@ async fn ack_master_session(
                 SessionTransitionError::NotFound(_) => StatusCode::NOT_FOUND,
                 SessionTransitionError::InvalidStatus(_) => StatusCode::BAD_REQUEST,
                 SessionTransitionError::ExternallyUnmanaged { .. } => StatusCode::FORBIDDEN,
-                SessionTransitionError::IllegalTransition { .. } => StatusCode::CONFLICT,
+                SessionTransitionError::IllegalTransition { .. }
+                | SessionTransitionError::ClaimConflict { .. }
+                | SessionTransitionError::ExternalSessionConflict { .. }
+                | SessionTransitionError::CheckoutInvalidated { .. } => StatusCode::CONFLICT,
                 SessionTransitionError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             err_json(status, e.to_string())

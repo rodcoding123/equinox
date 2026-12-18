@@ -462,6 +462,7 @@ pub fn send_agent_message(
             &msg.project,
             Some(&msg.thread_id),
             Some(&msg.created_at),
+            Some(&msg.id),
         );
         // M33-03 + M34-01 + M34-04: Complete active `antigravity_queue` sessions ONLY when the
         // reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`) from a

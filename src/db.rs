@@ -354,29 +354,32 @@ pub fn canonical_peer_provider(p: &str) -> Option<&'static str> {
     }
 }
 
-/// M36-05: Shared canonical project key for peer reply acknowledgement across BOTH immediate
-/// reply ack AND background sweep — separates exact filesystem checkouts (`path:...`) from human
-/// project names (`name:...`) so both paths enforce 100% identical project matching!
+/// M36-05 + M37-07: Shared canonical project key for peer reply acknowledgement across BOTH
+/// immediate reply ack AND background sweep — separates exact filesystem checkouts (`path:...`)
+/// from human project names (`name:...`) while preserving verbatim POSIX path whitespace!
 pub fn canonical_reply_project_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return None;
     }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        let ck = crate::config::canonical_repo_key(trimmed);
+    if raw.contains('/') || raw.contains('\\') {
+        let ck = crate::config::canonical_repo_key(raw);
         if ck.is_empty() {
             None
         } else {
             Some(format!("path:{ck}"))
         }
     } else {
-        Some(format!("name:{}", trimmed.to_ascii_lowercase()))
+        Some(format!("name:{}", raw.trim().to_ascii_lowercase()))
     }
 }
 
-/// M36-05: Shared canonical provider-direction, broadcast, and chronological age predicate used
-/// by BOTH immediate reply ack (`ack_replied_peer_messages_for_thread_at`) AND background sweep
-/// (`sweep_replied_peer_messages`) so both paths enforce 100% identical semantics!
+/// M36-05 + M37-05: Shared canonical provider-direction, broadcast, and strict chronological
+/// predicate used by BOTH immediate reply ack AND background sweep:
+/// - Enforces exact canonical peer allowlist & rejects canonical self-replies (`openai -> codex`)
+/// - Fails CLOSED (`false`) if `require_timestamps` is true and either timestamp fails RFC3339 parse
+/// - Resolves equal timestamps deterministically (`msg_id < reply_id`) so opposing equal-timestamp
+///   messages can NEVER mutually acknowledge each other!
+#[allow(clippy::too_many_arguments)]
 pub fn peer_reply_matches_message(
     replier: &str,
     recipient: &str,
@@ -384,6 +387,9 @@ pub fn peer_reply_matches_message(
     msg_to: &str,
     reply_dt_opt: Option<chrono::DateTime<Utc>>,
     msg_dt_opt: Option<chrono::DateTime<Utc>>,
+    require_timestamps: bool,
+    reply_id_opt: Option<&str>,
+    msg_id_opt: Option<&str>,
 ) -> bool {
     let Some(r_from) = canonical_peer_provider(replier) else {
         return false;
@@ -403,9 +409,33 @@ pub fn peer_reply_matches_message(
     if !(from_ok && to_ok) {
         return false;
     }
-    match (reply_dt_opt, msg_dt_opt) {
-        (Some(r_dt), Some(m_dt)) => m_dt <= r_dt,
-        _ => true,
+    if require_timestamps {
+        let (Some(r_dt), Some(m_dt)) = (reply_dt_opt, msg_dt_opt) else {
+            return false;
+        };
+        if m_dt < r_dt {
+            true
+        } else if m_dt == r_dt {
+            match (msg_id_opt, reply_id_opt) {
+                (Some(mid), Some(rid)) => mid < rid,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else if let (Some(r_dt), Some(m_dt)) = (reply_dt_opt, msg_dt_opt) {
+        if m_dt < r_dt {
+            true
+        } else if m_dt == r_dt {
+            match (msg_id_opt, reply_id_opt) {
+                (Some(mid), Some(rid)) => mid < rid,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        true
     }
 }
 
@@ -444,9 +474,9 @@ pub struct ExpiredSpawnedSession {
     pub revoked_msg_ids: Vec<String>,
 }
 
-/// H36-01 + M36-07: Durable record of observed checkout directories distinguishing historically
-/// independent Git checkout roots (`had_own_git_root == true`) from ordinary working subdirectories
-/// across lease expiries, session failures, and daemon restarts!
+/// H36-01 + H37-01 + M36-07: Durable record of observed checkout directories distinguishing
+/// historically independent Git checkout roots (`had_own_git_root == true`) from ordinary working
+/// subdirectories AND retaining ALL historical display aliases (`known_checkout_aliases`)!
 #[derive(Debug, Clone)]
 pub struct KnownCheckoutRecord {
     pub raw_norm: String,
@@ -454,13 +484,16 @@ pub struct KnownCheckoutRecord {
     pub display_name: Option<String>,
     pub had_own_git_root: bool,
     pub checkout_canon_key: String,
+    pub aliases: Vec<String>,
 }
 
-/// M36-01 + M36-02 + M36-03: Atomic collection-time validation result for queued Relay dispatches.
+/// M36-01 + M36-02 + M36-03 + H37-03: Atomic collection-time claim & validation result for queued
+/// Relay dispatches.
 #[derive(Debug, Clone)]
 pub enum QueuedDispatchCheckResult {
     Valid(SpawnedSession),
     NoLongerQueued,
+    AlreadyClaimed,
     Invalidated {
         session: SpawnedSession,
         checkout_canon_key: String,
@@ -484,13 +517,16 @@ pub enum SessionTransitionActor {
     InternalDaemon,
 }
 
-/// CL-L33-02 + M33-02: Typed session lifecycle error for unambiguous HTTP status mapping.
+/// CL-L33-02 + M33-02 + H37-02 + H37-03: Typed session lifecycle error for unambiguous HTTP mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTransitionError {
     NotFound(String),
     InvalidStatus(String),
     IllegalTransition { id: String, from: String, to: String },
     ExternallyUnmanaged { id: String, mode: String },
+    ClaimConflict { id: String, detail: String },
+    ExternalSessionConflict { id: String, existing: String, attempted: String },
+    CheckoutInvalidated { id: String, repo_path: String },
     Database(String),
 }
 
@@ -505,6 +541,17 @@ impl std::fmt::Display for SessionTransitionError {
             Self::ExternallyUnmanaged { id, mode } => write!(
                 f,
                 "Sessão `{id}` (`{mode}`) é gerenciada internamente pelo daemon Equinox e não aceita ACK externo."
+            ),
+            Self::ClaimConflict { id, detail } => {
+                write!(f, "Conflito de posse/claim na sessão `{id}`: {detail}")
+            }
+            Self::ExternalSessionConflict { id, existing, attempted } => write!(
+                f,
+                "Sessão `{id}` já possui conversa externa `{existing}` e recusa substituição por `{attempted}`."
+            ),
+            Self::CheckoutInvalidated { id, repo_path } => write!(
+                f,
+                "Checkout `{repo_path}` da sessão `{id}` foi invalidado ou perdeu integridade Git."
             ),
             Self::Database(msg) => write!(f, "Erro de banco de dados na transição de sessão: {msg}"),
         }
@@ -543,6 +590,10 @@ pub struct SpawnedSession {
     /// internal watchdog delivery path (pre-Cycle 33 / legacy HTTP rows default to `false`!).
     #[serde(default)]
     pub delivery_trusted: bool,
+    /// H37-03: Exclusive atomic Relay claim token minted at collection time so concurrent
+    /// collectors can NEVER execute the same queued mission twice!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1093,7 +1144,9 @@ impl Db {
                 kind TEXT NOT NULL DEFAULT 'note',
                 session_outcome TEXT,
                 status TEXT NOT NULL DEFAULT 'unread',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                checkout_canon_key TEXT,
+                checkout_requires_git INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS spawned_sessions (
@@ -1117,7 +1170,10 @@ impl Db {
                 delivery_trusted INTEGER NOT NULL DEFAULT 0,
                 state_updated_at TEXT,
                 checkout_canon_key TEXT,
-                checkout_requires_git INTEGER
+                checkout_requires_git INTEGER,
+                claim_token TEXT,
+                claim_expires_at TEXT,
+                spawn_notification_msg_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS known_checkouts (
@@ -1127,6 +1183,12 @@ impl Db {
                 had_own_git_root INTEGER NOT NULL DEFAULT 0,
                 checkout_canon_key TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS known_checkout_aliases (
+                raw_norm TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                PRIMARY KEY (raw_norm, alias)
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -1324,11 +1386,16 @@ impl Db {
             "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
             "ALTER TABLE agent_messages ADD COLUMN session_outcome TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN checkout_canon_key TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN checkout_requires_git INTEGER",
             "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT",
             "ALTER TABLE spawned_sessions ADD COLUMN checkout_canon_key TEXT",
             "ALTER TABLE spawned_sessions ADD COLUMN checkout_requires_git INTEGER",
+            "ALTER TABLE spawned_sessions ADD COLUMN claim_token TEXT",
+            "ALTER TABLE spawned_sessions ADD COLUMN claim_expires_at TEXT",
+            "ALTER TABLE spawned_sessions ADD COLUMN spawn_notification_msg_id TEXT",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -1371,11 +1438,15 @@ impl Db {
             drop(stmt);
             let now_iso = Utc::now().to_rfc3339();
             for (rp, proj, stored_ck, stored_rg) in rows {
-                Self::upsert_known_checkout_conn(&conn, &rp, Some(&proj));
+                let _ = Self::upsert_known_checkout_conn(&conn, &rp, Some(&proj));
+                // M37-02 + CL-L37-02: ONLY latch `had_own_git_root = 1` from persisted session
+                // history when `checkout_requires_git == Some(1)` (EXPLICITLY confirmed Git!).
+                // Legacy NULL rows keep `had_own_git_root = 0` so standalone non-Git directories
+                // are NEVER falsely promoted to permanent historical Git roots!
                 let raw_norm = crate::config::normalize_raw_dir_identity(&rp);
                 if !raw_norm.is_empty()
                     && stored_ck.as_deref() == Some(raw_norm.as_str())
-                    && stored_rg.unwrap_or(1) != 0
+                    && stored_rg == Some(1)
                 {
                     let _ = conn.execute(
                         "UPDATE known_checkouts
@@ -1398,7 +1469,7 @@ impl Db {
                     .unwrap_or_default();
                 drop(stmt);
                 for rp in paths {
-                    Self::upsert_known_checkout_conn(&conn, &rp, None);
+                    let _ = Self::upsert_known_checkout_conn(&conn, &rp, None);
                 }
             }
         }
@@ -1643,8 +1714,9 @@ impl Db {
 
     pub fn insert_work_order(&self, wo: &WorkOrder) -> Result<()> {
         let files_json = serde_json::to_string(&wo.files_hint)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO work_orders (
                 id, title, spec, repo_path, files_hint, verify_cmd, use_worktree,
                 worktree_path, branch_name, requested_by, assigned_engine, escalate_to,
@@ -1693,42 +1765,102 @@ impl Db {
                 wo.finished_at
             ],
         )?;
-        Self::upsert_known_checkout_conn(&conn, &wo.repo_path, None);
+        Self::upsert_known_checkout_conn(&tx, &wo.repo_path, None)?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// H36-01 + M36-07: Durably records an observed checkout directory in `known_checkouts`,
-    /// monotonically latching `had_own_git_root = 1` (and preserving its original `checkout_canon_key`)
-    /// whenever a directory was ever observed as its own Git checkout root!
+    fn insert_known_checkout_alias_conn(
+        conn: &rusqlite::Connection,
+        raw_norm: &str,
+        alias: &str,
+    ) -> rusqlite::Result<()> {
+        let a = alias.trim();
+        if raw_norm.is_empty()
+            || a.is_empty()
+            || a.eq_ignore_ascii_case("global")
+            || a.contains('/')
+            || a.contains('\\')
+        {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO known_checkout_aliases (raw_norm, alias) VALUES (?1, ?2)",
+            params![raw_norm, a],
+        )?;
+        Ok(())
+    }
+
+    /// H36-01 + H37-01 + M36-07 + M37-03: Durably and FAIL-CLOSED records an observed checkout
+    /// directory in `known_checkouts` + `known_checkout_aliases`:
+    /// - When a subdirectory (e.g. `/P/C/src`) sits inside an independent Git root (`/P/C`),
+    ///   ALSO persists `/P/C` itself with `had_own_git_root = 1` so descendant-only registrations
+    ///   NEVER lose their historical checkout root if `/P/C/.git` disappears!
+    /// - Preserves historical `checkout_canon_key` monotonically (never overwrites with a collapsed
+    ///   ancestor key when `excluded.had_own_git_root = 0`)!
+    /// - Appends ALL historical display/basename aliases into `known_checkout_aliases` without
+    ///   overwriting prior aliases!
+    /// - Propagates SQLite errors to the enclosing transaction!
     fn upsert_known_checkout_conn(
         conn: &rusqlite::Connection,
         repo_path: &str,
         display_name: Option<&str>,
-    ) {
+    ) -> rusqlite::Result<()> {
         let p = std::path::Path::new(repo_path);
         if repo_path.trim().is_empty() || !p.is_absolute() {
-            return;
+            return Ok(());
         }
         let raw_norm = crate::config::normalize_raw_dir_identity(repo_path);
         if raw_norm.is_empty() {
-            return;
+            return Ok(());
         }
         let git_root_opt = crate::config::resolve_git_toplevel_path(p);
-        let is_own_git_root = git_root_opt
+        let root_norm_opt = git_root_opt
             .as_ref()
-            .map(|r| crate::config::normalize_raw_dir_identity(&r.to_string_lossy()) == raw_norm)
-            .unwrap_or(false);
+            .map(|r| crate::config::normalize_raw_dir_identity(&r.to_string_lossy()));
+        let is_own_git_root = root_norm_opt.as_deref() == Some(raw_norm.as_str());
+        let now_iso = Utc::now().to_rfc3339();
+
+        // H37-01-A: If observing a subdirectory of an independent Git checkout (e.g. `/P/C/src`
+        // inside `/P/C`), durably record the authoritative Git root `/P/C` with `had_own_git_root=1`!
+        if let (Some(git_root), Some(root_norm)) = (git_root_opt.as_ref(), root_norm_opt.as_ref()) {
+            if !is_own_git_root && !root_norm.is_empty() {
+                let root_str = git_root.to_string_lossy().into_owned();
+                let root_ck = crate::config::canonical_repo_key(&root_str);
+                if !root_ck.is_empty() {
+                    conn.execute(
+                        "INSERT INTO known_checkouts (raw_norm, repo_path, display_name, had_own_git_root, checkout_canon_key, updated_at)
+                         VALUES (?1, ?2, NULL, 1, ?3, ?4)
+                         ON CONFLICT(raw_norm) DO UPDATE SET
+                             repo_path = excluded.repo_path,
+                             had_own_git_root = 1,
+                             checkout_canon_key = excluded.checkout_canon_key,
+                             updated_at = excluded.updated_at",
+                        params![root_norm, root_str, root_ck, now_iso],
+                    )?;
+                    if let Some(fname) = git_root.file_name().and_then(|s| s.to_str()) {
+                        Self::insert_known_checkout_alias_conn(conn, root_norm, fname)?;
+                    }
+                    if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+                        Self::insert_known_checkout_alias_conn(conn, root_norm, dn)?;
+                    }
+                }
+            }
+        }
+
         let had_own: i64 = if is_own_git_root { 1 } else { 0 };
-        let canon_key = crate::config::canonical_repo_key(repo_path);
+        let canon_key = match git_root_opt.as_ref() {
+            Some(r) => crate::config::canonical_repo_key(&r.to_string_lossy()),
+            None => crate::config::canonical_repo_key(repo_path),
+        };
         if canon_key.is_empty() {
-            return;
+            return Ok(());
         }
         let clean_display = display_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let now_iso = Utc::now().to_rfc3339();
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO known_checkouts (raw_norm, repo_path, display_name, had_own_git_root, checkout_canon_key, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(raw_norm) DO UPDATE SET
@@ -1736,24 +1868,46 @@ impl Db {
                      WHEN known_checkouts.had_own_git_root = 1 AND excluded.had_own_git_root = 0 THEN known_checkouts.repo_path
                      ELSE excluded.repo_path
                  END,
-                 display_name = COALESCE(excluded.display_name, known_checkouts.display_name),
+                 display_name = COALESCE(known_checkouts.display_name, excluded.display_name),
                  had_own_git_root = MAX(known_checkouts.had_own_git_root, excluded.had_own_git_root),
                  checkout_canon_key = CASE
-                     WHEN known_checkouts.had_own_git_root = 1 AND excluded.had_own_git_root = 0 THEN known_checkouts.checkout_canon_key
+                     WHEN known_checkouts.checkout_canon_key != '' AND excluded.had_own_git_root = 0 THEN known_checkouts.checkout_canon_key
                      ELSE excluded.checkout_canon_key
                  END,
                  updated_at = excluded.updated_at",
             params![raw_norm, repo_path, clean_display, had_own, canon_key, now_iso],
-        );
+        )?;
+        // H37-01-B: Persist ALL historical display/basename aliases append-only for checkout roots!
+        if is_own_git_root || raw_norm == canon_key {
+            if let Some(ref dn) = clean_display {
+                Self::insert_known_checkout_alias_conn(conn, &raw_norm, dn)?;
+            }
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                Self::insert_known_checkout_alias_conn(conn, &raw_norm, fname)?;
+            }
+        }
+        Ok(())
     }
 
-    pub fn record_known_checkout(&self, repo_path: &str, display_name: Option<&str>) {
+    pub fn record_known_checkout(&self, repo_path: &str, display_name: Option<&str>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        Self::upsert_known_checkout_conn(&conn, repo_path, display_name);
+        Self::upsert_known_checkout_conn(&conn, repo_path, display_name)?;
+        Ok(())
     }
 
     pub fn list_known_checkouts(&self) -> Result<Vec<KnownCheckoutRecord>> {
         let conn = self.conn.lock().unwrap();
+        let mut alias_map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        {
+            let mut astmt =
+                conn.prepare("SELECT raw_norm, alias FROM known_checkout_aliases ORDER BY alias ASC")?;
+            let arows = astmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for pair in arows {
+                let (rn, al) = pair?;
+                alias_map.entry(rn).or_default().push(al);
+            }
+        }
         let mut stmt = conn.prepare(
             "SELECT raw_norm, repo_path, display_name, COALESCE(had_own_git_root, 0), checkout_canon_key
              FROM known_checkouts
@@ -1761,17 +1915,25 @@ impl Db {
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let raw_norm: String = r.get(0)?;
+                let display_name: Option<String> = r.get(2)?;
                 let had_i: i64 = r.get(3).unwrap_or(0);
+                let mut aliases = alias_map.remove(&raw_norm).unwrap_or_default();
+                if let Some(ref dn) = display_name {
+                    if !aliases.iter().any(|a| a.eq_ignore_ascii_case(dn)) {
+                        aliases.push(dn.clone());
+                    }
+                }
                 Ok(KnownCheckoutRecord {
-                    raw_norm: r.get(0)?,
+                    raw_norm,
                     repo_path: r.get(1)?,
-                    display_name: r.get(2)?,
+                    display_name,
                     had_own_git_root: had_i != 0,
                     checkout_canon_key: r.get(4)?,
+                    aliases,
                 })
             })?
-            .filter_map(|x| x.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -3464,7 +3626,7 @@ impl Db {
             acquired.push(cand);
         }
         for l in &acquired {
-            Self::upsert_known_checkout_conn(&tx, &l.repo_path, None);
+            Self::upsert_known_checkout_conn(&tx, &l.repo_path, None)?;
         }
         tx.commit()?;
         Ok((acquired, conflicts))
@@ -3472,8 +3634,9 @@ impl Db {
 
     #[allow(dead_code)]
     pub fn insert_file_lease(&self, lease: &AgentFileLease) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO agent_file_leases (id, repo_path, file_pattern, is_literal, holder_provider, holder_session, reason, expires_at, created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
@@ -3488,7 +3651,8 @@ impl Db {
                 lease.created_at
             ],
         )?;
-        Self::upsert_known_checkout_conn(&conn, &lease.repo_path, None);
+        Self::upsert_known_checkout_conn(&tx, &lease.repo_path, None)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3497,12 +3661,39 @@ impl Db {
         Ok(conn.execute("DELETE FROM agent_file_leases WHERE id = ?1", params![id])? > 0)
     }
 
+    /// CL-L37-03 + H37-02: Captures `(checkout_canon_key, checkout_requires_git)` atomically from
+    /// ONE `resolve_git_toplevel_path` snapshot so there is zero microsecond TOCTOU between them!
+    fn snapshot_checkout_identity(path_raw: &str) -> (String, i64) {
+        let p = std::path::Path::new(path_raw);
+        match crate::config::resolve_git_toplevel_path(p) {
+            Some(root) => {
+                let root_s = root.to_string_lossy().into_owned();
+                let ck = crate::config::normalize_raw_dir_identity(&root_s);
+                let effective = if ck.is_empty() {
+                    crate::config::canonical_repo_key(path_raw)
+                } else {
+                    ck
+                };
+                (effective, 1)
+            }
+            None => (crate::config::canonical_repo_key(path_raw), 0),
+        }
+    }
+
     pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let outcome_str = msg.session_outcome.map(|o| o.as_str());
+        let (msg_ck, msg_rg) = if msg.project.contains('/') || msg.project.contains('\\') {
+            let (ck, rg) = Self::snapshot_checkout_identity(&msg.project);
+            (if ck.is_empty() { None } else { Some(ck) }, Some(rg))
+        } else {
+            (None, None)
+        };
         conn.execute(
-            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO agent_messages (
+                id, from_provider, to_provider, project, subject, body, thread_id,
+                kind, session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 msg.id,
                 msg.from_provider,
@@ -3514,7 +3705,9 @@ impl Db {
                 msg.kind.as_str(),
                 outcome_str,
                 msg.status,
-                msg.created_at
+                msg.created_at,
+                msg_ck,
+                msg_rg
             ],
         )?;
         Ok(())
@@ -3615,6 +3808,131 @@ impl Db {
             .filter_map(|x| x.ok())
             .collect();
         Ok(rows)
+    }
+
+    /// M37-05 + H37-02: Unbounded unread message scan for background sweep returning persisted
+    /// `(checkout_canon_key, checkout_requires_git)` alongside each unread message so tasks behind
+    /// 120+ newer rows are NEVER invisible AND checkout-collapse protection matches immediate ack!
+    pub fn list_unread_agent_messages_for_sweep(
+        &self,
+    ) -> Result<Vec<(AgentMessage, Option<String>, Option<bool>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind,
+                    session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
+             FROM agent_messages
+             WHERE status = 'unread'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let m = Self::row_to_agent_message(r)?;
+                let ck: Option<String> = r.get(11).unwrap_or(None);
+                let rg: Option<i64> = r.get(12).unwrap_or(None);
+                Ok((m, ck, rg.map(|v| v != 0)))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    /// M37-05: Fetches peer replies for background sweep without capping away unread tasks behind
+    /// 120 newer rows.
+    pub fn list_peer_replies_for_sweep(&self) -> Result<Vec<AgentMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind,
+                    session_outcome, status, created_at
+             FROM agent_messages
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_agent_message)?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    /// H37-02: Checks whether a path-addressed message still belongs to its original checkout
+    /// (failing closed if a nested checkout collapsed into its parent!) and matches `reply_pk`!
+    fn message_checkout_matches_reply_conn(
+        conn: &rusqlite::Connection,
+        msg_proj: &str,
+        msg_ck_opt: Option<&str>,
+        msg_rg_opt: Option<bool>,
+        reply_pk: &str,
+    ) -> bool {
+        let msg_is_path = msg_proj.contains('/') || msg_proj.contains('\\');
+        if !msg_is_path {
+            return canonical_reply_project_key(msg_proj)
+                .map(|mpk| mpk == reply_pk)
+                .unwrap_or(false);
+        }
+        if let Some(persisted_ck) = msg_ck_opt.filter(|s| !s.trim().is_empty()) {
+            if !crate::config::validate_persisted_session_checkout(
+                msg_proj,
+                Some(persisted_ck),
+                msg_rg_opt,
+            ) {
+                return false;
+            }
+            return format!("path:{persisted_ck}") == reply_pk;
+        }
+        // Legacy message without persisted checkout columns: validate live integrity AND reject if
+        // `known_checkouts` knows this path (or an ancestor) was an invalidated historical root!
+        let p = std::path::Path::new(msg_proj);
+        if !crate::config::validate_checkout_git_integrity(p) {
+            return false;
+        }
+        let raw_norm = crate::config::normalize_raw_dir_identity(msg_proj);
+        if !raw_norm.is_empty() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT raw_norm, repo_path, had_own_git_root, checkout_canon_key FROM known_checkouts",
+            ) {
+                let rows: Vec<(String, String, i64, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .ok()
+                    .map(|it| it.filter_map(|x| x.ok()).collect())
+                    .unwrap_or_default();
+                for (kn_raw, kn_rp, kn_own, kn_ck) in rows {
+                    let same_or_desc = raw_norm == kn_raw
+                        || raw_norm
+                            .strip_prefix(&kn_raw)
+                            .map(|rest| rest.starts_with('/'))
+                            .unwrap_or(false);
+                    if !same_or_desc {
+                        continue;
+                    }
+                    let kp = std::path::Path::new(&kn_rp);
+                    let live_root = crate::config::resolve_git_toplevel_path(kp)
+                        .map(|r| crate::config::normalize_raw_dir_identity(&r.to_string_lossy()));
+                    let invalidated = !kp.is_dir()
+                        || !crate::config::validate_checkout_git_integrity(kp)
+                        || (kn_own != 0 && live_root.as_deref() != Some(kn_raw.as_str()))
+                        || (kn_own == 0
+                            && !kn_ck.is_empty()
+                            && kn_ck != kn_raw
+                            && crate::config::canonical_repo_key(&kn_rp) != kn_ck);
+                    if invalidated {
+                        return false;
+                    }
+                }
+            }
+        }
+        canonical_reply_project_key(msg_proj)
+            .map(|mpk| mpk == reply_pk)
+            .unwrap_or(false)
+    }
+
+    pub fn message_checkout_matches_reply_pk(
+        &self,
+        msg_proj: &str,
+        msg_ck_opt: Option<&str>,
+        msg_rg_opt: Option<bool>,
+        reply_pk: &str,
+    ) -> bool {
+        let conn = self.conn.lock().unwrap();
+        Self::message_checkout_matches_reply_conn(&conn, msg_proj, msg_ck_opt, msg_rg_opt, reply_pk)
     }
 
     pub fn mark_agent_message_status(&self, id: &str, status: &str) -> Result<bool> {
@@ -3796,7 +4114,17 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         };
-        if !peer_reply_matches_message(replier, recipient, &msg_from, &msg_to, None, None) {
+        if !peer_reply_matches_message(
+            replier,
+            recipient,
+            &msg_from,
+            &msg_to,
+            None,
+            None,
+            false,
+            None,
+            Some(msg_id),
+        ) {
             tx.rollback()?;
             return Ok(false);
         }
@@ -3808,8 +4136,9 @@ impl Db {
         Ok(updated > 0)
     }
 
-    /// M30-03 + M30-04 + M31-03 + M31-04 + M35-02 + M35-04 + M36-05: Atomic thread-, provider-,
-    /// checkout-, and timestamp-qualified acknowledgement inside ONE `BEGIN IMMEDIATE` transaction.
+    /// M30-03 + M30-04 + M31-03 + M31-04 + M35-02 + M35-04 + M36-05 + H37-02 + M37-05:
+    /// Atomic thread-, provider-, checkout-, and timestamp-qualified acknowledgement inside ONE
+    /// `BEGIN IMMEDIATE` transaction.
     #[cfg(test)]
     pub fn ack_replied_peer_messages_for_thread(
         &self,
@@ -3818,7 +4147,9 @@ impl Db {
         project: &str,
         thread_id: Option<&str>,
     ) -> Result<usize> {
-        self.ack_replied_peer_messages_for_thread_at(replier, recipient, project, thread_id, None)
+        self.ack_replied_peer_messages_for_thread_at(
+            replier, recipient, project, thread_id, None, None,
+        )
     }
 
     pub fn ack_replied_peer_messages_for_thread_at(
@@ -3828,6 +4159,7 @@ impl Db {
         project: &str,
         thread_id: Option<&str>,
         reply_created_at: Option<&str>,
+        reply_msg_id: Option<&str>,
     ) -> Result<usize> {
         let Some(r_from) = canonical_peer_provider(replier) else {
             return Ok(0);
@@ -3842,9 +4174,14 @@ impl Db {
         {
             return Ok(0);
         }
-        let reply_cutoff_dt = reply_created_at
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+        let require_ts = reply_created_at.is_some();
+        let reply_cutoff_dt = match reply_created_at {
+            Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
+                Ok(dt) => Some(dt.with_timezone(&Utc)),
+                Err(_) => return Ok(0), // M37-05: Fail closed on malformed reply timestamp!
+            },
+            None => None,
+        };
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -3879,6 +4216,9 @@ impl Db {
                             &msg_to,
                             reply_cutoff_dt,
                             msg_dt,
+                            require_ts,
+                            reply_msg_id,
+                            Some(mid.as_str()),
                         ) {
                             updated += tx.execute(
                                 "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
@@ -3897,15 +4237,26 @@ impl Db {
             SessionAckScope::ProjectFallback => {}
         }
 
-        // Ordinary peer-to-peer reply: share `canonical_reply_project_key` and
-        // `peer_reply_matches_message` with background sweep so both paths behave 100% identically!
+        // H37-02 + M37-05: Ordinary peer-to-peer fallback shares `canonical_reply_project_key`,
+        // `peer_reply_matches_message`, synthetic-subject exclusion, AND persisted checkout-collapse
+        // protection with background sweep!
         let Some(reply_pk) = canonical_reply_project_key(project) else {
             tx.rollback()?;
             return Ok(0);
         };
-        let candidates: Vec<(String, String, String, String, String)> = {
+        let candidates: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+        )> = {
             let mut stmt = tx.prepare(
-                "SELECT id, from_provider, to_provider, project, created_at
+                "SELECT id, from_provider, to_provider, project, subject, created_at,
+                        checkout_canon_key, checkout_requires_git
                  FROM agent_messages
                  WHERE status = 'unread'",
             )?;
@@ -3917,6 +4268,9 @@ impl Db {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6).unwrap_or(None),
+                        r.get::<_, Option<i64>>(7).unwrap_or(None),
                     ))
                 })?
                 .filter_map(|x| x.ok())
@@ -3925,7 +4279,13 @@ impl Db {
         };
 
         let mut updated = 0usize;
-        for (mid, msg_from, msg_to, msg_proj, msg_created_at) in candidates {
+        for (mid, msg_from, msg_to, msg_proj, msg_subject, msg_created_at, msg_ck, msg_rg) in
+            candidates
+        {
+            // H37-02: Never let ordinary project-fallback replies ack synthetic `[Spawn ...]` notices!
+            if crate::master_relay::is_synthetic_dispatch_subject(&msg_subject) {
+                continue;
+            }
             let msg_dt = chrono::DateTime::parse_from_rfc3339(&msg_created_at)
                 .ok()
                 .map(|dt| dt.with_timezone(&Utc));
@@ -3936,13 +4296,19 @@ impl Db {
                 &msg_to,
                 reply_cutoff_dt,
                 msg_dt,
+                require_ts,
+                reply_msg_id,
+                Some(mid.as_str()),
             ) {
                 continue;
             }
-            let matched = canonical_reply_project_key(&msg_proj)
-                .map(|mpk| mpk == reply_pk)
-                .unwrap_or(false);
-            if matched {
+            if Self::message_checkout_matches_reply_conn(
+                &tx,
+                &msg_proj,
+                msg_ck.as_deref(),
+                msg_rg.map(|v| v != 0),
+                &reply_pk,
+            ) {
                 updated += tx.execute(
                     "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
                     params![mid],
@@ -3953,45 +4319,77 @@ impl Db {
         Ok(updated)
     }
 
-    /// L35-02 + L36-01: Atomically retires ONLY the exact synthetic `[Spawn {session_id}] ...`
-    /// inbox notification when an uncollected or pre-launch-failed session is revoked!
+    /// L35-02 + L36-01 + L37-01 + CL-L37-01: Atomically retires ONLY the exact persisted
+    /// `spawn_notification_msg_id` row (zero LIKE `_` wildcard or case-folding!), with an exact
+    /// case-sensitive `SUBSTR` byte-prefix fallback ONLY for legacy pre-Cycle 38 rows!
     fn retire_spawn_notifications_tx(
         tx: &rusqlite::Transaction<'_>,
         session_id: &str,
     ) -> rusqlite::Result<usize> {
-        let exact_prefix = format!("[Spawn {session_id}] %");
+        let notif_id_opt: Option<String> = tx
+            .query_row(
+                "SELECT spawn_notification_msg_id FROM spawned_sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(notif_id) = notif_id_opt {
+            return tx.execute(
+                "UPDATE agent_messages
+                 SET status = 'read'
+                 WHERE id = ?1 AND status = 'unread'",
+                params![notif_id],
+            );
+        }
+        let exact_prefix = format!("[Spawn {session_id}] ");
+        let prefix_chars = exact_prefix.chars().count() as i64;
         tx.execute(
             "UPDATE agent_messages
              SET status = 'read'
              WHERE thread_id = ?1
                AND status = 'unread'
-               AND subject LIKE ?2",
-            params![session_id, exact_prefix],
+               AND SUBSTR(subject, 1, ?3) = ?2",
+            params![session_id, exact_prefix, prefix_chars],
         )
     }
 
-    fn session_requires_git_flag(repo_path: &str) -> i64 {
-        if crate::config::resolve_git_toplevel_path(std::path::Path::new(repo_path)).is_some() {
-            1
-        } else {
-            0
+    /// M37-06: Verifies inside `BEGIN IMMEDIATE` that every message in a trusted delivery batch
+    /// STILL exists with `status = 'unread'` before committing a new autonomous session!
+    fn all_delivered_messages_still_unread_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delivered_msg_ids: &[String],
+    ) -> rusqlite::Result<bool> {
+        for mid in delivered_msg_ids {
+            let status_opt: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM agent_messages WHERE id = ?1",
+                    params![mid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if status_opt.as_deref() != Some("unread") {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     pub fn insert_spawned_session(&self, s: &SpawnedSession) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let checkout_ck = crate::config::canonical_repo_key(&s.repo_path);
-        let requires_git = Self::session_requires_git_flag(&s.repo_path);
-        conn.execute(
+        let (checkout_ck, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
+        tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
                 created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
-                state_updated_at, checkout_canon_key, checkout_requires_git
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                state_updated_at, checkout_canon_key, checkout_requires_git, claim_token
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 s.id,
                 s.target_provider,
@@ -4013,17 +4411,20 @@ impl Db {
                 trusted,
                 state_ts,
                 checkout_ck,
-                requires_git
+                requires_git,
+                s.claim_token
             ],
         )?;
-        Self::upsert_known_checkout_conn(&conn, &s.repo_path, Some(&s.project));
+        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// L36-01 + M31-07: Atomically checks active conflicts (unless `allow_parallel`), inserts the
-    /// queued `spawned_sessions` row, inserts its synthetic `[Spawn {sid}]` `agent_messages`
-    /// notification, AND records durable `known_checkouts` inside ONE `BEGIN IMMEDIATE` transaction
-    /// so a fast Relay revocation can NEVER race ahead of notification insertion!
+    /// L36-01 + M31-07 + M37-03 + M37-06 + M37-07 + L37-01: Atomically checks active conflicts
+    /// (unless `allow_parallel`), verifies every trusted delivered message STILL remains `'unread'`,
+    /// inserts the queued `spawned_sessions` row WITH exact `spawn_notification_msg_id`, inserts
+    /// its `[Spawn {sid}]` notification with persisted checkout identity, AND records durable
+    /// `known_checkouts` (propagating errors!) inside ONE `BEGIN IMMEDIATE` transaction!
     pub fn insert_queued_session_with_notification_atomic(
         &self,
         s: &SpawnedSession,
@@ -4053,8 +4454,7 @@ impl Db {
             let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
                 let ck = stored_ck
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
                 !ck.is_empty() && ck == target_canon_key
@@ -4064,18 +4464,25 @@ impl Db {
                 return Ok(false);
             }
         }
+        if s.delivery_trusted
+            && !s.delivered_msg_ids.is_empty()
+            && !Self::all_delivered_messages_still_unread_tx(&tx, &s.delivered_msg_ids)?
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
         let delivered_json =
             serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let requires_git = Self::session_requires_git_flag(&s.repo_path);
+        let (_, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
         tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
                 created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted,
-                state_updated_at, checkout_canon_key, checkout_requires_git
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                state_updated_at, checkout_canon_key, checkout_requires_git, spawn_notification_msg_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 s.id,
                 s.target_provider,
@@ -4097,13 +4504,16 @@ impl Db {
                 trusted,
                 state_ts,
                 target_canon_key,
-                requires_git
+                requires_git,
+                spawn_msg.id
             ],
         )?;
         let outcome_str = spawn_msg.session_outcome.map(|o| o.as_str());
         tx.execute(
-            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO agent_messages (
+                id, from_provider, to_provider, project, subject, body, thread_id,
+                kind, session_outcome, status, created_at, checkout_canon_key, checkout_requires_git
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 spawn_msg.id,
                 spawn_msg.from_provider,
@@ -4115,18 +4525,19 @@ impl Db {
                 spawn_msg.kind.as_str(),
                 outcome_str,
                 spawn_msg.status,
-                spawn_msg.created_at
+                spawn_msg.created_at,
+                target_canon_key,
+                requires_git
             ],
         )?;
-        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project));
+        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// M31-07: Atomically checks for an existing active (`queued`|`running`|`dispatched_to_app`)
-    /// session targeting `(target_provider, target_canon_key)` AND inserts `s` inside one SQLite
-    /// `BEGIN IMMEDIATE` transaction — closing both in-process AND cross-process races between
-    /// watchdog auto-wake and manual `POST /api/orchestrator/spawn`!
+    /// M31-07 + M37-03 + M37-06 + M37-07: Atomically checks active conflicts, verifies every
+    /// trusted delivered message STILL remains `'unread'`, inserts `s`, AND durably records
+    /// `known_checkouts` inside ONE `BEGIN IMMEDIATE` transaction!
     pub fn insert_spawned_session_if_no_active_conflict(
         &self,
         s: &SpawnedSession,
@@ -4153,8 +4564,7 @@ impl Db {
         let has_conflict = existing_repos.iter().any(|(rp, stored_ck)| {
             let ck = stored_ck
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| crate::config::canonical_repo_key(rp));
             !ck.is_empty() && ck == target_canon_key
@@ -4163,10 +4573,16 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         }
+        if !s.delivered_msg_ids.is_empty()
+            && !Self::all_delivered_messages_still_unread_tx(&tx, &s.delivered_msg_ids)?
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
         let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
-        let requires_git = Self::session_requires_git_flag(&s.repo_path);
+        let (_, requires_git) = Self::snapshot_checkout_identity(&s.repo_path);
         tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
@@ -4198,7 +4614,7 @@ impl Db {
                 requires_git
             ],
         )?;
-        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project));
+        Self::upsert_known_checkout_conn(&tx, &s.repo_path, Some(&s.project))?;
         tx.commit()?;
         Ok(true)
     }
@@ -4267,7 +4683,7 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0)
+                        COALESCE(delivery_trusted, 0), claim_token
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 Self::row_to_spawned_session,
@@ -4297,7 +4713,8 @@ impl Db {
         tx.execute(
             "UPDATE spawned_sessions
              SET status = 'failed', output_summary = ?2, error = ?3, finished_at = ?4,
-                 delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?4
+                 delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?4,
+                 claim_token = NULL, claim_expires_at = NULL
              WHERE id = ?1",
             params![cur.id, cur.output_summary, cur.error, cur.finished_at],
         )?;
@@ -4362,13 +4779,14 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), checkout_canon_key, checkout_requires_git
+                        COALESCE(delivery_trusted, 0), claim_token,
+                        checkout_canon_key, checkout_requires_git
                  FROM spawned_sessions WHERE id = ?1",
                 params![tid],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(18).unwrap_or(None);
-                    let rg: Option<i64> = r.get(19).unwrap_or(None);
+                    let ck: Option<String> = r.get(19).unwrap_or(None);
+                    let rg: Option<i64> = r.get(20).unwrap_or(None);
                     Ok((s, ck, rg))
                 },
             )
@@ -4404,7 +4822,7 @@ impl Db {
             chrono::DateTime::parse_from_rfc3339(&cur.created_at),
         ) {
             (Ok(r_dt), Ok(s_dt)) => r_dt >= s_dt,
-            _ => true,
+            _ => false,
         };
         if !(target_matches && requester_matches && checkout_matches && reply_not_older) {
             tx.rollback()?;
@@ -4428,7 +4846,8 @@ impl Db {
         };
         tx.execute(
             "UPDATE spawned_sessions
-             SET status = ?2, output_summary = ?3, error = ?4, finished_at = ?5, state_updated_at = ?5
+             SET status = ?2, output_summary = ?3, error = ?4, finished_at = ?5, state_updated_at = ?5,
+                 claim_token = NULL, claim_expires_at = NULL
              WHERE id = ?1",
             params![cur.id, terminal_status, out_summary, err_val, reply_at_iso],
         )?;
@@ -4470,7 +4889,7 @@ impl Db {
                 },
             )
             .optional()?;
-        let Some((mode, live_status, target_provider, repo_path, created_at, started_at, state_updated_at, delivered_raw, persisted_ck)) =
+        let Some((mode, live_status, target_provider, _repo_path, created_at, started_at, state_updated_at, delivered_raw, persisted_ck)) =
             row_opt
         else {
             tx.rollback()?;
@@ -4523,7 +4942,8 @@ impl Db {
             tx.execute(
                 "UPDATE spawned_sessions
                  SET status = 'failed', error = ?2, finished_at = ?3, state_updated_at = ?3,
-                     delivered_msg_ids = '[]', delivery_trusted = 0
+                     delivered_msg_ids = '[]', delivery_trusted = 0,
+                     claim_token = NULL, claim_expires_at = NULL
                  WHERE id = ?1",
                 params![id, timeout_msg, now_iso],
             )?;
@@ -4531,15 +4951,17 @@ impl Db {
         } else {
             tx.execute(
                 "UPDATE spawned_sessions
-                 SET status = 'failed', error = ?2, finished_at = ?3, state_updated_at = ?3
+                 SET status = 'failed', error = ?2, finished_at = ?3, state_updated_at = ?3,
+                     claim_token = NULL, claim_expires_at = NULL
                  WHERE id = ?1",
                 params![id, timeout_msg, now_iso],
             )?;
         }
         tx.commit()?;
+        // M37-07: Preserve verbatim persisted key; NEVER recompute from potentially collapsed path!
         let effective_ck = persisted_ck
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| crate::config::canonical_repo_key(&repo_path));
+            .unwrap_or_default();
         Ok(Some(ExpiredSpawnedSession {
             id: id.to_string(),
             mode,
@@ -4550,13 +4972,16 @@ impl Db {
         }))
     }
 
-    /// M36-01 + M36-02 + M36-03: Collection-specific transactional validator requiring LIVE
-    /// `status == 'queued'` inside `BEGIN IMMEDIATE`!
-    /// - If the row was concurrently transitioned (`dispatched_to_app`, `running`, `succeeded`,
-    ///   `failed`), returns `NoLongerQueued` without touching it!
-    /// - If checkout integrity or persisted `checkout_canon_key` / `checkout_requires_git` fails,
-    ///   atomically invalidates `WHERE id = ?1 AND status = 'queued'`, revokes trust & IDs,
-    ///   retires `[Spawn {id}]`, and returns `Invalidated` with the persisted `checkout_canon_key`!
+    /// M36-01 + M36-02 + M36-03 + H37-03 + M37-07: Collection-specific transactional claim &
+    /// validation requiring LIVE `status == 'queued'` inside `BEGIN IMMEDIATE`!
+    /// - If concurrently transitioned (`dispatched_to_app`, `running`, `succeeded`, `failed`),
+    ///   returns `NoLongerQueued` without touching it!
+    /// - If actively claimed by another Relay collector (`claim_expires_at > now_iso`), returns
+    ///   `AlreadyClaimed` so concurrent collectors NEVER execute the same mission twice!
+    /// - If checkout integrity or persisted identity fails, atomically invalidates
+    ///   `WHERE id = ?1 AND status = 'queued'`, revokes trust & IDs, retires exact notification,
+    ///   and returns `Invalidated` with the verbatim persisted key (empty if legacy NULL)!
+    /// - If valid & claimable, atomically mints a unique `claim_token` with 90s lease expiry!
     pub fn collect_or_invalidate_queued_dispatch_atomic(
         &self,
         id: &str,
@@ -4569,18 +4994,20 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), checkout_canon_key, checkout_requires_git
+                        COALESCE(delivery_trusted, 0), claim_token,
+                        checkout_canon_key, checkout_requires_git, claim_expires_at
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(18).unwrap_or(None);
-                    let rg: Option<i64> = r.get(19).unwrap_or(None);
-                    Ok((s, ck, rg))
+                    let ck: Option<String> = r.get(19).unwrap_or(None);
+                    let rg: Option<i64> = r.get(20).unwrap_or(None);
+                    let exp: Option<String> = r.get(21).unwrap_or(None);
+                    Ok((s, ck, rg, exp))
                 },
             )
             .optional()?;
-        let Some((mut cur, persisted_ck, req_git_i)) = row_opt else {
+        let Some((mut cur, persisted_ck, req_git_i, claim_exp_opt)) = row_opt else {
             tx.rollback()?;
             return Ok(QueuedDispatchCheckResult::NoLongerQueued);
         };
@@ -4588,12 +5015,39 @@ impl Db {
             tx.rollback()?;
             return Ok(QueuedDispatchCheckResult::NoLongerQueued);
         }
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_iso)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let actively_claimed = cur.claim_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
+            && claim_exp_opt
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|exp| exp.with_timezone(&Utc) > now_dt)
+                .unwrap_or(false);
+        if actively_claimed {
+            tx.rollback()?;
+            return Ok(QueuedDispatchCheckResult::AlreadyClaimed);
+        }
+
         let valid = crate::config::validate_persisted_session_checkout(
             &cur.repo_path,
             persisted_ck.as_deref(),
             req_git_i.map(|v| v != 0),
         );
         if valid {
+            let new_token = format!("clm_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            let exp_iso = (now_dt + chrono::Duration::seconds(90)).to_rfc3339();
+            let claimed = tx.execute(
+                "UPDATE spawned_sessions
+                 SET claim_token = ?2, claim_expires_at = ?3
+                 WHERE id = ?1 AND status = 'queued'",
+                params![cur.id, new_token, exp_iso],
+            )?;
+            if claimed == 0 {
+                tx.rollback()?;
+                return Ok(QueuedDispatchCheckResult::NoLongerQueued);
+            }
+            cur.claim_token = Some(new_token);
             tx.commit()?;
             return Ok(QueuedDispatchCheckResult::Valid(cur));
         }
@@ -4607,11 +5061,13 @@ impl Db {
         cur.finished_at = Some(now_iso.to_string());
         cur.delivered_msg_ids.clear();
         cur.delivery_trusted = false;
+        cur.claim_token = None;
 
         let changed = tx.execute(
             "UPDATE spawned_sessions
              SET status = 'failed', output_summary = ?2, error = ?3, finished_at = ?4,
-                 state_updated_at = ?4, delivered_msg_ids = '[]', delivery_trusted = 0
+                 state_updated_at = ?4, delivered_msg_ids = '[]', delivery_trusted = 0,
+                 claim_token = NULL, claim_expires_at = NULL
              WHERE id = ?1 AND status = 'queued'",
             params![cur.id, cur.output_summary, cur.error, now_iso],
         )?;
@@ -4623,7 +5079,7 @@ impl Db {
         tx.commit()?;
         let effective_ck = persisted_ck
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| crate::config::canonical_repo_key(&cur.repo_path));
+            .unwrap_or_default();
         Ok(QueuedDispatchCheckResult::Invalidated {
             session: cur,
             checkout_canon_key: effective_ck,
@@ -4631,10 +5087,11 @@ impl Db {
         })
     }
 
-    /// M32-05 + M33-02 + M34-02 + M34-03 + M36-03 + CL-L33-01..02: Atomically validates execution
-    /// ownership, monotonic forward-only transitions, state-specific `state_updated_at` timestamps,
-    /// AND revokes undelivered authority if an uncollected `queued` session fails directly,
-    /// returning `(session, revoked_msg_ids, persisted_checkout_canon_key)`.
+    /// M32-05 + M33-02 + M34-02 + M34-03 + M36-03 + H37-02 + H37-03 + M37-07:
+    /// Atomically validates execution ownership, exclusive Relay `claim_token`, persisted checkout
+    /// identity for positive external transitions, immutable `external_session_id`, monotonic
+    /// forward-only transitions, and exact notification retirement!
+    #[allow(clippy::too_many_arguments)]
     pub fn transition_spawned_session_with_revoked(
         &self,
         id: &str,
@@ -4644,6 +5101,7 @@ impl Db {
         error: Option<String>,
         now_iso: &str,
         actor: SessionTransitionActor,
+        claim_token: Option<&str>,
     ) -> std::result::Result<(SpawnedSession, Vec<String>, String), SessionTransitionError> {
         let next_status = next_status_raw.trim().to_ascii_lowercase();
         if !matches!(
@@ -4656,26 +5114,31 @@ impl Db {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (mut cur, persisted_ck): (SpawnedSession, Option<String>) = tx
+        let (mut cur, persisted_ck, req_git_i, claim_exp_opt): (
+            SpawnedSession,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        ) = tx
             .query_row(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), checkout_canon_key
+                        COALESCE(delivery_trusted, 0), claim_token,
+                        checkout_canon_key, checkout_requires_git, claim_expires_at
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     let s = Self::row_to_spawned_session(r)?;
-                    let ck: Option<String> = r.get(18).unwrap_or(None);
-                    Ok((s, ck))
+                    let ck: Option<String> = r.get(19).unwrap_or(None);
+                    let rg: Option<i64> = r.get(20).unwrap_or(None);
+                    let exp: Option<String> = r.get(21).unwrap_or(None);
+                    Ok((s, ck, rg, exp))
                 },
             )
             .optional()?
             .ok_or_else(|| SessionTransitionError::NotFound(id.to_string()))?;
 
-        // M33-02: External HTTP ACKs may ONLY transition externally managed `antigravity_queue`
-        // sessions — daemon-managed `cli_autonomous` & `local_worker` sessions are owned solely
-        // by their internal execution tasks and watchdog timeout sweep!
         if actor == SessionTransitionActor::ExternalRelay && cur.mode != "antigravity_queue" {
             tx.rollback()?;
             return Err(SessionTransitionError::ExternallyUnmanaged {
@@ -4693,8 +5156,85 @@ impl Db {
             });
         }
 
+        if actor == SessionTransitionActor::ExternalRelay {
+            let now_dt = chrono::DateTime::parse_from_rfc3339(now_iso)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let claim_unexpired = claim_exp_opt
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|exp| exp.with_timezone(&Utc) > now_dt)
+                .unwrap_or(false);
+            let provided_tok = claim_token.filter(|t| !t.trim().is_empty());
+
+            if next_status != "failed" {
+                // H37-02: Positive external Relay transitions MUST verify persisted checkout identity!
+                if !crate::config::validate_persisted_session_checkout(
+                    &cur.repo_path,
+                    persisted_ck.as_deref(),
+                    req_git_i.map(|v| v != 0),
+                ) {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::CheckoutInvalidated {
+                        id: id.to_string(),
+                        repo_path: cur.repo_path,
+                    });
+                }
+                // H37-03: Require exclusive ownership (`claim_token`) before positive execution!
+                let Some(expected_tok) = cur.claim_token.as_deref().filter(|t| !t.trim().is_empty())
+                else {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::ClaimConflict {
+                        id: id.to_string(),
+                        detail: "Sessão não foi coletada/reivindicada via dispatch-queue antes do ACK.".into(),
+                    });
+                };
+                if provided_tok != Some(expected_tok) {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::ClaimConflict {
+                        id: id.to_string(),
+                        detail: "claim_token ausente ou divergente do coletor detentor da posse.".into(),
+                    });
+                }
+                if cur.status == "queued" && !claim_unexpired {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::ClaimConflict {
+                        id: id.to_string(),
+                        detail: "claim_token expirado — colete novamente via dispatch-queue.".into(),
+                    });
+                }
+                // H37-03: Reject overwriting an already-established external conversation ID!
+                if let (Some(ref existing), Some(ref attempted)) = (
+                    cur.external_session_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    external_session_id.as_deref().filter(|s| !s.trim().is_empty()),
+                ) {
+                    if existing != attempted {
+                        tx.rollback()?;
+                        return Err(SessionTransitionError::ExternalSessionConflict {
+                            id: id.to_string(),
+                            existing: (*existing).to_string(),
+                            attempted: (*attempted).to_string(),
+                        });
+                    }
+                }
+            } else if let Some(expected_tok) =
+                cur.claim_token.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                // Preserve reporting failure against invalidated/unclaimed checkouts, while blocking
+                // an unrelated collector from failing another collector's active unexpired claim!
+                if claim_unexpired && provided_tok != Some(expected_tok) {
+                    tx.rollback()?;
+                    return Err(SessionTransitionError::ClaimConflict {
+                        id: id.to_string(),
+                        detail: "Sessão possui claim ativo de outro coletor.".into(),
+                    });
+                }
+            }
+        }
+
         let status_changed = cur.status != next_status;
         let failed_before_collection = cur.status == "queued" && next_status == "failed";
+        let is_terminal = matches!(next_status.as_str(), "succeeded" | "failed");
         let revoked_ids = if failed_before_collection {
             let ids = cur.delivered_msg_ids.clone();
             cur.delivered_msg_ids.clear();
@@ -4714,8 +5254,9 @@ impl Db {
         if let Some(err) = error {
             cur.error = Some(err);
         }
-        if matches!(cur.status.as_str(), "succeeded" | "failed") {
+        if is_terminal {
             cur.finished_at = Some(now_iso.to_string());
+            cur.claim_token = None;
         } else if matches!(cur.status.as_str(), "running" | "dispatched_to_app")
             && cur.started_at.is_none()
         {
@@ -4727,7 +5268,8 @@ impl Db {
                 "UPDATE spawned_sessions
                  SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
                      started_at = ?6, finished_at = ?7,
-                     delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?8
+                     delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?8,
+                     claim_token = NULL, claim_expires_at = NULL
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -4741,6 +5283,24 @@ impl Db {
                 ],
             )?;
             let _ = Self::retire_spawn_notifications_tx(&tx, &cur.id)?;
+        } else if is_terminal {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                     started_at = ?6, finished_at = ?7, state_updated_at = ?8,
+                     claim_token = NULL, claim_expires_at = NULL
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.status,
+                    cur.external_session_id,
+                    cur.output_summary,
+                    cur.error,
+                    cur.started_at,
+                    cur.finished_at,
+                    now_iso
+                ],
+            )?;
         } else if status_changed {
             tx.execute(
                 "UPDATE spawned_sessions
@@ -4776,9 +5336,10 @@ impl Db {
             )?;
         }
         tx.commit()?;
+        // M37-07: Preserve verbatim persisted key; NEVER recompute from potentially collapsed path!
         let effective_ck = persisted_ck
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| crate::config::canonical_repo_key(&cur.repo_path));
+            .unwrap_or_default();
         Ok((cur, revoked_ids, effective_ck))
     }
 
@@ -4800,6 +5361,7 @@ impl Db {
             error,
             now_iso,
             actor,
+            None,
         )
         .map(|(sess, _, _)| sess)
     }
@@ -4808,6 +5370,7 @@ impl Db {
         let delivered_raw: String = r.get(16).unwrap_or_else(|_| "[]".into());
         let delivered_msg_ids: Vec<String> = serde_json::from_str(&delivered_raw).unwrap_or_default();
         let trusted_i: i64 = r.get(17).unwrap_or(0);
+        let claim_token: Option<String> = r.get(18).unwrap_or(None);
         Ok(SpawnedSession {
             id: r.get(0)?,
             target_provider: r.get(1)?,
@@ -4827,6 +5390,7 @@ impl Db {
             finished_at: r.get(15)?,
             delivered_msg_ids,
             delivery_trusted: trusted_i != 0,
+            claim_token,
         })
     }
 
@@ -4836,7 +5400,7 @@ impl Db {
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0)
+                    COALESCE(delivery_trusted, 0), claim_token
              FROM spawned_sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], Self::row_to_spawned_session)?;
@@ -4849,7 +5413,7 @@ impl Db {
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0)
+                    COALESCE(delivery_trusted, 0), claim_token
              FROM spawned_sessions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -4867,7 +5431,7 @@ impl Db {
             "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                     mode, status, external_session_id, output_summary, error,
                     created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                    COALESCE(delivery_trusted, 0)
+                    COALESCE(delivery_trusted, 0), claim_token
              FROM spawned_sessions
              WHERE status IN ('queued', 'running', 'dispatched_to_app')
              ORDER BY created_at DESC",
@@ -4879,14 +5443,16 @@ impl Db {
         Ok(rows)
     }
 
-    /// M35-07: Lists queued dispatches alongside their enqueue-time `checkout_canon_key` so
-    /// collection-time validation can detect worktree marker loss or checkout identity drift!
+    /// M35-07 + H37-03: Lists claimable queued dispatches in strict FIFO order (`created_at ASC,
+    /// id ASC`) so sustained newer arrivals can NEVER starve older queued sessions, filtering out
+    /// rows currently held by an unexpired collector claim!
     pub fn list_queued_dispatches_with_expected_keys(
         &self,
         provider: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(SpawnedSession, Option<String>)>> {
         let conn = self.conn.lock().unwrap();
+        let now_iso = Utc::now().to_rfc3339();
         let pf = provider
             .and_then(canonical_peer_provider)
             .map(String::from)
@@ -4897,7 +5463,7 @@ impl Db {
             });
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(SpawnedSession, Option<String>)> {
             let sess = Self::row_to_spawned_session(r)?;
-            let ck: Option<String> = r.get(18).unwrap_or(None);
+            let ck: Option<String> = r.get(19).unwrap_or(None);
             Ok((sess, ck))
         };
         let rows: Vec<(SpawnedSession, Option<String>)> = if let Some(p) = pf {
@@ -4905,13 +5471,15 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), checkout_canon_key
+                        COALESCE(delivery_trusted, 0), claim_token, checkout_canon_key
                  FROM spawned_sessions
-                 WHERE status = 'queued' AND LOWER(target_provider) = ?1
-                 ORDER BY created_at DESC
-                 LIMIT ?2",
+                 WHERE status = 'queued'
+                   AND LOWER(target_provider) = ?1
+                   AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?2)
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?3",
             )?;
-            stmt.query_map(params![p, limit as i64], map_row)?
+            stmt.query_map(params![p, now_iso, limit as i64], map_row)?
                 .filter_map(|x| x.ok())
                 .collect()
         } else {
@@ -4919,13 +5487,14 @@ impl Db {
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
-                        COALESCE(delivery_trusted, 0), checkout_canon_key
+                        COALESCE(delivery_trusted, 0), claim_token, checkout_canon_key
                  FROM spawned_sessions
                  WHERE status = 'queued'
-                 ORDER BY created_at DESC
-                 LIMIT ?1",
+                   AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?1)
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?2",
             )?;
-            stmt.query_map(params![limit as i64], map_row)?
+            stmt.query_map(params![now_iso, limit as i64], map_row)?
                 .filter_map(|x| x.ok())
                 .collect()
         };

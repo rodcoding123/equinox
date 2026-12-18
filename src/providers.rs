@@ -767,13 +767,24 @@ fn extract_claude_json_objects_strict(stdout: &str) -> Result<Vec<serde_json::Va
 
 fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
     for val in objs {
-        if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-            let msg = val
-                .get("result")
-                .or_else(|| val.get("error"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Erro retornado pelo Claude CLI");
-            return Some(msg.to_string());
+        if let Some(is_err_val) = val.get("is_error") {
+            match is_err_val.as_bool() {
+                Some(true) => {
+                    let msg = val
+                        .get("result")
+                        .or_else(|| val.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Erro retornado pelo Claude CLI");
+                    return Some(msg.to_string());
+                }
+                Some(false) => {}
+                None => {
+                    // M37-04: Reject non-boolean `is_error` fields (e.g. `{"is_error":"true",...}`)!
+                    return Some(format!(
+                        "Campo `is_error` inválido (não-booleano) no envelope do Claude CLI: {is_err_val}"
+                    ));
+                }
+            }
         }
         if val.get("type").and_then(|v| v.as_str()) == Some("error") {
             let msg = val
@@ -788,28 +799,45 @@ fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
     None
 }
 
-pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
+/// M35-05 + M36-06 + M37-04 + CL-L37-04: Single-pass strict Claude `--output-format json` parser:
+/// - Parses top-level complete JSON values strictly ONCE (no double parsing, no nested-brace skipping)
+/// - Rejects explicit error envelopes AND malformed non-boolean `is_error` fields
+/// - Symmetrically rejects ANY object carrying `"result"` or `"type":"result"` whose `"result"` is
+///   null, non-string, or empty/whitespace-only
+/// - Extracts BOTH `content` and `session_id` strictly from the SAME validated result envelope!
+fn parse_claude_structured_envelope(
+    stdout: &str,
+    wall_ms: u64,
+) -> Result<(CloudPromptResult, Option<String>)> {
     let objs = extract_claude_json_objects_strict(stdout)?;
-    // M34-05 + M35-05 + M36-06: Scan ALL top-level JSON objects (including flattened arrays &
-    // pretty-printed blocks) for explicit errors FIRST!
     if let Some(err_msg) = find_claude_explicit_error(&objs) {
         return Err(anyhow!("{err_msg}"));
     }
-    // M36-06: Reject any explicit `type == "result"` envelope whose `result` field is null/non-string
-    // even if an earlier object had a string `result` (e.g. `{"result":"old"}{"type":"result","result":null}`)!
-    if objs.iter().any(|v| {
-        v.get("type").and_then(|t| t.as_str()) == Some("result")
-            && v.get("result").and_then(|r| r.as_str()).is_none()
-    }) {
-        return Err(anyhow!(
-            "Envelope `result` do Claude CLI contém resultado nulo ou não-textual"
-        ));
+    for v in &objs {
+        let declares_result = v.get("result").is_some()
+            || v.get("type").and_then(|t| t.as_str()) == Some("result");
+        if declares_result {
+            let valid_str = v
+                .get("result")
+                .and_then(|r| r.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !valid_str {
+                return Err(anyhow!(
+                    "Envelope `result` do Claude CLI contém resultado nulo, vazio ou não-textual"
+                ));
+            }
+        }
     }
-    // Strictly require a non-null string `"result"` envelope!
     let val = objs
         .iter()
         .rev()
-        .find(|v| v.get("result").and_then(|r| r.as_str()).is_some())
+        .find(|v| {
+            v.get("result")
+                .and_then(|r| r.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
         .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` textual válido"))?;
 
     let content = val
@@ -817,6 +845,11 @@ pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromp
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let session_id = val
+        .get("session_id")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
     let api_ms = val
         .get("duration_api_ms")
         .and_then(|v| v.as_u64())
@@ -845,15 +878,22 @@ pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromp
         .and_then(|obj| obj.keys().next().cloned());
     let tps = (out_tok as f64 / (api_ms as f64 / 1000.0).max(0.05)) as f32;
 
-    Ok(CloudPromptResult {
-        content,
-        duration_ms: wall_ms,
-        tokens_per_sec: tps,
-        input_tokens: in_tok,
-        output_tokens: out_tok,
-        est_cost_usd,
-        resolved_model,
-    })
+    Ok((
+        CloudPromptResult {
+            content,
+            duration_ms: wall_ms,
+            tokens_per_sec: tps,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            est_cost_usd,
+            resolved_model,
+        },
+        session_id,
+    ))
+}
+
+pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
+    parse_claude_structured_envelope(stdout, wall_ms).map(|(res, _)| res)
 }
 
 async fn run_codex_arena_prompt(
@@ -1248,35 +1288,13 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     format_diag(stdout)
                 ));
             }
-            let objs = match extract_claude_json_objects_strict(stdout) {
-                Ok(v) => v,
-                Err(parse_err) => {
-                    return Err(anyhow!(
-                        "Claude retornou saída estruturada inválida ({parse_err}; {})",
-                        format_diag(stdout)
-                    ));
-                }
-            };
-            // M34-05 + M35-05 + M36-06 + L34-02: Always surface any explicit JSON error across
-            // ALL top-level objects AND preserve shared exit-code/stderr diagnostics!
-            if let Some(explicit_err) = find_claude_explicit_error(&objs) {
-                return Err(anyhow!(
-                    "Claude retornou erro explícito ({explicit_err}; {})",
-                    format_diag(stdout)
-                ));
-            }
-            // M35-05 + M36-06: Autonomous Claude always executes with `--output-format json` —
-            // require a valid structured result envelope and propagate parsing failures!
-            match parse_claude_json_output(stdout, 1000) {
-                Ok(parsed) => {
+            // M35-05 + M36-06 + M37-04 + CL-L37-04: Single-pass strict structured envelope parse
+            // extracting content & session_id from the SAME validated result envelope!
+            match parse_claude_structured_envelope(stdout, 1000) {
+                Ok((parsed, sid)) => {
                     if !ok {
                         return Err(anyhow!("Claude falhou ({})", format_diag(&parsed.content)));
                     }
-                    let sid = objs.iter().rev().find_map(|v| {
-                        v.get("session_id")
-                            .and_then(|s| s.as_str())
-                            .map(String::from)
-                    });
                     Ok((parsed.content, sid))
                 }
                 Err(parse_err) => Err(anyhow!(
@@ -1286,38 +1304,103 @@ pub(crate) fn classify_autonomous_cli_outcome(
             }
         }
         "codex" => {
-            let parsed = parse_codex_jsonl_output(stdout, file_msg, model_clean, 1000);
-            let tid = stdout.lines().find_map(|l| {
-                serde_json::from_str::<serde_json::Value>(l.trim())
-                    .ok()
-                    .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()).map(String::from))
-            });
-            let explicit_stream_err = stdout.lines().rev().find_map(|l| {
-                let v = serde_json::from_str::<serde_json::Value>(l.trim()).ok()?;
-                let typ = v.get("type").and_then(|t| t.as_str())?;
-                if typ == "error" || typ == "turn.failed" {
-                    let msg = v
-                        .get("message")
-                        .or_else(|| v.pointer("/error/message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or(typ);
-                    Some(msg.to_string())
-                } else {
-                    None
-                }
-            });
-            // L34-02: Include parsed stream error alongside exit status, stderr, and partial output
-            // so error-only JSONL streams with empty stderr NEVER lose their actual failure reason!
-            if !ok || stdin_err.is_some() || explicit_stream_err.is_some() {
-                return match explicit_stream_err {
-                    Some(stream_err) => Err(anyhow!(
-                        "Codex falhou ({stream_err}; {})",
-                        format_diag(&parsed.content)
-                    )),
-                    None => Err(anyhow!("Codex falhou ({})", format_diag(&parsed.content))),
-                };
+            if let Some(se) = stdin_err.filter(|s| !s.trim().is_empty()) {
+                return Err(anyhow!(
+                    "Codex falhou ao receber prompt via stdin ({se}): {}",
+                    format_diag(stdout)
+                ));
             }
-            Ok((parsed.content, tid))
+            // M37-04 + L34-02: Strictly parse EVERY non-empty JSONL line without silently skipping
+            // malformed JSON lines, surface explicit stream errors (`error` | `turn.failed`), and
+            // require positive terminal completion evidence (`turn.completed` or non-empty message)!
+            let mut tid: Option<String> = None;
+            let mut explicit_stream_err: Option<String> = None;
+            let mut saw_turn_completed = false;
+            let mut stream_agent_msg = String::new();
+            let mut malformed_line: Option<String> = None;
+            for raw_line in stdout.lines() {
+                let t = raw_line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = match serde_json::from_str::<serde_json::Value>(t) {
+                    Ok(v) if v.is_object() => v,
+                    Ok(_) => {
+                        malformed_line = Some("Linha JSONL não-objeto na saída do Codex CLI".into());
+                        break;
+                    }
+                    Err(e) => {
+                        malformed_line = Some(format!("Linha JSONL malformada do Codex CLI: {e}"));
+                        break;
+                    }
+                };
+                if tid.is_none() {
+                    tid = val
+                        .get("thread_id")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from);
+                }
+                match val.get("type").and_then(|s| s.as_str()) {
+                    Some("error") | Some("turn.failed") => {
+                        let typ = val.get("type").and_then(|s| s.as_str()).unwrap_or("error");
+                        let msg = val
+                            .get("message")
+                            .or_else(|| val.pointer("/error/message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or(typ);
+                        explicit_stream_err = Some(msg.to_string());
+                    }
+                    Some("turn.completed") => {
+                        saw_turn_completed = true;
+                    }
+                    Some("item.completed") => {
+                        if val
+                            .get("item")
+                            .and_then(|i| i.get("type"))
+                            .and_then(|s| s.as_str())
+                            == Some("agent_message")
+                        {
+                            if let Some(txt) = val
+                                .get("item")
+                                .and_then(|i| i.get("text"))
+                                .and_then(|s| s.as_str())
+                            {
+                                stream_agent_msg = txt.to_string();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let file_text = file_msg
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let content = file_text.unwrap_or(stream_agent_msg);
+            if let Some(stream_err) = explicit_stream_err {
+                return Err(anyhow!(
+                    "Codex falhou ({stream_err}; {})",
+                    format_diag(&content)
+                ));
+            }
+            if let Some(bad) = malformed_line {
+                return Err(anyhow!(
+                    "Codex retornou JSONL inválido ({bad}; {})",
+                    format_diag(stdout)
+                ));
+            }
+            if !ok {
+                return Err(anyhow!("Codex falhou ({})", format_diag(&content)));
+            }
+            if !saw_turn_completed && content.trim().is_empty() {
+                return Err(anyhow!(
+                    "Codex encerrou sem evidência estruturada de conclusão (`turn.completed`/resposta; {})",
+                    format_diag(stdout)
+                ));
+            }
+            let _ = model_clean;
+            Ok((content, tid))
         }
         "gemini" => {
             if !ok || stdin_err.is_some() {
