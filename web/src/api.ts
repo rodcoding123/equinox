@@ -1076,6 +1076,8 @@ export interface InstallJobState {
   step: string;
   message: string;
   job_id?: number;
+  instance_id?: string;
+  revision?: number;
   outcome_code?: string;
   model_name?: string;
   backend?: string;

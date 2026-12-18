@@ -1099,8 +1099,10 @@ function isTerminalInstallState(state: string | undefined): boolean {
 }
 
 /**
- * M-08: Monotonic installation-job merger preventing stale `loadCore()` / `Promise.all`
- * responses from regressing a terminal SSE state (`done`/`error`) back to `running`!
+ * M-08: Durable, restart-aware monotonic installation-job merger preventing:
+ * - Same-job terminal (`done`/`error`) regression back to `running`
+ * - Stale instantaneous activation A overwriting newer instantaneous activation B
+ * - Old-daemon stuck `running` state blocking a fresh restarted daemon (`instance_id` changed!)
  */
 export function mergeInstallJobState(
   prev: InstallJobState | undefined,
@@ -1108,6 +1110,33 @@ export function mergeInstallJobState(
   opts?: { staleSnapshot?: boolean }
 ): InstallJobState {
   if (!prev) return incoming;
+
+  // Daemon restarted: a new `instance_id` always supersedes the previous daemon's job sequence!
+  const prevInst = (prev.instance_id || '').trim();
+  const inInst = (incoming.instance_id || '').trim();
+  if (prevInst && inInst && prevInst !== inInst) {
+    return incoming;
+  }
+
+  // Within the same daemon instance, monotonic `revision` orders EVERY state change (including instant activations)!
+  const prevRev = prev.revision ?? 0;
+  const inRev = incoming.revision ?? 0;
+  if (prevRev > 0 && inRev > 0) {
+    if (inRev < prevRev) return prev;
+    if (inRev === prevRev) {
+      if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+        return prev;
+      }
+      if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
+        return prev;
+      }
+      if (opts?.staleSnapshot) {
+        return prev;
+      }
+    }
+    return incoming;
+  }
+
   const prevId = prev.job_id ?? 0;
   const inId = incoming.job_id ?? 0;
 
@@ -1124,7 +1153,7 @@ export function mergeInstallJobState(
   }
 
   if (opts?.staleSnapshot) {
-    if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+    if (isTerminalInstallState(prev.state)) {
       return prev;
     }
     if (prevId > 0 && inId === 0) {
@@ -1182,6 +1211,10 @@ export function formatInstallJobFeedback(
       return isEn
         ? `${name || 'Local model'} downloaded and activated as your free local AI.`
         : `${name || 'Modelo local'} instalado e ativado como sua IA local gratuita.`;
+    case 'qwen4_configured':
+      return isEn
+        ? `${name || 'Qwen4-35B Coding (Fable-5)'} configured as your local AI (loads on demand on your GPU).`
+        : `${name || 'Qwen4-35B Coding (Fable-5)'} agora é sua IA local ativa (carrega sob demanda na GPU).`;
     case 'qwen4_ready':
       return isEn
         ? `${name || 'Qwen4-35B Coding (Fable-5)'} is ready on your GPU.`

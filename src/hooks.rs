@@ -759,11 +759,14 @@ fn probe_hook_env(
     // M-07 + C2-M05 + M-04: STRICT model-aware HTTP(S) `/models` readiness for the ACTUAL CODER LANE
     // (`for_coder_role`) — ZERO TCP-only fallback that a random listener or broken HTTPS server could spoof!
     let coder_cfg = cfg.local_engine.for_coder_role();
-    let local_endpoint_online = is_coder_endpoint_model_ready(&coder_cfg);
-    // M-04: Managed cold-start readiness requires `managed_llama_server` mode, a valid GGUF header
-    // (`b"GGUF"` magic bytes + > 1 MiB) on `model_path`, AND the SINGLE canonical `resolve_llama_server_bin`
-    // shared with `llm.rs` and `setup.rs`!
-    let local_model_on_disk = coder_cfg.mode == "managed_llama_server"
+    let endpoint_probe = probe_coder_endpoint_readiness(&coder_cfg);
+    let local_endpoint_online = endpoint_probe == EndpointProbeOutcome::Ready;
+    // M-04: Managed cold-start readiness requires:
+    // 1) Endpoint is NOT already occupied by an unrelated server advertising an incompatible model
+    // 2) `managed_llama_server` mode with valid GGUF (`b"GGUF"` + > 1 MiB)
+    // 3) Launchable regular file from the SINGLE canonical `resolve_llama_server_bin`!
+    let local_model_on_disk = endpoint_probe == EndpointProbeOutcome::Offline
+        && coder_cfg.mode == "managed_llama_server"
         && coder_cfg
             .model_path
             .as_deref()
@@ -837,21 +840,31 @@ fn probe_hook_env(
     }
 }
 
-/// C2-M05 + M-04: Bounded HTTP(S) `/models` readiness probe (proper HTTP/TLS/chunked framing via
-/// `reqwest`, zero redirects, no-proxy for loopback, <= 256 KiB cap) verifying the configured coder
-/// backend genuinely serves valid OpenAI `/models` JSON listing `coder_cfg.model`!
-fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointProbeOutcome {
+    Ready,
+    OccupiedWrongModel,
+    Offline,
+}
+
+/// C2-M05 + M-04 + M-11: Bounded HTTP(S) `/models` readiness probe distinguishing:
+/// - `Ready`: valid OpenAI `/models` JSON advertising the configured model (or managed GGUF match)
+/// - `OccupiedWrongModel`: live server occupying the endpoint with an incompatible model / payload
+/// - `Offline`: connection refused / unreachable (eligible for managed cold-start if GGUF + bin exist!)
+fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) -> EndpointProbeOutcome {
     let Ok(url) = crate::config::LocalEngineConfig::parse_http_endpoint_url(&coder_cfg.endpoint) else {
-        return false;
+        return EndpointProbeOutcome::Offline;
     };
     let is_loopback = crate::config::LocalEngineConfig::is_loopback_url(&url);
     // H-07: Never send hook discovery probes to plaintext non-loopback `http://` endpoints!
     if !is_loopback && !url.scheme().eq_ignore_ascii_case("https") {
-        return false;
+        return EndpointProbeOutcome::Offline;
     }
     let models_url = format!("{}/models", coder_cfg.endpoint.trim_end_matches('/'));
     let want = coder_cfg.model.trim().to_string();
     let is_mag = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
+    let is_managed = coder_cfg.mode == "managed_llama_server";
+    let model_path = coder_cfg.model_path.clone();
     let auth_key = coder_cfg
         .api_key
         .as_deref()
@@ -860,12 +873,12 @@ fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -
         .map(str::to_string);
 
     // Run bounded async probe on an isolated helper thread so it works cleanly from BOTH sync and Tokio callers!
-    std::thread::spawn(move || -> bool {
+    std::thread::spawn(move || -> EndpointProbeOutcome {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         else {
-            return false;
+            return EndpointProbeOutcome::Offline;
         };
         rt.block_on(async move {
             let mut builder = reqwest::Client::builder()
@@ -876,38 +889,49 @@ fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -
                 builder = builder.no_proxy();
             }
             let Ok(client) = builder.build() else {
-                return false;
+                return EndpointProbeOutcome::Offline;
             };
             let mut req = client.get(&models_url);
             if let Some(ref k) = auth_key {
                 req = req.bearer_auth(k);
             }
             let Ok(resp) = req.send().await else {
-                return false;
+                return EndpointProbeOutcome::Offline;
             };
             if !resp.status().is_success() {
-                return false;
+                return EndpointProbeOutcome::OccupiedWrongModel;
             }
             let Ok(bytes) = crate::llm::read_response_bytes_bounded(resp, 256 * 1024).await else {
-                return false;
+                return EndpointProbeOutcome::OccupiedWrongModel;
             };
             let Some(models) = crate::llm::parse_openai_models_response(&bytes) else {
-                return false;
+                return EndpointProbeOutcome::OccupiedWrongModel;
             };
-            if want.is_empty() {
-                return true;
+            if is_managed {
+                if crate::llm::managed_model_matches_advertised(&models, &want, model_path.as_deref()).is_some() {
+                    return EndpointProbeOutcome::Ready;
+                }
+                return EndpointProbeOutcome::OccupiedWrongModel;
             }
-            if is_mag {
+            if want.is_empty() {
+                return EndpointProbeOutcome::Ready;
+            }
+            let matched = if is_mag {
                 models.is_empty() || models.iter().any(|m| m.eq_ignore_ascii_case(&want))
             } else {
                 models
                     .iter()
                     .any(|m| crate::llm::ollama_model_matches(m, &want))
+            };
+            if matched {
+                EndpointProbeOutcome::Ready
+            } else {
+                EndpointProbeOutcome::OccupiedWrongModel
             }
         })
     })
     .join()
-    .unwrap_or(false)
+    .unwrap_or(EndpointProbeOutcome::Offline)
 }
 
 /// M-04: Verifies `model_path` is a real GGUF weight file (`b"GGUF"` 4-byte magic header + > 1 MiB)
@@ -1614,5 +1638,35 @@ mod tests {
         assert!(build_smart_tool_whisper(&cfg, &HookProvider::Claude, &narrow_read).is_none());
 
         let _ = std::fs::remove_file(&tmp);
+
+        // M-04 (Cycle 7): Occupied managed endpoint advertising an unrelated model MUST return
+        // `OccupiedWrongModel` (so hook does NOT admit unusable on-disk cold-start fallback)!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut b = [0u8; 2048];
+                let _ = stream.read(&mut b);
+                let body = r#"{"data":[{"id":"unrelated-server-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut occupied_cfg = crate::config::EquinoxConfig::default().local_engine;
+        occupied_cfg.mode = "managed_llama_server".into();
+        occupied_cfg.endpoint = format!("http://{addr}/v1");
+        occupied_cfg.model = "expected-qwen4".into();
+        occupied_cfg.model_path = Some("C:/models/expected-qwen4.gguf".into());
+        assert_eq!(
+            probe_coder_endpoint_readiness(&occupied_cfg),
+            EndpointProbeOutcome::OccupiedWrongModel,
+            "M-04: Occupied managed port serving unrelated model MUST return OccupiedWrongModel!"
+        );
+        let _ = srv_handle.join();
     }
 }

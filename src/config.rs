@@ -823,6 +823,38 @@ impl LocalEngineConfig {
         }
     }
 
+    /// H-08: Canonical endpoint identity string — lowercases scheme & hostname, omits default port
+    /// (80/443), trims trailing slash, and PRESERVES exact HTTP path case (`/Team/v1` != `/team/v1`)!
+    pub fn canonical_endpoint_identity(raw: &str) -> Option<String> {
+        let url = Self::parse_http_endpoint_url(raw).ok()?;
+        let scheme = url.scheme().to_ascii_lowercase();
+        let host = url.host_str()?.to_ascii_lowercase();
+        let port = url.port_or_known_default()?;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let path = url.path().trim_end_matches('/');
+        if port == default_port {
+            Some(format!("{scheme}://{host}{path}"))
+        } else {
+            Some(format!("{scheme}://{host}:{port}{path}"))
+        }
+    }
+
+    /// H-08: Shared case-sensitive-path endpoint equality comparator used across discovery,
+    /// readiness, dispatch, Dual-Lane detection, credential scoping, and AutoResearch!
+    pub fn endpoints_equal(a: &str, b: &str) -> bool {
+        match (
+            Self::canonical_endpoint_identity(a),
+            Self::canonical_endpoint_identity(b),
+        ) {
+            (Some(ca), Some(cb)) => ca == cb,
+            _ => {
+                let ta = a.trim().trim_end_matches('/');
+                let tb = b.trim().trim_end_matches('/');
+                !ta.is_empty() && ta == tb
+            }
+        }
+    }
+
     /// M-04: Single canonical `llama-server` executable resolver shared by `llm.rs`, `setup.rs`,
     /// and `hooks.rs` so readiness checks and managed startup NEVER disagree!
     pub fn resolve_llama_server_bin(&self) -> Option<PathBuf> {
@@ -974,7 +1006,7 @@ impl LocalEngineConfig {
         let coder = self.for_coder_role();
         let coder_ep = EquinoxConfig::normalize_local_endpoint(&coder.endpoint, &coder.mode);
         (!coder_model.is_empty() && !coder_model.eq_ignore_ascii_case(fast_model))
-            || !coder_ep.eq_ignore_ascii_case(&fast_ep)
+            || !Self::endpoints_equal(&coder_ep, &fast_ep)
     }
 
     /// P1 Dual-Lane: Returns a cloned config targeting `coder_model`, `coder_endpoint`, and
@@ -1517,6 +1549,13 @@ impl EquinoxConfig {
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
 
         if le.mode == "managed_llama_server" {
+            let managed_usable_vram = if le.gpu_layers == 0 {
+                0
+            } else if le.gpu_layers > 0 && le.gpu_layers <= 16 {
+                usable_vram_mb / 2
+            } else {
+                usable_vram_mb
+            };
             let mut weights_bytes = 0u64;
             if let Some(p) = le.model_path.as_deref() {
                 if let Ok(meta) = std::fs::metadata(p) {
@@ -1532,7 +1571,7 @@ impl EquinoxConfig {
                 return ModelPlacement::Unknown;
             }
             let weights_mb = weights_bytes / (1024 * 1024);
-            if usable_vram_mb > 0 && weights_mb <= usable_vram_mb {
+            if managed_usable_vram > 0 && weights_mb <= managed_usable_vram {
                 return ModelPlacement::VramOnly;
             }
             return ModelPlacement::VramRam;
@@ -1573,6 +1612,15 @@ impl EquinoxConfig {
         let usable_vram_mb = vram_total_mb.unwrap_or(0).saturating_sub(1536);
 
         if le.mode == "managed_llama_server" {
+            // H-05: Respect explicit GPU offload setting (`gpu_layers == 0` is CPU-only -> 0 VRAM used,
+            // 100% of weights spill to system RAM!).
+            let managed_usable_vram = if le.gpu_layers == 0 {
+                0
+            } else if le.gpu_layers > 0 && le.gpu_layers <= 16 {
+                usable_vram_mb / 2
+            } else {
+                usable_vram_mb
+            };
             let mut weights_bytes = 0u64;
             if let Some(p) = le.model_path.as_deref() {
                 if let Ok(meta) = std::fs::metadata(p) {
@@ -1585,14 +1633,13 @@ impl EquinoxConfig {
                 }
             }
             if weights_bytes == 0 {
-                // H-05: Never return 0 spill blindly when managed weights are unmeasured — fall back to
-                // footprint estimation (or conservative floor) so cold-load RAM admission stays safe!
+                // H-05: Never return 0 spill for unmeasured/unknown managed weights (`ModelPlacement::Unknown`)!
                 return Self::estimate_external_model_footprint_mb(&le.model)
-                    .map(|est| est.saturating_sub(usable_vram_mb))
+                    .map(|est| est.saturating_sub(managed_usable_vram).max(2048))
                     .unwrap_or(6144);
             }
             let weights_mb = weights_bytes / (1024 * 1024);
-            return weights_mb.saturating_sub(usable_vram_mb);
+            return weights_mb.saturating_sub(managed_usable_vram);
         }
 
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
@@ -2131,9 +2178,28 @@ fn detect_nvidia_gpu() -> Option<GpuInfo> {
     })
 }
 
+/// M-04: Verifies `p` is an actual launchable regular file (NEVER a directory!) with executable
+/// mode bits on Unix.
+fn is_launchable_file(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn which_binary(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
-    if candidate.is_absolute() && candidate.exists() {
+    if candidate.is_absolute() && is_launchable_file(candidate) {
         return Some(candidate.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
@@ -2151,7 +2217,7 @@ pub fn which_binary(name: &str) -> Option<PathBuf> {
                 format!("{name}{ext}")
             };
             let full = dir.join(file_name);
-            if full.is_file() {
+            if is_launchable_file(&full) {
                 return Some(full);
             }
         }
@@ -4692,40 +4758,52 @@ mod tests {
         assert_ne!(s_a, s_b, "C2-H02: Same-basename repos MUST NOT share a memory scope!");
         assert!(s_a.starts_with("repo:") && s_b.starts_with("repo:"));
 
-        // H-07 (Cycle 6): `load_from` MUST reject persisted TOML plaintext remote `http://` endpoints,
-        // and `normalize_local_endpoint` MUST fail closed (empty string, NEVER original invalid URL)!
+        // H-07 + N-M03 (Cycle 7): Serialize a COMPLETE `EquinoxConfig::default()`, verify the clean
+        // baseline loads `Ok`, then change ONLY the endpoint under test and assert the endpoint-specific
+        // `https://` validation error from `validate_persisted_endpoints()` (NOT a TOML parse error)!
         assert_eq!(
             EquinoxConfig::normalize_local_endpoint("http://198.51.100.10:8080/v1", "external"),
             "",
             "H-07: normalize_local_endpoint MUST fail closed on plaintext non-loopback HTTP!"
         );
         let tmp_bad_toml = std::env::temp_dir().join(format!(
-            "equinox_h07_bad_endpoint_{}.toml",
+            "equinox_h07_full_endpoint_{}.toml",
             uuid::Uuid::new_v4()
         ));
-        std::fs::write(
-            &tmp_bad_toml,
-            "[local_engine]\nmode = \"external\"\nendpoint = \"http://198.51.100.10:8080/v1\"\nmodel = \"m\"\n",
-        )
-        .unwrap();
+        let valid_baseline = EquinoxConfig::default();
+        valid_baseline.save_to(&tmp_bad_toml).unwrap();
         assert!(
-            EquinoxConfig::load_from(&tmp_bad_toml).is_err(),
-            "H-07: load_from MUST reject persisted plaintext remote primary endpoint!"
+            EquinoxConfig::load_from(&tmp_bad_toml).is_ok(),
+            "N-M03: Valid serialized EquinoxConfig baseline MUST load cleanly!"
         );
-        std::fs::write(
-            &tmp_bad_toml,
-            "[local_engine]\nmode = \"auto\"\nendpoint = \"http://127.0.0.1:11434/v1\"\ncoder_endpoint = \"http://198.51.100.10:8080/v1\"\nmodel = \"m\"\n",
-        )
-        .unwrap();
+        let mut bad_primary = EquinoxConfig::default();
+        bad_primary.local_engine.mode = "external".into();
+        bad_primary.local_engine.endpoint = "http://198.51.100.10:8080/v1".into();
+        bad_primary.save_to(&tmp_bad_toml).unwrap();
+        let err_primary = format!("{:#}", EquinoxConfig::load_from(&tmp_bad_toml).unwrap_err());
         assert!(
-            EquinoxConfig::load_from(&tmp_bad_toml).is_err(),
-            "H-07: load_from MUST reject persisted plaintext remote coder_endpoint!"
+            err_primary.contains("https://") && err_primary.contains("local_engine.endpoint"),
+            "N-M03: Expected validate_persisted_endpoints() https:// rejection for primary, got: {err_primary}"
+        );
+        let mut bad_coder = EquinoxConfig::default();
+        bad_coder.local_engine.coder_endpoint = Some("http://198.51.100.10:8080/v1".into());
+        bad_coder.save_to(&tmp_bad_toml).unwrap();
+        let err_coder = format!("{:#}", EquinoxConfig::load_from(&tmp_bad_toml).unwrap_err());
+        assert!(
+            err_coder.contains("https://") && err_coder.contains("coder_endpoint"),
+            "N-M03: Expected validate_persisted_endpoints() https:// rejection for coder, got: {err_coder}"
         );
         let _ = std::fs::remove_file(&tmp_bad_toml);
 
-        // M-04 (Cycle 6): Shared canonical `resolve_llama_server_bin` rejects broken explicit path
-        // identically across hooks/setup/llm, and 16 GiB VRAM placement-aware RAM threshold for
-        // `qwen3.5:9b` stays 3 GiB (NOT ~9.7 GiB 0-VRAM fallback)!
+        // M-04 (Cycle 7): `which_binary` and `resolve_llama_server_bin` MUST reject an existing
+        // directory (never treating a directory as a launchable executable!), and 16 GiB VRAM
+        // placement-aware RAM threshold for `qwen3.5:9b` stays 3 GiB!
+        let mut dir_bin = EquinoxConfig::default().local_engine;
+        dir_bin.llama_server_bin = Some(std::env::temp_dir().to_string_lossy().to_string());
+        assert!(
+            dir_bin.resolve_llama_server_bin().is_none(),
+            "M-04: Existing directory MUST NOT pass as a launchable llama-server executable!"
+        );
         let mut broken_bin = EquinoxConfig::default().local_engine;
         broken_bin.llama_server_bin = Some("Z:/nonexistent_equinox_dir/llama-server-missing.exe".into());
         assert!(
@@ -4739,6 +4817,50 @@ mod tests {
             q9.effective_min_free_ram_mb(Some(16_384)),
             3072,
             "M-04: Online Ollama qwen3.5:9b on 16 GiB VRAM MUST use 3 GiB floor, NOT 0-VRAM ~9.7 GiB!"
+        );
+
+        // H-05 (Cycle 7): CPU-only managed load (`gpu_layers = 0`) MUST NOT subtract GPU VRAM,
+        // AND unmeasured managed weights MUST keep a conservative non-zero spill floor!
+        let mut cpu_only = EquinoxConfig::default();
+        cpu_only.local_engine.mode = "managed_llama_server".into();
+        cpu_only.local_engine.model = "qwen3.5:9b".into();
+        cpu_only.local_engine.gpu_layers = 0;
+        cpu_only.local_engine.model_path = Some("Z:/nonexistent/model.gguf".into());
+        assert!(
+            cpu_only.estimated_ram_spill_mb(Some(16_384)) >= 6000,
+            "H-05: CPU-only gpu_layers=0 MUST NOT assume VRAM absorbs weights! got={}",
+            cpu_only.estimated_ram_spill_mb(Some(16_384))
+        );
+        let mut unmeasured_auto = EquinoxConfig::default();
+        unmeasured_auto.local_engine.mode = "managed_llama_server".into();
+        unmeasured_auto.local_engine.model = "qwen3.5:9b".into();
+        unmeasured_auto.local_engine.gpu_layers = -1;
+        unmeasured_auto.local_engine.model_path = Some("Z:/nonexistent/model.gguf".into());
+        assert!(
+            unmeasured_auto.estimated_ram_spill_mb(Some(16_384)) >= 2048,
+            "H-05: Unmeasured managed weights MUST keep conservative non-zero RAM floor! got={}",
+            unmeasured_auto.estimated_ram_spill_mb(Some(16_384))
+        );
+
+        // H-08 (Cycle 7): Case-sensitive path identity distinguishes `/Team/v1` from `/team/v1`
+        // while normalizing scheme/host case & default ports!
+        assert!(!LocalEngineConfig::endpoints_equal(
+            "https://gateway.example/Team/v1",
+            "https://gateway.example/team/v1"
+        ));
+        assert!(LocalEngineConfig::endpoints_equal(
+            "HTTPS://GATEWAY.EXAMPLE:443/Team/v1/",
+            "https://gateway.example/Team/v1"
+        ));
+        let mut case_lane = EquinoxConfig::default().local_engine;
+        case_lane.mode = "external".into();
+        case_lane.endpoint = "https://gateway.example/Team/v1".into();
+        case_lane.model = "shared-m".into();
+        case_lane.coder_endpoint = Some("https://gateway.example/team/v1".into());
+        case_lane.coder_model = Some("shared-m".into());
+        assert!(
+            case_lane.is_dual_lane_active(),
+            "H-08: Distinct case-sensitive paths `/Team/v1` vs `/team/v1` MUST report Dual-Lane active!"
         );
 
         // M-06 (Cycle 6): `for_coder_role()` MUST recompute `primary_backend` so Ollama primary NEVER

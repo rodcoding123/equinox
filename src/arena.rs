@@ -2282,6 +2282,26 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     }
 }
 
+/// H-07A: Strictly resolves a validated LOOPBACK Ollama origin for local Arena execution &
+/// discovery — NEVER routes locally presented benchmark prompts (including real prompt replay!)
+/// to a non-loopback remote endpoint!
+pub(crate) fn resolve_arena_local_ollama_base(le: &crate::config::LocalEngineConfig) -> String {
+    let is_ollama = crate::config::LocalEngineConfig::is_ollama_endpoint(&le.endpoint)
+        || le
+            .primary_backend
+            .as_deref()
+            .map(|b| b.eq_ignore_ascii_case("ollama"))
+            .unwrap_or(false);
+    if is_ollama && crate::llm::LocalEngineManager::is_loopback_endpoint(&le.endpoint) {
+        if let Some(origin) = crate::llm::endpoint_origin_base(&le.endpoint) {
+            if crate::llm::LocalEngineManager::is_loopback_endpoint(&origin) {
+                return origin;
+            }
+        }
+    }
+    "http://127.0.0.1:11434".to_string()
+}
+
 async fn run_single_ollama_prompt(
     client: &reqwest::Client,
     ollama_base: &str,
@@ -2289,6 +2309,12 @@ async fn run_single_ollama_prompt(
     prompt: &str,
     max_tokens: u32,
 ) -> Result<(String, u64, f32, u64)> {
+    // H-07A: Defense-in-depth — local Arena MUST NEVER send prompts to any non-loopback origin!
+    if !crate::llm::LocalEngineManager::is_loopback_endpoint(ollama_base) {
+        return Err(anyhow!(
+            "Arena local bloqueou destino não-loopback (`{ollama_base}`) para proteger seus prompts."
+        ));
+    }
     let t0 = Instant::now();
     let body = json!({
         "model": model,
@@ -2394,7 +2420,9 @@ pub async fn start_arena_run(
         return Err(anyhow!("Nenhuma tarefa ativa encontrada nesta suite. Ative ou crie pelo menos 1 tarefa."));
     }
 
-    let installed = setup::detect_ollama_models().await;
+    let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
+    let ollama_base = resolve_arena_local_ollama_base(&run_cfg.local_engine);
+    let installed = setup::detect_ollama_models_at(&ollama_base).await;
     let models: Vec<String> = if !req.models.is_empty() {
         req.models
             .into_iter()
@@ -2512,13 +2540,6 @@ pub async fn start_arena_run(
         let run_system_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
             .await
             .unwrap_or_else(|_| capture_system_context(false));
-        let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
-        let ollama_base = if crate::config::LocalEngineConfig::is_ollama_endpoint(&run_cfg.local_engine.endpoint) {
-            crate::llm::endpoint_origin_base(&run_cfg.local_engine.endpoint)
-                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
-        } else {
-            "http://127.0.0.1:11434".to_string()
-        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
             .redirect(reqwest::redirect::Policy::none())
@@ -2566,15 +2587,16 @@ pub async fn start_arena_run(
                     );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-                // C2-H03: Participate in the unified GPU residency coordinator during Arena warmup!
+                // C2-H03 + H-04: Participate in the unified GPU residency coordinator during Arena warmup!
                 if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(&ollama_base, model).await {
                     let preload_st = gpu_guard.preload_state;
+                    let epoch = gpu_guard.ownership_epoch;
                     let warm_ok = run_single_ollama_prompt(&client, &ollama_base, model, "Responda OK.", 8)
                         .await
                         .is_ok();
                     drop(gpu_guard);
                     if warm_ok {
-                        engine.record_ollama_load_succeeded(&ollama_base, model, preload_st).await;
+                        engine.record_ollama_load_succeeded(&ollama_base, model, preload_st, epoch).await;
                     }
                 }
                 Some(ctx)
@@ -2665,14 +2687,15 @@ pub async fn start_arena_run(
                     } else {
                         512
                     };
-                    // C2-H03: Hold shared GPU residency read guard across every Arena local benchmark prompt!
+                    // C2-H03 + H-04: Hold shared GPU residency read guard across every Arena local benchmark prompt!
                     let arena_res = match engine.acquire_external_ollama_guard(&ollama_base, model).await {
                         Ok(gpu_guard) => {
                             let preload_st = gpu_guard.preload_state;
+                            let epoch = gpu_guard.ownership_epoch;
                             let r = run_single_ollama_prompt(&client, &ollama_base, model, &task.prompt, max_tok).await;
                             drop(gpu_guard);
                             if r.is_ok() {
-                                engine.record_ollama_load_succeeded(&ollama_base, model, preload_st).await;
+                                engine.record_ollama_load_succeeded(&ollama_base, model, preload_st, epoch).await;
                             }
                             r
                         }
@@ -3120,5 +3143,43 @@ mod tests {
         let reusable = find_reusable_model_results(&[run], "codigo_tools", &[t1], &fp1);
         assert!(reusable.contains_key("qwen3.5:9b"));
         assert_eq!(reusable.get("qwen3.5:9b").unwrap().1, "arn_prev");
+    }
+
+    #[tokio::test]
+    async fn h07a_arena_blocks_remote_ollama_origin() {
+        let mut remote_le = crate::config::EquinoxConfig::default().local_engine;
+        remote_le.mode = "external".into();
+        remote_le.endpoint = "https://inference.example:11434/v1".into();
+        assert_eq!(
+            resolve_arena_local_ollama_base(&remote_le),
+            "http://127.0.0.1:11434",
+            "H-07A: Local Arena MUST NEVER derive a remote HTTPS origin even on port 11434!"
+        );
+
+        let mut custom_loop = crate::config::EquinoxConfig::default().local_engine;
+        custom_loop.set_primary_endpoint_with_backend(
+            "http://127.0.0.1:11435/v1".into(),
+            Some("auto"),
+            Some("ollama"),
+        );
+        assert_eq!(
+            resolve_arena_local_ollama_base(&custom_loop),
+            "http://127.0.0.1:11435",
+            "H-07A: Validated loopback custom-port Ollama should stay consistent for discovery & execution!"
+        );
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let err = run_single_ollama_prompt(&client, "https://inference.example:11434", "m", "secret", 16)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("não-loopback"),
+            "H-07A: run_single_ollama_prompt MUST reject non-loopback origin! got: {err}"
+        );
     }
 }

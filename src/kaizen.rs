@@ -782,11 +782,15 @@ pub async fn run_autoresearch_shootout(
         if !LocalEngineManager::is_loopback_endpoint(&b.endpoint) {
             continue;
         }
-        // C2-M07: Classify each candidate independently from its OWN endpoint (NEVER inherit primary's `managed_llama_server` mode!)
-        let b_kind = crate::config::LocalEngineConfig::backend_kind_for_endpoint(&b.endpoint, "external").to_string();
+        // C2-M07 + N-M04 + H-08: Preserve explicit configured backend identity (e.g. custom-port
+        // `primary_backend = "ollama"`) when matching a configured lane, and use case-sensitive-path
+        // canonical endpoint identity for deduplication!
+        let b_kind = resolve_shootout_backend_kind(&cfg.local_engine, &b.endpoint);
+        let canon_ep = crate::config::LocalEngineConfig::canonical_endpoint_identity(&b.endpoint)
+            .unwrap_or_else(|| b.endpoint.trim().trim_end_matches('/').to_string());
         let mut group = Vec::new();
         for m in b.models {
-            let key = (b.endpoint.to_ascii_lowercase(), m.to_ascii_lowercase());
+            let key = (canon_ep.clone(), m.to_ascii_lowercase());
             if seen_pairs.insert(key) {
                 group.push((b_kind.clone(), b.endpoint.clone(), m));
             }
@@ -1015,6 +1019,40 @@ pub async fn run_autoresearch_shootout(
         summary_pt,
         models: scores,
     })
+}
+
+/// N-M04 + H-08: Preserves explicitly configured backend identity (e.g. custom-port Ollama
+/// `primary_backend = "ollama"` on `:18080`) when a discovered loopback endpoint matches the
+/// configured primary or coder lane, falling back to URL classification only for independent discoveries!
+fn resolve_shootout_backend_kind(
+    cfg: &crate::config::LocalEngineConfig,
+    discovered_ep: &str,
+) -> String {
+    let norm_primary = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
+    if !norm_primary.is_empty()
+        && crate::config::LocalEngineConfig::endpoints_equal(discovered_ep, &norm_primary)
+    {
+        if let Some(ref pb) = cfg.primary_backend {
+            let trimmed = pb.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    if let Some(ref cep) = cfg.coder_endpoint {
+        let norm_coder = crate::config::EquinoxConfig::normalize_local_endpoint(cep, "external");
+        if !norm_coder.is_empty()
+            && crate::config::LocalEngineConfig::endpoints_equal(discovered_ep, &norm_coder)
+        {
+            if let Some(ref cb) = cfg.coder_backend {
+                let trimmed = cb.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+        }
+    }
+    crate::config::LocalEngineConfig::backend_kind_for_endpoint(discovered_ep, "external").to_string()
 }
 
 /// H-06: Builds a strictly credential-isolated candidate config for local shootout runs so
@@ -1295,6 +1333,27 @@ mod tests {
             crate::worker::evaluate_cold_load_ram_admission(&mag80_full, false, 8192, Some(16_384)).is_err(),
             "C2-H05: Cold 80B Magnitude shootout candidate with 8 GiB free RAM MUST be blocked!"
         );
+
+        // N-M04 (Cycle 7): Explicit custom-port `primary_backend = "ollama"` MUST be preserved in
+        // AutoResearch classification AND isolated candidate config!
+        let mut custom_ol = crate::config::EquinoxConfig::default().local_engine;
+        custom_ol.set_primary_endpoint_with_backend(
+            "http://127.0.0.1:18080/v1".into(),
+            Some("auto"),
+            Some("ollama"),
+        );
+        let kind = resolve_shootout_backend_kind(&custom_ol, "http://127.0.0.1:18080/v1");
+        assert_eq!(
+            kind, "ollama",
+            "N-M04: AutoResearch MUST preserve explicit primary_backend=ollama on custom port :18080!"
+        );
+        let cand_ol = build_isolated_shootout_candidate_cfg(
+            &custom_ol,
+            &kind,
+            "http://127.0.0.1:18080/v1",
+            "qwen3.5:9b",
+        );
+        assert_eq!(cand_ol.primary_backend.as_deref(), Some("ollama"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

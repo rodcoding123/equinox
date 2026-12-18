@@ -257,10 +257,11 @@ export default function App() {
     }, action ? 6500 : 3800);
   }, []);
 
-  // M-08 + L-04: Track monotonic load + SSE setup generations & latest locale ref so
-  // superseded `loadCore()` responses NEVER overwrite newer state or regress terminal SSE jobs!
+  // M-08 + L-04: Track monotonic load + SSE setup generations, buffer early SSE install states
+  // arriving before initial `setup` loads, and track latest locale ref for SSE handlers!
   const loadSeqRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
+  const pendingSseJobRef = useRef<SetupStatus['install_job'] | null>(null);
   const localeRef = useRef(locale);
   useEffect(() => {
     localeRef.current = locale;
@@ -278,14 +279,14 @@ export default function App() {
       if (reqLoadSeq !== loadSeqRef.current) return;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
       setOverview(ov);
-      setSetup((prev) =>
-        prev
-          ? {
-              ...st,
-              install_job: mergeInstallJobState(prev.install_job, st.install_job, { staleSnapshot }),
-            }
-          : st
-      );
+      setSetup((prev) => {
+        const baselineJob = prev?.install_job ?? pendingSseJobRef.current ?? undefined;
+        pendingSseJobRef.current = null;
+        return {
+          ...st,
+          install_job: mergeInstallJobState(baselineJob, st.install_job, { staleSnapshot }),
+        };
+      });
       setNeedsPairing(false);
     } catch {
       // handled by auth-required event if remote 401
@@ -399,9 +400,16 @@ export default function App() {
           sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            setSetup((prev) =>
-              prev ? { ...prev, install_job: mergeInstallJobState(prev.install_job, job) } : prev
-            );
+            setSetup((prev) => {
+              if (!prev) {
+                pendingSseJobRef.current = mergeInstallJobState(
+                  pendingSseJobRef.current ?? undefined,
+                  job
+                );
+                return prev;
+              }
+              return { ...prev, install_job: mergeInstallJobState(prev.install_job, job) };
+            });
             if (job.state === 'running') return;
             if (job.state === 'done' || job.state === 'error') {
               invalidateCachedPrefix('setup:');

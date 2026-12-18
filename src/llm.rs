@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
@@ -86,12 +86,14 @@ impl ActiveGpuLane {
     }
 }
 
-/// H-04: Explicit 3-state preload observation — ONLY `ConfirmedAbsent` followed by successful
-/// inference establishes Equinox ownership! Timeouts/errors/malformed probes produce `Unknown`
-/// and NEVER allow Equinox to claim ownership of a model another app may have loaded!
+/// H-04: Explicit 4-state preload observation — ONLY `ConfirmedAbsent` followed by successful
+/// inference in the SAME `ownership_epoch` establishes Equinox ownership! Already-owned resident
+/// models return `AlreadyOwned` (never re-inserted after an intervening eviction!), and timeouts /
+/// errors / malformed probes produce `Unknown`!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreloadCheckState {
     ConfirmedAbsent,
+    AlreadyOwned,
     ConfirmedExternal,
     Unknown,
 }
@@ -113,6 +115,9 @@ struct ResidencyState {
     /// C2-H04: Preserves the actual Ollama origin (including non-default loopback ports) across transitions.
     last_known_ollama_origin: Option<String>,
     last_reconciled_at: Option<Instant>,
+    /// H-04: Monotonic generation bumped on every eviction/transition so delayed post-inference
+    /// calls to `record_ollama_load_succeeded` can NEVER resurrect invalidated Ollama ownership!
+    ownership_epoch: u64,
 }
 
 /// C2-H03 + H-03: Cross-process OS advisory file lock WITH shared persisted lane tag (`lane=<tag>\n`)
@@ -210,6 +215,7 @@ pub struct ExternalGpuGuard<'a> {
     _guard: tokio::sync::RwLockReadGuard<'a, ResidencyState>,
     _ipc: Option<CrossProcessGpuLock>,
     pub preload_state: PreloadCheckState,
+    pub ownership_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -223,6 +229,9 @@ pub struct LocalEngineManager {
     /// managed llama-server lifecycle, Arena, and AutoResearch.
     residency_lock: Arc<RwLock<ResidencyState>>,
     in_flight: Arc<AtomicUsize>,
+    /// H-05: Operator-configured minimum free host RAM floor (`routing.min_free_ram_mb`), preserved
+    /// across managed cold starts, direct inference, and Arena warmups!
+    configured_min_free_ram_mb: Arc<AtomicU64>,
     /// H-07: Optional injected hardware VRAM total (MiB) and Ollama base URL for isolated deterministic tests.
     vram_override_mb: Option<u64>,
     ram_available_override_mb: Option<u64>,
@@ -292,7 +301,19 @@ impl LocalEngineManager {
         } else {
             Some(crate::config::EquinoxConfig::home_dir().join("gpu_residency.lock"))
         };
-        Self::new_with_overrides(cfg, None, None, ipc_lock)
+        let min_ram = if cfg!(test) {
+            3072
+        } else {
+            crate::config::EquinoxConfig::load_or_init()
+                .map(|c| c.routing.min_free_ram_mb)
+                .unwrap_or(3072)
+        };
+        Self::new_with_overrides(cfg, None, None, ipc_lock, min_ram)
+    }
+
+    /// H-05: Updates the live operator-configured RAM floor (`routing.min_free_ram_mb`) on the manager.
+    pub fn set_min_free_ram_mb(&self, mb: u64) {
+        self.configured_min_free_ram_mb.store(mb, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -301,7 +322,7 @@ impl LocalEngineManager {
         vram_override_mb: Option<u64>,
         ollama_base_override: Option<String>,
     ) -> Self {
-        Self::new_with_overrides(cfg, vram_override_mb, ollama_base_override, None)
+        Self::new_with_overrides(cfg, vram_override_mb, ollama_base_override, None, 3072)
     }
 
     #[cfg(test)]
@@ -321,6 +342,7 @@ impl LocalEngineManager {
         vram_override_mb: Option<u64>,
         ollama_base_override: Option<String>,
         ipc_lock_path: Option<std::path::PathBuf>,
+        min_free_ram_mb: u64,
     ) -> Self {
         // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
         // destination can NEVER redirect inference prompts or source code to an unconsented host!
@@ -357,8 +379,10 @@ impl LocalEngineManager {
                     None
                 },
                 last_reconciled_at: None,
+                ownership_epoch: 1,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            configured_min_free_ram_mb: Arc::new(AtomicU64::new(min_free_ram_mb)),
             vram_override_mb,
             ram_available_override_mb: None,
             ollama_base_override,
@@ -413,9 +437,13 @@ impl LocalEngineManager {
             candidates.push(("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()));
             candidates.push(("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()));
         }
-        // Deduplicate by endpoint keeping first label
+        // H-08: Deduplicate by canonical case-sensitive-path identity keeping first label!
         let mut seen = std::collections::HashSet::new();
-        candidates.retain(|(_, ep)| seen.insert(ep.clone()));
+        candidates.retain(|(_, ep)| {
+            let key = LocalEngineConfig::canonical_endpoint_identity(ep)
+                .unwrap_or_else(|| ep.trim().trim_end_matches('/').to_string());
+            seen.insert(key)
+        });
         // L-05 / H-07 Complete Network Hermeticity: Under `cfg!(test)`, NEVER send live HTTP probes
         // to default developer production ports (`:11434`, `:10100`, `:8080`, `:1234`) even when a
         // unit test explicitly stores those canonical endpoints in config! Ephemeral mock ports (`:0`) still run!
@@ -548,7 +576,7 @@ impl LocalEngineManager {
         if !configured_ep.is_empty() {
             if let Some(exact) = backends
                 .iter()
-                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(configured_ep))
+                .find(|b| b.online && LocalEngineConfig::endpoints_equal(&b.endpoint, configured_ep))
             {
                 if cfg.mode == "managed_llama_server" {
                     if !managed_identity_matches {
@@ -572,7 +600,7 @@ impl LocalEngineManager {
             return None;
         }
         if wants_ollama {
-            if configured_ep.eq_ignore_ascii_case("http://127.0.0.1:11434/v1") {
+            if LocalEngineConfig::endpoints_equal(configured_ep, "http://127.0.0.1:11434/v1") {
                 if let Some(b) = backends.iter().find(|b| b.name == "ollama" && b.online) {
                     if let Ok(model) = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, false) {
                         return Some((b, model));
@@ -631,21 +659,27 @@ impl LocalEngineManager {
             &configured_ep,
             managed_identity_matches,
         );
+        // N-M02: Explicitly revoke stale `ready` status whenever live primary eligibility fails
+        // (EVEN if a tracked managed child is still alive, keeping process liveness separate from readiness)!
         if let Some((online, resolved_model)) = primary_match {
             st.status = "ready".to_string();
             st.active_endpoint = online.endpoint.clone();
             st.active_model = resolved_model;
-        } else if st.managed.is_none() && st.status != "loading" {
-            st.status = if cfg.model_path.is_some() {
+        } else if st.status != "loading" {
+            st.status = if st.managed.is_some() {
+                if !managed_identity_matches {
+                    "idle_unloaded".to_string()
+                } else {
+                    "offline".to_string()
+                }
+            } else if cfg.model_path.is_some() {
                 "idle_unloaded".to_string()
             } else {
                 "offline".to_string()
             };
-        } else if st.managed.is_some() && !managed_identity_matches && st.status != "loading" {
-            st.status = "idle_unloaded".to_string();
         }
 
-        // N-M02: Compute dedicated coder-lane availability separately from primary `local_ready`!
+        // N-M02 + H-08: Compute dedicated coder-lane availability using case-sensitive-path equality!
         let coder_cfg = cfg.for_coder_role();
         let coder_ep = crate::config::EquinoxConfig::try_normalize_local_endpoint(&coder_cfg.endpoint, &coder_cfg.mode)
             .ok()
@@ -654,7 +688,7 @@ impl LocalEngineManager {
         let coder_ready = if !coder_ep.is_empty() {
             backends
                 .iter()
-                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&coder_ep))
+                .find(|b| b.online && LocalEngineConfig::endpoints_equal(&b.endpoint, &coder_ep))
                 .map(|b| {
                     if coder_cfg.mode == "managed_llama_server" {
                         managed_model_matches_advertised(
@@ -749,8 +783,9 @@ impl LocalEngineManager {
         false
     }
 
-    /// H-05: Shared preventive cold-load RAM admission check used by managed startup, external
-    /// inference (`chat_scoped`), Ollama fallbacks, and Arena warmup!
+    /// H-05: Shared preventive cold-load RAM admission check preserving operator-configured
+    /// `routing.min_free_ram_mb`, GPU offload policy (`gpu_layers`), and fresh host RAM!
+    #[allow(clippy::too_many_arguments)]
     fn check_cold_load_ram_admission_for(
         &self,
         cfg: &LocalEngineConfig,
@@ -758,9 +793,12 @@ impl LocalEngineManager {
         model: &str,
         force_managed_mode: bool,
         resident_now: bool,
+        override_min_free_ram_mb: Option<u64>,
         context_label: &str,
     ) -> Result<()> {
         let mut resolved_eq = crate::config::EquinoxConfig::default();
+        resolved_eq.routing.min_free_ram_mb = override_min_free_ram_mb
+            .unwrap_or_else(|| self.configured_min_free_ram_mb.load(Ordering::SeqCst));
         resolved_eq.local_engine = cfg.clone();
         if force_managed_mode {
             resolved_eq.local_engine.mode = "managed_llama_server".to_string();
@@ -792,27 +830,27 @@ impl LocalEngineManager {
         Ok(())
     }
 
-    /// H-03: Centralized fail-closed cross-process managed `llama-server` owner check.
+    /// H-03: Centralized fail-closed cross-process managed `llama-server` owner check — validates
+    /// `ipc_managed_pid_before` INDEPENDENTLY of the currently executing lane so a managed child
+    /// on a 24 GiB non-exclusive GPU can NEVER be overwritten after transitioning lanes!
     fn guard_foreign_managed_owner(
-        ipc_lane_before: ActiveGpuLane,
         ipc_managed_pid_before: Option<u32>,
-        local_managed_pid: Option<u32>,
+        local_live_managed_pid: Option<u32>,
         action_desc: &str,
     ) -> Result<()> {
-        if ipc_lane_before == ActiveGpuLane::ManagedLlama {
-            if let Some(foreign_pid) = ipc_managed_pid_before {
-                if Some(foreign_pid) != local_managed_pid && is_os_pid_alive(foreign_pid) {
-                    return Err(anyhow!(
-                        "GPU Residency Coordinator (fail-closed): outro processo Equinox mantém `llama-server` ativo (PID {foreign_pid}) nesta GPU — descarregue-o antes de {action_desc}."
-                    ));
-                }
+        if let Some(foreign_pid) = ipc_managed_pid_before {
+            if Some(foreign_pid) != local_live_managed_pid && is_os_pid_alive(foreign_pid) {
+                return Err(anyhow!(
+                    "GPU Residency Coordinator (fail-closed): outro processo Equinox mantém `llama-server` ativo (PID {foreign_pid}) nesta GPU — descarregue-o antes de {action_desc}."
+                ));
             }
         }
         Ok(())
     }
 
-    /// H-04: Centralized Ollama eviction + UNCONDITIONAL stale-ownership invalidation shared by
-    /// BOTH managed startup AND GPU lane transitions so ownership tracking NEVER diverges!
+    /// H-04: Centralized Ollama eviction + UNCONDITIONAL stale-ownership invalidation + epoch bump
+    /// shared by BOTH managed startup AND GPU lane transitions so ownership tracking NEVER diverges
+    /// and delayed post-inference callbacks can NEVER resurrect cleared ownership!
     async fn evict_and_reconcile_owned_ollama(
         &self,
         cfg: &LocalEngineConfig,
@@ -833,21 +871,43 @@ impl LocalEngineManager {
         let evicted = self
             .evict_ollama_models_at(&ollama_base, &owned_for_origin)
             .await?;
-        // H-04: ALWAYS clear historical ownership for `base_key` once `evict_ollama_models_at`
-        // succeeds (EVEN when `evicted == 0` due to empty `/api/ps` or offline Ollama!) so a
-        // model loaded later by another application is NEVER falsely evicted as Equinox-owned!
         residency_w.owned_ollama_models.retain(|(o, _)| o != &base_key);
+        residency_w.ownership_epoch = residency_w.ownership_epoch.wrapping_add(1);
         Ok(evicted)
     }
 
+    /// H-05: Full-config managed startup entry point preserving `cfg.routing.min_free_ram_mb`!
+    pub async fn start_managed_for_config(
+        &self,
+        full_cfg: &crate::config::EquinoxConfig,
+    ) -> Result<EngineRuntimeStatus> {
+        self.set_min_free_ram_mb(full_cfg.routing.min_free_ram_mb);
+        self.start_managed_scoped_with_min_ram(
+            &full_cfg.local_engine,
+            false,
+            Some(full_cfg.routing.min_free_ram_mb),
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
     pub async fn start_managed(&self, cfg: &LocalEngineConfig) -> Result<EngineRuntimeStatus> {
-        self.start_managed_scoped(cfg, false).await
+        self.start_managed_scoped_with_min_ram(cfg, false, None).await
     }
 
     pub async fn start_managed_scoped(
         &self,
         cfg: &LocalEngineConfig,
         loopback_only: bool,
+    ) -> Result<EngineRuntimeStatus> {
+        self.start_managed_scoped_with_min_ram(cfg, loopback_only, None).await
+    }
+
+    async fn start_managed_scoped_with_min_ram(
+        &self,
+        cfg: &LocalEngineConfig,
+        loopback_only: bool,
+        override_min_free_ram_mb: Option<u64>,
     ) -> Result<EngineRuntimeStatus> {
         // H-07: Strictly validate endpoint before managed startup.
         LocalEngineConfig::parse_and_validate_endpoint(&cfg.endpoint, &cfg.mode, loopback_only)?;
@@ -886,37 +946,48 @@ impl LocalEngineManager {
 
         let norm_req_model_path = model_path.replace('\\', "/").to_ascii_lowercase();
         let mut need_restart_mismatch = false;
+        let mut check_existing_live = false;
         let mut existing_own_pid: Option<u32> = None;
         {
             let mut st = self.inner.write().await;
             if let Some(m) = st.managed.as_mut() {
                 if let Ok(Some(_)) = m.child.try_wait() {
+                    // H-03: Reap exited child immediately so stale handles NEVER count as live ownership!
                     st.managed = None;
                 } else if m.model.eq_ignore_ascii_case(&cfg.model)
                     && m.model_path.eq_ignore_ascii_case(&norm_req_model_path)
                 {
-                    drop(st);
-                    return Ok(self.status_scoped(cfg, loopback_only).await);
+                    check_existing_live = true;
                 } else {
                     // M-11: Existing managed child is serving a DIFFERENT GGUF/model -> restart cleanly!
                     need_restart_mismatch = true;
                 }
             }
-            if !need_restart_mismatch {
+            if !need_restart_mismatch && !check_existing_live {
                 existing_own_pid = st.managed.as_ref().and_then(|m| m.pid);
             }
+        }
+        // N-M02: Verify existing matching managed child is ACTUALLY live & ready before returning early;
+        // if unresponsive or serving wrong model, fall through to clean restart!
+        if check_existing_live {
+            let st_now = self.status_scoped(cfg, loopback_only).await;
+            if st_now.status == "ready" {
+                return Ok(st_now);
+            }
+            need_restart_mismatch = true;
         }
         if need_restart_mismatch {
             self.unload_managed().await?;
         }
 
-        // H-05: Enforce preventive spill-aware cold-load RAM admission BEFORE GPU eviction or spawning `llama-server`!
+        // H-05: Preventive spill-aware cold-load RAM admission BEFORE GPU eviction or spawning `llama-server`!
         if let Err(e) = self.check_cold_load_ram_admission_for(
             cfg,
             &endpoint,
             &cfg.model,
             true,
             false,
+            override_min_free_ram_mb,
             "iniciar motor gerenciado",
         ) {
             let mut st = self.inner.write().await;
@@ -945,8 +1016,6 @@ impl LocalEngineManager {
             .arg("--jinja")
             .arg("--no-reasoning-preserve");
 
-        // When gpu_layers < 0 (smart auto-fit), let llama-server --fit on automatically
-        // pack maximum MoE layers into available VRAM without OOM on 8/12/16/24GB GPUs.
         if cfg.gpu_layers < 0 {
             cmd.arg("-fit")
                 .arg("on")
@@ -981,17 +1050,11 @@ impl LocalEngineManager {
         cmd.stdout(Stdio::null()).stderr(stderr_cfg).kill_on_drop(true);
 
         // C2-H03 + H-03 + H-04: Acquire exclusive GPU lock, verify NO foreign Equinox process owns
-        // an alive managed llama-server BEFORE evicting/spawning/writing IPC state, and unconditionally
-        // reconcile Ollama ownership via the single shared helper!
+        // an alive managed llama-server (regardless of lane!) BEFORE evicting/spawning/writing IPC state!
         let mut residency_w = self.residency_lock.write().await;
         let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
-        let ipc_lane_before = ipc_excl
-            .as_ref()
-            .map(|lk| lk.observed_lane)
-            .unwrap_or(residency_w.active_lane);
         let ipc_managed_pid_before = ipc_excl.as_ref().and_then(|lk| lk.observed_managed_pid);
         if let Err(e) = Self::guard_foreign_managed_owner(
-            ipc_lane_before,
             ipc_managed_pid_before,
             existing_own_pid,
             "iniciar outro llama-server gerenciado",
@@ -1009,6 +1072,21 @@ impl LocalEngineManager {
                 st.last_error = Some(e.to_string());
                 return Err(e);
             }
+        }
+        // H-05: Recheck available RAM IMMEDIATELY before `cmd.spawn()` after acquiring exclusive lock!
+        if let Err(e) = self.check_cold_load_ram_admission_for(
+            cfg,
+            &endpoint,
+            &cfg.model,
+            true,
+            false,
+            override_min_free_ram_mb,
+            "iniciar motor gerenciado",
+        ) {
+            let mut st = self.inner.write().await;
+            st.status = "idle_unloaded".to_string();
+            st.last_error = Some(e.to_string());
+            return Err(e);
         }
 
         let mut child = match cmd.spawn() {
@@ -1033,6 +1111,7 @@ impl LocalEngineManager {
             }
         }
         residency_w.active_lane = ActiveGpuLane::ManagedLlama;
+        residency_w.ownership_epoch = residency_w.ownership_epoch.wrapping_add(1);
         residency_w.last_reconciled_at = Some(Instant::now());
 
         {
@@ -1136,12 +1215,15 @@ impl LocalEngineManager {
         Ok(self.status_scoped(cfg, loopback_only).await)
     }
 
-    /// Internal managed unload used when caller ALREADY holds `residency_lock.write()` (`C2-H04` + `H-04`):
-    /// preserves managed child tracking handle on ANY `kill()` or `wait()` failure!
-    async fn unload_managed_unlocked(&self) -> Result<bool> {
+    /// Internal managed unload used when caller ALREADY holds `residency_lock.write()` (`C2-H04` + `H-03`):
+    /// returns `Ok(Some(live_pid))` ONLY when a LIVE child process was actually stopped (stale already-exited
+    /// child handles return `Ok(None)` so foreign-owner checks are NEVER bypassed!).
+    async fn unload_managed_unlocked(&self) -> Result<Option<u32>> {
         let mut st = self.inner.write().await;
         if let Some(m) = st.managed.as_mut() {
-            if m.child.try_wait().ok().flatten().is_none() {
+            let was_alive = m.child.try_wait().ok().flatten().is_none();
+            let live_pid = if was_alive { m.pid } else { None };
+            if was_alive {
                 m.child
                     .kill()
                     .await
@@ -1163,13 +1245,14 @@ impl LocalEngineManager {
             st.managed = None;
             st.status = "idle_unloaded".to_string();
             st.last_used = None;
-            return Ok(true);
+            return Ok(live_pid);
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// H-06: Atomically checks managed GGUF path containment AND stops the managed llama-server
-    /// under a SINGLE lock acquisition sequence — returning `Ok(Some(endpoint))` if stopped!
+    /// H-06 + H-03: Atomically checks managed GGUF path containment AND stops the managed llama-server
+    /// under a SINGLE lock acquisition sequence — returning `Ok(Some(endpoint))` if stopped, and
+    /// preserving any foreign alive `managed_pid` in the IPC lockfile!
     pub async fn unload_managed_if_under_dir(&self, dir_root: &std::path::Path) -> Result<Option<String>> {
         let mut w = self.residency_lock.write().await;
         let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
@@ -1184,8 +1267,11 @@ impl LocalEngineManager {
         let Some(ep) = matching_ep else {
             return Ok(None);
         };
+        let mut stopped_live_pid = None;
         if let Some(m) = st.managed.as_mut() {
-            if m.child.try_wait().ok().flatten().is_none() {
+            let was_alive = m.child.try_wait().ok().flatten().is_none();
+            if was_alive {
+                stopped_live_pid = m.pid;
                 m.child
                     .kill()
                     .await
@@ -1209,27 +1295,48 @@ impl LocalEngineManager {
             st.last_used = None;
         }
         drop(st);
-        if w.active_lane == ActiveGpuLane::ManagedLlama {
-            w.active_lane = ActiveGpuLane::None;
+        if stopped_live_pid.is_some() {
+            if w.active_lane == ActiveGpuLane::ManagedLlama {
+                w.active_lane = ActiveGpuLane::None;
+            }
             if let Some(ref mut lk) = ipc_excl {
-                lk.write_state(ActiveGpuLane::None, None)?;
+                let foreign_alive = lk
+                    .observed_managed_pid
+                    .filter(|pid| Some(*pid) != stopped_live_pid && is_os_pid_alive(*pid));
+                let next_lane = if lk.observed_lane == ActiveGpuLane::ManagedLlama && foreign_alive.is_none() {
+                    ActiveGpuLane::None
+                } else {
+                    lk.observed_lane
+                };
+                lk.write_state(next_lane, foreign_alive)?;
             }
         }
         Ok(Some(ep))
     }
 
     pub async fn unload_managed(&self) -> Result<bool> {
-        // C2-H03: Serialize manual/idle managed unload through the shared GPU residency write guard + IPC lock!
+        // C2-H03 + H-03: Serialize manual/idle managed unload through the shared GPU residency write
+        // guard + IPC lock, preserving any foreign alive `managed_pid`!
         let mut w = self.residency_lock.write().await;
         let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
-        let stopped = self.unload_managed_unlocked().await?;
-        if stopped && w.active_lane == ActiveGpuLane::ManagedLlama {
-            w.active_lane = ActiveGpuLane::None;
+        let stopped_live_pid = self.unload_managed_unlocked().await?;
+        if stopped_live_pid.is_some() {
+            if w.active_lane == ActiveGpuLane::ManagedLlama {
+                w.active_lane = ActiveGpuLane::None;
+            }
             if let Some(ref mut lk) = ipc_excl {
-                lk.write_state(ActiveGpuLane::None, None)?;
+                let foreign_alive = lk
+                    .observed_managed_pid
+                    .filter(|pid| Some(*pid) != stopped_live_pid && is_os_pid_alive(*pid));
+                let next_lane = if lk.observed_lane == ActiveGpuLane::ManagedLlama && foreign_alive.is_none() {
+                    ActiveGpuLane::None
+                } else {
+                    lk.observed_lane
+                };
+                lk.write_state(next_lane, foreign_alive)?;
             }
         }
-        Ok(stopped)
+        Ok(stopped_live_pid.is_some())
     }
 
     pub async fn maybe_unload_if_idle(&self, idle_unload_secs: u64) -> bool {
@@ -1554,45 +1661,37 @@ impl LocalEngineManager {
             extra_args: vec![],
         };
         fake_cfg.endpoint = crate::config::EquinoxConfig::normalize_local_endpoint(&fake_cfg.endpoint, "auto");
-        // H-05: Enforce spill-aware cold-load RAM admission on direct Arena / external Ollama loads too!
-        let mut adm_eq = crate::config::EquinoxConfig::default();
-        adm_eq.local_engine = fake_cfg.clone();
+        // H-05: Enforce spill-aware cold-load RAM admission preserving configured `min_free_ram_mb`!
         let resident_now = self.is_model_resident(&fake_cfg).await;
-        let fresh_ram = crate::config::fresh_ram_available_mb();
-        let vram_total = self
-            .effective_vram_mb()
-            .or_else(|| crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb));
-        if let Err((min_ram, spill_mb)) = crate::worker::evaluate_cold_load_ram_admission(
-            &adm_eq,
+        self.check_cold_load_ram_admission_for(
+            &fake_cfg,
+            &fake_cfg.endpoint,
+            model,
+            false,
             resident_now,
-            fresh_ram,
-            vram_total,
-        ) {
-            return Err(anyhow!(
-                "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB · spill ~{:.1} GB) para carregar `{model}` na Arena.",
-                fresh_ram as f64 / 1024.0,
-                min_ram as f64 / 1024.0,
-                spill_mb as f64 / 1024.0
-            ));
-        }
-        let (guard, ipc, preload_state) = self
+            None,
+            "carregar modelo na Arena",
+        )?;
+        let (guard, ipc, preload_state, ownership_epoch) = self
             .acquire_gpu_residency_guard(&fake_cfg, &fake_cfg.endpoint, ActiveGpuLane::Ollama, model)
             .await?;
         Ok(ExternalGpuGuard {
             _guard: guard,
             _ipc: ipc,
             preload_state,
+            ownership_epoch,
         })
     }
 
-    /// H-04: Records verified Equinox ownership of an Ollama model ONLY AFTER inference succeeds AND
-    /// pre-load inspection CONFIRMED the model was ABSENT (`PreloadCheckState::ConfirmedAbsent`)!
-    /// Timeouts, malformed inventories, or external preloads NEVER claim ownership!
+    /// H-04: Records verified Equinox ownership of an Ollama model ONLY AFTER inference succeeds,
+    /// pre-load inspection CONFIRMED the model was ABSENT (`PreloadCheckState::ConfirmedAbsent`),
+    /// AND no intervening eviction/transition occurred (`w.ownership_epoch == expected_epoch`)!
     pub async fn record_ollama_load_succeeded(
         &self,
         ollama_base: &str,
         model: &str,
         preload_state: PreloadCheckState,
+        expected_epoch: u64,
     ) {
         if preload_state != PreloadCheckState::ConfirmedAbsent || model.trim().is_empty() {
             return;
@@ -1600,6 +1699,9 @@ impl LocalEngineManager {
         let origin_key = ollama_base.trim_end_matches('/').to_ascii_lowercase();
         let model_key = model.trim().to_ascii_lowercase();
         let mut w = self.residency_lock.write().await;
+        if w.ownership_epoch != expected_epoch {
+            return;
+        }
         if !w
             .externally_owned_ollama_models
             .contains(&(origin_key.clone(), model_key.clone()))
@@ -1609,8 +1711,8 @@ impl LocalEngineManager {
     }
 
     /// H-03 + H-04 + C2-H03 + C2-H04: Acquires a GPU residency read guard for `target_lane`,
-    /// validating cross-process persisted lane state on BOTH fast and transition paths so independent
-    /// Equinox managers NEVER run opposing lanes concurrently on constrained GPUs!
+    /// validating cross-process persisted lane & managed PID state on BOTH fast and transition paths
+    /// and returning `(guard, ipc, preload_state, ownership_epoch)`!
     async fn acquire_gpu_residency_guard(
         &self,
         cfg: &LocalEngineConfig,
@@ -1621,6 +1723,7 @@ impl LocalEngineManager {
         tokio::sync::RwLockReadGuard<'_, ResidencyState>,
         Option<CrossProcessGpuLock>,
         PreloadCheckState,
+        u64,
     )> {
         let vram_mb = self.effective_vram_mb();
         let needs_mutual_exclusion = vram_mb.map(|v| v <= 17_408).unwrap_or(true);
@@ -1671,16 +1774,17 @@ impl LocalEngineManager {
                             .iter()
                             .any(|(o, m)| o == ok && ollama_model_matches(m, &model_key))
                         {
-                            PreloadCheckState::ConfirmedAbsent
+                            // H-04: Distinguish already-owned resident model from freshly confirmed-absent!
+                            PreloadCheckState::AlreadyOwned
                         } else {
                             PreloadCheckState::Unknown
                         }
                     } else {
                         PreloadCheckState::Unknown
                     };
-                    return Ok((r, ipc_shared, preload_state));
+                    let epoch = r.ownership_epoch;
+                    return Ok((r, ipc_shared, preload_state, epoch));
                 }
-                // Cross-process lane diverged (another process switched lanes!) -> drop guards & enter exclusive transition!
             }
         }
 
@@ -1703,10 +1807,13 @@ impl LocalEngineManager {
                     // H-04: Reconcile live `/api/ps` so vanished owned models expire AND external preloads are NEVER claimed!
                     match self.probe_ollama_inventory(ok).await {
                         OllamaInventoryProbe::Ready(resident) => {
-                            // Expire any previously-owned models at this origin that are no longer resident!
+                            let prev_owned_len = w.owned_ollama_models.len();
                             w.owned_ollama_models.retain(|(o, m)| {
                                 o != ok || resident.iter().any(|rm| ollama_model_matches(rm, m))
                             });
+                            if w.owned_ollama_models.len() != prev_owned_len {
+                                w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                            }
                             let is_resident_now =
                                 resident.iter().any(|rm| ollama_model_matches(rm, &model_key));
                             let still_owned = w
@@ -1715,14 +1822,13 @@ impl LocalEngineManager {
                                 .any(|(o, m)| o == ok && ollama_model_matches(m, &model_key));
                             if is_resident_now {
                                 if still_owned {
-                                    preload_state = PreloadCheckState::ConfirmedAbsent;
+                                    preload_state = PreloadCheckState::AlreadyOwned;
                                 } else {
                                     w.externally_owned_ollama_models
                                         .insert((ok.clone(), model_key.clone()));
                                     preload_state = PreloadCheckState::ConfirmedExternal;
                                 }
                             } else {
-                                // Model is confirmed ABSENT from VRAM right now — safe to claim ownership AFTER inference!
                                 w.externally_owned_ollama_models
                                     .retain(|(o, m)| !(o == ok && ollama_model_matches(m, &model_key)));
                                 preload_state = PreloadCheckState::ConfirmedAbsent;
@@ -1731,18 +1837,30 @@ impl LocalEngineManager {
                         OllamaInventoryProbe::Offline
                         | OllamaInventoryProbe::Malformed(_)
                         | OllamaInventoryProbe::Error(_) => {
-                            // H-04 fail-closed: Unknown preload state MUST NEVER become Equinox ownership!
                             preload_state = PreloadCheckState::Unknown;
                         }
                     }
                 }
             }
 
-            let local_managed_pid = self.inner.read().await.managed.as_ref().and_then(|m| m.pid);
-            let foreign_managed_alive = ipc_lane_before == ActiveGpuLane::ManagedLlama
-                && ipc_managed_pid_before
-                    .map(|pid| Some(pid) != local_managed_pid && is_os_pid_alive(pid))
-                    .unwrap_or(false);
+            // H-03: Determine actually ALIVE local managed PID (reaping any stale exited handle first!)
+            let local_live_managed_pid = {
+                let mut st = self.inner.write().await;
+                if let Some(m) = st.managed.as_mut() {
+                    if m.child.try_wait().ok().flatten().is_some() {
+                        st.managed = None;
+                        st.status = "idle_unloaded".to_string();
+                        None
+                    } else {
+                        m.pid
+                    }
+                } else {
+                    None
+                }
+            };
+            let foreign_managed_alive = ipc_managed_pid_before
+                .map(|pid| Some(pid) != local_live_managed_pid && is_os_pid_alive(pid))
+                .unwrap_or(false);
 
             let cross_proc_diverged = needs_mutual_exclusion
                 && ipc_excl.is_some()
@@ -1756,21 +1874,18 @@ impl LocalEngineManager {
                         .unwrap_or(true));
 
             if needs_mag_reconcile {
-                let stopped_llama = self.unload_managed_unlocked().await?;
-                if !stopped_llama {
-                    Self::guard_foreign_managed_owner(
-                        ipc_lane_before,
-                        ipc_managed_pid_before,
-                        local_managed_pid,
-                        "acionar Magnitude",
-                    )?;
-                }
+                let stopped_live_pid = self.unload_managed_unlocked().await?;
+                Self::guard_foreign_managed_owner(
+                    ipc_managed_pid_before,
+                    stopped_live_pid,
+                    "acionar Magnitude",
+                )?;
                 let evicted_ollama = self
                     .evict_and_reconcile_owned_ollama(cfg, &mut w)
                     .await?;
-                if stopped_llama || evicted_ollama > 0 {
+                if stopped_live_pid.is_some() || evicted_ollama > 0 {
                     tracing::info!(
-                        stopped_llama,
+                        stopped_llama = stopped_live_pid.is_some(),
                         evicted_ollama,
                         vram_mb = ?vram_mb,
                         "WDDM Mutual VRAM Exclusion: verified free GPU before Magnitude execution"
@@ -1786,35 +1901,26 @@ impl LocalEngineManager {
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to Ollama"
                             );
                         }
-                        let stopped_local = self.unload_managed_unlocked().await?;
-                        if !stopped_local {
-                            Self::guard_foreign_managed_owner(
-                                ipc_lane_before,
-                                ipc_managed_pid_before,
-                                local_managed_pid,
-                                "acionar Ollama",
-                            )?;
-                        }
+                        let stopped_live_pid = self.unload_managed_unlocked().await?;
+                        Self::guard_foreign_managed_owner(
+                            ipc_managed_pid_before,
+                            stopped_live_pid,
+                            "acionar Ollama",
+                        )?;
                     }
                     ActiveGpuLane::Other => {
-                        // H-03: Local `Other` backends (e.g. LM Studio) share the same constrained GPU —
-                        // stop our managed server, fail closed on foreign managed PID, and evict owned Ollama!
-                        let stopped_local = self.unload_managed_unlocked().await?;
-                        if !stopped_local {
-                            Self::guard_foreign_managed_owner(
-                                ipc_lane_before,
-                                ipc_managed_pid_before,
-                                local_managed_pid,
-                                "acionar outro servidor local",
-                            )?;
-                        }
+                        let stopped_live_pid = self.unload_managed_unlocked().await?;
+                        Self::guard_foreign_managed_owner(
+                            ipc_managed_pid_before,
+                            stopped_live_pid,
+                            "acionar outro servidor local",
+                        )?;
                         let _ = self.evict_and_reconcile_owned_ollama(cfg, &mut w).await?;
                     }
                     ActiveGpuLane::ManagedLlama => {
                         Self::guard_foreign_managed_owner(
-                            ipc_lane_before,
                             ipc_managed_pid_before,
-                            local_managed_pid,
+                            local_live_managed_pid,
                             "acionar llama-server",
                         )?;
                         if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
@@ -1830,9 +1936,8 @@ impl LocalEngineManager {
             } else {
                 if needs_mutual_exclusion && foreign_managed_alive {
                     Self::guard_foreign_managed_owner(
-                        ipc_lane_before,
                         ipc_managed_pid_before,
-                        local_managed_pid,
+                        local_live_managed_pid,
                         "manter inferência local",
                     )?;
                 }
@@ -1841,29 +1946,33 @@ impl LocalEngineManager {
             }
 
             if let Some(ref mut lk) = ipc_excl {
-                // H-03: On high-VRAM GPUs where mutual exclusion didn't stop a foreign alive managed
-                // llama-server, PRESERVE the foreign managed record instead of wiping its PID!
-                if !needs_mutual_exclusion && foreign_managed_alive && target_lane != ActiveGpuLane::ManagedLlama {
-                    lk.write_state(ActiveGpuLane::ManagedLlama, ipc_managed_pid_before)?;
-                } else {
-                    let live_managed_pid = if target_lane == ActiveGpuLane::ManagedLlama {
-                        self.inner
-                            .read()
-                            .await
-                            .managed
-                            .as_ref()
-                            .and_then(|m| m.pid)
-                            .or(ipc_managed_pid_before)
+                // H-03: Persist live managed PID INDEPENDENTLY of `target_lane` so an alive managed
+                // child (ours OR foreign) on a non-exclusive GPU is NEVER erased by a lane transition!
+                let own_live_pid_after = {
+                    let mut st = self.inner.write().await;
+                    if let Some(m) = st.managed.as_mut() {
+                        if m.child.try_wait().ok().flatten().is_some() {
+                            st.managed = None;
+                            st.status = "idle_unloaded".to_string();
+                            None
+                        } else {
+                            m.pid
+                        }
                     } else {
                         None
-                    };
-                    lk.write_state(target_lane, live_managed_pid)?;
-                }
+                    }
+                };
+                let persisted_managed_pid = if own_live_pid_after.is_some() {
+                    own_live_pid_after
+                } else if !needs_mutual_exclusion && foreign_managed_alive {
+                    ipc_managed_pid_before
+                } else {
+                    None
+                };
+                lk.write_state(target_lane, persisted_managed_pid)?;
             }
 
-            // H-03: For constrained GPUs with cross-process IPC, hold EXCLUSIVE lock on transition,
-            // write persisted lane, then re-verify persisted lane after acquiring shared lock; if
-            // another process raced into the microsecond drop window and changed lanes, retry atomically!
+            let epoch = w.ownership_epoch;
             drop(ipc_excl);
             let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
             let confirmed_same_lane = match &ipc_shared {
@@ -1871,7 +1980,7 @@ impl LocalEngineManager {
                 _ => true,
             };
             if confirmed_same_lane {
-                return Ok((w.downgrade(), ipc_shared, preload_state));
+                return Ok((w.downgrade(), ipc_shared, preload_state, epoch));
             }
             drop(ipc_shared);
             drop(w);
@@ -1929,12 +2038,12 @@ impl LocalEngineManager {
 
         let backends = self.probe_backends_filtered(cfg, require_loopback).await;
 
-        // M-04 + M-11: Match exact configured endpoint first.
+        // M-04 + M-11 + H-08: Match exact configured endpoint using case-sensitive-path comparator!
         let matched = backends
             .iter()
-            .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&norm_ep))
+            .find(|b| b.online && LocalEngineConfig::endpoints_equal(&b.endpoint, &norm_ep))
             .or_else(|| {
-                if !pinned && wants_ollama && norm_ep.eq_ignore_ascii_case("http://127.0.0.1:11434/v1") {
+                if !pinned && wants_ollama && LocalEngineConfig::endpoints_equal(&norm_ep, "http://127.0.0.1:11434/v1") {
                     backends.iter().find(|b| b.name == "ollama" && b.online)
                 } else {
                     None
@@ -1983,7 +2092,7 @@ impl LocalEngineManager {
                 let re_probed = self.probe_backends_filtered(cfg, require_loopback).await;
                 if let Some(b) = re_probed
                     .iter()
-                    .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&norm_ep))
+                    .find(|b| b.online && LocalEngineConfig::endpoints_equal(&b.endpoint, &norm_ep))
                     .or_else(|| re_probed.iter().find(|b| b.name == "ollama" && b.online))
                 {
                     let model = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, false)?;
@@ -2099,13 +2208,14 @@ impl LocalEngineManager {
             .await
             .managed
             .as_ref()
-            .map(|m| m.endpoint.eq_ignore_ascii_case(&endpoint))
+            .map(|m| LocalEngineConfig::endpoints_equal(&m.endpoint, &endpoint))
             .unwrap_or(false);
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&endpoint);
         let is_lm_studio = LocalEngineConfig::is_lm_studio_endpoint(&endpoint);
         let is_llama_port = LocalEngineConfig::is_llama_server_endpoint(&endpoint);
         let norm_cfg_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
-        let endpoint_matches_cfg = !norm_cfg_ep.is_empty() && endpoint.eq_ignore_ascii_case(&norm_cfg_ep);
+        let endpoint_matches_cfg =
+            !norm_cfg_ep.is_empty() && LocalEngineConfig::endpoints_equal(&endpoint, &norm_cfg_ep);
         // M-06: Only honor `primary_backend == Some("ollama")` when dispatching to the exact
         // configured endpoint (NEVER misclassifying LM Studio / Magnitude / llama-server as Ollama)!
         let explicit_primary_ollama = endpoint_matches_cfg
@@ -2152,19 +2262,20 @@ impl LocalEngineManager {
                 &model,
                 false,
                 resident_now,
+                None,
                 "carregar modelo",
             )?;
         }
 
         // H-03 + H-04 + C2-H04: Hold GPU residency guard across local inference turns ONLY —
         // remote HTTPS endpoints do NOT consume local WDDM VRAM and MUST NOT clobber local GPU lock state!
-        let (residency_guard, ipc_guard, mut preload_state) = if is_local_gpu_dest {
-            let (g, ipc, p) = self
+        let (residency_guard, ipc_guard, mut preload_state, ownership_epoch) = if is_local_gpu_dest {
+            let (g, ipc, p, ep) = self
                 .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
                 .await?;
-            (Some(g), ipc, p)
+            (Some(g), ipc, p, ep)
         } else {
-            (None, None, PreloadCheckState::Unknown)
+            (None, None, PreloadCheckState::Unknown, 0)
         };
 
         let primary = self
@@ -2204,7 +2315,7 @@ impl LocalEngineManager {
             let backends = self.probe_backends_filtered(cfg, require_loopback).await;
             let available: Vec<String> = backends
                 .into_iter()
-                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&endpoint))
+                .find(|b| b.online && LocalEngineConfig::endpoints_equal(&b.endpoint, &endpoint))
                 .map(|b| b.models)
                 .unwrap_or_default();
             if let Some(fallback_model) = pick_fast_vram_fallback(&available, &model) {
@@ -2231,10 +2342,13 @@ impl LocalEngineManager {
                 } else {
                     PreloadCheckState::Unknown
                 };
-                let fresh_ram = crate::config::fresh_ram_available_mb();
+                let fresh_ram = self
+                    .ram_available_override_mb
+                    .unwrap_or_else(crate::config::fresh_ram_available_mb);
                 let vram_total = self
                     .effective_vram_mb()
                     .or_else(|| crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb));
+                fb_eq.routing.min_free_ram_mb = self.configured_min_free_ram_mb.load(Ordering::SeqCst);
                 let ram_check = crate::worker::evaluate_cold_load_ram_admission(
                     &fb_eq,
                     fb_preload_state == PreloadCheckState::ConfirmedExternal,
@@ -2280,6 +2394,7 @@ impl LocalEngineManager {
                     &origin_base,
                     &final_model_executed,
                     preload_state,
+                    ownership_epoch,
                 )
                 .await;
             }
@@ -2404,12 +2519,15 @@ impl LocalEngineManager {
             &self.client
         };
         let mut req = http_client.post(&url).json(&payload);
-        // C2-H01: Final destination origin check IMMEDIATELY before attaching credentials —
-        // even if auto-discovery or recovery resolved another endpoint, `api_key` NEVER crosses origins!
+        // C2-H01 + H-08: Final destination identity check IMMEDIATELY before attaching credentials —
+        // verifies BOTH origin AND case-sensitive path identity so `/Team/v1` primary key NEVER leaks
+        // onto a sibling path `/team/v1` on the same gateway host!
         if let Some(key) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let norm_cfg_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
+            let same_dest = !norm_cfg_ep.is_empty() && LocalEngineConfig::endpoints_equal(endpoint, &norm_cfg_ep);
             let req_origin = LocalEngineConfig::endpoint_origin(&url);
             let cfg_origin = LocalEngineConfig::endpoint_origin(&cfg.endpoint);
-            if req_origin.is_some() && req_origin == cfg_origin {
+            if same_dest && req_origin.is_some() && req_origin == cfg_origin {
                 req = req.bearer_auth(key);
             }
         }
@@ -2614,8 +2732,8 @@ pub fn parse_openai_models_response(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 /// M-11: Verifies that an OpenAI `/models` inventory advertised by a managed `llama-server`
-/// actually matches the configured model name OR the GGUF filename/stem of `model_path` (NEVER
-/// silently picking an unrelated model from the port!).
+/// actually matches the configured model name, exact GGUF basename, or exact GGUF stem — stripping
+/// an advertised extension ONLY when it is `.gguf` (NEVER accepting unrelated extensions like `.onnx`!).
 pub fn managed_model_matches_advertised(
     available: &[String],
     configured_model: &str,
@@ -2632,13 +2750,30 @@ pub fn managed_model_matches_advertised(
     if let Some(mp) = model_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = std::path::Path::new(mp);
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let fstem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let fstem = if fname.to_ascii_lowercase().ends_with(".gguf") {
+            &fname[..fname.len() - 5]
+        } else {
+            fname
+        };
         for adv in available {
-            let adv_p = std::path::Path::new(adv.trim());
-            let adv_fname = adv_p.file_name().and_then(|s| s.to_str()).unwrap_or(adv.trim());
-            let adv_stem = adv_p.file_stem().and_then(|s| s.to_str()).unwrap_or(adv.trim());
-            if (!fname.is_empty() && (adv.eq_ignore_ascii_case(fname) || adv_fname.eq_ignore_ascii_case(fname)))
-                || (!fstem.is_empty() && (adv.eq_ignore_ascii_case(fstem) || adv_stem.eq_ignore_ascii_case(fstem)))
+            let adv_trim = adv.trim();
+            let adv_basename = adv_trim
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(adv_trim);
+            let adv_gguf_stem = if adv_basename.to_ascii_lowercase().ends_with(".gguf") {
+                Some(&adv_basename[..adv_basename.len() - 5])
+            } else {
+                None
+            };
+            if !fname.is_empty()
+                && (adv_trim.eq_ignore_ascii_case(fname) || adv_basename.eq_ignore_ascii_case(fname))
+            {
+                return Some(adv.clone());
+            }
+            if !fstem.is_empty()
+                && (adv_trim.eq_ignore_ascii_case(fstem)
+                    || adv_gguf_stem.map(|s| s.eq_ignore_ascii_case(fstem)).unwrap_or(false))
             {
                 return Some(adv.clone());
             }
@@ -3332,8 +3467,11 @@ mod tests {
             "C2-H04: Already-resident model MUST be flagged ConfirmedExternal!"
         );
         let pre_state = g.preload_state;
+        let pre_epoch = g.ownership_epoch;
         drop(g);
-        pre_mgr.record_ollama_load_succeeded(&pre_origin, "shared-model:8b", pre_state).await;
+        pre_mgr
+            .record_ollama_load_succeeded(&pre_origin, "shared-model:8b", pre_state, pre_epoch)
+            .await;
         // Now transitioning to Magnitude MUST refuse to evict `shared-model:8b`!
         let pre_err = pre_mgr
             .chat_pinned_local(&mag_cfg, &msgs, None, 0.1, 32)
@@ -3609,10 +3747,12 @@ mod tests {
             Some(format!("http://{}", ollama_addr)),
         );
         // Seed Equinox ownership of qwen3.5:9b via clean ConfirmedAbsent load
+        let seed_epoch = mgr.residency_lock.read().await.ownership_epoch;
         mgr.record_ollama_load_succeeded(
             &format!("http://{}", ollama_addr),
             "qwen3.5:9b",
             PreloadCheckState::ConfirmedAbsent,
+            seed_epoch,
         )
         .await;
 
@@ -3730,8 +3870,10 @@ mod tests {
         let g = mgr.acquire_external_ollama_guard(&origin, "ext-app-model:8b").await.unwrap();
         assert_eq!(g.preload_state, PreloadCheckState::Unknown);
         let state = g.preload_state;
+        let epoch = g.ownership_epoch;
         drop(g);
-        mgr.record_ollama_load_succeeded(&origin, "ext-app-model:8b", state).await;
+        mgr.record_ollama_load_succeeded(&origin, "ext-app-model:8b", state, epoch)
+            .await;
 
         // Now /api/ps recovers and reports `ext-app-model:8b` resident -> eviction MUST REFUSE to unload it!
         ps_fail.store(false, Ordering::SeqCst);
@@ -3836,8 +3978,14 @@ mod tests {
             let mut cfg = crate::config::EquinoxConfig::default().local_engine;
             cfg.endpoint = format!("{origin}/v1");
             let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), Some(origin.clone()));
-            mgr.record_ollama_load_succeeded(&origin, "qwen3.5:9b", PreloadCheckState::ConfirmedAbsent)
-                .await;
+            let seed_ep = mgr.residency_lock.read().await.ownership_epoch;
+            mgr.record_ollama_load_succeeded(
+                &origin,
+                "qwen3.5:9b",
+                PreloadCheckState::ConfirmedAbsent,
+                seed_ep,
+            )
+            .await;
             {
                 let mut w = mgr.residency_lock.write().await;
                 let ev = mgr.evict_and_reconcile_owned_ollama(&cfg, &mut w).await.unwrap();
@@ -4134,6 +4282,375 @@ mod tests {
                 "N-M02: Primary inference MUST agree with status_scoped and report unavailable!"
             );
             srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle7_exact_counterexample_regressions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Helper to spawn a short-lived or sleeping harmless child process for real child-handle tests
+        let spawn_sleeper = || -> Child {
+            #[cfg(windows)]
+            {
+                Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("sleep")
+                    .arg("30")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap()
+            }
+        };
+        let spawn_exited = || -> Child {
+            #[cfg(windows)]
+            {
+                Command::new("cmd")
+                    .args(["/C", "exit", "0"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("true")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+
+        // 1. H-03 Counterexample A (24 GiB non-exclusive GPU): Process A owns a live managed child,
+        //    transitions to Ollama -> IPC lockfile MUST STILL preserve A's managed_pid so Process B
+        //    calling `start_managed_scoped` FAILS CLOSED!
+        {
+            let ipc_path = std::env::temp_dir().join(format!(
+                "equinox_c7_h03a_{}.lock",
+                uuid::Uuid::new_v4()
+            ));
+            let fake_bin = std::env::temp_dir().join(format!(
+                "equinox_c7_h03a_bin_{}.cmd",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&fake_bin, "@echo off\r\nexit /b 0\r\n").unwrap();
+
+            let mut cfg_a = crate::config::EquinoxConfig::default().local_engine;
+            cfg_a.mode = "managed_llama_server".into();
+            cfg_a.endpoint = "http://127.0.0.1:18993/v1".into();
+            cfg_a.model = "qwen3.5:9b".into();
+            cfg_a.model_path = Some(fake_bin.to_string_lossy().to_string());
+            cfg_a.llama_server_bin = Some(fake_bin.to_string_lossy().to_string());
+
+            let mgr_a = LocalEngineManager::new_for_test(&cfg_a, Some(24_576), None)
+                .with_ipc_lock_path(ipc_path.clone())
+                .with_ram_available_override_mb(65_536);
+            let child_a = spawn_sleeper();
+            let pid_a = child_a.id().unwrap();
+            std::fs::write(&ipc_path, format!("lane=managed_llama\nmanaged_pid={pid_a}\n")).unwrap();
+            {
+                let mut st = mgr_a.inner.write().await;
+                st.managed = Some(ManagedProcess {
+                    child: child_a,
+                    pid: Some(pid_a),
+                    endpoint: cfg_a.endpoint.clone(),
+                    model: cfg_a.model.clone(),
+                    model_path: fake_bin.to_string_lossy().replace('\\', "/").to_ascii_lowercase(),
+                });
+                st.status = "ready".into();
+            }
+            // A transitions to Ollama on 24 GiB GPU (using an ephemeral loopback port for test hermeticity)
+            let herm_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let herm_p = herm_l.local_addr().unwrap().port();
+            drop(herm_l);
+            let (g, ipc, _, _) = mgr_a
+                .acquire_gpu_residency_guard(
+                    &cfg_a,
+                    &format!("http://127.0.0.1:{herm_p}/v1"),
+                    ActiveGpuLane::Ollama,
+                    "granite4:tiny-h",
+                )
+                .await
+                .unwrap();
+            drop(ipc);
+            drop(g);
+            let lock_txt = std::fs::read_to_string(&ipc_path).unwrap();
+            assert!(
+                lock_txt.contains(&format!("managed_pid={pid_a}")),
+                "H-03A: Non-exclusive 24 GiB Ollama transition MUST preserve A's live managed_pid! got: {lock_txt}"
+            );
+
+            // Process B attempts `start_managed_scoped` -> MUST FAIL CLOSED seeing A's live managed_pid!
+            let mgr_b = LocalEngineManager::new_for_test(&cfg_a, Some(24_576), None)
+                .with_ipc_lock_path(ipc_path.clone())
+                .with_ram_available_override_mb(65_536);
+            let err_b = mgr_b.start_managed_scoped(&cfg_a, true).await.unwrap_err().to_string();
+            assert!(
+                err_b.contains(&pid_a.to_string()),
+                "H-03A: Process B MUST fail closed when Process A still owns live managed_pid={pid_a}! got: {err_b}"
+            );
+
+            // Clean up child A
+            let _ = mgr_a.unload_managed().await;
+            let _ = std::fs::remove_file(&ipc_path);
+            let _ = std::fs::remove_file(&fake_bin);
+        }
+
+        // 2. H-03 Counterexample B (stale exited local child handle):
+        //    Manager holds an ALREADY-EXITED local child while IPC lockfile has a newer alive foreign PID ->
+        //    transition to Magnitude MUST NOT bypass foreign-owner check!
+        {
+            let ipc_path = std::env::temp_dir().join(format!(
+                "equinox_c7_h03b_{}.lock",
+                uuid::Uuid::new_v4()
+            ));
+            let foreign_pid = std::process::id();
+            std::fs::write(&ipc_path, format!("lane=managed_llama\nmanaged_pid={foreign_pid}\n")).unwrap();
+            let mut dead_child = spawn_exited();
+            let _ = dead_child.wait().await;
+
+            let cfg = crate::config::EquinoxConfig::default().local_engine;
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+                .with_ipc_lock_path(ipc_path.clone());
+            {
+                let mut st = mgr.inner.write().await;
+                st.managed = Some(ManagedProcess {
+                    child: dead_child,
+                    pid: Some(999_999),
+                    endpoint: "http://127.0.0.1:8080/v1".into(),
+                    model: "old".into(),
+                    model_path: "old.gguf".into(),
+                });
+            }
+            let err = mgr
+                .acquire_gpu_residency_guard(
+                    &cfg,
+                    "http://127.0.0.1:10100/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "qwen3-coder-30b-a3b",
+                )
+                .await
+                .err()
+                .expect("H-03B: Stale exited child handle MUST NOT bypass foreign managed_pid check!")
+                .to_string();
+            assert!(err.contains(&foreign_pid.to_string()), "got: {err}");
+            let lock_txt = std::fs::read_to_string(&ipc_path).unwrap();
+            assert!(lock_txt.contains(&format!("managed_pid={foreign_pid}")));
+            let _ = std::fs::remove_file(&ipc_path);
+        }
+
+        // 3. H-04 (delayed post-inference ownership resurrection):
+        //    Intervening eviction bumps `ownership_epoch`, rejecting stale `record_ollama_load_succeeded`!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"models":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let origin = format!("http://{addr}");
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.endpoint = format!("{origin}/v1");
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), Some(origin.clone()))
+                .with_ram_available_override_mb(65_536);
+
+            let guard = mgr.acquire_external_ollama_guard(&origin, "qwen3.5:9b").await.unwrap();
+            assert_eq!(guard.preload_state, PreloadCheckState::ConfirmedAbsent);
+            let stale_epoch = guard.ownership_epoch;
+            drop(guard);
+
+            // Intervening managed-startup eviction runs BEFORE inference records ownership!
+            {
+                let mut w = mgr.residency_lock.write().await;
+                let _ = mgr.evict_and_reconcile_owned_ollama(&cfg, &mut w).await.unwrap();
+            }
+
+            // Delayed inference callback attempts to record ownership using stale_epoch -> MUST BE IGNORED!
+            mgr.record_ollama_load_succeeded(
+                &origin,
+                "qwen3.5:9b",
+                PreloadCheckState::ConfirmedAbsent,
+                stale_epoch,
+            )
+            .await;
+            assert!(
+                mgr.residency_lock.read().await.owned_ollama_models.is_empty(),
+                "H-04: Delayed post-inference callback MUST NOT resurrect invalidated Ollama ownership!"
+            );
+            srv.abort();
+        }
+
+        // 4. H-05 Counterexamples A & B:
+        //    A) Configured `routing.min_free_ram_mb = 12288` with 6 GiB free RAM & small VRAM-fitting model -> BLOCKED!
+        //    B) `gpu_layers = 0` CPU-only on 16 GiB VRAM with 4 GiB free RAM -> BLOCKED BEFORE SPAWN!
+        {
+            let marker = std::env::temp_dir().join(format!("equinox_c7_h05_m_{}.txt", uuid::Uuid::new_v4()));
+            let launcher = std::env::temp_dir().join(format!(
+                "equinox_c7_h05_bin_{}.{}",
+                uuid::Uuid::new_v4(),
+                if cfg!(windows) { "cmd" } else { "sh" }
+            ));
+            #[cfg(windows)]
+            std::fs::write(&launcher, format!("@echo spawned > \"{}\"\r\n", marker.display())).unwrap();
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&launcher, format!("#!/bin/sh\necho spawned > \"{}\"\n", marker.display())).unwrap();
+                let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+            }
+
+            // Counterexample A: min_free_ram_mb = 12288, avail = 6144, tiny model
+            let mut full_a = crate::config::EquinoxConfig::default();
+            full_a.routing.min_free_ram_mb = 12_288;
+            full_a.local_engine.mode = "managed_llama_server".into();
+            full_a.local_engine.endpoint = "http://127.0.0.1:18994/v1".into();
+            full_a.local_engine.model = "granite4:tiny-h".into();
+            full_a.local_engine.model_path = Some(launcher.to_string_lossy().to_string());
+            full_a.local_engine.llama_server_bin = Some(launcher.to_string_lossy().to_string());
+            let mgr_a = LocalEngineManager::new_for_test(&full_a.local_engine, Some(16_384), None)
+                .with_ram_available_override_mb(6144);
+            let err_a = mgr_a.start_managed_for_config(&full_a).await.unwrap_err().to_string();
+            assert!(err_a.contains("Proteção anti-crash"), "H-05A: got {err_a}");
+            assert!(!marker.exists(), "H-05A: MUST NOT spawn when below configured min_free_ram_mb!");
+
+            // Counterexample B: gpu_layers = 0 CPU-only with 4 GiB free RAM on 16 GiB GPU!
+            let mut full_b = crate::config::EquinoxConfig::default();
+            full_b.routing.min_free_ram_mb = 3072;
+            full_b.local_engine.mode = "managed_llama_server".into();
+            full_b.local_engine.endpoint = "http://127.0.0.1:18995/v1".into();
+            full_b.local_engine.model = "qwen3.5:9b".into();
+            full_b.local_engine.gpu_layers = 0;
+            full_b.local_engine.model_path = Some("Z:/nonexistent_for_footprint/qwen3.5-9b.gguf".into());
+            full_b.local_engine.llama_server_bin = Some(launcher.to_string_lossy().to_string());
+            let mgr_b = LocalEngineManager::new_for_test(&full_b.local_engine, Some(16_384), None)
+                .with_ram_available_override_mb(4096);
+            let err_b = mgr_b.start_managed_for_config(&full_b).await.unwrap_err().to_string();
+            assert!(err_b.contains("Proteção anti-crash"), "H-05B: got {err_b}");
+            assert!(!marker.exists(), "H-05B: MUST NOT spawn CPU-only model when free RAM < weights!");
+
+            let _ = std::fs::remove_file(&launcher);
+            let _ = std::fs::remove_file(&marker);
+        }
+
+        // 5. H-08 (case-sensitive backend endpoint routing):
+        //    Primary `/Team/v1` returns 404 while Coder `/team/v1` returns 200 -> primary MUST NOT
+        //    match `/team/v1` in `status_scoped()` OR `ensure_ready_scoped()`!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let resp = if req.starts_with("GET /team/v1/models") {
+                            let body = r#"{"data":[{"id":"shared-model"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.mode = "external".into();
+            cfg.endpoint = format!("http://{addr}/Team/v1");
+            cfg.model = "shared-model".into();
+            cfg.coder_endpoint = Some(format!("http://{addr}/team/v1"));
+            cfg.coder_model = Some("shared-model".into());
+
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None);
+            let st = mgr.status_scoped(&cfg, true).await;
+            assert_ne!(st.status, "ready", "H-08: Offline primary `/Team/v1` MUST NOT match `/team/v1`!");
+            assert!(st.coder_ready, "H-08: Online coder `/team/v1` should be ready separately!");
+            assert!(
+                mgr.ensure_ready_scoped(&cfg, true, false).await.is_err(),
+                "H-08: Primary inference for `/Team/v1` MUST NOT route to `/team/v1`!"
+            );
+            srv.abort();
+        }
+
+        // 6. M-11 (`.onnx` extension rejection) & N-M02 (alive managed child losing readiness):
+        {
+            assert!(
+                managed_model_matches_advertised(
+                    &["model-b.onnx".to_string()],
+                    "model-b",
+                    Some("C:/models/model-b.gguf"),
+                )
+                .is_none(),
+                "M-11: Unrelated `.onnx` extension MUST NOT match `model-b.gguf`!"
+            );
+            assert!(
+                managed_model_matches_advertised(
+                    &["model-b.gguf".to_string()],
+                    "model-b",
+                    Some("C:/models/model-b.gguf"),
+                )
+                .is_some()
+            );
+
+            // N-M02: Alive managed child with previously `"ready"` status MUST have readiness revoked
+            // when live endpoint becomes unreachable!
+            let dead_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_p = dead_l.local_addr().unwrap().port();
+            drop(dead_l);
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.mode = "managed_llama_server".into();
+            cfg.endpoint = format!("http://127.0.0.1:{dead_p}/v1");
+            cfg.model = "model-b".into();
+            cfg.model_path = Some("C:/models/model-b.gguf".into());
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None);
+            let live_child = spawn_sleeper();
+            let live_pid = live_child.id();
+            {
+                let mut st = mgr.inner.write().await;
+                st.managed = Some(ManagedProcess {
+                    child: live_child,
+                    pid: live_pid,
+                    endpoint: cfg.endpoint.clone(),
+                    model: cfg.model.clone(),
+                    model_path: "c:/models/model-b.gguf".into(),
+                });
+                st.status = "ready".into();
+            }
+            let revoked = mgr.status_scoped(&cfg, true).await;
+            assert_ne!(
+                revoked.status, "ready",
+                "N-M02: Alive managed child whose /models failed MUST revoke stale `ready` status!"
+            );
+            assert_eq!(revoked.managed_pid, live_pid, "Process liveness remains tracked separately!");
+            let _ = mgr.unload_managed().await;
         }
     }
 }

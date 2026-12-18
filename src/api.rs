@@ -723,6 +723,8 @@ async fn update_queue_config(
     }
     worker::notify_queue_changed();
     let cfg = state.cfg.read().await.clone();
+    // H-05: Keep live `LocalEngineManager` RAM floor synced with operator-configured `routing.min_free_ram_mb`!
+    state.engine.set_min_free_ram_mb(cfg.routing.min_free_ram_mb);
     let st = worker::queue_status(&cfg, &state.engine).await;
     let _ = state.tx.send(json!({"type": "queue_updated", "data": st}).to_string());
     (StatusCode::OK, Json(json!({"ok": true, "queue": st}))).into_response()
@@ -1333,7 +1335,7 @@ async fn peer_ask(
 
 async fn start_local_engine(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.cfg.read().await.clone();
-    match state.engine.start_managed(&cfg.local_engine).await {
+    match state.engine.start_managed_for_config(&cfg).await {
         Ok(st) => {
             let _ = state.db.log_event(
                 "engine",

@@ -506,7 +506,7 @@ fn score_raw_gem_for_hardware(
     usable_vram_gb: f32,
     ram_gb: f32,
     installed_ollama: &[String],
-    active_model: &str,
+    active_ollama_models: &[String],
 ) -> HfDiscoveredGem {
     let kv_gb = if raw.architecture.to_ascii_lowercase().contains("mamba")
         || raw.architecture.to_ascii_lowercase().contains("granite")
@@ -550,10 +550,13 @@ fn score_raw_gem_for_hardware(
             || m.to_ascii_lowercase()
                 .starts_with(&format!("{}:", ollama_pull_ref.to_ascii_lowercase()))
     });
-    let active = active_model.eq_ignore_ascii_case(&ollama_pull_ref)
-        || active_model
-            .to_ascii_lowercase()
-            .starts_with(&format!("{}:", ollama_pull_ref.to_ascii_lowercase()));
+    // N-M01: Match against ALL backend-qualified active Ollama models (never non-Ollama backends!).
+    let active = active_ollama_models.iter().any(|am| {
+        am.eq_ignore_ascii_case(&ollama_pull_ref)
+            || am
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}:", ollama_pull_ref.to_ascii_lowercase()))
+    });
 
     let display_name = raw
         .repo_id
@@ -613,7 +616,7 @@ pub async fn search_hf_gguf(
     usable_vram_gb: f32,
     ram_gb: f32,
     installed_ollama: &[String],
-    active_model: &str,
+    active_ollama_models: &[String],
 ) -> Vec<HfDiscoveredGem> {
     let q = query.trim();
     if q.is_empty() {
@@ -649,7 +652,7 @@ pub async fn search_hf_gguf(
                 usable_vram_gb,
                 ram_gb,
                 installed_ollama,
-                active_model,
+                active_ollama_models,
             )
         })
         .collect();
@@ -751,7 +754,7 @@ pub async fn enrich_catalog_response(
     cfg: &EquinoxConfig,
     mut resp: CatalogResponse,
     installed_ollama: &[String],
-    active_model: &str,
+    active_ollama_models: &[String],
     force_refresh: bool,
 ) -> CatalogResponse {
     let aa_key = cfg
@@ -866,7 +869,7 @@ pub async fn enrich_catalog_response(
                 resp.usable_vram_gb,
                 resp.ram_gb,
                 installed_ollama,
-                active_model,
+                active_ollama_models,
             )
         })
         .collect();
