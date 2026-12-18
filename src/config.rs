@@ -1225,6 +1225,71 @@ pub fn is_inside_worktree_container(path: &Path) -> bool {
     false
 }
 
+/// H34-01 + H36-01: Normalizes a raw directory path WITHOUT Git-root folding so durable checkout
+/// tracking (`known_checkouts`) and `WatchdogRepoIndex` preserve exact directory identities even
+/// after a nested checkout's `.git` marker disappears!
+pub fn normalize_raw_dir_identity(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let is_posix_abs = raw.starts_with('/') && !raw.starts_with("//?/");
+    let p = if is_posix_abs && cfg!(windows) {
+        PathBuf::from(raw)
+    } else {
+        std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw))
+    };
+    let s = p.to_string_lossy().into_owned();
+    let stripped = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(&s);
+    let mut norm = if cfg!(windows) && !is_posix_abs {
+        stripped.replace('\\', "/")
+    } else {
+        stripped.to_string()
+    };
+    while norm.len() > 1 && norm.ends_with('/') {
+        if norm.len() == 3 && norm.as_bytes()[1] == b':' {
+            break;
+        }
+        norm.pop();
+    }
+    if path_is_case_insensitive(Path::new(raw)) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// H36-02 + M36-02 + CL-L36-01: Validates a persisted session checkout against its enqueue-time
+/// `expected_canon_key` and `requires_git` expectation:
+/// - Conservatively rejects missing/unverifiable `expected_canon_key` (`None` or empty) or missing
+///   `requires_git` (`None` on legacy unmigrated rows)
+/// - Rejects missing/non-directory/invalidated worktree checkouts (`validate_checkout_git_integrity`)
+/// - When `requires_git == true`, requires an intact live Git root (`resolve_git_toplevel_path().is_some()`,
+///   catching top-level `.git` deletion AND broken `gitdir:` pointers!)
+/// - Requires live `canonical_repo_key(repo_path) == expected_canon_key` (catching nested collapse!)
+pub fn validate_persisted_session_checkout(
+    repo_path: &str,
+    expected_canon_key: Option<&str>,
+    requires_git: Option<bool>,
+) -> bool {
+    let Some(exp_ck) = expected_canon_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(req_git) = requires_git else {
+        return false;
+    };
+    let p = Path::new(repo_path);
+    if !validate_checkout_git_integrity(p) {
+        return false;
+    }
+    if req_git && resolve_git_toplevel_path(p).is_none() {
+        return false;
+    }
+    canonical_repo_key(repo_path) == exp_ck
+}
+
 /// H34-01: Distinguishes invalidated worktrees (inside a worktree container whose `.git` marker
 /// disappeared) from ordinary non-Git directories! Returns `true` ONLY when `path` is an existing
 /// absolute directory AND, if inside a worktree container, still has an intact Git root inside
@@ -1262,8 +1327,24 @@ pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
         let found = if dot_git.is_dir() {
             true
         } else if dot_git.is_file() {
+            // M36-02: Validate that a linked-worktree `.git` file's `gitdir:` target actually
+            // resolves to an existing Git directory rather than accepting dangling/broken markers!
             std::fs::read_to_string(&dot_git)
-                .map(|raw| raw.trim_start().starts_with("gitdir:"))
+                .ok()
+                .and_then(|raw| {
+                    let first = raw.lines().next()?.trim();
+                    let target = first.strip_prefix("gitdir:")?.trim();
+                    if target.is_empty() {
+                        return None;
+                    }
+                    let target_path = Path::new(target);
+                    let resolved = if target_path.is_absolute() {
+                        target_path.to_path_buf()
+                    } else {
+                        cur.join(target_path)
+                    };
+                    Some(resolved.is_dir())
+                })
                 .unwrap_or(false)
         } else {
             false

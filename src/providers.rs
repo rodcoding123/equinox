@@ -738,36 +738,31 @@ fn push_json_objects_recursive(val: serde_json::Value, out: &mut Vec<serde_json:
     }
 }
 
-/// M35-05: Parses ALL complete JSON values (single-line, pretty-printed multi-line, concatenated
-/// streams, and nested arrays) via `serde_json::StreamDeserializer` so mixed/multi-line output can
-/// never conceal an explicit error object or array entry!
-fn extract_claude_json_objects(stdout: &str) -> Vec<serde_json::Value> {
+/// M35-05 + M36-06: Strictly parses top-level complete JSON values from Claude `--output-format json`
+/// stdout using `serde_json::StreamDeserializer` WITHOUT skipping into nested braces on parse
+/// error — so truncated outer error envelopes (e.g. `{"is_error":true,"data":{"result":"inner"}`)
+/// or trailing truncated JSON ALWAYS fail cleanly instead of promoting inner fields!
+fn extract_claude_json_objects_strict(stdout: &str) -> Result<Vec<serde_json::Value>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Saída JSON vazia do Claude CLI"));
+    }
     let mut out = Vec::new();
-    let bytes = stdout.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos] != b'{' && bytes[pos] != b'[' {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let slice = &stdout[pos..];
-        let mut stream =
-            serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-        match stream.next() {
-            Some(Ok(val)) => {
-                let consumed = stream.byte_offset();
-                push_json_objects_recursive(val, &mut out);
-                pos += consumed.max(1);
-            }
-            Some(Err(_)) | None => {
-                // `{` and `[` are single-byte ASCII, so `pos + 1` is always a valid UTF-8 boundary.
-                pos += 1;
+    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+    for item in stream {
+        match item {
+            Ok(val) => push_json_objects_recursive(val, &mut out),
+            Err(e) => {
+                return Err(anyhow!(
+                    "Stream JSON malformado ou truncado do Claude CLI: {e}"
+                ));
             }
         }
     }
-    out
+    if out.is_empty() {
+        return Err(anyhow!("Saída JSON do Claude CLI sem objetos válidos"));
+    }
+    Ok(out)
 }
 
 fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
@@ -794,17 +789,23 @@ fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
 }
 
 pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
-    let objs = extract_claude_json_objects(stdout);
-    if objs.is_empty() {
-        return Err(anyhow!("Saída JSON inválida do Claude CLI"));
-    }
-    // M34-05 + M35-05: Scan ALL JSON objects (including flattened arrays & pretty-printed blocks)
-    // for explicit errors FIRST so trailing metadata or later objects can NEVER mask a failure!
+    let objs = extract_claude_json_objects_strict(stdout)?;
+    // M34-05 + M35-05 + M36-06: Scan ALL top-level JSON objects (including flattened arrays &
+    // pretty-printed blocks) for explicit errors FIRST!
     if let Some(err_msg) = find_claude_explicit_error(&objs) {
         return Err(anyhow!("{err_msg}"));
     }
-    // M34-05 + M35-05: Strictly require a non-null string `"result"` envelope (rejects both
-    // metadata-only objects like `{"session_id":...}` AND `{"type":"result","result":null}`!).
+    // M36-06: Reject any explicit `type == "result"` envelope whose `result` field is null/non-string
+    // even if an earlier object had a string `result` (e.g. `{"result":"old"}{"type":"result","result":null}`)!
+    if objs.iter().any(|v| {
+        v.get("type").and_then(|t| t.as_str()) == Some("result")
+            && v.get("result").and_then(|r| r.as_str()).is_none()
+    }) {
+        return Err(anyhow!(
+            "Envelope `result` do Claude CLI contém resultado nulo ou não-textual"
+        ));
+    }
+    // Strictly require a non-null string `"result"` envelope!
     let val = objs
         .iter()
         .rev()
@@ -1247,18 +1248,25 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     format_diag(stdout)
                 ));
             }
-            let objs = extract_claude_json_objects(stdout);
-            // M34-05 + L34-02: Always surface any explicit JSON error across ALL lines AND preserve
-            // shared exit-code/stderr diagnostics!
+            let objs = match extract_claude_json_objects_strict(stdout) {
+                Ok(v) => v,
+                Err(parse_err) => {
+                    return Err(anyhow!(
+                        "Claude retornou saída estruturada inválida ({parse_err}; {})",
+                        format_diag(stdout)
+                    ));
+                }
+            };
+            // M34-05 + M35-05 + M36-06 + L34-02: Always surface any explicit JSON error across
+            // ALL top-level objects AND preserve shared exit-code/stderr diagnostics!
             if let Some(explicit_err) = find_claude_explicit_error(&objs) {
                 return Err(anyhow!(
                     "Claude retornou erro explícito ({explicit_err}; {})",
                     format_diag(stdout)
                 ));
             }
-            // M35-05: Autonomous Claude always executes with `--output-format json` — require a
-            // valid structured result envelope and propagate parsing failures instead of falling
-            // back to raw stdout as success!
+            // M35-05 + M36-06: Autonomous Claude always executes with `--output-format json` —
+            // require a valid structured result envelope and propagate parsing failures!
             match parse_claude_json_output(stdout, 1000) {
                 Ok(parsed) => {
                     if !ok {

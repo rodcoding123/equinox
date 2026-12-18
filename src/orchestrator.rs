@@ -456,11 +456,12 @@ pub fn send_agent_message(
     // peer acknowledgement so `[Spawn ...]`, `[Falha ...]`, and `[Concluído ...]` NEVER wipe
     // unrelated pending tasks on the same checkout!
     if !crate::master_relay::is_synthetic_dispatch_subject(&msg.subject) {
-        let _ = db.ack_replied_peer_messages_for_thread(
+        let _ = db.ack_replied_peer_messages_for_thread_at(
             &msg.from_provider,
             &msg.to_provider,
             &msg.project,
             Some(&msg.thread_id),
+            Some(&msg.created_at),
         );
         // M33-03 + M34-01 + M34-04: Complete active `antigravity_queue` sessions ONLY when the
         // reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`) from a
