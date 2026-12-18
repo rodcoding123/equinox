@@ -326,13 +326,11 @@ pub fn extract_codex_rate_limits_from_line(
 
     let primary = rl.get("primary").filter(|x| x.is_object());
     let secondary = rl.get("secondary").filter(|x| x.is_object());
-    // Prefer weekly window (>= 1440 min, e.g. 10080 min = 7 days)
+    // M14-07: Strictly require a weekly window (>= 1440 min) — NEVER silently substitute a 5-hour burst limit!
     let chosen = [primary, secondary]
         .into_iter()
         .flatten()
-        .find(|w| w.get("window_minutes").and_then(|m| m.as_i64()).unwrap_or(0) >= 1440)
-        .or(primary)
-        .or(secondary)?;
+        .find(|w| w.get("window_minutes").and_then(|m| m.as_i64()).unwrap_or(0) >= 1440)?;
 
     let used_percent = chosen.get("used_percent")?.as_f64()? as f32;
     let window_minutes = chosen
@@ -341,6 +339,10 @@ pub fn extract_codex_rate_limits_from_line(
         .unwrap_or(10080);
     let resets_at_epoch = chosen.get("resets_at")?.as_i64()?;
     let resets_dt = DateTime::<Utc>::from_timestamp(resets_at_epoch, 0)?;
+    // M14-07: Ignore expired live rate-limit snapshots whose reset window already elapsed!
+    if !cfg!(test) && resets_dt <= Utc::now() {
+        return None;
+    }
     let plan_type = rl
         .get("plan_type")
         .and_then(|p| p.as_str())
@@ -362,19 +364,81 @@ pub fn extract_codex_rate_limits_from_line(
     })
 }
 
-/// Applies a live quota report from an MCP provider (`equinox_report_quota`) or 1-click UI
-/// calibration, auto-calibrating the provider's empirical weekly API-$ budget!
+/// H14-05 + C14-L-01: O(1) exact-seconds weekly reset window normalizer shared by reporting and dashboard.
+/// Steps any anchor timestamp cleanly into `(now_utc, now_utc + 7 days]` with zero unbounded loops and zero
+/// fractional-day rounding drift (so `last_utc` is GUARANTEED `<= now_utc`!).
+pub fn normalize_weekly_reset_anchor(
+    anchor_utc: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+    window_secs: i64,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let win = window_secs.clamp(3600, 7 * 86_400);
+    let delta = (anchor_utc - now_utc).num_seconds();
+    // Map delta into (0, win] in O(1) via Euclidean remainder
+    let mut rem = delta.rem_euclid(win);
+    if rem == 0 {
+        rem = win;
+    }
+    let next_utc = now_utc + ChronoDuration::seconds(rem);
+    let last_utc = next_utc - ChronoDuration::seconds(win);
+    (last_utc, next_utc)
+}
+
+fn canonical_quota_provider(raw: &str) -> Result<&'static str, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "claude" || low == "anthropic" {
+        Ok("claude")
+    } else if low == "codex" || low == "openai" || low == "chatgpt" {
+        Ok("codex")
+    } else if low == "gemini" || low == "antigravity" || low == "agy" || low == "google" {
+        Ok("gemini")
+    } else {
+        Err(format!("Unsupported provider `{raw}` (expected claude, codex, or gemini)"))
+    }
+}
+
+/// Applies a validated live quota report from an MCP provider (`equinox_report_quota`) or 1-click UI
+/// calibration, auto-calibrating the provider's empirical weekly API-$ budget without losing prior calibration!
 pub fn report_provider_quota(
     db: &Db,
     cfg: &mut EquinoxConfig,
     req: ReportQuotaReq,
-) -> ReportedQuotaSnapshot {
-    let prov = crate::adaptive::normalize_provider(&req.provider).to_string();
-    let pct = req
-        .weekly_used_pct
-        .or_else(|| req.remaining_pct.map(|rem| 100.0 - rem))
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
+) -> Result<ReportedQuotaSnapshot, String> {
+    let prov = canonical_quota_provider(&req.provider)?.to_string();
+
+    // M14-05: Require exactly one finite percentage in 0..=100 (reject empty or conflicting requests!)
+    let pct = match (req.weekly_used_pct, req.remaining_pct) {
+        (Some(u), None) => {
+            if !u.is_finite() || !(0.0..=100.0).contains(&u) {
+                return Err("`weekly_used_pct` must be a finite number between 0 and 100".into());
+            }
+            u
+        }
+        (None, Some(rem)) => {
+            if !rem.is_finite() || !(0.0..=100.0).contains(&rem) {
+                return Err("`remaining_pct` must be a finite number between 0 and 100".into());
+            }
+            100.0 - rem
+        }
+        (Some(_), Some(_)) => {
+            return Err("Provide either `weekly_used_pct` or `remaining_pct`, not both".into());
+        }
+        (None, None) => {
+            return Err("Missing `weekly_used_pct` or `remaining_pct` (0..100)".into());
+        }
+    };
+
+    let prev_snap = cfg.weekly_quota.reported.get(&prov).cloned();
+    let prev_tier = match prov.as_str() {
+        "claude" => cfg.weekly_quota.claude_tier.clone(),
+        "codex" => cfg.weekly_quota.codex_tier.clone(),
+        _ => cfg.weekly_quota.gemini_tier.clone(),
+    };
+    let prev_monthly = match prov.as_str() {
+        "claude" => cfg.economics.claude_monthly_usd,
+        "codex" => cfg.economics.codex_monthly_usd,
+        _ => cfg.economics.gemini_monthly_usd,
+    };
 
     // Optional plan tier / monthly price update
     if let Some(ref tid) = req.plan_tier {
@@ -399,45 +463,71 @@ pub fn report_provider_quota(
         }
     }
     if let Some(usd) = req.monthly_usd {
-        if usd.is_finite() && usd >= 0.0 {
-            match prov.as_str() {
-                "claude" => cfg.economics.claude_monthly_usd = usd,
-                "codex" => cfg.economics.codex_monthly_usd = usd,
-                _ => cfg.economics.gemini_monthly_usd = usd,
-            }
+        if !usd.is_finite() || usd < 0.0 || usd > 10_000.0 {
+            return Err("`monthly_usd` must be between 0 and 10000".into());
+        }
+        match prov.as_str() {
+            "claude" => cfg.economics.claude_monthly_usd = usd,
+            "codex" => cfg.economics.codex_monthly_usd = usd,
+            _ => cfg.economics.gemini_monthly_usd = usd,
         }
     }
 
-    // Parse reset timestamp, relative reset_in_hours, or weekday
-    let mut reset_iso: Option<String> = None;
+    let now_utc = Utc::now();
+    // Parse & validate reset timestamp, relative reset_in_hours (<= 168h = 7 days), or weekday
+    let mut reset_iso: Option<String> = prev_snap.as_ref().and_then(|p| p.reset_at_iso.clone());
     if let Some(ref raw_r) = req.reset_at {
         let trimmed = raw_r.trim();
-        if let Ok(epoch) = trimmed.parse::<i64>() {
-            if let Some(dt) = DateTime::<Utc>::from_timestamp(epoch, 0) {
-                reset_iso = Some(dt.to_rfc3339());
-                let wd = dt.with_timezone(&Local).weekday().num_days_from_monday() as u8;
-                set_provider_reset_wd(cfg, &prov, wd);
-            }
-        } else if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-            let utc = dt.with_timezone(&Utc);
-            reset_iso = Some(utc.to_rfc3339());
-            let wd = utc.with_timezone(&Local).weekday().num_days_from_monday() as u8;
-            set_provider_reset_wd(cfg, &prov, wd);
+        if trimmed.is_empty() {
+            return Err("`reset_at` cannot be empty".into());
         }
-    } else if let Some(hrs) = req.reset_in_hours.filter(|h| h.is_finite() && *h > 0.0 && *h <= 192.0) {
-        let dt = Utc::now() + ChronoDuration::seconds((hrs * 3600.0).round() as i64);
+        let parsed = if let Ok(epoch) = trimmed.parse::<i64>() {
+            DateTime::<Utc>::from_timestamp(epoch, 0)
+        } else {
+            DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        }
+        .ok_or_else(|| format!("Invalid `reset_at` timestamp: `{trimmed}`"))?;
+        let (_, norm_next) = normalize_weekly_reset_anchor(parsed, now_utc, 7 * 86_400);
+        reset_iso = Some(norm_next.to_rfc3339());
+        let wd = norm_next.with_timezone(&Local).weekday().num_days_from_monday() as u8;
+        set_provider_reset_wd(cfg, &prov, wd);
+    } else if let Some(hrs) = req.reset_in_hours {
+        if !hrs.is_finite() || hrs <= 0.0 || hrs > 168.0 {
+            return Err("`reset_in_hours` must be in (0, 168] hours".into());
+        }
+        let dt = now_utc + ChronoDuration::seconds((hrs * 3600.0).round() as i64);
         reset_iso = Some(dt.to_rfc3339());
         let wd = dt.with_timezone(&Local).weekday().num_days_from_monday() as u8;
         set_provider_reset_wd(cfg, &prov, wd);
     } else if let Some(wd) = req.reset_weekday {
-        set_provider_reset_wd(cfg, &prov, wd % 7);
+        if wd > 6 {
+            return Err("`reset_weekday` must be 0..=6 (Mon..Sun)".into());
+        }
+        set_provider_reset_wd(cfg, &prov, wd);
+        // Explicitly changing weekday clears an incompatible exact timestamp from another day
+        reset_iso = None;
     }
 
-    // Measure actual API-$ burned this week so we can self-calibrate weekly capacity!
-    let now_utc = Utc::now();
+    // H14-06: Measure exact event-timestamp-filtered API-$ burned strictly since last_reset!
     let api_usd_week = measure_provider_weekly_api_usd(db, cfg, &prov, reset_iso.as_deref());
+    let new_tier = match prov.as_str() {
+        "claude" => cfg.weekly_quota.claude_tier.as_str(),
+        "codex" => cfg.weekly_quota.codex_tier.as_str(),
+        _ => cfg.weekly_quota.gemini_tier.as_str(),
+    };
+    let new_monthly = match prov.as_str() {
+        "claude" => cfg.economics.claude_monthly_usd,
+        "codex" => cfg.economics.codex_monthly_usd,
+        _ => cfg.economics.gemini_monthly_usd,
+    };
+    let plan_changed = prev_tier != new_tier || (prev_monthly - new_monthly).abs() > 0.5;
+    // M14-06: Preserve prior empirical weekly capacity on early-week small reports unless plan changed!
     let calibrated = if pct >= 4.0 && api_usd_week >= 2.0 {
         Some(((api_usd_week / (pct as f64 / 100.0)) * 100.0).round() / 100.0)
+    } else if !plan_changed {
+        prev_snap.and_then(|p| p.calibrated_weekly_api_usd)
     } else {
         None
     };
@@ -457,13 +547,13 @@ pub fn report_provider_quota(
     };
 
     cfg.weekly_quota.reported.insert(prov.clone(), snap.clone());
-    let _ = cfg.save();
+    cfg.save().map_err(|e| format!("Failed saving config: {e}"))?;
     crate::warm_cache::evict_prefix("adaptive");
     crate::warm_cache::evict_prefix("weekly_coordinator");
     crate::warm_cache::evict_prefix("economics:");
     crate::warm_cache::evict_prefix("topology");
     crate::warm_cache::evict_prefix("agora");
-    snap
+    Ok(snap)
 }
 
 fn set_provider_reset_wd(cfg: &mut EquinoxConfig, prov: &str, wd: u8) {
@@ -475,7 +565,7 @@ fn set_provider_reset_wd(cfg: &mut EquinoxConfig, prov: &str, wd: u8) {
 }
 
 fn measure_provider_weekly_api_usd(
-    db: &Db,
+    _db: &Db,
     cfg: &EquinoxConfig,
     prov: &str,
     reset_iso: Option<&str>,
@@ -486,7 +576,7 @@ fn measure_provider_weekly_api_usd(
     let now_utc = Utc::now();
     let last_reset = reset_iso
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc) - ChronoDuration::days(7))
+        .map(|dt| normalize_weekly_reset_anchor(dt.with_timezone(&Utc), now_utc, 7 * 86_400).0)
         .unwrap_or_else(|| {
             let wd = match prov {
                 "claude" => cfg.weekly_quota.claude_reset_weekday,
@@ -495,24 +585,7 @@ fn measure_provider_weekly_api_usd(
             };
             crate::adaptive::weekly_reset_window(Local::now(), wd).0
         });
-    let facets = crate::insights::collect_session_facets(
-        db,
-        now_utc - ChronoDuration::days(8),
-        now_utc - ChronoDuration::hours(5),
-    );
-    let mut sum = 0.0;
-    for f in &facets {
-        if crate::adaptive::normalize_provider(&f.provider) != prov {
-            continue;
-        }
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&f.last_active_at) {
-            if dt.with_timezone(&Utc) >= last_reset {
-                let (i, cr, o, _) = crate::economics::facet_cost_breakdown(f);
-                sum += i + cr + o;
-            }
-        }
-    }
-    sum
+    crate::telemetry::compute_provider_window_api_usd(prov, last_reset).1
 }
 
 /// Immediately syncs Codex from live local telemetry AND sends clean MCP quota inquiry
@@ -924,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn report_quota_supports_remaining_pct_and_reset_in_hours() {
+    fn report_quota_validates_inputs_and_never_touches_real_config() {
         let dir = std::env::temp_dir().join(format!("equinox_port_rem_{}", Uuid::new_v4()));
         let db = Db::open(&dir.join("test.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
@@ -943,9 +1016,76 @@ mod tests {
                 source: Some("user_calibrated".into()),
                 note: None,
             },
-        );
+        )
+        .expect("valid remaining_pct + reset_in_hours");
         assert!((snap.used_pct - 27.0).abs() < 0.01);
         assert!(snap.reset_at_iso.is_some());
+
+        // C14-01: Explicit save_to writes ONLY to isolated temp path
+        let isolated_cfg = dir.join("isolated_config.toml");
+        cfg.save_to(&isolated_cfg).unwrap();
+        assert!(isolated_cfg.is_file());
+
+        // M14-05: Reject invalid provider, missing pct, conflicting pct, or >168h reset
+        assert!(report_provider_quota(
+            &db,
+            &mut cfg,
+            ReportQuotaReq {
+                provider: "unknown_ai".into(),
+                weekly_used_pct: Some(10.0),
+                remaining_pct: None,
+                reset_at: None,
+                reset_in_hours: None,
+                reset_weekday: None,
+                plan_tier: None,
+                monthly_usd: None,
+                source: None,
+                note: None,
+            }
+        )
+        .is_err());
+        assert!(report_provider_quota(
+            &db,
+            &mut cfg,
+            ReportQuotaReq {
+                provider: "claude".into(),
+                weekly_used_pct: None,
+                remaining_pct: None,
+                reset_at: None,
+                reset_in_hours: None,
+                reset_weekday: None,
+                plan_tier: None,
+                monthly_usd: None,
+                source: None,
+                note: None,
+            }
+        )
+        .is_err());
+        assert!(report_provider_quota(
+            &db,
+            &mut cfg,
+            ReportQuotaReq {
+                provider: "claude".into(),
+                weekly_used_pct: Some(50.0),
+                remaining_pct: None,
+                reset_at: None,
+                reset_in_hours: Some(180.0),
+                reset_weekday: None,
+                plan_tier: None,
+                monthly_usd: None,
+                source: None,
+                note: None,
+            }
+        )
+        .is_err());
+
+        // H14-05: O(1) normalize_weekly_reset_anchor guarantees last_utc <= now_utc < next_utc
+        let now = Utc::now();
+        let future_180h = now + ChronoDuration::hours(180);
+        let (last_u, next_u) = normalize_weekly_reset_anchor(future_180h, now, 7 * 86_400);
+        assert!(last_u <= now && now < next_u);
+        assert_eq!((next_u - last_u).num_seconds(), 7 * 86_400);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

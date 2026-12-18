@@ -107,6 +107,42 @@ export function nextAi(
     }
     return { isEstimate: true, sourceWordPt: 'estimativa', sourceWordEn: 'estimate' };
   };
+
+  // M14-09: Prefer backend `weekly_coordinator` as single authoritative source (same status, urgency, and provenance!)
+  const coordProvs = (adaptive?.weekly_coordinator?.providers ?? []).filter(
+    (p) =>
+      (p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini') &&
+      connected[p.provider as 'claude' | 'codex' | 'gemini']
+  );
+  if (coordProvs.length > 0) {
+    const backendPrio = adaptive?.weekly_coordinator?.priority_provider;
+    const chosen =
+      coordProvs.find((p) => p.provider === backendPrio) ??
+      coordProvs.reduce((a, b) => (a.weekly_used_pct <= b.weekly_used_pct ? a : b));
+    const prov = normalizeProviderId(chosen.provider) as 'claude' | 'codex' | 'gemini';
+    const name = providerName(prov);
+    const p = provenanceFor(prov);
+    const used = Math.round(chosen.weekly_used_pct);
+    const left = Math.max(0, 100 - used);
+    const resetTxt = chosen.reset_countdown_pt || chosen.reset_day_label_pt || null;
+    const isUseOrLose = chosen.status === 'use_or_lose' && !p.isEstimate && resetTxt;
+    return {
+      provider: prov,
+      name,
+      unavailable: false,
+      weeklyUsedPct: used,
+      resetLabel: resetTxt,
+      source: 'weekly',
+      ...p,
+      headlinePt: isUseOrLose
+        ? `${name} renova em ${resetTxt} com ${left}% livre (${p.sourceWordPt}). Use antes de expirar.`
+        : `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
+      headlineEn: isUseOrLose
+        ? `${name} resets in ${resetTxt} with ${left}% left (${p.sourceWordEn}). Use it before reset.`
+        : `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
+    };
+  }
+
   const weekly = (topology?.providers ?? []).filter(
     (p) =>
       (p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini') &&
@@ -114,27 +150,35 @@ export function nextAi(
       typeof p.weekly_used_pct === 'number'
   );
   if (weekly.length > 0) {
-    // Prefer calibrated/measured providers when an uncalibrated estimate is unreliable; otherwise pick lowest weekly_used_pct
     const scoreOf = (p: (typeof weekly)[number]) => {
       const prov = normalizeProviderId(p.provider) as 'claude' | 'codex' | 'gemini';
       const provInfo = provenanceFor(prov);
       const free = 100 - (p.weekly_used_pct ?? 100);
-      return free + (provInfo.isEstimate ? 0 : 25);
+      const urgency = p.weekly_status === 'use_or_lose' && !provInfo.isEstimate ? 200 : 0;
+      return free + urgency + (provInfo.isEstimate ? 0 : 35);
     };
     const best = weekly.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
     const prov = normalizeProviderId(best.provider) as 'claude' | 'codex' | 'gemini';
     const name = providerName(prov);
     const p = provenanceFor(prov);
+    const used = Math.round(best.weekly_used_pct ?? 0);
+    const left = Math.max(0, 100 - used);
+    const resetTxt = best.reset_countdown_pt || best.reset_day_label_pt || null;
+    const isUseOrLose = best.weekly_status === 'use_or_lose' && !p.isEstimate && resetTxt;
     return {
       provider: prov,
       name,
       unavailable: false,
-      weeklyUsedPct: Math.round(best.weekly_used_pct ?? 0),
-      resetLabel: best.reset_countdown_pt || best.reset_day_label_pt || null,
+      weeklyUsedPct: used,
+      resetLabel: resetTxt,
       source: 'weekly',
       ...p,
-      headlinePt: `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
-      headlineEn: `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
+      headlinePt: isUseOrLose
+        ? `${name} renova em ${resetTxt} com ${left}% livre (${p.sourceWordPt}). Use antes de expirar.`
+        : `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
+      headlineEn: isUseOrLose
+        ? `${name} resets in ${resetTxt} with ${left}% left (${p.sourceWordEn}). Use it before reset.`
+        : `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
     };
   }
   const rawFallback = normalizeProviderId(agora?.coolest_provider_id || agora?.coolest_provider || 'codex');
@@ -216,10 +260,9 @@ export function savedUsd(
     return { gC, rC, pC, nC };
   };
 
+  // M13-05: Never fall back to lifetime `summary_totals` when a specific 7d/30d window slice is missing!
   const totals =
-    windowDays === 7
-      ? adaptive?.summary_totals_7d ?? adaptive?.summary_totals
-      : adaptive?.summary_totals_30d ?? adaptive?.summary_totals;
+    windowDays === 7 ? adaptive?.summary_totals_7d : adaptive?.summary_totals_30d;
 
   if (totals) {
     const u = reconcileCents(
@@ -303,7 +346,8 @@ export function buildNeeds(
   topology: LiveTopologySnapshot | null | undefined,
   nextRec: NextAiRecommendation,
   locale: Locale,
-  adaptive?: AdaptiveDashboard | null
+  adaptive?: AdaptiveDashboard | null,
+  setup?: SetupStatus | null
 ): { all: NeedCard[]; top: NeedCard[]; overflowCount: number; urgentCount: number } {
   if (!agora) return { all: [], top: [], overflowCount: 0, urgentCount: 0 };
   const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
@@ -470,6 +514,17 @@ export function buildNeeds(
 
   // Rank 5: Long conversation (obese session or >= 200k tokens)
   if (!nextRec.unavailable) {
+    const connectedList: Array<'claude' | 'codex' | 'gemini'> = (
+      ['claude', 'codex', 'gemini'] as const
+    ).filter((prov) =>
+      !setup
+        ? true
+        : prov === 'claude'
+          ? setup.claude_connected
+          : prov === 'codex'
+            ? setup.codex_connected
+            : setup.gemini_connected
+    );
     for (const p of agora.projects) {
       if (p.has_obese_session || (p.peak_session_tokens ?? 0) >= 200_000) {
         const id = `long:${p.project_key ?? p.project}`;
@@ -477,8 +532,13 @@ export function buildNeeds(
         seen.add(id);
         const lane = p.provider_lanes?.find((l) => l.provider !== 'local' && l.session_count > 0);
         const aiLabel = providerName(lane?.provider ?? 'claude', locale);
-        const srcProv = normalizeProviderId(lane?.provider ?? 'claude');
-        const targetProv = srcProv === nextRec.provider ? (srcProv === 'codex' ? 'claude' : 'codex') : nextRec.provider;
+        const rawSrc = normalizeProviderId(lane?.provider ?? 'claude');
+        const srcProv: 'claude' | 'codex' | 'gemini' = rawSrc === 'local' ? 'claude' : rawSrc;
+        // M13-10: Never advertise a disconnected provider as handoff target!
+        const targetProv: 'claude' | 'codex' | 'gemini' =
+          nextRec.provider !== srcProv && connectedList.includes(nextRec.provider)
+            ? nextRec.provider
+            : connectedList.find((c) => c !== srcProv) ?? connectedList[0] ?? nextRec.provider;
         cards.push({
           id,
           rank: 5,
@@ -493,7 +553,7 @@ export function buildNeeds(
           actionLabel: t(`Passar para ${providerName(targetProv, locale)}…`, `Hand off to ${providerName(targetProv, locale)}…`),
           actionKind: 'handoff',
           project: p,
-          sourceProvider: srcProv === 'local' ? 'claude' : srcProv,
+          sourceProvider: srcProv,
           targetProvider: targetProv,
         });
       }
@@ -554,20 +614,21 @@ export function laneView(
 export type VerifyStrengthKind = 'tests' | 'build' | 'lint' | 'whitespace' | 'custom' | 'none';
 
 /**
- * Codex M11-05 + M12-06 + M13-04: Quote-aware, shell-safe verification strength classifier.
- * - Never splits on `;`, `&&`, or `||` inside single/double quotes (so `echo "a; pytest"` stays `custom`).
- * - Rejects `--help`, `-h`, `--version`, `-V`, `--dry-run`, `--list`, `--collect-only`.
- * - Rejects masked `||` error swallowers (`pytest || true`, `true || pytest`, `pytest || echo ok`).
+ * Codex M11-05 + M12-06 + M13-04 + M14-04 + C14-L-06: Conservative shell-safe verification classifier.
+ * - Quote- and backtick-aware splitting (`echo "a; pytest"` stays `custom`).
+ * - Preserves case for `-V` (version) vs `-v` (verbose `pytest -v` stays `tests`!).
+ * - Downgrades pipelines (`pytest | cat`), fallback masking (`pytest || npm run build`, `pytest || true`),
+ *   unconditional `;` trailing commands (`pytest; true`), and guarded non-executing commands (`false && pytest`).
  */
 function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string | null }> {
   const out: Array<{ seg: string; opBefore: string | null }> = [];
   let cur = '';
-  let quote: '"' | "'" | null = null;
+  let quote: '"' | "'" | '`' | null = null;
   let opBefore: string | null = null;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+      if (ch === '\\' && quote !== "'" && i + 1 < raw.length) {
         cur += ch + raw[++i];
         continue;
       }
@@ -575,7 +636,7 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
       cur += ch;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
       cur += ch;
       continue;
@@ -592,10 +653,10 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
       i++;
       continue;
     }
-    if (ch === ';') {
+    if (ch === ';' || ch === '|') {
       if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
       cur = '';
-      opBefore = ';';
+      opBefore = ch;
       continue;
     }
     cur += ch;
@@ -604,22 +665,25 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
   return out;
 }
 
-function isAlwaysTrueNoop(seg: string): boolean {
+function isAlwaysFalseNoop(seg: string): boolean {
   const s = seg
     .trim()
     .toLowerCase()
     .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
-  return /^(?:true|:|echo\b|printf\b|exit\s+0(?:\s|$))/.test(s);
+  return /^(?:false\b|exit\s+[1-9]\d*(?:\s|$))/.test(s);
 }
 
 function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
-  const s = seg
+  const trimmed = seg
     .trim()
-    .toLowerCase()
-    .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
+    .replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/, '');
+  const s = trimmed.toLowerCase();
   if (!s) return 'none';
-  if (/^(?:echo|printf|true|:|exit|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
-  if (/(?:^|\s)(?:--help|-h|--version|-v|--dry-run|--list|--collect-only)(?:\s|$)/.test(s)) return 'custom';
+  if (/^(?:echo|printf|true|false|:|exit|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
+  // Preserve case for `-V` (version) so verbose `pytest -v` still counts as `'tests'`!
+  if (/(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--collect-only)(?:\s|$)/.test(trimmed)) {
+    return 'custom';
+  }
   if (/^git\s+diff\b.*--check\b/.test(s)) return 'whitespace';
   if (/^cargo\s+test\b/.test(s)) {
     if (/(?:^|\s)(?:--no-run|--list)\b/.test(s)) return 'build';
@@ -653,6 +717,14 @@ export function verifyStrength(verifyCmd: string | null | undefined): VerifyStre
   const raw = (verifyCmd || '').trim();
   if (!raw) return 'none';
   const tokens = splitShellCommands(raw);
+  // M14-04: Any pipeline (`|`), fallback (`||`), or `;`-separated chain can mask earlier exit codes ->
+  // conservatively classify ONLY strict `&&`-chained sequences as strong test/build verification!
+  if (tokens.some((tok) => tok.opBefore === '|' || tok.opBefore === '||' || tok.opBefore === ';')) {
+    return 'custom';
+  }
+  if (tokens.some((tok) => isAlwaysFalseNoop(tok.seg))) {
+    return 'custom';
+  }
   const rank: Record<VerifyStrengthKind, number> = {
     tests: 5,
     build: 4,
@@ -662,18 +734,7 @@ export function verifyStrength(verifyCmd: string | null | undefined): VerifyStre
     none: 0,
   };
   let best: VerifyStrengthKind = 'none';
-  for (let i = 0; i < tokens.length; i++) {
-    const { seg, opBefore } = tokens[i];
-    // `true || pytest` never executes the right-hand side!
-    if (opBefore === '||' && i > 0 && isAlwaysTrueNoop(tokens[i - 1].seg)) {
-      continue;
-    }
-    // `pytest || true` / `pytest || echo ok` masks test failures -> downgrade to custom!
-    const nextTok = tokens[i + 1];
-    if (nextTok && nextTok.opBefore === '||' && isAlwaysTrueNoop(nextTok.seg)) {
-      if (rank.custom > rank[best]) best = 'custom';
-      continue;
-    }
+  for (const { seg } of tokens) {
     const kind = classifySingleVerifySegment(seg);
     if (rank[kind] > rank[best]) best = kind;
   }

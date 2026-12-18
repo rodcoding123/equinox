@@ -35,7 +35,7 @@ import {
   SetupStatus,
   WikiPage,
 } from '../api';
-import type { ShowToastFn } from '../App';
+import type { CoordinateIntent, ShowToastFn } from '../App';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
@@ -55,6 +55,7 @@ interface Props {
   setup: SetupStatus;
   refreshTick: number;
   onNavigate: (tab: 'now' | 'flow' | 'health') => void;
+  onCoordinateCollision?: (intent: CoordinateIntent) => void;
   onOpenSettings: (section?: 'connections' | 'local' | 'memory' | 'rules' | 'remote') => void;
   onOpenHealthDrawer: (drawer: Exclude<HealthDrawer, null>) => void;
   onRefresh: () => void;
@@ -64,15 +65,18 @@ interface Props {
 function PhaseDisc({
   pct,
   connected,
+  estimated = false,
 }: {
   pct: number | null | undefined;
   connected: boolean;
+  estimated?: boolean;
 }) {
   if (!connected) {
     return <span className="eq-phase" style={{ '--p': 0 } as React.CSSProperties} aria-hidden="true" />;
   }
   const p = Math.max(0, Math.min(100, Math.round(pct ?? 0)));
-  const cls = p >= 100 ? 'out' : p >= 80 ? 'low' : '';
+  // M14-09: Display actual percentage on disc, but suppress alarm color when uncalibrated estimate!
+  const cls = estimated ? '' : p >= 100 ? 'out' : p >= 80 ? 'low' : '';
   return <span className={`eq-phase ${cls}`} style={{ '--p': p } as React.CSSProperties} aria-hidden="true" />;
 }
 
@@ -81,6 +85,7 @@ export function NowView({
   setup,
   refreshTick,
   onNavigate,
+  onCoordinateCollision,
   onOpenSettings,
   onOpenHealthDrawer,
   onRefresh,
@@ -675,8 +680,8 @@ export function NowView({
 
   // Ranked plain-language Needs stack + sync urgentCount to topbar Now dot
   const needs = useMemo(
-    () => buildNeeds(agora, topology, nextRec, locale, adaptive),
-    [agora, topology, nextRec, locale, adaptive]
+    () => buildNeeds(agora, topology, nextRec, locale, adaptive, setup),
+    [agora, topology, nextRec, locale, adaptive, setup]
   );
 
   useEffect(() => {
@@ -839,7 +844,20 @@ export function NowView({
   function handleNeedAction(card: NeedCard) {
     setMoreNeedsOpen(false);
     if (card.actionKind === 'coordinate') {
-      onNavigate('flow');
+      const repoPath = card.blocker?.repo_path || card.project?.repo_path || '';
+      const firstProv = card.project?.provider_lanes?.find(
+        (l) => l.provider !== 'local' && l.state !== 'none' && l.session_count > 0
+      )?.provider;
+      if (repoPath && onCoordinateCollision) {
+        onCoordinateCollision({
+          repoPath,
+          project: card.kicker,
+          provider: firstProv,
+          filesPreview: card.detailPaths,
+        });
+      } else {
+        onNavigate('flow');
+      }
       return;
     }
     if (card.actionKind === 'protect' && card.blocker) {
@@ -1226,7 +1244,7 @@ export function NowView({
                     <span>{hp.name}</span>
                     {hp.connected ? (
                       <>
-                        <PhaseDisc pct={isEstimated ? Math.min(pct ?? 0, 75) : pct} connected={true} />
+                        <PhaseDisc pct={pct} connected={true} estimated={isEstimated} />
                         {pct != null && pct >= 80 && !isEstimated && (
                           <span className="mono" style={{ fontSize: 11, color: pct >= 100 ? 'var(--eq-fail)' : 'var(--eq-need)' }}>
                             {pct}%

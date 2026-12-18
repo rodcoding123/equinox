@@ -2956,8 +2956,8 @@ struct RiskRegexes {
 fn risk_regexes() -> &'static RiskRegexes {
     static RE: OnceLock<RiskRegexes> = OnceLock::new();
     RE.get_or_init(|| RiskRegexes {
-        // H13-05: Match standalone `DELETE` or `UPDATE` even when table name appears on the next line!
-        sql_start: Regex::new(r#"(?i)\b(?:delete|update)\b"#).expect("sql_start"),
+        // H13-05 + M14-03: Match WITH (for data-modifying CTEs), DELETE, or UPDATE even when multiline!
+        sql_start: Regex::new(r#"(?i)\b(?:with|delete|update)\b"#).expect("sql_start"),
         sql_where: Regex::new(r"(?i)\bwhere\b").expect("sql_where"),
         sql_drop: Regex::new(r"(?i)\b(?:drop|truncate)\s+table\b").expect("sql_drop"),
         test_skip_focus: Regex::new(
@@ -2975,30 +2975,45 @@ fn risk_regexes() -> &'static RiskRegexes {
     })
 }
 
-/// H13-05: Token- and parenthesis-depth-aware SQL DML predicate checker.
+/// H13-05 + M14-03: Token- and scope-stack-aware SQL DML predicate checker.
 /// Input `stmt` is already stripped of comments, string literals, quoted identifiers, and dollar-quoted blocks
 /// by `SqlLexState::lex_line`. Catches:
 /// - multiline `UPDATE\n  inventory\nSET enabled = false;`
-/// - `DELETE FROM inventory RETURNING (SELECT count(*) FROM archive WHERE archived = true);` (nested WHERE at depth > 0!)
+/// - `DELETE FROM inventory RETURNING (SELECT count(*) FROM archive WHERE archived = true);` (subquery WHERE stays scoped to depth > 0!)
+/// - PostgreSQL data-modifying CTEs: `WITH removed AS (DELETE FROM inventory RETURNING id) SELECT count(*) FROM removed;` (DML inside depth 1 scope!)
 fn sql_statement_is_unsafe_dml(stmt: &str) -> bool {
-    let mut depth: usize = 0;
-    let mut saw_top_delete = false;
-    let mut saw_top_delete_from = false;
-    let mut saw_top_update = false;
-    let mut saw_top_update_set = false;
-    let mut saw_top_where = false;
+    #[derive(Default)]
+    struct ScopeDml {
+        saw_delete: bool,
+        saw_delete_from: bool,
+        saw_update: bool,
+        saw_update_set: bool,
+        saw_where: bool,
+    }
+    impl ScopeDml {
+        fn is_unsafe(&self) -> bool {
+            (self.saw_delete_from || self.saw_update_set) && !self.saw_where
+        }
+    }
 
+    let mut stack: Vec<ScopeDml> = vec![ScopeDml::default()];
     let bytes = stmt.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'(' {
-            depth += 1;
+            stack.push(ScopeDml::default());
             i += 1;
             continue;
         }
         if b == b')' {
-            depth = depth.saturating_sub(1);
+            if stack.len() > 1 {
+                if let Some(closed) = stack.pop() {
+                    if closed.is_unsafe() {
+                        return true;
+                    }
+                }
+            }
             i += 1;
             continue;
         }
@@ -3007,25 +3022,27 @@ fn sql_statement_is_unsafe_dml(stmt: &str) -> bool {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if depth == 0 {
-                let word = &stmt[start..i];
+            let word = &stmt[start..i];
+            if let Some(cur) = stack.last_mut() {
                 if word.eq_ignore_ascii_case("DELETE") {
-                    saw_top_delete = true;
-                } else if word.eq_ignore_ascii_case("FROM") && saw_top_delete {
-                    saw_top_delete_from = true;
+                    cur.saw_delete = true;
+                } else if word.eq_ignore_ascii_case("FROM") && cur.saw_delete {
+                    cur.saw_delete_from = true;
                 } else if word.eq_ignore_ascii_case("UPDATE") {
-                    saw_top_update = true;
-                } else if word.eq_ignore_ascii_case("SET") && saw_top_update {
-                    saw_top_update_set = true;
-                } else if word.eq_ignore_ascii_case("WHERE") && (saw_top_delete_from || saw_top_update_set) {
-                    saw_top_where = true;
+                    cur.saw_update = true;
+                } else if word.eq_ignore_ascii_case("SET") && cur.saw_update {
+                    cur.saw_update_set = true;
+                } else if word.eq_ignore_ascii_case("WHERE")
+                    && (cur.saw_delete_from || cur.saw_update_set)
+                {
+                    cur.saw_where = true;
                 }
             }
             continue;
         }
         i += 1;
     }
-    (saw_top_delete_from || saw_top_update_set) && !saw_top_where
+    stack.iter().any(ScopeDml::is_unsafe)
 }
 
 pub fn static_risk_scan(diff: &str) -> Vec<String> {
@@ -3781,6 +3798,23 @@ mod tests {
             .iter()
             .any(|r| r.contains("SQL destrutiva")),
             "DELETE with top-level WHERE AND nested WHERE must be safe"
+        );
+        // M14-03: Data-modifying CTE (DELETE/UPDATE inside depth >= 1) without WHERE MUST be caught!
+        assert!(
+            static_risk_scan(
+                "+++ b/a.sql\n+WITH removed AS (\n+  DELETE FROM inventory RETURNING id\n+)\n+SELECT count(*) FROM removed WHERE id > 0;\n"
+            )
+            .iter()
+            .any(|r| r.contains("SQL destrutiva")),
+            "Data-modifying CTE DELETE without WHERE must be detected"
+        );
+        assert!(
+            !static_risk_scan(
+                "+++ b/a.sql\n+WITH removed AS (\n+  DELETE FROM inventory WHERE archived = true RETURNING id\n+)\n+SELECT count(*) FROM removed;\n"
+            )
+            .iter()
+            .any(|r| r.contains("SQL destrutiva")),
+            "Data-modifying CTE DELETE with WHERE must be safe"
         );
         // M13-01: Rust lifetime `&'static str` above hunk must NOT trigger false unclosed-quote ambiguity!
         let tmp_rs = std::env::temp_dir().join(format!("eq_m1301_{}", uuid::Uuid::new_v4().simple()));

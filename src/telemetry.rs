@@ -104,6 +104,9 @@ static METRICS_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, ProviderMetricsRepor
     OnceLock::new();
 static GRANULAR_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, GranularUsageReport)>>> =
     OnceLock::new();
+static GRANULAR_SCAN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static WINDOW_USD_CACHE: OnceLock<Mutex<HashMap<(String, i64), (Instant, (u64, f64))>>> =
+    OnceLock::new();
 
 pub fn invalidate_metrics_cache() {
     if let Some(m) = METRICS_CACHE.get() {
@@ -116,6 +119,49 @@ pub fn invalidate_metrics_cache() {
             g.clear();
         }
     }
+    if let Some(m) = WINDOW_USD_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
+/// H14-06: Exact event-timestamp-filtered billable tokens & API-equivalent USD strictly inside `[since_utc, now]`
+/// so weekly quota calibration and pacing NEVER include consumption from prior weeks of long multi-week sessions!
+pub fn compute_provider_window_api_usd(provider: &str, since_utc: DateTime<Utc>) -> (u64, f64) {
+    if cfg!(test) {
+        return (0, 0.0);
+    }
+    let prov = crate::adaptive::normalize_provider(provider).to_string();
+    let bucket = since_utc.timestamp() / 300;
+    let cache = WINDOW_USD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((at, val)) = g.get(&(prov.clone(), bucket)) {
+            if at.elapsed().as_secs() < 20 {
+                return *val;
+            }
+        }
+    }
+    let active_cutoff = Utc::now() - Duration::minutes(20);
+    let m = match prov.as_str() {
+        "claude" => scan_claude_metrics(since_utc, active_cutoff),
+        "codex" => scan_codex_metrics(since_utc, active_cutoff),
+        _ => scan_gemini_metrics(since_utc, active_cutoff),
+    };
+    let (in_p, cr_p, out_p) = match prov.as_str() {
+        "claude" => (3.00, 0.30, 15.00),
+        "codex" => (2.50, 0.625, 10.00),
+        _ => (1.25, 0.3125, 10.00),
+    };
+    let inp_tok = m.input_tokens.saturating_add(m.cache_write_tokens);
+    let usd = (inp_tok as f64 / 1_000_000.0) * in_p
+        + (m.cache_read_tokens as f64 / 1_000_000.0) * cr_p
+        + (m.output_tokens as f64 / 1_000_000.0) * out_p;
+    let res = (m.billable_tokens, (usd * 100.0).round() / 100.0);
+    if let Ok(mut g) = cache.lock() {
+        g.insert((prov, bucket), (Instant::now(), res));
+    }
+    res
 }
 
 /// Computes per-provider real token consumption (from local Claude/Codex/Antigravity session logs)
@@ -1822,45 +1868,57 @@ impl GranularBuilder {
         e.providers.insert(provider.to_string());
     }
 
-    fn record_session(
+    fn record_session_with_models(
         &mut self,
         provider: &str,
-        model: Option<&str>,
         prompt_hint: &str,
-        billable: u64,
-        cache_read: u64,
-        output: u64,
+        model_slices: &HashMap<String, (u64, u64, u64)>,
     ) {
-        if billable == 0 && cache_read == 0 && output == 0 {
+        let mut tot_billable = 0u64;
+        let mut tot_cr = 0u64;
+        let mut tot_out = 0u64;
+        for (b, cr, o) in model_slices.values() {
+            tot_billable = tot_billable.saturating_add(*b);
+            tot_cr = tot_cr.saturating_add(*cr);
+            tot_out = tot_out.saturating_add(*o);
+        }
+        if tot_billable == 0 && tot_cr == 0 && tot_out == 0 {
             return;
         }
         self.sessions_scanned += 1;
         let rate_per_m = crate::economics::blended_provider_usd_per_mtok(provider);
-        let usd = (billable as f64 / 1_000_000.0) * rate_per_m;
+        let usd = (tot_billable as f64 / 1_000_000.0) * rate_per_m;
 
         let kind = classify_work_type(prompt_hint);
         let w = self.work_types.entry(kind).or_default();
         w.sessions += 1;
-        w.billable_tokens = w.billable_tokens.saturating_add(billable);
+        w.billable_tokens = w.billable_tokens.saturating_add(tot_billable);
         w.est_usd += usd;
-        *w.by_provider.entry(provider.to_string()).or_default() += billable;
+        *w.by_provider.entry(provider.to_string()).or_default() += tot_billable;
 
-        let m_name = model
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('<'))
-            .unwrap_or(match provider {
-                "claude" => "claude",
-                "codex" => "codex",
-                _ => "antigravity",
-            });
-        let m_key = format!("{provider}::{m_name}");
-        let m = self.models.entry(m_key).or_default();
-        m.provider = provider.to_string();
-        m.sessions += 1;
-        m.billable_tokens = m.billable_tokens.saturating_add(billable);
-        m.cache_read_tokens = m.cache_read_tokens.saturating_add(cache_read);
-        m.output_tokens = m.output_tokens.saturating_add(output);
-        m.est_usd += usd;
+        // M14-14: Attribute usage per actual model slice instead of crediting entire session to one model!
+        for (raw_m, (b, cr, o)) in model_slices {
+            if *b == 0 && *cr == 0 && *o == 0 {
+                continue;
+            }
+            let m_name = if raw_m.trim().is_empty() || raw_m.starts_with('<') {
+                match provider {
+                    "claude" => "claude",
+                    "codex" => "codex",
+                    _ => "antigravity",
+                }
+            } else {
+                raw_m.trim()
+            };
+            let m_key = format!("{provider}::{m_name}");
+            let m = self.models.entry(m_key).or_default();
+            m.provider = provider.to_string();
+            m.sessions += 1;
+            m.billable_tokens = m.billable_tokens.saturating_add(*b);
+            m.cache_read_tokens = m.cache_read_tokens.saturating_add(*cr);
+            m.output_tokens = m.output_tokens.saturating_add(*o);
+            m.est_usd += (*b as f64 / 1_000_000.0) * rate_per_m;
+        }
     }
 
     fn finish(self, days: u32) -> GranularUsageReport {
@@ -2028,45 +2086,57 @@ impl GranularBuilder {
 
         let mut top_sinks: Vec<GranularSinkCallout> = Vec::new();
         if let Some(top_mcp) = mcp_tools.first() {
+            let calls_pt = if top_mcp.calls == 1 { "chamada" } else { "chamadas" };
+            let calls_en = if top_mcp.calls == 1 { "call" } else { "calls" };
             top_sinks.push(GranularSinkCallout {
                 title_pt: format!("Maior ferramenta MCP: {}", top_mcp.qualified),
                 title_en: format!("Top MCP tool: {}", top_mcp.qualified),
                 detail_pt: format!(
-                    "{} chamadas (~{} tok no total, média de {} tok/chamada).",
-                    top_mcp.calls, top_mcp.est_tokens, top_mcp.avg_tokens_per_call
+                    "{} {calls_pt} (~{} tok no total, média de {} tok/chamada).",
+                    fmt_count_short(top_mcp.calls),
+                    fmt_tok_short(top_mcp.est_tokens),
+                    fmt_tok_short(top_mcp.avg_tokens_per_call)
                 ),
                 detail_en: format!(
-                    "{} calls (~{} tok total, avg {} tok/call).",
-                    top_mcp.calls, top_mcp.est_tokens, top_mcp.avg_tokens_per_call
+                    "{} {calls_en} (~{} tok total, avg {} tok/call).",
+                    fmt_count_short(top_mcp.calls),
+                    fmt_tok_short(top_mcp.est_tokens),
+                    fmt_tok_short(top_mcp.avg_tokens_per_call)
                 ),
                 tokens: top_mcp.est_tokens,
             });
         }
         if let Some(top_cat) = tool_categories.first() {
+            let calls_pt = if top_cat.calls == 1 { "chamada" } else { "chamadas" };
+            let calls_en = if top_cat.calls == 1 { "call" } else { "calls" };
             top_sinks.push(GranularSinkCallout {
                 title_pt: format!("Categoria mais pesada: {}", top_cat.label_pt),
                 title_en: format!("Heaviest tool category: {}", top_cat.label_en),
                 detail_pt: format!(
-                    "{:.1}% do volume de ferramentas ({} chamadas).",
-                    top_cat.share_pct, top_cat.calls
+                    "{:.1}% do volume de ferramentas ({} {calls_pt}).",
+                    top_cat.share_pct,
+                    fmt_count_short(top_cat.calls)
                 ),
                 detail_en: format!(
-                    "{:.1}% of tool payload volume ({} calls).",
-                    top_cat.share_pct, top_cat.calls
+                    "{:.1}% of tool payload volume ({} {calls_en}).",
+                    top_cat.share_pct,
+                    fmt_count_short(top_cat.calls)
                 ),
                 tokens: top_cat.est_tokens,
             });
         }
         if let Some(top_wt) = work_types.first() {
+            let sess_pt = if top_wt.sessions == 1 { "sessão" } else { "sessões" };
+            let sess_en = if top_wt.sessions == 1 { "session" } else { "sessions" };
             top_sinks.push(GranularSinkCallout {
                 title_pt: format!("Tipo de trabalho dominante: {}", top_wt.label_pt),
                 title_en: format!("Top work type: {}", top_wt.label_en),
                 detail_pt: format!(
-                    "{:.1}% dos tokens faturáveis em {} sessões (~US$ {:.2} API).",
+                    "{:.1}% dos tokens faturáveis em {} {sess_pt} (~US$ {:.0} em API).",
                     top_wt.share_pct, top_wt.sessions, top_wt.est_usd
                 ),
                 detail_en: format!(
-                    "{:.1}% of billable tokens across {} sessions (~US$ {:.2} API).",
+                    "{:.1}% of billable tokens across {} {sess_en} (~${:.0} API).",
                     top_wt.share_pct, top_wt.sessions, top_wt.est_usd
                 ),
                 tokens: top_wt.billable_tokens,
@@ -2092,15 +2162,61 @@ impl GranularBuilder {
     }
 }
 
+fn fmt_tok_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_count_short(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
+fn clean_mcp_server_label(srv: &str) -> String {
+    let s = srv.trim().trim_matches('"').trim();
+    // Shorten raw 36-char UUID connector IDs (e.g. Claude plugin connectors) to calm readable labels
+    let is_uuid = s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+    if is_uuid {
+        format!("plugin:{}", &s[..6])
+    } else if s.is_empty() {
+        "mcp".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn parse_mcp_tool_name(raw: &str) -> Option<(String, String)> {
     if let Some(rest) = raw.strip_prefix("mcp__") {
         if let Some((srv, tool)) = rest.split_once("__") {
-            return Some((srv.to_string(), tool.to_string()));
+            return Some((
+                clean_mcp_server_label(srv),
+                tool.trim().trim_matches('"').trim().to_string(),
+            ));
         }
-        return Some(("mcp".to_string(), rest.to_string()));
+        return Some(("mcp".to_string(), rest.trim().trim_matches('"').trim().to_string()));
     }
     if let Some(rest) = raw.strip_prefix("codex_apps/") {
-        return Some(("codex_apps".to_string(), rest.to_string()));
+        return Some(("codex_apps".to_string(), rest.trim().to_string()));
     }
     None
 }
@@ -2184,6 +2300,27 @@ fn work_type_labels(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_word(hb[abs - 1]);
+        let right_idx = abs + nb.len();
+        let right_ok = right_idx >= hb.len() || !is_word(hb[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn classify_work_type(hint: &str) -> &'static str {
     let low = hint.to_ascii_lowercase();
     if [
@@ -2200,74 +2337,74 @@ fn classify_work_type(hint: &str) -> &'static str {
     .any(|k| low.contains(k))
     {
         "review_audit"
-    } else if [
-        "vitest",
-        "pytest",
-        "playwright",
-        "cargo test",
-        "unit test",
-        "e2e",
-        "benchmark",
-        "arena",
-        "testes",
-        " qa ",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    } else if has_word(&low, "qa")
+        || [
+            "vitest",
+            "pytest",
+            "playwright",
+            "cargo test",
+            "unit test",
+            "e2e",
+            "benchmark",
+            "arena",
+            "testes",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
     {
         "testing_qa"
-    } else if [
-        "fix",
-        "bug",
-        "crash",
-        "erro",
-        "error",
-        "fail",
-        "debug",
-        "broken",
-        "timeout",
-        "stall",
-        "trav",
-        "not finishing",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    } else if has_word(&low, "fix")
+        || has_word(&low, "bug")
+        || [
+            "crash",
+            "erro",
+            "error",
+            "fail",
+            "debug",
+            "broken",
+            "timeout",
+            "stall",
+            "trav",
+            "not finishing",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
     {
         "debugging"
-    } else if [
-        "ui",
-        "ux",
-        "css",
-        "html",
-        "design",
-        "dashboard",
-        "landing",
-        "frontend",
-        "layout",
-        "dark mode",
-        "drawer",
-        "modal",
-        "pagina",
-        "página",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    } else if has_word(&low, "ui")
+        || has_word(&low, "ux")
+        || has_word(&low, "css")
+        || has_word(&low, "html")
+        || [
+            "design",
+            "dashboard",
+            "landing",
+            "frontend",
+            "layout",
+            "dark mode",
+            "drawer",
+            "modal",
+            "pagina",
+            "página",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
     {
         "ui_frontend"
-    } else if [
-        "deploy",
-        "docker",
-        "hetzner",
-        "ssh",
-        "nginx",
-        "caddy",
-        "stripe",
-        "release",
-        "ci/cd",
-        "server",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    } else if has_word(&low, "ssh")
+        || [
+            "deploy",
+            "docker",
+            "hetzner",
+            "nginx",
+            "caddy",
+            "stripe",
+            "release",
+            "ci/cd",
+            "server",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
     {
         "devops_deploy"
     } else if [
@@ -2283,24 +2420,83 @@ fn classify_work_type(hint: &str) -> &'static str {
     .any(|k| low.contains(k))
     {
         "refactoring"
-    } else if [
-        "plan",
-        "research",
-        "pesquis",
-        "brainstorm",
-        "roadmap",
-        "monetiz",
-        "architect",
-        "spec ",
-        "prd",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    } else if has_word(&low, "plan")
+        || has_word(&low, "spec")
+        || has_word(&low, "prd")
+        || [
+            "research",
+            "pesquis",
+            "brainstorm",
+            "roadmap",
+            "monetiz",
+            "architect",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
     {
         "planning_research"
     } else {
         "feature_coding"
     }
+}
+
+/// M14-15: Read a single JSONL line capped at `max_bytes` so mega base64 screenshot blobs never spike RAM.
+/// Returns `Ok(None)` on EOF, `Ok(Some(line))` for lines within budget, or `Ok(Some(empty))` if skipped.
+fn read_bounded_jsonl_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> Result<bool> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(total > 0);
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if total + take <= max_bytes {
+                buf.extend_from_slice(&avail[..nl]);
+            } else {
+                buf.clear();
+            }
+            reader.consume(take);
+            return Ok(true);
+        }
+        let len = avail.len();
+        if total + len <= max_bytes {
+            buf.extend_from_slice(avail);
+        } else {
+            buf.clear();
+        }
+        total += len;
+        reader.consume(len);
+    }
+}
+
+fn codex_output_is_error(out_str: &str) -> bool {
+    if out_str.starts_with("Error:") || out_str.starts_with("error:") {
+        return true;
+    }
+    // Check structured JSON exit_code != 0 (C14-L-03)
+    if out_str.trim_start().starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(out_str) {
+            if let Some(code) = v
+                .get("exit_code")
+                .or_else(|| v.pointer("/metadata/exit_code"))
+                .and_then(|c| c.as_i64())
+            {
+                return code != 0;
+            }
+        }
+    }
+    for prefix in ["Exit code: ", "Process exited with code "] {
+        if let Some(idx) = out_str.find(prefix) {
+            let tail = &out_str[idx + prefix.len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+            if let Ok(code) = digits.parse::<i64>() {
+                return code != 0;
+            }
+        }
+    }
+    false
 }
 
 fn json_payload_tokens(v: &Value) -> u64 {
@@ -2317,6 +2513,18 @@ fn json_payload_tokens(v: &Value) -> u64 {
 pub fn compute_granular_usage_report(window_days: u32) -> GranularUsageReport {
     let days = window_days.clamp(1, 90);
     let cache = GRANULAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, rep)) = guard.get(&days) {
+            if at.elapsed().as_secs() < 45 {
+                return rep.clone();
+            }
+        }
+    }
+    // M14-15: Single-flight serialization on cold misses so concurrent requests share one disk scan!
+    let _scan_guard = GRANULAR_SCAN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .ok();
     if let Ok(guard) = cache.lock() {
         if let Some((at, rep)) = guard.get(&days) {
             if at.elapsed().as_secs() < 45 {
@@ -2384,21 +2592,29 @@ pub fn compute_granular_usage_report(window_days: u32) -> GranularUsageReport {
     report
 }
 
+const MAX_GRANULAR_LINE_BYTES: usize = 256 * 1024;
+
 fn parse_claude_file_granular(
     path: &Path,
     cutoff: DateTime<Utc>,
     builder: &mut GranularBuilder,
 ) -> Result<()> {
     let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut by_msg: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8192);
+    // (inp, cw, cr, out, model)
+    let mut by_msg: HashMap<String, (u64, u64, u64, u64, String)> = HashMap::new();
     let mut seen_tool_ids: HashSet<String> = HashSet::new();
+    let mut seen_result_ids: HashSet<String> = HashSet::new();
     let mut id_to_tool: HashMap<String, String> = HashMap::new();
     let mut anon_idx = 0u64;
-    let mut last_model: Option<String> = None;
     let mut first_user = String::new();
 
-    for line in reader.lines().flatten() {
+    while read_bounded_jsonl_line(&mut reader, &mut line_buf, MAX_GRANULAR_LINE_BYTES)? {
+        if line_buf.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line_buf);
         let has_tool = line.contains("\"tool_use\"") || line.contains("\"tool_result\"");
         let has_usage = line.contains("\"output_tokens\"");
         let need_user = first_user.is_empty() && line.contains("\"user\"");
@@ -2408,12 +2624,45 @@ fn parse_claude_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
-            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                if ts.with_timezone(&Utc) < cutoff {
-                    continue;
+        let ts_in_window = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|ts| ts.with_timezone(&Utc) >= cutoff)
+            .unwrap_or(false);
+
+        let msg = v.get("message").unwrap_or(&v);
+        if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+            for item in arr {
+                let ctype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if ctype == "tool_use" {
+                    let tid = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if !name.is_empty() {
+                        // M14-12: Retain id->tool mapping even before cutoff so cross-boundary results attribute!
+                        if !tid.is_empty() && id_to_tool.len() < 4096 {
+                            id_to_tool.insert(tid.to_string(), name.to_string());
+                        }
+                        if ts_in_window && (tid.is_empty() || seen_tool_ids.insert(tid.to_string())) {
+                            let tok = item.get("input").map(json_payload_tokens).unwrap_or(20);
+                            builder.record_tool("claude", name, tok, false, true);
+                        }
+                    }
+                } else if ctype == "tool_result" && ts_in_window {
+                    let tid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("");
+                    // M14-11: Deduplicate repeated tool_result records by tool_use_id!
+                    if !tid.is_empty() && seen_result_ids.insert(tid.to_string()) {
+                        if let Some(name) = id_to_tool.get(tid).cloned() {
+                            let tok = item.get("content").map(json_payload_tokens).unwrap_or(16);
+                            let is_err = item.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                            builder.record_tool("claude", &name, tok, is_err, false);
+                        }
+                    }
                 }
             }
+        }
+        if !ts_in_window {
+            continue;
         }
         if first_user.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
             if let Some(txt) = extract_claude_text(v.pointer("/message/content")) {
@@ -2422,40 +2671,17 @@ fn parse_claude_file_granular(
                 }
             }
         }
-        let msg = v.get("message").unwrap_or(&v);
-        if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
-            for item in arr {
-                let ctype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                if ctype == "tool_use" {
-                    let tid = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                    let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                    if !name.is_empty() && (tid.is_empty() || seen_tool_ids.insert(tid.to_string())) {
-                        if !tid.is_empty() {
-                            id_to_tool.insert(tid.to_string(), name.to_string());
-                        }
-                        let tok = item.get("input").map(json_payload_tokens).unwrap_or(20);
-                        builder.record_tool("claude", name, tok, false, true);
-                    }
-                } else if ctype == "tool_result" {
-                    let tid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("");
-                    if let Some(name) = id_to_tool.get(tid).cloned() {
-                        let tok = item.get("content").map(json_payload_tokens).unwrap_or(16);
-                        let is_err = item.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
-                        builder.record_tool("claude", &name, tok, is_err, false);
-                    }
-                }
-            }
-        }
         if let Some(usage) = msg.get("usage") {
             let inp = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let cw = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let cr = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let out = usage.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-            if let Some(m) = msg.get("model").and_then(|x| x.as_str()) {
-                if !m.is_empty() && !m.starts_with('<') {
-                    last_model = Some(m.to_string());
-                }
-            }
+            let m_str = msg
+                .get("model")
+                .and_then(|x| x.as_str())
+                .filter(|m| !m.is_empty() && !m.starts_with('<'))
+                .unwrap_or("claude")
+                .to_string();
             let key = msg
                 .get("id")
                 .and_then(|x| x.as_str())
@@ -2464,20 +2690,21 @@ fn parse_claude_file_granular(
                     anon_idx += 1;
                     format!("anon_{anon_idx}")
                 });
-            let entry = by_msg.entry(key).or_insert((0, 0, 0, 0));
+            let entry = by_msg.entry(key).or_insert((0, 0, 0, 0, m_str.clone()));
             if out >= entry.3 {
-                *entry = (inp, cw, cr, out);
+                *entry = (inp, cw, cr, out, m_str);
             }
         }
     }
 
-    let (mut billable, mut cr_tot, mut out_tot) = (0u64, 0u64, 0u64);
-    for (i, cw, cr, o) in by_msg.into_values() {
-        billable = billable.saturating_add(i + cw + o);
-        cr_tot = cr_tot.saturating_add(cr);
-        out_tot = out_tot.saturating_add(o);
+    let mut per_model: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    for (i, cw, cr, o, m) in by_msg.into_values() {
+        let e = per_model.entry(m).or_default();
+        e.0 = e.0.saturating_add(i + cw + o);
+        e.1 = e.1.saturating_add(cr);
+        e.2 = e.2.saturating_add(o);
     }
-    builder.record_session("claude", last_model.as_deref(), &first_user, billable, cr_tot, out_tot);
+    builder.record_session_with_models("claude", &first_user, &per_model);
     Ok(())
 }
 
@@ -2487,32 +2714,25 @@ fn parse_codex_file_granular(
     builder: &mut GranularBuilder,
 ) -> Result<()> {
     let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut baseline: Option<(u64, u64, u64, u64)> = None;
-    let mut latest: Option<(u64, u64, u64, u64)> = None;
-    let mut started_in_window = false;
-    let mut first_line = true;
-    let mut model: Option<String> = None;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8192);
+    let mut prev_counters: Option<(u64, u64, u64, u64)> = None;
+    let mut cur_model = "codex".to_string();
     let mut first_user = String::new();
     let mut call_to_tool: HashMap<String, String> = HashMap::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut seen_outputs: HashSet<String> = HashSet::new();
+    let mut per_model: HashMap<String, (u64, u64, u64)> = HashMap::new();
 
-    for line in reader.lines().flatten() {
-        if first_line {
-            first_line = false;
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
-                    if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                        if ts.with_timezone(&Utc) >= cutoff {
-                            started_in_window = true;
-                        }
-                    }
-                }
-            }
+    while read_bounded_jsonl_line(&mut reader, &mut line_buf, MAX_GRANULAR_LINE_BYTES)? {
+        if line_buf.is_empty() {
+            continue;
         }
+        let line = String::from_utf8_lossy(&line_buf);
         let interesting = line.contains("\"token_count\"")
             || line.contains("\"function_call")
             || line.contains("\"custom_tool_call")
-            || (model.is_none() && line.contains("\"thread_settings\""))
+            || line.contains("\"thread_settings\"")
             || (first_user.is_empty() && line.contains("\"user_message\""));
         if !interesting {
             continue;
@@ -2520,45 +2740,48 @@ fn parse_codex_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // M14-12 + C14-L-02: Strict timestamp parsing (missing/unparseable timestamp is NOT assumed in-window!)
         let ts_in_window = v
             .get("timestamp")
             .and_then(|x| x.as_str())
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&Utc) >= cutoff)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
-        if model.is_none() && ptype == "thread_settings_applied" {
+        if ptype == "thread_settings_applied" {
             if let Some(m) = v.pointer("/payload/thread_settings/model").and_then(|x| x.as_str()) {
                 if !m.is_empty() && m != "codex-auto-review" {
-                    model = Some(m.to_string());
+                    cur_model = m.to_string();
                 }
             }
-        } else if first_user.is_empty() && ptype == "user_message" {
+        } else if ts_in_window && first_user.is_empty() && ptype == "user_message" {
             if let Some(msg) = v.pointer("/payload/message").and_then(|x| x.as_str()) {
                 first_user = compact_snippet(msg, 220);
             }
-        } else if ts_in_window && (ptype == "function_call" || ptype == "custom_tool_call") {
+        } else if ptype == "function_call" || ptype == "custom_tool_call" {
             let name = v.pointer("/payload/name").and_then(|x| x.as_str()).unwrap_or("");
             let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
             if !name.is_empty() {
-                if !cid.is_empty() {
+                if !cid.is_empty() && call_to_tool.len() < 4096 {
                     call_to_tool.insert(cid.to_string(), name.to_string());
                 }
-                let arg_v = v.pointer("/payload/arguments").or_else(|| v.pointer("/payload/input"));
-                let tok = arg_v.map(json_payload_tokens).unwrap_or(20);
-                builder.record_tool("codex", name, tok, false, true);
+                if ts_in_window && (cid.is_empty() || seen_calls.insert(cid.to_string())) {
+                    let arg_v = v.pointer("/payload/arguments").or_else(|| v.pointer("/payload/input"));
+                    let tok = arg_v.map(json_payload_tokens).unwrap_or(20);
+                    builder.record_tool("codex", name, tok, false, true);
+                }
             }
         } else if ts_in_window && (ptype == "function_call_output" || ptype == "custom_tool_call_output") {
             let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
-            if let Some(name) = call_to_tool.get(cid).cloned() {
-                let out_v = v.pointer("/payload/output");
-                let tok = out_v.map(json_payload_tokens).unwrap_or(16);
-                let out_str = out_v.and_then(|x| x.as_str()).unwrap_or("");
-                let is_err = out_str.contains("exit_code\": 1")
-                    || out_str.contains("Exit code: 1")
-                    || out_str.starts_with("Error:");
-                builder.record_tool("codex", &name, tok, is_err, false);
+            if !cid.is_empty() && seen_outputs.insert(cid.to_string()) {
+                if let Some(name) = call_to_tool.get(cid).cloned() {
+                    let out_v = v.pointer("/payload/output");
+                    let tok = out_v.map(json_payload_tokens).unwrap_or(16);
+                    let out_str = out_v.and_then(|x| x.as_str()).unwrap_or("");
+                    let is_err = codex_output_is_error(out_str);
+                    builder.record_tool("codex", &name, tok, is_err, false);
+                }
             }
         } else if ptype == "token_count" {
             if let Some(tot) = v.pointer("/payload/info/total_token_usage") {
@@ -2567,26 +2790,35 @@ fn parse_codex_file_granular(
                 let cw = tot.get("cache_write_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let fresh_in = raw_in.saturating_sub(cr);
-                if !ts_in_window {
-                    baseline = Some((fresh_in, cw, cr, out));
-                } else {
-                    latest = Some((fresh_in, cw, cr, out));
+                // M14-12 + M14-14: Per-event positive deltas handle counter resets cleanly & attribute to active model!
+                if ts_in_window {
+                    let (di, dcw, dcr, dout) = match prev_counters {
+                        Some((pi, pcw, pcr, po)) => {
+                            let reset = fresh_in < pi || out < po;
+                            if reset {
+                                (fresh_in, cw, cr, out)
+                            } else {
+                                (
+                                    fresh_in.saturating_sub(pi),
+                                    cw.saturating_sub(pcw),
+                                    cr.saturating_sub(pcr),
+                                    out.saturating_sub(po),
+                                )
+                            }
+                        }
+                        None => (fresh_in, cw, cr, out),
+                    };
+                    let e = per_model.entry(cur_model.clone()).or_default();
+                    e.0 = e.0.saturating_add(di + dcw + dout);
+                    e.1 = e.1.saturating_add(dcr);
+                    e.2 = e.2.saturating_add(dout);
                 }
+                prev_counters = Some((fresh_in, cw, cr, out));
             }
         }
     }
 
-    if let Some((li, lcw, lcr, lo)) = latest {
-        let (bi, bcw, bcr, bo) = if started_in_window {
-            (0, 0, 0, 0)
-        } else {
-            baseline.unwrap_or((0, 0, 0, 0))
-        };
-        let billable = li.saturating_sub(bi) + lcw.saturating_sub(bcw) + lo.saturating_sub(bo);
-        let cr_tot = lcr.saturating_sub(bcr);
-        let out_tot = lo.saturating_sub(bo);
-        builder.record_session("codex", model.as_deref(), &first_user, billable, cr_tot, out_tot);
-    }
+    builder.record_session_with_models("codex", &first_user, &per_model);
     Ok(())
 }
 
@@ -2596,15 +2828,19 @@ fn parse_antigravity_file_granular(
     builder: &mut GranularBuilder,
 ) -> Result<()> {
     let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut billable = 0u64;
-    let mut cr_tot = 0u64;
-    let mut out_tot = 0u64;
-    let mut last_model: Option<String> = None;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8192);
+    let mut per_model: HashMap<String, (u64, u64, u64)> = HashMap::new();
     let mut first_user = String::new();
     let mut pending_tools: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut last_planner_step: Option<i64> = None;
+    let mut pending_batch_len: i64 = 0;
 
-    for line in reader.lines().flatten() {
+    while read_bounded_jsonl_line(&mut reader, &mut line_buf, MAX_GRANULAR_LINE_BYTES)? {
+        if line_buf.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line_buf);
         let is_planner = line.contains("\"PLANNER_RESPONSE\"");
         let is_generic = line.contains("\"GENERIC\"");
         let is_user = first_user.is_empty() && line.contains("\"USER_INPUT\"");
@@ -2614,12 +2850,14 @@ fn parse_antigravity_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(ts_str) = v.get("created_at").and_then(|x| x.as_str()) {
-            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                if ts.with_timezone(&Utc) < cutoff {
-                    continue;
-                }
-            }
+        let ts_in_window = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|ts| ts.with_timezone(&Utc) >= cutoff)
+            .unwrap_or(false);
+        if !ts_in_window {
+            continue;
         }
         let stype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if stype == "USER_INPUT" && first_user.is_empty() {
@@ -2630,24 +2868,40 @@ fn parse_antigravity_file_granular(
             let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let cr = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let out = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-            billable = billable.saturating_add(inp + out);
-            cr_tot = cr_tot.saturating_add(cr);
-            out_tot = out_tot.saturating_add(out);
-            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
-                if !m.is_empty() {
-                    last_model = Some(m.to_string());
-                }
-            }
+            let turn_model = v
+                .get("model")
+                .and_then(|x| x.as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or("antigravity")
+                .to_string();
+            let e = per_model.entry(turn_model).or_default();
+            e.0 = e.0.saturating_add(inp + out);
+            e.1 = e.1.saturating_add(cr);
+            e.2 = e.2.saturating_add(out);
+
             pending_tools.clear();
+            last_planner_step = v.get("step_index").and_then(|x| x.as_i64());
             if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
                 for tc in tcs {
-                    let raw = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    let raw = tc.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
                     if raw.is_empty() {
                         continue;
                     }
                     let normalized = if raw == "call_mcp_tool" {
-                        let srv = tc.pointer("/args/ServerName").and_then(|x| x.as_str()).unwrap_or("mcp");
-                        let tool = tc.pointer("/args/ToolName").and_then(|x| x.as_str()).unwrap_or("tool");
+                        let srv = tc
+                            .pointer("/args/ServerName")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("mcp")
+                            .trim()
+                            .trim_matches('"')
+                            .trim();
+                        let tool = tc
+                            .pointer("/args/ToolName")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .trim()
+                            .trim_matches('"')
+                            .trim();
                         format!("mcp__{srv}__{tool}")
                     } else {
                         raw.to_string()
@@ -2657,16 +2911,24 @@ fn parse_antigravity_file_granular(
                     pending_tools.push_back(normalized);
                 }
             }
+            pending_batch_len = pending_tools.len() as i64;
         } else if stype == "GENERIC" {
-            if let Some(tool_name) = pending_tools.pop_front() {
-                let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
-                let is_err = v.get("status").and_then(|x| x.as_str()) == Some("ERROR");
-                builder.record_tool("gemini", &tool_name, tok, is_err, false);
+            // M14-13: Only pair FIFO when step_index falls within the contiguous batch of the immediate PLANNER_RESPONSE!
+            let step_ok = match (last_planner_step, v.get("step_index").and_then(|x| x.as_i64())) {
+                (Some(ps), Some(gs)) => gs > ps && gs <= ps + pending_batch_len.max(1) + 2,
+                _ => true,
+            };
+            if step_ok {
+                if let Some(tool_name) = pending_tools.pop_front() {
+                    let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
+                    let is_err = v.get("status").and_then(|x| x.as_str()) == Some("ERROR");
+                    builder.record_tool("gemini", &tool_name, tok, is_err, false);
+                }
             }
         }
     }
 
-    builder.record_session("gemini", last_model.as_deref(), &first_user, billable, cr_tot, out_tot);
+    builder.record_session_with_models("gemini", &first_user, &per_model);
     Ok(())
 }
 

@@ -840,6 +840,11 @@ pub async fn execute_work_order(
     db.update_work_order(&wo)?;
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
+    // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
+    const LOCAL_HARD_SLA_SECS: u64 = 150;
+    let wo_started_at = Instant::now();
+    let hard_deadline = wo_started_at + Duration::from_secs(LOCAL_HARD_SLA_SECS);
+
     let repo = PathBuf::from(&wo.repo_path);
     if !repo.exists() {
         wo.status = "failed".to_string();
@@ -989,30 +994,39 @@ Rules:
         .clone()
         .unwrap_or_else(|| "None specified".to_string());
 
-    // Cycle 14: Preload small target `files_hint` (<=2 existing regular files, <=280 lines each) directly
-    // into the initial prompt with 1-based line numbers so the local coder can invoke `replace_lines` on Step 1
-    // without burning an extra round-trip on `read_file`!
+    // Cycle 14 / H14-02: Bounded single-handle containment-safe preloading of up to 2 small target files
+    // (combined <= 12 KB and <= 240 lines total, rejecting symlinks, growth races, and NUL/binary bytes)
+    // so the local coder can edit on Step 1 without blowing up Ollama's 8k–16k context window!
     let mut preloaded_files_block = String::new();
+    const MAX_PRELOAD_TOTAL_BYTES: usize = 12_000;
+    const MAX_PRELOAD_TOTAL_LINES: usize = 240;
+    let mut preload_bytes_used = 0usize;
+    let mut preload_lines_used = 0usize;
     if !wo.files_hint.is_empty() && wo.files_hint.len() <= 2 {
         for hint in &wo.files_hint {
-            if let Ok(path) = resolve_safe_path_with_repo(&workspace_dir, Some(&effective_repo_root), hint, false) {
-                if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                    if meta.is_file() && !is_symlink_or_reparse(&meta) && meta.len() <= 28_000 {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            let line_count = text.lines().count();
-                            if line_count > 0 && line_count <= 280 {
-                                let numbered: String = text
-                                    .lines()
-                                    .enumerate()
-                                    .map(|(i, l)| format!("{}: {l}", i + 1))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                preloaded_files_block.push_str(&format!(
-                                    "\n\n### Preloaded File `{hint}` ({line_count} lines — ready for `replace_lines`)\n```\n{numbered}\n```"
-                                ));
-                            }
-                        }
-                    }
+            let rem_bytes = MAX_PRELOAD_TOTAL_BYTES.saturating_sub(preload_bytes_used);
+            if rem_bytes < 256 || preload_lines_used >= MAX_PRELOAD_TOTAL_LINES {
+                break;
+            }
+            if let Ok(Some(text)) = read_file_contained_bounded(
+                &workspace_dir,
+                Some(&effective_repo_root),
+                hint,
+                rem_bytes,
+            ) {
+                let line_count = text.lines().count();
+                if line_count > 0 && preload_lines_used + line_count <= MAX_PRELOAD_TOTAL_LINES {
+                    let numbered: String = text
+                        .lines()
+                        .enumerate()
+                        .map(|(i, l)| format!("{}: {l}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    preload_bytes_used += text.len();
+                    preload_lines_used += line_count;
+                    preloaded_files_block.push_str(&format!(
+                        "\n\n### Preloaded File `{hint}` ({line_count} lines — ready for `replace_lines`)\n```\n{numbered}\n```"
+                    ));
                 }
             }
         }
@@ -1033,14 +1047,15 @@ Rules:
     let mut last_verify_passed: Option<bool> = None;
     let mut last_verify_output: Option<String> = None;
     let mut last_verified_patch_sha: Option<String> = None;
+    let mut in_place_verify_digest: Option<String> = None;
     let mut edited_since_verify = false;
     let mut touched_files: HashSet<String> = HashSet::new();
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
     let mut nudged_empty_turn_count: u8 = 0;
-    let mut nudged_completeness = false;
+    let mut nudged_completeness_count: u8 = 0;
+    let mut nudged_verify_repair_count: u8 = 0;
     let mut tool_errors_count: i64 = 0;
-    let wo_started_at = Instant::now();
     let coder_engine_cfg = cfg.local_engine.for_coder_role();
     if wo.local_model.trim().is_empty() {
         wo.local_model = coder_engine_cfg.model.clone();
@@ -1049,15 +1064,16 @@ Rules:
         wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
     }
 
-    const LOCAL_HARD_SLA_SECS: u64 = 150;
     for step in 1..=wo.max_steps {
-        let elapsed_secs = wo_started_at.elapsed().as_secs();
-        if elapsed_secs >= LOCAL_HARD_SLA_SECS {
-            // Cycle 14: If the patch ALREADY passed official verification and was not edited afterwards,
-            // preserve the verified passing result instead of throwing it away on a prose-only `finish` turn!
-            if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
+        let remaining_sla = hard_deadline.saturating_duration_since(Instant::now());
+        if remaining_sla.is_zero() {
+            // Cycle 14 / M14-02: Only preserve verified work on SLA timeout if worktree/in-place snapshot hasn't drifted!
+            let in_place_unchanged = wo.worktree_path.is_some()
+                || (in_place_verify_digest.is_some()
+                    && compute_touched_files_digest(&workspace_dir, &touched_files) == in_place_verify_digest);
+            if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() && in_place_unchanged {
                 finished_summary = Some(format!(
-                    "Verified edits completed cleanly ({} steps).",
+                    "Verified edits completed cleanly ({} steps; finalization hit SLA timeout).",
                     wo.steps_taken
                 ));
                 break;
@@ -1092,7 +1108,7 @@ Rules:
                 }
             }
         }
-        let remaining_sla = Duration::from_secs((LOCAL_HARD_SLA_SECS - elapsed_secs).max(15));
+        let step_timeout = remaining_sla.min(Duration::from_secs(48));
         let t0 = Instant::now();
         let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
             0.25
@@ -1100,20 +1116,14 @@ Rules:
             0.12
         };
         let resp = match tokio::time::timeout(
-            remaining_sla,
+            step_timeout,
             engine.chat(&coder_engine_cfg, &messages, Some(&tools), step_temp, 3072),
         )
         .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
-                    finished_summary = Some(format!(
-                        "Verified edits completed cleanly ({} steps).",
-                        wo.steps_taken
-                    ));
-                    break;
-                }
+                // M14-02: Never mask protocol/backend errors as clean completion! Record them explicitly.
                 wo.error = Some(e.to_string());
                 wo.status = "failed".to_string();
                 let _ = db.add_work_order_step(
@@ -1128,9 +1138,12 @@ Rules:
                 break;
             }
             Err(_) => {
-                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() {
+                let in_place_unchanged = wo.worktree_path.is_some()
+                    || (in_place_verify_digest.is_some()
+                        && compute_touched_files_digest(&workspace_dir, &touched_files) == in_place_verify_digest);
+                if last_verify_passed == Some(true) && !edited_since_verify && !touched_files.is_empty() && in_place_unchanged {
                     finished_summary = Some(format!(
-                        "Verified edits completed cleanly ({} steps).",
+                        "Verified edits completed cleanly ({} steps; final turn timed out).",
                         wo.steps_taken
                     ));
                     break;
@@ -1299,7 +1312,15 @@ Rules:
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
             let (ok, output, official_verify_sha) = if tc.name == "run_verify" {
-                let _vguard = verify_gate().lock().await;
+                let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
+                let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await else {
+                    let msg = "SLA local atingido aguardando fila de verificação.";
+                    messages.push(json!({"role": "tool", "tool_call_id": tc.id, "content": msg}));
+                    wo.error = Some(msg.to_string());
+                    wo.status = "failed".to_string();
+                    stop_loop = true;
+                    break;
+                };
                 let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
                 let requested_override = tc
                     .arguments
@@ -1408,30 +1429,44 @@ Rules:
                     last_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     last_verified_patch_sha = if ok { official_verify_sha } else { None };
+                    in_place_verify_digest = if ok && wo.worktree_path.is_none() {
+                        compute_touched_files_digest(&workspace_dir, &touched_files)
+                    } else {
+                        None
+                    };
                     edited_since_verify = false;
-                } else if req_verify.is_none() && !touched_files.is_empty() {
-                    // Cycle 14 fast-finish: if no verify_cmd was configured and target files are already edited,
-                    // auto-complete cleanly instead of wasting an extra LLM round-trip just to call `finish`!
-                    let (missing_all, missing_tests) =
-                        missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
-                    if missing_all.is_empty() && missing_tests.is_empty() {
-                        finished_summary = Some(format!(
-                            "Edited {} cleanly (no verify_cmd configured).",
-                            touched_files.iter().cloned().collect::<Vec<_>>().join(", ")
-                        ));
-                        stop_loop = true;
+                    // Cycle 15: Auto-finish immediately when official verification PASSES and all hinted files are touched!
+                    // Eliminates an unnecessary extra LLM turn (and prevents post-pass hallucinations).
+                    if ok && !touched_files.is_empty() {
+                        let (missing_all, missing_tests) =
+                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                        if missing_all.is_empty() && missing_tests.is_empty() {
+                            finished_summary = Some(format!(
+                                "Edited {} and passed official verification.",
+                                touched_files.iter().cloned().collect::<Vec<_>>().join(", ")
+                            ));
+                            stop_loop = true;
+                        }
                     }
+                } else if !ok {
+                    // H14-03: Never hide a failed optional/model-requested verification behind a clean success!
+                    last_verify_passed = Some(false);
+                    last_verify_output = Some(output.clone());
+                    last_verified_patch_sha = None;
+                    in_place_verify_digest = None;
                 }
             }
             if tc.name == "finish" {
                 let (missing_all, missing_tests) =
                     missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
                 let incomplete_on_finish = !missing_tests.is_empty()
-                    || (wo.files_hint.len() >= 2 && missing_all.len() * 2 > wo.files_hint.len());
-                if incomplete_on_finish && !nudged_completeness && step < wo.max_steps {
-                    nudged_completeness = true;
+                    || (wo.files_hint.len() <= 3 && !missing_all.is_empty())
+                    || (wo.files_hint.len() > 3 && missing_all.len() * 2 > wo.files_hint.len());
+                let rem_secs = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
+                if incomplete_on_finish && nudged_completeness_count < 2 && step < wo.max_steps && rem_secs >= 20 {
+                    nudged_completeness_count += 1;
                     let warn = format!(
-                        "FINISH REJECTED (Completeness Gate): Required files from `files_hint` have NOT been created/edited yet: {}. Do NOT stop early — edit/create these files now, run `run_verify`, and then call `finish`.",
+                        "FINISH REJECTED (Completeness Gate): Required files from `files_hint` have NOT been created/edited yet: {}. Do NOT stop early — edit/create these files now, run `run_verify`, and only then call `finish`.",
                         missing_all.join(", ")
                     );
                     let _ = db.add_work_order_step(
@@ -1441,6 +1476,44 @@ Rules:
                         Some("completeness_gate"),
                         "Blocked premature finish",
                         &warn,
+                        0,
+                    );
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": warn
+                    }));
+                    continue;
+                }
+                // Cycle 15 Self-Repair Gate: Small local coders often give up on the first failing test with 10+ steps
+                // remaining. Reject premature finish up to 2 times so the model actually repairs the bug and re-verifies!
+                if last_verify_passed == Some(false)
+                    && nudged_verify_repair_count < 2
+                    && step < wo.max_steps
+                    && rem_secs >= 20
+                {
+                    nudged_verify_repair_count += 1;
+                    let err_tail = last_verify_output
+                        .as_deref()
+                        .map(|o| truncate(o.trim(), 700))
+                        .unwrap_or_else(|| "Verification exited non-zero.".to_string());
+                    let missing_note = if missing_all.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Note: these target files were not modified yet: {}.", missing_all.join(", "))
+                    };
+                    let warn = format!(
+                        "FINISH REJECTED (Self-Repair Gate — attempt {}/2, {} steps left): Verification FAILED. Do NOT give up yet! Fix the error below using `replace_lines`/`patch_file`/`write_file`, then call `run_verify` until exit=0.{missing_note}\n\nLast verify output:\n{err_tail}",
+                        nudged_verify_repair_count,
+                        wo.max_steps.saturating_sub(step)
+                    );
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        step,
+                        "guard",
+                        Some("self_repair_gate"),
+                        "Rejected give-up after verify failure",
+                        &truncate(&warn, 500),
                         0,
                     );
                     messages.push(json!({
@@ -1506,13 +1579,19 @@ Rules:
         }
     }
 
-    // If the step limit was reached without calling `finish`, request one concise wrap-up summary (no tools)
-    if finished_summary.is_none() && wo.error.is_none() {
+    // If the step limit was reached without calling `finish`, request one concise wrap-up summary (only if SLA permits!)
+    let rem_for_wrap = hard_deadline.saturating_duration_since(Instant::now());
+    if finished_summary.is_none() && wo.error.is_none() && rem_for_wrap.as_secs() >= 6 {
         messages.push(json!({
             "role": "user",
             "content": "You reached the step limit. Do not call any tools. Provide a concise 2-4 sentence summary of what you inspected, changed, and verified."
         }));
-        if let Ok(wrap) = engine.chat(&coder_engine_cfg, &messages, None, 0.15, 512).await {
+        if let Ok(Ok(wrap)) = tokio::time::timeout(
+            rem_for_wrap.min(Duration::from_secs(15)),
+            engine.chat(&coder_engine_cfg, &messages, None, 0.15, 512),
+        )
+        .await
+        {
             wo.local_tokens_in += wrap.prompt_tokens;
             wo.local_tokens_out += wrap.completion_tokens;
             let cleaned = strip_tool_call_xml(wrap.content.trim());
@@ -2654,6 +2733,8 @@ pub async fn audit_work_order_diff(
         reviewer_clean = "local".to_string();
     }
     let total_diff_chars = redacted_diff.chars().count();
+    // L14-05: Measure actual source chars covered BEFORE `truncate()` appends `…[truncated]`!
+    let diff_chars_covered = total_diff_chars.min(7500);
     let clipped_diff = truncate(&redacted_diff, 7500);
     let diff_clipped_for_prompt = total_diff_chars > 7500 || diff_was_truncated;
 
@@ -2710,11 +2791,13 @@ Unified Diff:
         raw_verdict
     };
     let raw_summary = parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("Auditoria concluída.");
-    let effective_summary = if diff_clipped_for_prompt {
+    let effective_summary = if diff_was_truncated {
         format!(
-            "Cobertura parcial ({}/{} chars analisados) — {raw_summary}",
-            clipped_diff.chars().count(),
-            total_diff_chars
+            "Cobertura parcial ({diff_chars_covered} chars analisados de prévia truncada) — {raw_summary}"
+        )
+    } else if diff_clipped_for_prompt {
+        format!(
+            "Cobertura parcial ({diff_chars_covered}/{total_diff_chars} chars analisados) — {raw_summary}"
         )
     } else {
         raw_summary.to_string()
@@ -2728,8 +2811,8 @@ Unified Diff:
         "verdict": effective_verdict,
         "summary": effective_summary,
         "partial_coverage": diff_clipped_for_prompt,
-        "diff_chars_covered": clipped_diff.chars().count(),
-        "diff_chars_total": total_diff_chars,
+        "diff_chars_covered": diff_chars_covered,
+        "diff_chars_total": if diff_was_truncated { Value::Null } else { json!(total_diff_chars) },
         "findings": parsed.get("findings").cloned().unwrap_or_else(|| json!([]))
     });
 
@@ -3107,7 +3190,7 @@ fn execute_worker_tool(
                         .join("\n")
                 })
                 .unwrap_or_default();
-            match std::fs::write(&path, updated) {
+            match write_file_contained(workspace, &path, &updated) {
                 Ok(_) => (
                     true,
                     format!(
@@ -3416,6 +3499,14 @@ fn resolve_safe_path_with_repo(
 
 fn is_windows_reserved_name(seg: &std::ffi::OsStr) -> bool {
     let raw = seg.to_string_lossy();
+    // C13-L-02: On Windows, trailing dots/spaces and DOS device names are invalid/special;
+    // keep the check Windows-scoped (or cross-platform portable for reserved base names).
+    #[cfg(windows)]
+    {
+        if raw.ends_with('.') || raw.ends_with(' ') {
+            return true;
+        }
+    }
     let base = raw
         .trim_end_matches(['.', ' '])
         .split('.')
@@ -3447,6 +3538,78 @@ fn is_windows_reserved_name(seg: &std::ffi::OsStr) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+/// H14-02: Containment-safe, single-handle bounded reader for preloading small target files.
+/// Validates path + handle metadata, reads at most `max_bytes + 1` bytes (eliminating growth races),
+/// and rejects symlinks/reparse points and NUL/binary payloads.
+fn read_file_contained_bounded(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    use std::io::Read;
+    let path = resolve_safe_path_with_repo(workspace, repo_root, raw_path, false)?;
+    let canon_root = std::fs::canonicalize(workspace)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let hmeta = file.metadata()?;
+    if !hmeta.is_file() || is_symlink_or_reparse(&hmeta) {
+        return Ok(None);
+    }
+    let pmeta = std::fs::symlink_metadata(&path)?;
+    if is_symlink_or_reparse(&pmeta) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if hmeta.dev() != pmeta.dev() || hmeta.ino() != pmeta.ino() {
+            return Ok(None);
+        }
+    }
+    let canon = std::fs::canonicalize(&path)?;
+    if !canon.starts_with(&canon_root) {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity((max_bytes + 1).min(16_384));
+    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes || buf.contains(&0) {
+        return Ok(None);
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// M14-02: Digest of touched files for verifying in-place edits did not drift after verification.
+fn compute_touched_files_digest(workspace: &Path, touched: &HashSet<String>) -> Option<String> {
+    if touched.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&String> = touched.iter().collect();
+    sorted.sort();
+    let mut acc = Vec::new();
+    for rel in sorted {
+        let p = resolve_safe_path_with_repo(workspace, None, rel, false).ok()?;
+        let bytes = std::fs::read(&p).ok()?;
+        acc.extend_from_slice(rel.as_bytes());
+        acc.push(0);
+        acc.extend_from_slice(&bytes);
+        acc.push(0);
+    }
+    Some(sha256_bytes(&acc))
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -3530,6 +3693,23 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
     let post_meta = std::fs::symlink_metadata(&cur)?;
     if is_symlink_or_reparse(&post_meta) {
         return Err(anyhow!("Detected symlink race on `{}`", cur.display()));
+    }
+    // H14-01: Bind opened handle identity to validated path AND reject hard-linked targets!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if handle_meta.dev() != post_meta.dev() || handle_meta.ino() != post_meta.ino() {
+            return Err(anyhow!("Opened handle inode mismatch (path race) on `{}`", cur.display()));
+        }
+        if handle_meta.nlink() > 1 {
+            return Err(anyhow!("Refusing to overwrite hard-linked file `{}` (nlink={})", cur.display(), handle_meta.nlink()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if handle_meta.len() != post_meta.len() || handle_meta.created().ok() != post_meta.created().ok() {
+            return Err(anyhow!("Opened handle metadata mismatch (path race) on `{}`", cur.display()));
+        }
     }
     let canon_file = std::fs::canonicalize(&cur)?;
     if !canon_file.starts_with(&canon_root) {

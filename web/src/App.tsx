@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, lazy, ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -50,6 +50,44 @@ export interface ToastAction {
 
 export type ShowToastFn = (msg: string, action?: ToastAction) => void;
 
+export interface CoordinateIntent {
+  repoPath: string;
+  project: string;
+  provider?: string;
+  filesPreview?: string;
+}
+
+class ViewErrorBoundary extends Component<{ children: ReactNode; onReset?: () => void }, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="st-panel-pad" style={{ textAlign: 'center', padding: '40px 20px' }}>
+          <div style={{ fontSize: 15, fontWeight: 600 }}>Something went wrong loading this view.</div>
+          <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 6 }}>
+            Reload to continue safely — your daemon and data were not affected.
+          </div>
+          <button
+            type="button"
+            className="eq-btn primary sm"
+            style={{ marginTop: 14 }}
+            onClick={() => {
+              this.setState({ hasError: false });
+              this.props.onReset?.();
+            }}
+          >
+            Reload view
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
 export default function App() {
@@ -76,6 +114,7 @@ export default function App() {
   const [qrLoading, setQrLoading] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
+  const [coordIntent, setCoordIntent] = useState<CoordinateIntent | null>(null);
 
   // Non-modal topbar `[⋯]` menu (no inert lock; Escape/Tab/outside click close; Arrow keys rove)
   const [menuOpen, setMenuOpen] = useState(false);
@@ -632,16 +671,22 @@ export default function App() {
       <main className="st-main">
         {tab === 'now' &&
           (overview && setup ? (
-            <NowView
-              overview={overview}
-              setup={setup}
-              refreshTick={refreshTick}
-              onNavigate={setTab}
-              onOpenSettings={(s) => setSettingsTab(s ?? 'connections')}
-              onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
-              onRefresh={() => setRefreshTick((n) => n + 1)}
-              onToast={showToast}
-            />
+            <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+              <NowView
+                overview={overview}
+                setup={setup}
+                refreshTick={refreshTick}
+                onNavigate={setTab}
+                onCoordinateCollision={(intent) => {
+                  setCoordIntent(intent);
+                  setTab('flow');
+                }}
+                onOpenSettings={(s) => setSettingsTab(s ?? 'connections')}
+                onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
+                onRefresh={() => setRefreshTick((n) => n + 1)}
+                onToast={showToast}
+              />
+            </ViewErrorBoundary>
           ) : (
             <div className="eq-skeleton-stack" aria-busy="true" aria-label={t('Carregando Equinox…', 'Loading Equinox…')}>
               <div className="eq-skeleton" style={{ height: 42, width: '48%' }} />
@@ -651,40 +696,46 @@ export default function App() {
           ))}
 
         {tab === 'flow' && (
-          <Suspense
-            fallback={
-              <div className="eq-skeleton-stack">
-                <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
-                <div className="eq-skeleton" style={{ height: 360, width: '100%' }} />
-              </div>
-            }
-          >
-            <FlowView
-              refreshTick={refreshTick}
-              onRefresh={() => setRefreshTick((n) => n + 1)}
-              onToast={showToast}
-            />
-          </Suspense>
+          <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+            <Suspense
+              fallback={
+                <div className="eq-skeleton-stack">
+                  <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
+                  <div className="eq-skeleton" style={{ height: 360, width: '100%' }} />
+                </div>
+              }
+            >
+              <FlowView
+                refreshTick={refreshTick}
+                coordIntent={coordIntent}
+                onClearCoordIntent={() => setCoordIntent(null)}
+                onRefresh={() => setRefreshTick((n) => n + 1)}
+                onToast={showToast}
+              />
+            </Suspense>
+          </ViewErrorBoundary>
         )}
 
         {tab === 'health' && (
-          <Suspense
-            fallback={
-              <div className="eq-skeleton-stack">
-                <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
-                <div className="eq-skeleton" style={{ height: 110, width: '100%' }} />
-                <div className="eq-skeleton" style={{ height: 260, width: '100%' }} />
-              </div>
-            }
-          >
-            <HealthView
-              refreshTick={refreshTick}
-              setup={setup}
-              requestedDrawer={requestedHealthDrawer}
-              onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
-              onToast={showToast}
-            />
-          </Suspense>
+          <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+            <Suspense
+              fallback={
+                <div className="eq-skeleton-stack">
+                  <div className="eq-skeleton" style={{ height: 40, width: '36%' }} />
+                  <div className="eq-skeleton" style={{ height: 110, width: '100%' }} />
+                  <div className="eq-skeleton" style={{ height: 260, width: '100%' }} />
+                </div>
+              }
+            >
+              <HealthView
+                refreshTick={refreshTick}
+                setup={setup}
+                requestedDrawer={requestedHealthDrawer}
+                onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
+                onToast={showToast}
+              />
+            </Suspense>
+          </ViewErrorBoundary>
         )}
       </main>
 

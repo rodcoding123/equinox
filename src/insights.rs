@@ -1914,66 +1914,79 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         raw.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
     }
 
+    // M14-10: Restrict read-only heuristic to explicit read-only instructions (avoid hiding real edits
+    // merely because a prompt mentions "adversarial" or "second opinion").
     fn is_read_only_audit_session(s: &telemetry::LiveSession) -> bool {
-        let hay = format!(
-            "{} {} {}",
-            s.title, s.recent_user_goal, s.last_summary
-        )
-        .to_ascii_lowercase();
+        let hay = format!("{} {}", s.title, s.recent_user_goal).to_ascii_lowercase();
         let markers = [
             "read-only",
             "read only",
             "somente leitura",
-            "adversarial",
-            "code quality audit",
-            "independent audit",
-            "council review",
-            "revisão adversarial",
-            "second opinion",
             "do not edit",
             "não edite",
             "without modifying",
+            "strictly read-only",
         ];
         markers.iter().any(|m| hay.contains(m))
     }
 
-    // Repos already actively coordinated by Equinox (leases, active missions, or recent peer-to-peer messages)
+    // H14-04: Repos genuinely coordinated by Equinox using strict canonical repo keys,
+    // explicit active-mission allowlist (excluding `"done"`, `"completed"`, `"cancelled"`, `"failed"`),
+    // active leases on that exact repo, and explicit coordination messages between providers.
     let mut coordinated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut coordinated_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut lease_providers_by_repo: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     if let Ok(leases) = db.list_active_leases(None) {
         for l in leases {
             let k = norm_repo_key(&l.repo_path);
             if !k.is_empty() {
-                if let Some(base) = k.rsplit('/').next().filter(|s| !s.is_empty()) {
-                    coordinated_names.insert(base.to_string());
-                }
+                lease_providers_by_repo
+                    .entry(k.clone())
+                    .or_default()
+                    .insert(l.holder_provider.to_ascii_lowercase());
                 coordinated_keys.insert(k);
             }
         }
     }
     if let Ok(missions) = db.list_missions(30) {
         for m in missions {
-            if !matches!(m.status.as_str(), "completed" | "cancelled" | "failed") {
+            if matches!(m.status.as_str(), "planning" | "running" | "active" | "in_progress") {
                 let k = norm_repo_key(&m.repo_path);
                 if !k.is_empty() {
-                    if let Some(base) = k.rsplit('/').next().filter(|s| !s.is_empty()) {
-                        coordinated_names.insert(base.to_string());
-                    }
                     coordinated_keys.insert(k);
                 }
             }
         }
     }
     let msg_cutoff = (now - Duration::minutes(60)).to_rfc3339();
+    let mut coordinated_msg_projects: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     if let Ok(msgs) = db.list_agent_messages(None, false, 40) {
         for m in msgs {
             if m.created_at >= msg_cutoff
                 && !m.from_provider.eq_ignore_ascii_case("equinox")
                 && !m.from_provider.eq_ignore_ascii_case(&m.to_provider)
             {
-                let p = m.project.trim().to_ascii_lowercase();
-                if !p.is_empty() {
-                    coordinated_names.insert(p);
+                let text = format!("{} {}", m.subject, m.body).to_ascii_lowercase();
+                let is_coord_msg = [
+                    "lease",
+                    "trava",
+                    "bastão",
+                    "handoff",
+                    "missão",
+                    "mission",
+                    "escopo",
+                    "arquivos reservados",
+                    "frente",
+                    "coorden",
+                ]
+                .iter()
+                .any(|kw| text.contains(kw));
+                if is_coord_msg {
+                    let p = m.project.trim().to_ascii_lowercase();
+                    if !p.is_empty() {
+                        let e = coordinated_msg_projects.entry(p).or_default();
+                        e.insert(m.from_provider.to_ascii_lowercase());
+                        e.insert(m.to_provider.to_ascii_lowercase());
+                    }
                 }
             }
         }
@@ -2016,8 +2029,9 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             )
         };
 
-        // Only consider truly concurrent (<= 5 min) non-worktree, non-read-only sessions for collision checks
-        if idle_secs <= 300 && !s.is_worktree && !is_read_only_audit_session(s) {
+        // M14-10: Group by exact checkout path (including linked worktrees — two sessions in the SAME
+        // linked worktree can collide, whereas different worktrees naturally have different repo keys!).
+        if idle_secs <= 300 && !is_read_only_audit_session(s) {
             if let Some(ref rp) = s.repo_path {
                 let k = norm_repo_key(rp);
                 if !k.is_empty() {
@@ -2059,10 +2073,20 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             provs.dedup();
             let first = group[0];
             let proj_lower = first.project.trim().to_ascii_lowercase();
-            let base_lower = repo_key.rsplit('/').next().unwrap_or("").to_string();
-            let is_coordinated = coordinated_keys.contains(&repo_key)
-                || coordinated_names.contains(&proj_lower)
-                || (!base_lower.is_empty() && coordinated_names.contains(&base_lower));
+            let has_lease_or_mission = coordinated_keys.contains(&repo_key);
+            let lease_covers_participant = lease_providers_by_repo
+                .get(&repo_key)
+                .map(|holders| provs.iter().any(|p| holders.contains(&p.to_ascii_lowercase())))
+                .unwrap_or(false);
+            let msg_covers_participants = coordinated_msg_projects
+                .get(&proj_lower)
+                .map(|parts| {
+                    provs.len() >= 2 && provs.iter().all(|p| parts.contains(&p.to_ascii_lowercase()))
+                })
+                .unwrap_or(false);
+            let is_coordinated =
+                (has_lease_or_mission && (lease_covers_participant || !lease_providers_by_repo.contains_key(&repo_key)))
+                    || msg_covers_participants;
 
             if is_coordinated {
                 if !coordinated_repos.contains(&repo_key) {
@@ -2071,8 +2095,13 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                 continue;
             }
 
-            let active_now_count = group.iter().filter(|s| s.is_active_now).count();
-            if provs.len() >= 2 && (first.dirty_files_count > 0 || active_now_count >= 2) {
+            let very_recent_writers = group.iter().filter(|s| {
+                DateTime::parse_from_rfc3339(&s.last_active_at)
+                    .map(|d| (now - d.with_timezone(&Utc)).num_seconds() <= 180)
+                    .unwrap_or(false)
+            }).count();
+            // Flag genuine uncoordinated concurrent editors (cross-provider OR same-provider on dirty checkout)
+            if first.dirty_files_count > 0 && (provs.len() >= 2 || very_recent_writers >= 2) {
                 collisions.push(RepoCollisionAlert {
                     project: first.project.clone(),
                     repo_path: first.repo_path.clone().unwrap_or_default(),
@@ -2083,7 +2112,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             }
         }
     }
-    // Also surface coordinated repos even when sessions are staggered or in worktrees
+    // Surface repos with active leases or active missions as coordinated
     for k in coordinated_keys {
         if !coordinated_repos.contains(&k) {
             coordinated_repos.push(k);

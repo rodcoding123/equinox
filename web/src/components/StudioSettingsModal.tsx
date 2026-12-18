@@ -621,7 +621,7 @@ equinox filter -- git status`
                     <div>
                       <div className="st-section-label">{t('PIN de pareamento', 'Pairing PIN')}</div>
                       <div className="mono" style={{ fontSize: 28, fontWeight: 700, letterSpacing: '0.16em', marginTop: 2 }}>
-                        {remote.pin}
+                        {remote.pin ?? '—'}
                       </div>
                     </div>
                     <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
@@ -637,9 +637,10 @@ equinox filter -- git status`
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         className="eq-btn soft sm"
+                        disabled={!remote.pair_url}
                         onClick={async () => {
                           try {
-                            if (!navigator.clipboard?.writeText) throw new Error('blocked');
+                            if (!remote.pair_url || !navigator.clipboard?.writeText) throw new Error('blocked');
                             await navigator.clipboard.writeText(remote.pair_url);
                             onToast(t('Link de pareamento copiado.', 'Pairing link copied.'));
                           } catch {

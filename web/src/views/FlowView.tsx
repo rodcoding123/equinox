@@ -30,7 +30,7 @@ import {
   TopologyProviderNode,
   WorkOrder,
 } from '../api';
-import type { ShowToastFn } from '../App';
+import type { CoordinateIntent, ShowToastFn } from '../App';
 import { fetchCached, getCached } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
@@ -39,6 +39,8 @@ import { providerName, runVerdict } from '../selectors';
 
 interface Props {
   refreshTick: number;
+  coordIntent?: CoordinateIntent | null;
+  onClearCoordIntent?: () => void;
   onRefresh: () => void;
   onToast: ShowToastFn;
 }
@@ -140,7 +142,7 @@ function verdictPillTone(tone: 'ok' | 'live' | 'need' | 'fail' | 'quiet'): strin
   return 'gray';
 }
 
-export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
+export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefresh, onToast }: Props) {
   const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
   const [expandedMsgs, setExpandedMsgs] = useState<Record<string, boolean>>({});
@@ -221,6 +223,19 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
   const [lRepo, setLRepo] = useState('');
   const [lFiles, setLFiles] = useState('');
   const [lProvider, setLProvider] = useState('claude');
+
+  // L14-01: Preserve full collision context when arriving from Now > "Coordinate in Flow"
+  useEffect(() => {
+    if (!coordIntent) return;
+    setSub('map');
+    setLRepo(coordIntent.repoPath || '');
+    if (coordIntent.provider && ['claude', 'codex', 'gemini'].includes(coordIntent.provider)) {
+      setLProvider(coordIntent.provider);
+    }
+    setLFiles('');
+    setLeaseModal(true);
+    onClearCoordIntent?.();
+  }, [coordIntent, onClearCoordIntent]);
 
   const [msgModal, setMsgModal] = useState(false);
   const [msgFrom, setMsgFrom] = useState('claude');
@@ -575,6 +590,16 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
 
   async function handleApplyWorkOrder(wo: WorkOrder) {
     if (woPendingById[wo.id]) return;
+    const loaded = fullDiffByWoId[fullDiffKey(wo)];
+    if (loaded?.hash_matches === false) {
+      onToast(
+        t(
+          'O patch atual diverge do SHA-256 verificado. Recarregue ou reenvie antes de aplicar.',
+          'Current worktree patch differs from verified SHA-256. Refresh or recheck before applying.'
+        )
+      );
+      return;
+    }
     const _opId = ++woOpRef.current;
     void _opId;
     const targetId = wo.id;
@@ -1137,7 +1162,8 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                 ? t('Atenção', 'Attention')
                                 : t('Livre', 'Idle');
                           const pct = Math.min(100, Math.max(0, Math.round(pn.weekly_used_pct ?? 0)));
-                          const phaseCls = pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                          const isEst = !pn.weekly_data_source || pn.weekly_data_source === 'estimated_api';
+                          const phaseCls = isEst ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
                           return (
                             <div
                               key={`mob-${pn.provider}`}
@@ -1161,7 +1187,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                                     aria-hidden="true"
                                   />
                                   {providerName(pn.provider, locale)}
-                                  {pct >= 80 && (
+                                  {pct >= 80 && !isEst && (
                                     <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--eq-ink-3)' }}>
                                       {pct}%
                                     </span>
@@ -1395,11 +1421,18 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                               ? t('Atenção', 'Attention')
                               : t('Livre', 'Idle');
                         const pct = Math.min(100, Math.max(0, Math.round(pn.weekly_used_pct ?? 0)));
-                        const phaseCls = pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                        const isEst = !pn.weekly_data_source || pn.weekly_data_source === 'estimated_api';
+                        const phaseCls = isEst ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
                         const aiDisplay = providerName(pn.provider, locale);
+                        const srcWord =
+                          pn.weekly_data_source === 'live_telemetry'
+                            ? t('medido', 'measured')
+                            : pn.weekly_data_source === 'user_calibrated' || pn.weekly_data_source === 'mcp_report'
+                              ? t('calibrado', 'synced')
+                              : t('estimativa', 'estimate');
                         const phaseTip = t(
-                          `${aiDisplay}: ${pct}% da semana usado (estimativa)${pn.reset_countdown_pt ? `, renova em ${pn.reset_countdown_pt}` : ''}`,
-                          `${aiDisplay}: ${pct}% of this week used (estimate)${pn.reset_countdown_pt ? `, resets in ${pn.reset_countdown_pt}` : ''}`
+                          `${aiDisplay}: ${pct}% da semana usado (${srcWord})${pn.reset_countdown_pt ? `, renova em ${pn.reset_countdown_pt}` : ''}`,
+                          `${aiDisplay}: ${pct}% of this week used (${srcWord})${pn.reset_countdown_pt ? `, resets in ${pn.reset_countdown_pt}` : ''}`
                         );
 
                         return (
@@ -1995,6 +2028,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
             const woDiffKey = fullDiffKey(selectedWo);
             const loadedFull = fullDiffByWoId[woDiffKey] ?? null;
             const hashDiverged = loadedFull?.hash_matches === false;
+            const canApply = verdict.action === 'apply' && !isPendingThis && !hashDiverged;
             const isStoredTruncated = Boolean(selectedWo.git_diff?.endsWith('\n…[truncated]'));
             const activeDiffRaw = loadedFull ? loadedFull.full_diff : (selectedWo.git_diff ?? '');
             const diffIsStillTruncated = loadedFull ? !loadedFull.complete : isStoredTruncated;
@@ -2014,12 +2048,7 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
               <div
                 style={{ display: 'flex', flexDirection: 'column', height: '100%' }}
                 onKeyDown={(e) => {
-                  if (
-                    (e.metaKey || e.ctrlKey) &&
-                    e.key === 'Enter' &&
-                    verdict.action === 'apply' &&
-                    !isPendingThis
-                  ) {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canApply) {
                     e.preventDefault();
                     handleApplyWorkOrder(selectedWo);
                   }
@@ -2349,11 +2378,21 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                             : t(`Enviar para ${verdict.actionTarget}`, `Send to ${verdict.actionTarget}`)}
                         </button>
                       )}
+                      {verdict.action === 'apply' && hashDiverged && (
+                        <button
+                          type="button"
+                          className="eq-btn soft sm"
+                          disabled={fullDiffLoadingId === woDiffKey}
+                          onClick={() => handleLoadFullDiff(selectedWo)}
+                        >
+                          {t('Atualizar diff', 'Refresh diff')}
+                        </button>
+                      )}
                       {verdict.action === 'apply' && (
                         <button
                           type="button"
                           className="eq-btn primary sm"
-                          disabled={isPendingThis || hashDiverged}
+                          disabled={!canApply}
                           title={
                             hashDiverged
                               ? t(
@@ -2991,7 +3030,14 @@ export function FlowView({ refreshTick, onRefresh, onToast }: Props) {
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{t('Semana (estimativa)', 'Weekly (estimate)')}</div>
+                      <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                        {inspectedProviderObj.weekly_data_source === 'live_telemetry'
+                          ? t('Semana (medido)', 'Weekly (measured)')
+                          : inspectedProviderObj.weekly_data_source === 'user_calibrated' ||
+                              inspectedProviderObj.weekly_data_source === 'mcp_report'
+                            ? t('Semana (calibrado)', 'Weekly (synced)')
+                            : t('Semana (estimativa)', 'Weekly (estimate)')}
+                      </div>
                       <div style={{ fontWeight: 600 }}>
                         {inspectedProviderObj.weekly_used_pct ?? 0}% ·{' '}
                         {inspectedProviderObj.reset_day_label_pt || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}

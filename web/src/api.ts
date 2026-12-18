@@ -1434,12 +1434,12 @@ export interface RemoteStatus {
   enabled: boolean;
   listening_all_interfaces: boolean;
   port: number;
-  pin: string;
+  pin?: string;
   lan_ip: string | null;
   tailscale_ip: string | null;
   preferred_url: string;
-  pair_url: string;
-  qr_svg: string;
+  pair_url?: string;
+  qr_svg?: string;
   ombro_notifications: boolean;
   hint_pt: string;
 }

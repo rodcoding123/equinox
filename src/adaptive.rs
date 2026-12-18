@@ -1459,46 +1459,60 @@ fn compute_weekly_coordinator_inner(
             let tier_spec = crate::portfolio::tier_by_id_or_price(prov, tier_id_raw, *monthly_usd);
             let reported = wq.reported.get(*prov);
 
-            // Resolve exact reset window: Priority 1 = Codex live telemetry, 2 = MCP/user reported reset_at, 3 = configured weekday
+            // H14-05 + M14-07: Unified priority across ALL providers (including Codex!):
+            // 1. Fresh live telemetry (weekly, non-expired, and newer than manual report)
+            // 2. Reported exact `reset_at_iso` normalized via O(1) `normalize_weekly_reset_anchor`
+            // 3. Configured weekday fallback
+            let reported_at_dt = reported
+                .and_then(|r| chrono::DateTime::parse_from_rfc3339(&r.reported_at).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let live_for_prov = if *prov == "codex" {
+                codex_live.as_ref().filter(|live| {
+                    let next_ok = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0)
+                        .map(|dt| dt > now_utc)
+                        .unwrap_or(false);
+                    if !next_ok || live.window_minutes < 1440 {
+                        return false;
+                    }
+                    let obs_dt = chrono::DateTime::parse_from_rfc3339(&live.observed_at_iso)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc));
+                    // Prefer a newer manual user calibration if live telemetry observation is older
+                    match (obs_dt, reported_at_dt, reported.map(|r| r.source.as_str())) {
+                        (Some(obs), Some(rep_dt), Some("user_calibrated")) if rep_dt > obs => false,
+                        _ => true,
+                    }
+                })
+            } else {
+                None
+            };
+
             let mut effective_wd = *reset_wd;
             let (last_utc, next_utc, hours_left, elapsed_pct, reset_exact_label_pt) =
-                if *prov == "codex" {
-                    if let Some(ref live) = codex_live {
-                        if let Some(next_dt) = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0) {
-                            let win_secs = (live.window_minutes.max(60) * 60) as i64;
-                            let last_dt = next_dt - ChronoDuration::seconds(win_secs);
-                            let h_left = (next_dt - now_utc).num_hours().max(0);
-                            let el_secs = (now_utc - last_dt).num_seconds().clamp(0, win_secs);
-                            let el_pct = (((el_secs as f64 / win_secs as f64) * 100.0).round() as u8).min(100);
-                            let next_loc = next_dt.with_timezone(&Local);
-                            effective_wd = next_loc.weekday().num_days_from_monday() as u8;
-                            let exact_lbl = format!(
-                                "{} {}",
-                                weekday_label_pt(effective_wd),
-                                next_loc.format("%H:%M")
-                            );
-                            (last_dt, next_dt, h_left, el_pct, exact_lbl)
-                        } else {
-                            let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
-                            (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
-                        }
-                    } else {
-                        let (l, n, h, e) = weekly_reset_window(now_local, *reset_wd);
-                        (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
-                    }
-                } else if let Some(mut rep_next) = reported
+                if let Some(live) = live_for_prov {
+                    let next_raw = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0)
+                        .unwrap_or(now_utc + ChronoDuration::days(7));
+                    let win_secs = (live.window_minutes.max(1440) * 60) as i64;
+                    let (last_dt, next_dt) =
+                        crate::portfolio::normalize_weekly_reset_anchor(next_raw, now_utc, win_secs);
+                    let h_left = (next_dt - now_utc).num_hours().max(0);
+                    let el_secs = (now_utc - last_dt).num_seconds().clamp(0, win_secs);
+                    let el_pct = (((el_secs as f64 / win_secs as f64) * 100.0).round() as u8).min(100);
+                    let next_loc = next_dt.with_timezone(&Local);
+                    effective_wd = next_loc.weekday().num_days_from_monday() as u8;
+                    let exact_lbl = format!(
+                        "{} {}",
+                        weekday_label_pt(effective_wd),
+                        next_loc.format("%H:%M")
+                    );
+                    (last_dt, next_dt, h_left, el_pct, exact_lbl)
+                } else if let Some(rep_anchor) = reported
                     .and_then(|r| r.reset_at_iso.as_deref())
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc))
                 {
-                    // Preserve exact reset weekday + hour across weekly rollovers by stepping forward in 7-day increments!
-                    while rep_next <= now_utc {
-                        rep_next = rep_next + ChronoDuration::days(7);
-                    }
-                    while (rep_next - now_utc).num_days() > 7 {
-                        rep_next = rep_next - ChronoDuration::days(7);
-                    }
-                    let last_dt = rep_next - ChronoDuration::days(7);
+                    let (last_dt, rep_next) =
+                        crate::portfolio::normalize_weekly_reset_anchor(rep_anchor, now_utc, 7 * 86_400);
                     let h_left = (rep_next - now_utc).num_hours().max(0);
                     let el_secs = (now_utc - last_dt).num_seconds().clamp(0, 7 * 86_400);
                     let el_pct = (((el_secs as f64 / (7.0 * 86_400.0)) * 100.0).round() as u8).min(100);
@@ -1515,22 +1529,26 @@ fn compute_weekly_coordinator_inner(
                     (l, n, h, e, weekday_label_pt(*reset_wd).to_string())
                 };
 
-            // Measure real tokens AND real API-equivalent USD burned since last reset
-            let mut tokens_used = 0u64;
-            let mut api_usd_used = 0.0f64;
-            for f in &facets {
-                if normalize_provider(&f.provider) != *prov {
-                    continue;
-                }
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&f.last_active_at) {
-                    if dt.with_timezone(&Utc) >= last_utc {
-                        tokens_used = tokens_used.saturating_add(f.billable_tokens);
-                        let (i, cr, o, _) = crate::economics::facet_cost_breakdown(f);
-                        api_usd_used += i + cr + o;
+            // H14-06: Measure EXACT event-timestamp-filtered tokens & API-equivalent USD burned strictly inside [last_utc, now_utc]!
+            let (tokens_used, api_usd_used) = if allow_disk_scan {
+                crate::telemetry::compute_provider_window_api_usd(prov, last_utc)
+            } else {
+                let mut t_sum = 0u64;
+                let mut u_sum = 0.0f64;
+                for f in &facets {
+                    if normalize_provider(&f.provider) != *prov {
+                        continue;
+                    }
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&f.last_active_at) {
+                        if dt.with_timezone(&Utc) >= last_utc {
+                            t_sum = t_sum.saturating_add(f.billable_tokens);
+                            let (i, cr, o, _) = crate::economics::facet_cost_breakdown(f);
+                            u_sum += i + cr + o;
+                        }
                     }
                 }
-            }
-            api_usd_used = (api_usd_used * 100.0).round() / 100.0;
+                (t_sum, (u_sum * 100.0).round() / 100.0)
+            };
 
             let mut weekly_api_cap_usd = tier_spec.weekly_api_capacity_usd.max(5.0);
             // Carry over empirical weekly API-$ budget across week rollovers once calibrated!
@@ -1540,8 +1558,7 @@ fn compute_weekly_coordinator_inner(
                 }
             }
             let (used_pct, data_source, data_source_label_pt, reported_at) =
-                if *prov == "codex" && codex_live.is_some() {
-                    let live = codex_live.as_ref().unwrap();
+                if let Some(live) = live_for_prov {
                     if live.used_percent >= 3.0 && api_usd_used >= 2.0 {
                         weekly_api_cap_usd = ((api_usd_used / (live.used_percent as f64 / 100.0)) * 100.0).round() / 100.0;
                     }

@@ -1141,6 +1141,7 @@ async fn dispatch_tool_call(
             let snap = {
                 let mut w = cfg_lock.write().await;
                 crate::portfolio::report_provider_quota(db, &mut w, req)
+                    .map_err(|e| (-32602, e))?
             };
             let _ = tx.send(json!({"type": "adaptive_updated", "action": "mcp_quota_report"}).to_string());
             Ok(tool_text_ok(&format!(

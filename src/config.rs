@@ -198,6 +198,11 @@ impl WeeklyQuotaConfig {
     }
 
     pub fn apply_provider_tier(&mut self, provider: &str, tier_id: &str, econ: &mut EconomicsConfig) {
+        let prev_tier = match provider {
+            "claude" => self.claude_tier.clone(),
+            "codex" => self.codex_tier.clone(),
+            _ => self.gemini_tier.clone(),
+        };
         match provider {
             "claude" => {
                 self.claude_tier = tier_id.to_string();
@@ -227,6 +232,12 @@ impl WeeklyQuotaConfig {
                     "gemini_ultra_250" => 250.0,
                     _ => econ.gemini_monthly_usd,
                 };
+            }
+        }
+        // M14-06: Switching plan tier invalidates stale empirical dollar capacity from the old tier!
+        if prev_tier != tier_id {
+            if let Some(rep) = self.reported.get_mut(provider) {
+                rep.calibrated_weekly_api_usd = None;
             }
         }
     }
@@ -708,6 +719,11 @@ impl EquinoxConfig {
     }
 
     pub fn config_path() -> PathBuf {
+        if let Ok(custom) = std::env::var("EQUINOX_CONFIG_PATH") {
+            if !custom.trim().is_empty() {
+                return PathBuf::from(custom);
+            }
+        }
         Self::home_dir().join("config.toml")
     }
 
@@ -734,14 +750,34 @@ impl EquinoxConfig {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        let dir = Self::home_dir();
-        std::fs::create_dir_all(&dir)?;
-        let path = Self::config_path();
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(&path, content)
+        std::fs::write(path, content)
             .with_context(|| format!("Failed to write config {}", path.display()))?;
         Ok(())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        // C14-01: Unit tests must NEVER overwrite the operator's real `~/.equinox/config.toml`!
+        // Only persist in tests when an explicit isolated `EQUINOX_CONFIG_PATH` or `EQUINOX_HOME` is set.
+        if cfg!(test) {
+            let has_override = std::env::var("EQUINOX_CONFIG_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
+                || std::env::var("EQUINOX_HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some();
+            if !has_override {
+                return Ok(());
+            }
+        }
+        let path = Self::config_path();
+        self.save_to(&path)
     }
 
     pub fn base_url(&self) -> String {

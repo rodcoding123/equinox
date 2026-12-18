@@ -117,16 +117,21 @@ function mapDataSourceWord(src: string | undefined, en: boolean): string {
   return en ? 'estimate' : 'estimativa';
 }
 
-function parseResetInput(raw: string): { reset_in_hours?: number; reset_weekday?: number } {
+function parseResetInput(
+  raw: string
+): { ok: true; reset_in_hours?: number; reset_weekday?: number } | { ok: false } {
   const s = raw.trim().toLowerCase();
-  if (!s) return {};
-  // Parse "5d 12h", "4d 22h", "12h", "3d"
-  const dh = s.match(/^(?:(\d+(?:\.\d+)?)\s*d)?\s*(?:(\d+(?:\.\d+)?)\s*h)?$/);
-  if (dh && (dh[1] || dh[2])) {
-    const daysN = dh[1] ? parseFloat(dh[1]) : 0;
-    const hrsN = dh[2] ? parseFloat(dh[2]) : 0;
-    const total = daysN * 24 + hrsN;
-    if (total > 0 && total <= 192) return { reset_in_hours: total };
+  if (!s) return { ok: true };
+  if (s === '< 1h' || s === '<1h') return { ok: true, reset_in_hours: 0.5 };
+  // Parse "5d 12h", "4d 22h", "12h", "3d", "45m", "1h 30m"
+  const dhm = s.match(/^(?:(\d+(?:\.\d+)?)\s*d)?\s*(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+(?:\.\d+)?)\s*m)?$/);
+  if (dhm && (dhm[1] || dhm[2] || dhm[3])) {
+    const daysN = dhm[1] ? parseFloat(dhm[1]) : 0;
+    const hrsN = dhm[2] ? parseFloat(dhm[2]) : 0;
+    const minsN = dhm[3] ? parseFloat(dhm[3]) : 0;
+    const total = daysN * 24 + hrsN + minsN / 60;
+    if (total > 0 && total <= 168) return { ok: true, reset_in_hours: Number(total.toFixed(2)) };
+    return { ok: false };
   }
   const dayMap: Array<[RegExp, number]> = [
     [/^(mon|seg)/, 0],
@@ -138,9 +143,9 @@ function parseResetInput(raw: string): { reset_in_hours?: number; reset_weekday?
     [/^(sun|dom)/, 6],
   ];
   for (const [re, wd] of dayMap) {
-    if (re.test(s)) return { reset_weekday: wd };
+    if (re.test(s)) return { ok: true, reset_weekday: wd };
   }
-  return {};
+  return { ok: false };
 }
 
 export function HealthView({
@@ -178,16 +183,19 @@ export function HealthView({
   const setup = setupProp ?? setupCached;
   const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
 
-  // Granular usage breakdown state (MCP tools, all tools, work types, models)
+  // Granular usage breakdown state (MCP tools, all tools, work types, models — L14-03 generation-guarded!)
   const [granular, setGranular] = useState<GranularUsageReport | null>(() => getCached(`granular:${30}`));
   const [granularTab, setGranularTab] = useState<'mcp' | 'tools' | 'work' | 'models'>('mcp');
   const [loadingGranular, setLoadingGranular] = useState(false);
+  const [granularErr, setGranularErr] = useState<string | null>(null);
+  const granularGenRef = useRef(0);
 
-  // Inline quota calibration strip inside Health > Limits
+  // Inline quota calibration strip inside Health > Limits (M14-08: dirty-tracked reset + auto-converting mode)
   const [syncProv, setSyncProv] = useState<string | null>(null);
   const [syncMode, setSyncMode] = useState<'left' | 'used'>('left');
   const [syncPct, setSyncPct] = useState('');
   const [syncReset, setSyncReset] = useState('');
+  const [syncResetDirty, setSyncResetDirty] = useState(false);
   const [savingSync, setSavingSync] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -301,13 +309,28 @@ export function HealthView({
     } else if (drawer === 'report') {
       fetchCached('insights', () => api.insightsOverview(), { maxAgeMs: 60_000 }).then(setInsights).catch(() => {});
     } else if (drawer === 'granular') {
+      const gGen = ++granularGenRef.current;
+      setGranularErr(null);
       const cached = getCached<GranularUsageReport>(`granular:${days}`);
-      if (cached) setGranular(cached);
-      else setLoadingGranular(true);
+      if (cached && cached.window_days === days) {
+        setGranular(cached);
+        setLoadingGranular(false);
+      } else {
+        setGranular(null);
+        setLoadingGranular(true);
+      }
       fetchCached(`granular:${days}`, () => api.granularUsage(days), { maxAgeMs: 45_000 })
-        .then((rep) => setGranular(rep))
-        .catch(() => {})
-        .finally(() => setLoadingGranular(false));
+        .then((rep) => {
+          if (granularGenRef.current !== gGen) return;
+          setGranular(rep);
+        })
+        .catch((err) => {
+          if (granularGenRef.current !== gGen) return;
+          setGranularErr(err instanceof Error ? err.message : t('Falha ao ler logs locais.', 'Failed to read local transcripts.'));
+        })
+        .finally(() => {
+          if (granularGenRef.current === gGen) setLoadingGranular(false);
+        });
     }
   }, [drawer, days]);
 
@@ -454,13 +477,30 @@ export function HealthView({
       onToast(t('Informe um percentual entre 0 e 100.', 'Enter a percentage between 0 and 100.'));
       return;
     }
+    // M14-08: Only send reset change when user explicitly modified the reset field; reject invalid text!
+    let resetPayload: { reset_in_hours?: number; reset_weekday?: number } = {};
+    if (syncResetDirty && syncReset.trim()) {
+      const parsed = parseResetInput(syncReset);
+      if (!parsed.ok) {
+        onToast(
+          t(
+            'Formato de renovação inválido. Use ex.: "5d 12h", "45m" ou dia da semana ("Sex", "Fri").',
+            'Invalid reset format. Try e.g. "5d 12h", "45m", or a weekday ("Fri", "Tue").'
+          )
+        );
+        return;
+      }
+      resetPayload = {
+        ...(parsed.reset_in_hours != null ? { reset_in_hours: parsed.reset_in_hours } : {}),
+        ...(parsed.reset_weekday != null ? { reset_weekday: parsed.reset_weekday } : {}),
+      };
+    }
     setSavingSync(true);
     try {
-      const resetParsed = parseResetInput(syncReset);
       await api.adaptiveReportQuota({
         provider,
         ...(syncMode === 'left' ? { remaining_pct: num } : { weekly_used_pct: num }),
-        ...resetParsed,
+        ...resetPayload,
         source: 'user_calibrated',
       });
       invalidateCachedPrefix('adaptive');
@@ -469,6 +509,7 @@ export function HealthView({
       setSyncProv(null);
       setSyncPct('');
       setSyncReset('');
+      setSyncResetDirty(false);
       await loadAll(true);
       onToast(
         t(
@@ -1115,8 +1156,8 @@ export function HealthView({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                         <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', fontVariantNumeric: 'tabular-nums' }}>
                           {t(
-                            `${bar.pct}% usado (${100 - bar.pct}% livre) · renova ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''} · ${bar.sourceWord}`,
-                            `${bar.pct}% used (${100 - bar.pct}% left) · resets ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''} · ${bar.sourceWord}`
+                            `${bar.pct}% usado (${100 - bar.pct}% livre) · renova ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`,
+                            `${bar.pct}% used (${100 - bar.pct}% left) · resets ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`
                           )}
                         </span>
                         <button
@@ -1126,11 +1167,13 @@ export function HealthView({
                           onClick={() => {
                             if (isSyncingThis) {
                               setSyncProv(null);
+                              setSyncResetDirty(false);
                             } else {
                               setSyncProv(bar.provider);
                               setSyncMode(bar.provider === 'claude' ? 'used' : 'left');
                               setSyncPct(String(bar.provider === 'claude' ? bar.pct : 100 - bar.pct));
                               setSyncReset(bar.resetCountdown || '');
+                              setSyncResetDirty(false);
                             }
                           }}
                         >
@@ -1173,17 +1216,35 @@ export function HealthView({
                         <div className="eq-seg" role="group" aria-label={t('Modo de percentual', 'Percentage mode')}>
                           <button
                             type="button"
+                            aria-pressed={syncMode === 'left'}
                             className={`eq-seg-btn ${syncMode === 'left' ? 'active' : ''}`}
                             style={{ padding: '4px 8px', fontSize: 11.5 }}
-                            onClick={() => setSyncMode('left')}
+                            onClick={() => {
+                              if (syncMode !== 'left') {
+                                const v = parseFloat(syncPct.replace(',', '.'));
+                                if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                  setSyncPct(String(Number((100 - v).toFixed(1))));
+                                }
+                                setSyncMode('left');
+                              }
+                            }}
                           >
                             {t('% livre', '% left')}
                           </button>
                           <button
                             type="button"
+                            aria-pressed={syncMode === 'used'}
                             className={`eq-seg-btn ${syncMode === 'used' ? 'active' : ''}`}
                             style={{ padding: '4px 8px', fontSize: 11.5 }}
-                            onClick={() => setSyncMode('used')}
+                            onClick={() => {
+                              if (syncMode !== 'used') {
+                                const v = parseFloat(syncPct.replace(',', '.'));
+                                if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                  setSyncPct(String(Number((100 - v).toFixed(1))));
+                                }
+                                setSyncMode('used');
+                              }
+                            }}
                           >
                             {t('% usado', '% used')}
                           </button>
@@ -1193,7 +1254,7 @@ export function HealthView({
                           type="number"
                           min={0}
                           max={100}
-                          step={1}
+                          step="any"
                           required
                           style={{ width: 78, padding: '5px 8px', fontSize: 12.5 }}
                           placeholder={syncMode === 'left' ? '73' : '66'}
@@ -1203,10 +1264,13 @@ export function HealthView({
                         />
                         <input
                           className="eq-input"
-                          style={{ width: 160, padding: '5px 8px', fontSize: 12.5 }}
-                          placeholder={t('Renova em (ex: 5d 12h ou Sex)', 'Resets in (e.g. 5d 12h or Fri)')}
+                          style={{ width: 170, padding: '5px 8px', fontSize: 12.5 }}
+                          placeholder={t('Renova (ex: 5d 12h ou Sex)', 'Resets (e.g. 5d 12h or Fri)')}
                           value={syncReset}
-                          onChange={(e) => setSyncReset(e.target.value)}
+                          onChange={(e) => {
+                            setSyncReset(e.target.value);
+                            setSyncResetDirty(true);
+                          }}
                           aria-label={t('Quando renova', 'Reset timing')}
                         />
                         <button type="submit" className="eq-btn primary sm" disabled={savingSync}>
@@ -1714,9 +1778,24 @@ export function HealthView({
         </div>
 
         <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {loadingGranular && !granular ? (
+          {loadingGranular && (!granular || granular.window_days !== days) ? (
             <div className="eq-empty">{t('Analisando chamadas de ferramentas e MCP…', 'Scanning tool & MCP transcripts…')}</div>
-          ) : !granular ? (
+          ) : granularErr ? (
+            <div className="eq-empty" style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
+              <span>{granularErr}</span>
+              <button
+                type="button"
+                className="eq-btn soft sm"
+                onClick={() => {
+                  invalidateCachedPrefix('granular:');
+                  setDrawer(null);
+                  setTimeout(() => setDrawer('granular'), 0);
+                }}
+              >
+                {t('Tentar novamente', 'Try again')}
+              </button>
+            </div>
+          ) : !granular || granular.window_days !== days ? (
             <div className="eq-empty">{t('Sem dados de sessões no período.', 'No session transcripts found in this range.')}</div>
           ) : (
             <>
@@ -1764,12 +1843,11 @@ export function HealthView({
                 </div>
               )}
 
-              {/* Sub-tabs: MCP Tools · All Tools · Work Types · Models */}
-              <div className="eq-seg" role="tablist" aria-label={t('Dimensão do relatório', 'Breakdown dimension')}>
+              {/* Sub-views: MCP Tools · All Tools · Work Types · Models (L14-04: aria-pressed segmented controls) */}
+              <div className="eq-seg" role="group" aria-label={t('Dimensão do relatório', 'Breakdown dimension')}>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={granularTab === 'mcp'}
+                  aria-pressed={granularTab === 'mcp'}
                   className={`eq-seg-btn ${granularTab === 'mcp' ? 'active' : ''}`}
                   onClick={() => setGranularTab('mcp')}
                 >
@@ -1777,8 +1855,7 @@ export function HealthView({
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={granularTab === 'tools'}
+                  aria-pressed={granularTab === 'tools'}
                   className={`eq-seg-btn ${granularTab === 'tools' ? 'active' : ''}`}
                   onClick={() => setGranularTab('tools')}
                 >
@@ -1786,8 +1863,7 @@ export function HealthView({
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={granularTab === 'work'}
+                  aria-pressed={granularTab === 'work'}
                   className={`eq-seg-btn ${granularTab === 'work' ? 'active' : ''}`}
                   onClick={() => setGranularTab('work')}
                 >
@@ -1795,8 +1871,7 @@ export function HealthView({
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={granularTab === 'models'}
+                  aria-pressed={granularTab === 'models'}
                   className={`eq-seg-btn ${granularTab === 'models' ? 'active' : ''}`}
                   onClick={() => setGranularTab('models')}
                 >
@@ -1928,7 +2003,7 @@ export function HealthView({
                           <div style={{ width: `${Math.min(100, Math.max(2, m.share_pct))}%`, height: '100%', background: 'var(--eq-ink-2)' }} />
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                          {tn(m.sessions, ['sessão', 'sessões'], ['session', 'sessions'])} · {fmtTokens(m.output_tokens)} out · {fmtTokens(m.cache_read_tokens)} cache · ~{fmtMoney(m.est_usd, cur, fx, { decimals: 0 })} API
+                          {tn(m.sessions, ['sessão', 'sessões'], ['session', 'sessions'])} · {fmtTokens(m.output_tokens)} {t('saída', 'output')} · {fmtTokens(m.cache_read_tokens)} {t('cache', 'cached')} · ~{fmtMoney(m.est_usd, cur, fx, { decimals: 0 })} API
                         </div>
                       </div>
                     ))

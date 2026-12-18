@@ -2839,13 +2839,27 @@ async fn report_provider_quota_api(
     State(state): State<AppState>,
     Json(req): Json<crate::portfolio::ReportQuotaReq>,
 ) -> impl IntoResponse {
-    let snap = {
+    let res = {
         let mut cfg = state.cfg.write().await;
         crate::portfolio::report_provider_quota(&state.db, &mut cfg, req)
     };
-    economics::invalidate_economics_cache();
-    let _ = state.tx.send(json!({"type": "adaptive_updated", "action": "quota_reported"}).to_string());
-    (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))).into_response()
+    match res {
+        Ok(snap) => {
+            economics::invalidate_economics_cache();
+            let _ = state
+                .tx
+                .send(json!({"type": "adaptive_updated", "action": "quota_reported"}).to_string());
+            (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))).into_response()
+        }
+        Err(msg) => {
+            let status = if msg.starts_with("Failed saving config") {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_json(status, msg)
+        }
+    }
 }
 
 async fn get_active_economy_api(State(state): State<AppState>) -> impl IntoResponse {
