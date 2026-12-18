@@ -35,7 +35,7 @@ import { fetchCached, getCached } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { providerName, runVerdict } from '../selectors';
+import { providerName, resolveProviderQuotaSnapshot, runVerdict } from '../selectors';
 
 interface Props {
   refreshTick: number;
@@ -224,8 +224,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [lFiles, setLFiles] = useState('');
   const [lProvider, setLProvider] = useState('claude');
   const [lPreviewPaths, setLPreviewPaths] = useState<string[]>([]);
+  const [lSelectedFiles, setLSelectedFiles] = useState<string[]>([]);
 
-  // L14-01 + L15-01 + M16-07: Preserve structured `filesPreview: string[]` from backend (ZERO prose parsing!)
+  // L14-01 + L15-01 + M16-07 + M17-04: Keep structured `string[]` selections so comma-containing
+  // filenames (e.g. `src/a,b.ts`) are NEVER split into multiple lease requests!
   useEffect(() => {
     if (!coordIntent) return;
     setSub('map');
@@ -234,12 +236,17 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       setLProvider(coordIntent.provider);
     }
     const previewTokens = Array.isArray(coordIntent.filesPreview)
-      ? coordIntent.filesPreview
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0 && s.length <= 200)
+      ? Array.from(
+          new Set(
+            coordIntent.filesPreview
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0 && s.length <= 200)
+          )
+        )
       : [];
     setLPreviewPaths(previewTokens);
-    setLFiles(previewTokens.join(', '));
+    setLSelectedFiles(previewTokens);
+    setLFiles('');
     setLeaseModal(true);
     onClearCoordIntent?.();
   }, [coordIntent, onClearCoordIntent]);
@@ -532,10 +539,13 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
   async function handleAcquireLease(e: React.FormEvent) {
     e.preventDefault();
-    const files = lFiles
-      .split(',')
+    // M17-04: Preserve structured selections verbatim as an array (never split on commas!).
+    // Manual textarea accepts one path/glob per line so comma-containing filenames stay intact!
+    const manualLines = lFiles
+      .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const files = Array.from(new Set([...lSelectedFiles, ...manualLines]));
     if (!lRepo.trim() || files.length === 0) return;
     setBusy('lease');
     try {
@@ -547,6 +557,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       });
       setLeaseModal(false);
       setLFiles('');
+      setLSelectedFiles([]);
+      setLPreviewPaths([]);
       onToast(
         r.conflicts.length > 0
           ? t(
@@ -1427,20 +1439,29 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                             : pn.state === 'attention'
                               ? t('Atenção', 'Attention')
                               : t('Livre', 'Idle');
-                        const pct = Math.min(100, Math.max(0, Math.round(pn.weekly_used_pct ?? 0)));
-                        const isEst = !pn.weekly_data_source || pn.weekly_data_source === 'estimated_api';
-                        const phaseCls = isEst ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                        // M17-03: Centralized finite-pct + bound-provenance resolver (never coerces null -> 0!)
+                        const provId =
+                          pn.provider === 'claude' || pn.provider === 'codex' || pn.provider === 'gemini'
+                            ? pn.provider
+                            : null;
+                        const qSnap = provId ? resolveProviderQuotaSnapshot(provId, null, topology) : null;
+                        const pct = qSnap?.usedPct ?? 0;
+                        const isEst = qSnap ? qSnap.isEstimate : true;
+                        const phaseCls =
+                          isEst || qSnap?.usedPct == null ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
                         const aiDisplay = providerName(pn.provider, locale);
-                        const srcWord =
-                          pn.weekly_data_source === 'live_telemetry'
-                            ? t('medido', 'measured')
-                            : pn.weekly_data_source === 'user_calibrated' || pn.weekly_data_source === 'mcp_report'
-                              ? t('calibrado', 'synced')
-                              : t('estimativa', 'estimate');
-                        const phaseTip = t(
-                          `${aiDisplay}: ${pct}% da semana usado (${srcWord})${pn.reset_countdown_pt ? `, renova em ${pn.reset_countdown_pt}` : ''}`,
-                          `${aiDisplay}: ${pct}% of this week used (${srcWord})${pn.reset_countdown_pt ? `, resets in ${pn.reset_countdown_pt}` : ''}`
-                        );
+                        const srcWord = qSnap
+                          ? locale === 'en'
+                            ? qSnap.sourceWordEn
+                            : qSnap.sourceWordPt
+                          : t('estimativa', 'estimate');
+                        const phaseTip =
+                          qSnap?.usedPct != null
+                            ? t(
+                                `${aiDisplay}: ${pct}% da semana usado (${srcWord})${qSnap.resetCountdown ? `, renova em ${qSnap.resetCountdown}` : ''}`,
+                                `${aiDisplay}: ${pct}% of this week used (${srcWord})${qSnap.resetCountdown ? `, resets in ${qSnap.resetCountdown}` : ''}`
+                              )
+                            : aiDisplay;
 
                         return (
                           <div
@@ -2665,8 +2686,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               placeholder={t('Pasta do repo', 'Repo path')}
               value={lRepo}
               onChange={(e) => {
+                // M17-04: Changing repositories clears ALL repo-derived previews AND selected/manual filenames!
                 setLRepo(e.target.value);
                 setLPreviewPaths([]);
+                setLSelectedFiles([]);
+                setLFiles('');
               }}
               required
             />
@@ -2682,43 +2706,50 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               <option value="local">{t('GPU Local', 'Local GPU')}</option>
             </select>
           </div>
-          {lPreviewPaths.length > 0 && (() => {
-            const curList = lFiles.split(',').map((s) => s.trim()).filter(Boolean);
-            return (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} role="group" aria-label={t('Arquivos detectados', 'Detected files')}>
-                <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                  {t('Arquivos detectados:', 'Detected files:')}
-                </span>
-                {lPreviewPaths.map((fp) => {
-                  const selected = curList.includes(fp);
-                  return (
-                    <button
-                      key={fp}
-                      type="button"
-                      aria-pressed={selected}
-                      className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
-                      style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
-                      onClick={() => {
-                        const next = selected ? curList.filter((x) => x !== fp) : [...curList, fp];
-                        setLFiles(next.join(', '));
-                      }}
-                    >
-                      {fp}
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })()}
-          <input
+          {lPreviewPaths.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} role="group" aria-label={t('Arquivos detectados', 'Detected files')}>
+              <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                {t('Arquivos detectados:', 'Detected files:')}
+              </span>
+              {lPreviewPaths.map((fp) => {
+                const selected = lSelectedFiles.includes(fp);
+                return (
+                  <button
+                    key={fp}
+                    type="button"
+                    aria-pressed={selected}
+                    className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
+                    style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
+                    onClick={() => {
+                      setLSelectedFiles((prev) =>
+                        prev.includes(fp) ? prev.filter((x) => x !== fp) : [...prev, fp]
+                      );
+                    }}
+                  >
+                    {fp}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <textarea
             className="eq-input mono"
-            placeholder={t(
-              'Arquivos separados por vírgula (ex: src/api.rs, web/src/App.tsx)',
-              'Comma-separated paths/globs (e.g. src/api.rs, web/src/App.tsx)'
-            )}
+            rows={lPreviewPaths.length > 0 ? 2 : 3}
+            style={{ resize: 'vertical', minHeight: 56 }}
+            placeholder={
+              lPreviewPaths.length > 0
+                ? t(
+                    'Caminhos extras (1 por linha — opcional)',
+                    'Extra paths/globs (1 per line — optional)'
+                  )
+                : t(
+                    'Arquivos ou globs (1 por linha, ex:\nsrc/api.rs\nweb/src/App.tsx)',
+                    'Paths or globs (1 per line, e.g.\nsrc/api.rs\nweb/src/App.tsx)'
+                  )
+            }
             value={lFiles}
             onChange={(e) => setLFiles(e.target.value)}
-            required
+            required={lSelectedFiles.length === 0}
           />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="eq-btn soft" onClick={() => setLeaseModal(false)}>

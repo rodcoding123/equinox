@@ -313,6 +313,11 @@ fn parse_codex_rate_limits_from_tail(
     None
 }
 
+/// C17-CL-L01: Minimum window length (in minutes) required to treat a Codex live rate-limit entry
+/// as a true weekly rolling quota (`>= 4320 min = 3 days`), preventing 5-hour (`300m`) or daily
+/// (`1440m` / `2880m`) burst windows from masking the 7-day (`10080m`) weekly rolling quota.
+pub const MIN_WEEKLY_WINDOW_MINUTES: i64 = 4320;
+
 pub fn extract_codex_rate_limits_from_line(
     line: &str,
     mtime: std::time::SystemTime,
@@ -326,12 +331,17 @@ pub fn extract_codex_rate_limits_from_line(
 
     let primary = rl.get("primary").filter(|x| x.is_object());
     let secondary = rl.get("secondary").filter(|x| x.is_object());
-    // M15-01: Strictly require a true weekly window (>= 4320 min = 3+ days) and prefer the longest
-    // qualifying window so a 1440-min daily/burst primary window NEVER masks a 10080-min weekly window!
+    // M15-01 + C17-CL-L01: Strictly require a true weekly window (>= MIN_WEEKLY_WINDOW_MINUTES) and
+    // prefer the longest qualifying window so shorter burst/daily windows NEVER mask weekly quota!
     let chosen = [primary, secondary]
         .into_iter()
         .flatten()
-        .filter(|w| w.get("window_minutes").and_then(|m| m.as_i64()).unwrap_or(0) >= 4320)
+        .filter(|w| {
+            w.get("window_minutes")
+                .and_then(|m| m.as_i64())
+                .unwrap_or(0)
+                >= MIN_WEEKLY_WINDOW_MINUTES
+        })
         .max_by_key(|w| w.get("window_minutes").and_then(|m| m.as_i64()).unwrap_or(0))?;
 
     let used_percent = chosen.get("used_percent")?.as_f64()? as f32;
@@ -433,8 +443,29 @@ pub fn reported_is_newer_than_codex_live(
     rep_dt > obs_dt
 }
 
-fn usd_cents(v: f64) -> i64 {
-    (v * 100.0).round() as i64
+/// H17-04 + M17-06: Composite optimistic concurrency token capturing BOTH the monotonic
+/// per-provider config revision (incremented on every tier/price/reset/cap/quota mutation) AND
+/// `reported_at`, so concurrent non-timestamp mutations or cross-process standalone MCP writes
+/// are always detected before saving!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderQuotaRevision {
+    pub rev: u64,
+    pub reported_at: Option<String>,
+}
+
+pub fn capture_provider_quota_revision(
+    cfg: &EquinoxConfig,
+    provider: &str,
+) -> ProviderQuotaRevision {
+    let prov = canonical_quota_provider(provider).unwrap_or(provider);
+    ProviderQuotaRevision {
+        rev: cfg.weekly_quota.provider_revision(prov),
+        reported_at: cfg
+            .weekly_quota
+            .reported
+            .get(prov)
+            .map(|p| p.reported_at.clone()),
+    }
 }
 
 /// Validated, lock-free quota report payload produced before acquiring the config write lock (M15-03).
@@ -621,27 +652,72 @@ pub fn measure_validated_quota_api_usd(
     measure_provider_weekly_api_usd(&temp_cfg, &validated.provider, reset_iso.as_deref())
 }
 
-/// H15-03 + H16-03: Applies a validated report onto a candidate clone, checks optimistic provider
-/// revision (so concurrent off-lock scans never overwrite a newer report!), saves atomically to disk
-/// FIRST, and only commits `*cfg = candidate` after persistence succeeds.
+/// H15-03 + H16-03 + H17-04 + M17-06: Applies a validated report under an interprocess file lock,
+/// reloads the latest persisted config on disk (preventing standalone MCP fallback clobbers),
+/// checks the composite monotonic provider revision (detecting concurrent price/tier/reset/quota
+/// edits even when `reported_at` didn't change!), increments provider revision, saves atomically
+/// to disk FIRST, commits `*cfg = candidate`, and invalidates caches before releasing locks.
 pub fn apply_validated_quota_report(
     cfg: &mut EquinoxConfig,
     validated: ValidatedQuotaReport,
     api_usd_week: f64,
-    expected_prev_reported_at: Option<&str>,
+    expected_rev: &ProviderQuotaRevision,
+) -> Result<ReportedQuotaSnapshot, QuotaReportError> {
+    if cfg!(test) {
+        return apply_validated_quota_report_inner(cfg, None, validated, api_usd_week, expected_rev);
+    }
+    let cfg_path = EquinoxConfig::config_path();
+    crate::config::with_config_file_lock(|| {
+        match apply_validated_quota_report_inner(
+            cfg,
+            Some(cfg_path.as_path()),
+            validated,
+            api_usd_week,
+            expected_rev,
+        ) {
+            Ok(snap) => Ok(Ok(snap)),
+            Err(e) => Ok(Err(e)),
+        }
+    })
+    .map_err(|e| QuotaReportError::Persist(format!("Failed acquiring config file lock: {e}")))?
+}
+
+/// Testable / explicit-path core for interprocess lock + disk reload + revision check + atomic save.
+pub fn apply_validated_quota_report_inner(
+    cfg: &mut EquinoxConfig,
+    persisted_path: Option<&std::path::Path>,
+    validated: ValidatedQuotaReport,
+    api_usd_week: f64,
+    expected_rev: &ProviderQuotaRevision,
 ) -> Result<ReportedQuotaSnapshot, QuotaReportError> {
     let prov = &validated.provider;
-    let current_reported_at = cfg
-        .weekly_quota
-        .reported
-        .get(prov)
-        .map(|p| p.reported_at.as_str());
-    if current_reported_at != expected_prev_reported_at {
+    // Check in-memory revision first
+    let mem_rev = capture_provider_quota_revision(cfg, prov);
+    if &mem_rev != expected_rev {
         return Err(QuotaReportError::Conflict(format!(
-            "Concurrent quota update detected for `{prov}` while scanning usage — retry sync."
+            "Concurrent config/quota update detected for `{prov}` while scanning usage — retry sync."
         )));
     }
-    let mut candidate = cfg.clone();
+    // M17-06: Reload latest persisted config under the interprocess lock so concurrent standalone
+    // MCP processes cannot silently overwrite newer persisted provider state!
+    let mut candidate = if let Some(path) = persisted_path {
+        if path.exists() {
+            let disk_cfg = EquinoxConfig::load_from(path)
+                .map_err(|e| QuotaReportError::Persist(format!("Failed reloading config: {e}")))?;
+            let disk_rev = capture_provider_quota_revision(&disk_cfg, prov);
+            if &disk_rev != expected_rev {
+                return Err(QuotaReportError::Conflict(format!(
+                    "Concurrent cross-process update detected on disk for `{prov}` — retry sync."
+                )));
+            }
+            disk_cfg
+        } else {
+            cfg.clone()
+        }
+    } else {
+        cfg.clone()
+    };
+
     let prev_snap = candidate.weekly_quota.reported.get(prov).cloned();
     let prev_tier = match prov.as_str() {
         "claude" => candidate.weekly_quota.claude_tier.clone(),
@@ -689,8 +765,9 @@ pub fn apply_validated_quota_report(
         "codex" => candidate.economics.codex_monthly_usd,
         _ => candidate.economics.gemini_monthly_usd,
     };
-    // M16-02: Compare monthly prices in exact integer cents!
-    let plan_changed = prev_tier != new_tier || usd_cents(prev_monthly) != usd_cents(new_monthly);
+    // M16-02 + C17-CL-L03: Compare monthly prices using shared `config::usd_cents`!
+    let plan_changed = prev_tier != new_tier
+        || crate::config::usd_cents(prev_monthly) != crate::config::usd_cents(new_monthly);
     let calibrated = if validated.used_pct >= 4.0 && api_usd_week >= 2.0 {
         Some(((api_usd_week / (validated.used_pct as f64 / 100.0)) * 100.0).round() / 100.0)
     } else if !plan_changed {
@@ -711,9 +788,16 @@ pub fn apply_validated_quota_report(
     };
 
     candidate.weekly_quota.reported.insert(prov.clone(), snap.clone());
-    candidate
-        .save()
-        .map_err(|e| QuotaReportError::Persist(format!("Failed saving config: {e}")))?;
+    candidate.weekly_quota.bump_provider_revision(prov);
+    if let Some(path) = persisted_path {
+        candidate
+            .save_to(path)
+            .map_err(|e| QuotaReportError::Persist(format!("Failed saving config: {e}")))?;
+    } else {
+        candidate
+            .save()
+            .map_err(|e| QuotaReportError::Persist(format!("Failed saving config: {e}")))?;
+    }
     *cfg = candidate;
     EquinoxConfig::invalidate_quota_caches();
     Ok(snap)
@@ -727,13 +811,9 @@ pub fn report_provider_quota(
     req: ReportQuotaReq,
 ) -> Result<ReportedQuotaSnapshot, QuotaReportError> {
     let validated = validate_quota_report(&req)?;
-    let expected_prev = cfg
-        .weekly_quota
-        .reported
-        .get(&validated.provider)
-        .map(|s| s.reported_at.clone());
+    let expected_rev = capture_provider_quota_revision(cfg, &validated.provider);
     let api_usd_week = measure_validated_quota_api_usd(cfg, &validated);
-    apply_validated_quota_report(cfg, validated, api_usd_week, expected_prev.as_deref())
+    apply_validated_quota_report(cfg, validated, api_usd_week, &expected_rev)
 }
 
 fn set_provider_reset_wd(cfg: &mut EquinoxConfig, prov: &str, wd: u8) {
@@ -797,7 +877,7 @@ pub fn apply_ask_providers_for_quota(
     tx: &broadcast::Sender<String>,
     live: Option<CodexLiveTelemetry>,
     precomputed_api_usd: Option<f64>,
-    expected_codex_reported_at: Option<&str>,
+    expected_codex_rev: &ProviderQuotaRevision,
 ) -> Result<Value, QuotaReportError> {
     let mut codex_synced: Option<CodexLiveTelemetry> = None;
     let mut skipped_older_live = false;
@@ -810,7 +890,7 @@ pub fn apply_ask_providers_for_quota(
             let validated = validate_quota_report(&req)?;
             let api_usd = precomputed_api_usd
                 .unwrap_or_else(|| measure_validated_quota_api_usd(cfg, &validated));
-            apply_validated_quota_report(cfg, validated, api_usd, expected_codex_reported_at)?;
+            apply_validated_quota_report(cfg, validated, api_usd, expected_codex_rev)?;
             codex_synced = Some(cx);
         }
     }
@@ -1302,6 +1382,109 @@ mod tests {
         assert!(!opt.pareto_frontier.is_empty());
         assert_eq!(opt.provider_demands.len(), 3);
         assert!(opt.tiers_catalog.len() >= 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle18_provider_revision_and_cross_process_disk_conflict_guards() {
+        let dir = std::env::temp_dir().join(format!("eq_c18_rev_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.save_to(&cfg_path).unwrap();
+
+        // H17-04: Capture revision before a concurrent price-only edit (reported_at stays None!)
+        let stale_rev = capture_provider_quota_revision(&cfg, "claude");
+        let _ = crate::adaptive::update_weekly_quota_config(
+            &mut cfg,
+            crate::adaptive::UpdateWeeklyQuotaReq {
+                plan_bundle: None,
+                claude_tier: None,
+                codex_tier: None,
+                gemini_tier: None,
+                claude_reset_weekday: None,
+                codex_reset_weekday: None,
+                gemini_reset_weekday: None,
+                claude_weekly_cap: None,
+                codex_weekly_cap: None,
+                gemini_weekly_cap: None,
+                claude_monthly_usd: Some(99.50),
+                codex_monthly_usd: None,
+                gemini_monthly_usd: None,
+            },
+        )
+        .unwrap();
+        let validated = validate_quota_report(&ReportQuotaReq {
+            provider: "claude".into(),
+            weekly_used_pct: Some(45.0),
+            remaining_pct: None,
+            reset_at: None,
+            reset_in_hours: None,
+            reset_weekday: None,
+            plan_tier: None,
+            monthly_usd: None,
+            source: Some("user_calibrated".into()),
+            note: None,
+        })
+        .unwrap();
+        let err = apply_validated_quota_report(&mut cfg, validated.clone(), 30.0, &stale_rev)
+            .expect_err("Concurrent price edit without reported_at change MUST trigger Conflict!");
+        assert!(matches!(err, QuotaReportError::Conflict(_)));
+
+        // M17-06: Cross-process disk reload conflict (Process A stale vs Process B persisted update)
+        let mut proc_a = EquinoxConfig::load_from(&cfg_path).unwrap();
+        let mut proc_b = EquinoxConfig::load_from(&cfg_path).unwrap();
+        let rev_a = capture_provider_quota_revision(&proc_a, "codex");
+        let rev_b = capture_provider_quota_revision(&proc_b, "codex");
+        let val_b = validate_quota_report(&ReportQuotaReq {
+            provider: "codex".into(),
+            weekly_used_pct: Some(52.0),
+            remaining_pct: None,
+            reset_at: None,
+            reset_in_hours: None,
+            reset_weekday: None,
+            plan_tier: None,
+            monthly_usd: None,
+            source: Some("mcp_report".into()),
+            note: None,
+        })
+        .unwrap();
+        apply_validated_quota_report_inner(&mut proc_b, Some(&cfg_path), val_b, 20.0, &rev_b)
+            .expect("Process B first save succeeds");
+        let val_a = validate_quota_report(&ReportQuotaReq {
+            provider: "codex".into(),
+            weekly_used_pct: Some(40.0),
+            remaining_pct: None,
+            reset_at: None,
+            reset_in_hours: None,
+            reset_weekday: None,
+            plan_tier: None,
+            monthly_usd: None,
+            source: Some("mcp_report".into()),
+            note: None,
+        })
+        .unwrap();
+        let cross_err =
+            apply_validated_quota_report_inner(&mut proc_a, Some(&cfg_path), val_a, 20.0, &rev_a)
+                .expect_err("Stale Process A MUST hit disk Conflict instead of clobbering Process B!");
+        assert!(matches!(cross_err, QuotaReportError::Conflict(_)));
+
+        // M17-01: Serialized epoch publish guard blocks stale publication after invalidation
+        let ep0 = EquinoxConfig::quota_cache_epoch();
+        EquinoxConfig::invalidate_quota_caches();
+        let mut published_stale = false;
+        assert!(!EquinoxConfig::publish_if_quota_epoch(ep0, || {
+            published_stale = true;
+        }));
+        assert!(!published_stale);
+        let ep1 = EquinoxConfig::quota_cache_epoch();
+        let mut published_fresh = false;
+        assert!(EquinoxConfig::publish_if_quota_epoch(ep1, || {
+            published_fresh = true;
+        }));
+        assert!(published_fresh);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

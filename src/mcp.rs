@@ -1162,11 +1162,8 @@ async fn dispatch_tool_call(
                 crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
             })?;
             let cfg_snap = cfg_lock.read().await.clone();
-            let expected_prev_rev = cfg_snap
-                .weekly_quota
-                .reported
-                .get(&validated.provider)
-                .map(|s| s.reported_at.clone());
+            let expected_prev_rev =
+                crate::portfolio::capture_provider_quota_revision(&cfg_snap, &validated.provider);
             let v_scan = validated.clone();
             let api_usd_week = tokio::task::spawn_blocking(move || {
                 crate::portfolio::measure_validated_quota_api_usd(&cfg_snap, &v_scan)
@@ -1179,7 +1176,7 @@ async fn dispatch_tool_call(
                     &mut w,
                     validated,
                     api_usd_week,
-                    expected_prev_rev.as_deref(),
+                    &expected_prev_rev,
                 )
                 .map_err(|e| match e {
                     crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
@@ -1786,7 +1783,18 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
 
         let response = match forwarded {
             Some(resp) => resp,
-            None => handle_rpc(req, &db, &cfg_lock, &engine, &tx).await,
+            None => {
+                // M17-06: Before executing standalone fallback RPCs, sync our process-local config
+                // snapshot with the latest persisted config on disk (paired with the interprocess
+                // lock inside `apply_validated_quota_report` so concurrent fallback processes never
+                // overwrite newer persisted state!).
+                if !cfg!(test) {
+                    if let Ok(fresh_cfg) = EquinoxConfig::load_or_init() {
+                        *cfg_lock.write().await = fresh_cfg;
+                    }
+                }
+                handle_rpc(req, &db, &cfg_lock, &engine, &tx).await
+            }
         };
 
         if let Some(resp_val) = response {

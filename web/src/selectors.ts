@@ -68,6 +68,97 @@ export interface NextAiRecommendation {
  * M12-10: Single source of truth for "Which AI to use next?" shared across Now, Health > Limits, and Handoff.
  * Never recommends a disconnected AI; returns explicit `unavailable: true` when no provider is connected.
  */
+export interface ResolvedProviderQuota {
+  provider: 'claude' | 'codex' | 'gemini';
+  /** Finite integer percentage in 0..=100, or `null` when unavailable/non-finite (NEVER coerced to 0!). */
+  usedPct: number | null;
+  remainingPct: number | null;
+  status: string | null;
+  resetCountdown: string | null;
+  resetDayPt: string | null;
+  resetExactPt: string | null;
+  dataSource: string;
+  isLive: boolean;
+  isSynced: boolean;
+  isEstimate: boolean;
+  sourceWordPt: string;
+  sourceWordEn: string;
+}
+
+/**
+ * M17-03: Single canonical provider quota & provenance resolver shared across `nextAi()`, `buildNeeds()`,
+ * `NowView`, `HealthView`, and `FlowView`.
+ * - Enforces finite numeric `weekly_used_pct` (rejects `null`, `undefined`, `NaN`, `Infinity` — NEVER coerces `null` to `0`!).
+ * - Keeps percentage AND provenance strictly bound to the SAME source record (NEVER borrows `live_telemetry`
+ *   from topology when adaptive usage is missing or non-finite!).
+ * - Explicit provenance allowlist: only `live_telemetry`, `user_calibrated`, and `mcp_report` paired with a
+ *   valid finite percentage are treated as trusted non-estimates.
+ */
+export function resolveProviderQuotaSnapshot(
+  provider: 'claude' | 'codex' | 'gemini',
+  adaptive?: AdaptiveDashboard | null,
+  topology?: LiveTopologySnapshot | null
+): ResolvedProviderQuota {
+  const coordProv = adaptive?.weekly_coordinator?.providers.find((p) => p.provider === provider);
+  const topoNode = topology?.providers.find((p) => p.provider === provider);
+
+  const finitePct = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : null;
+
+  const coordPct = finitePct(coordProv?.weekly_used_pct);
+  const topoPct = finitePct(topoNode?.weekly_used_pct);
+
+  let usedPct: number | null = null;
+  let rawSrc: string | undefined;
+  let status: string | null = null;
+  let resetCountdown: string | null = null;
+  let resetDayPt: string | null = null;
+  let resetExactPt: string | null = null;
+
+  if (coordProv && coordPct !== null) {
+    usedPct = coordPct;
+    rawSrc = coordProv.data_source;
+    status = coordProv.status ?? null;
+    resetCountdown = coordProv.reset_countdown_pt || null;
+    resetDayPt = coordProv.reset_day_label_pt || null;
+    resetExactPt = coordProv.reset_exact_label_pt || null;
+  } else if (topoNode && topoPct !== null) {
+    usedPct = topoPct;
+    rawSrc = topoNode.weekly_data_source;
+    status = topoNode.weekly_status ?? null;
+    resetCountdown = topoNode.reset_countdown_pt || null;
+    resetDayPt = topoNode.reset_day_label_pt || null;
+    resetExactPt = null;
+  } else if (coordProv) {
+    resetCountdown = coordProv.reset_countdown_pt || null;
+    resetDayPt = coordProv.reset_day_label_pt || null;
+    resetExactPt = coordProv.reset_exact_label_pt || null;
+  } else if (topoNode) {
+    resetCountdown = topoNode.reset_countdown_pt || null;
+    resetDayPt = topoNode.reset_day_label_pt || null;
+  }
+
+  const isLive = usedPct !== null && rawSrc === 'live_telemetry';
+  const isSynced = usedPct !== null && (rawSrc === 'user_calibrated' || rawSrc === 'mcp_report');
+  const isEstimate = !isLive && !isSynced;
+
+  return {
+    provider,
+    usedPct,
+    remainingPct: usedPct !== null ? Math.max(0, 100 - usedPct) : null,
+    status,
+    resetCountdown,
+    resetDayPt,
+    resetExactPt,
+    dataSource: isLive ? 'live_telemetry' : isSynced ? rawSrc! : 'estimated_api',
+    isLive,
+    isSynced,
+    isEstimate,
+    sourceWordPt: isLive ? 'medido' : isSynced ? 'calibrado' : 'estimativa',
+    sourceWordEn: isLive ? 'measured' : isSynced ? 'synced' : 'estimate',
+  };
+}
+
 export function nextAi(
   topology: LiveTopologySnapshot | null | undefined,
   setup: SetupStatus | null | undefined,
@@ -79,8 +170,8 @@ export function nextAi(
     codex: setup ? setup.codex_connected : true,
     gemini: setup ? setup.gemini_connected : true,
   };
-  const anyConnected = connected.claude || connected.codex || connected.gemini;
-  if (!anyConnected) {
+  const connectedIds = (['claude', 'codex', 'gemini'] as const).filter((id) => connected[id]);
+  if (connectedIds.length === 0) {
     return {
       provider: 'claude',
       name: '',
@@ -95,92 +186,44 @@ export function nextAi(
       headlineEn: 'Connect at least one AI in Settings to get weekly rotation recommendations.',
     };
   }
-  const provenanceFor = (prov: 'claude' | 'codex' | 'gemini') => {
-    const src =
-      adaptive?.weekly_coordinator?.providers.find((p) => p.provider === prov)?.data_source ??
-      topology?.providers.find((p) => p.provider === prov)?.weekly_data_source;
-    if (src === 'live_telemetry') {
-      return { isEstimate: false, sourceWordPt: 'medido', sourceWordEn: 'measured' };
-    }
-    if (src === 'mcp_report' || src === 'user_calibrated') {
-      return { isEstimate: false, sourceWordPt: 'calibrado', sourceWordEn: 'synced' };
-    }
-    return { isEstimate: true, sourceWordPt: 'estimativa', sourceWordEn: 'estimate' };
-  };
 
-  // M14-09: Prefer backend `weekly_coordinator` as single authoritative source (same status, urgency, and provenance!)
-  const coordProvs = (adaptive?.weekly_coordinator?.providers ?? []).filter(
-    (p) =>
-      (p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini') &&
-      connected[p.provider as 'claude' | 'codex' | 'gemini']
-  );
-  if (coordProvs.length > 0) {
+  // M14-09 + M17-03: Resolve EVERY connected provider through the single finite-pct + bound-provenance
+  // resolver! Never coerce `null` usage to `0` or borrow trusted provenance from a different snapshot.
+  const validSnaps = connectedIds
+    .map((id) => resolveProviderQuotaSnapshot(id, adaptive, topology))
+    .filter((snap): snap is ResolvedProviderQuota & { usedPct: number; remainingPct: number } => snap.usedPct !== null);
+
+  if (validSnaps.length > 0) {
     const backendPrio = adaptive?.weekly_coordinator?.priority_provider;
+    const scoreOf = (s: ResolvedProviderQuota & { usedPct: number; remainingPct: number }) => {
+      const urgency = s.status === 'use_or_lose' && !s.isEstimate ? 200 : 0;
+      return s.remainingPct + urgency + (s.isEstimate ? 0 : 35);
+    };
     const chosen =
-      coordProvs.find((p) => p.provider === backendPrio) ??
-      coordProvs.reduce((a, b) => (a.weekly_used_pct <= b.weekly_used_pct ? a : b));
-    const prov = normalizeProviderId(chosen.provider) as 'claude' | 'codex' | 'gemini';
-    const name = providerName(prov);
-    const p = provenanceFor(prov);
-    const used = Math.round(chosen.weekly_used_pct);
-    const left = Math.max(0, 100 - used);
-    const resetTxt = chosen.reset_countdown_pt || chosen.reset_day_label_pt || null;
-    const isUseOrLose = chosen.status === 'use_or_lose' && !p.isEstimate && resetTxt;
+      validSnaps.find((s) => s.provider === backendPrio) ??
+      validSnaps.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
+    const name = providerName(chosen.provider);
+    const resetTxt = chosen.resetCountdown || chosen.resetDayPt || null;
+    const isUseOrLose = chosen.status === 'use_or_lose' && !chosen.isEstimate && resetTxt;
     return {
-      provider: prov,
+      provider: chosen.provider,
       name,
       unavailable: false,
-      weeklyUsedPct: used,
+      weeklyUsedPct: chosen.usedPct,
       resetLabel: resetTxt,
       source: 'weekly',
-      ...p,
+      isEstimate: chosen.isEstimate,
+      sourceWordPt: chosen.sourceWordPt,
+      sourceWordEn: chosen.sourceWordEn,
       headlinePt: isUseOrLose
-        ? `${name} renova em ${resetTxt} com ${left}% livre (${p.sourceWordPt}). Use antes de expirar.`
-        : `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
+        ? `${name} renova em ${resetTxt} com ${chosen.remainingPct}% livre (${chosen.sourceWordPt}). Use antes de expirar.`
+        : `${name} é quem tem mais folga nesta semana (${chosen.sourceWordPt}). Use em seguida.`,
       headlineEn: isUseOrLose
-        ? `${name} resets in ${resetTxt} with ${left}% left (${p.sourceWordEn}). Use it before reset.`
-        : `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
+        ? `${name} resets in ${resetTxt} with ${chosen.remainingPct}% left (${chosen.sourceWordEn}). Use it before reset.`
+        : `${name} has the most room this week (${chosen.sourceWordEn}). Use it next.`,
     };
   }
 
-  const weekly = (topology?.providers ?? []).filter(
-    (p) =>
-      (p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini') &&
-      connected[p.provider as 'claude' | 'codex' | 'gemini'] &&
-      typeof p.weekly_used_pct === 'number'
-  );
-  if (weekly.length > 0) {
-    const scoreOf = (p: (typeof weekly)[number]) => {
-      const prov = normalizeProviderId(p.provider) as 'claude' | 'codex' | 'gemini';
-      const provInfo = provenanceFor(prov);
-      const free = 100 - (p.weekly_used_pct ?? 100);
-      const urgency = p.weekly_status === 'use_or_lose' && !provInfo.isEstimate ? 200 : 0;
-      return free + urgency + (provInfo.isEstimate ? 0 : 35);
-    };
-    const best = weekly.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
-    const prov = normalizeProviderId(best.provider) as 'claude' | 'codex' | 'gemini';
-    const name = providerName(prov);
-    const p = provenanceFor(prov);
-    const used = Math.round(best.weekly_used_pct ?? 0);
-    const left = Math.max(0, 100 - used);
-    const resetTxt = best.reset_countdown_pt || best.reset_day_label_pt || null;
-    const isUseOrLose = best.weekly_status === 'use_or_lose' && !p.isEstimate && resetTxt;
-    return {
-      provider: prov,
-      name,
-      unavailable: false,
-      weeklyUsedPct: used,
-      resetLabel: resetTxt,
-      source: 'weekly',
-      ...p,
-      headlinePt: isUseOrLose
-        ? `${name} renova em ${resetTxt} com ${left}% livre (${p.sourceWordPt}). Use antes de expirar.`
-        : `${name} é quem tem mais folga nesta semana (${p.sourceWordPt}). Use em seguida.`,
-      headlineEn: isUseOrLose
-        ? `${name} resets in ${resetTxt} with ${left}% left (${p.sourceWordEn}). Use it before reset.`
-        : `${name} has the most room this week (${p.sourceWordEn}). Use it next.`,
-    };
-  }
   const rawFallback = normalizeProviderId(agora?.coolest_provider_id || agora?.coolest_provider || 'codex');
   const candidate = rawFallback === 'local' ? 'codex' : rawFallback;
   const prov: 'claude' | 'codex' | 'gemini' = connected[candidate]
@@ -191,7 +234,6 @@ export function nextAi(
         ? 'claude'
         : 'gemini';
   const name = providerName(prov);
-  const p = provenanceFor(prov);
   return {
     provider: prov,
     name,
@@ -199,9 +241,11 @@ export function nextAi(
     weeklyUsedPct: null,
     resetLabel: null,
     source: 'fallback',
-    ...p,
-    headlinePt: `${name} está mais livre agora (${p.sourceWordPt}). Use em seguida.`,
-    headlineEn: `${name} is the least busy right now (${p.sourceWordEn}). Use it next.`,
+    isEstimate: true,
+    sourceWordPt: 'estimativa',
+    sourceWordEn: 'estimate',
+    headlinePt: `${name} está mais livre agora (estimativa). Use em seguida.`,
+    headlineEn: `${name} is the least busy right now (estimate). Use it next.`,
   };
 }
 
@@ -473,30 +517,20 @@ export function buildNeeds(
   }
 
   // Rank 4: Weekly use >= 90% on an AI currently working (ONLY when measured or user-synced — NEVER on uncalibrated estimates!)
-  // M15-09 + M16-05 + C16-CL-M01: Explicit provenance allowlist (unknown/missing defaults to estimated) + null-guard on pct!
+  // M15-09 + M16-05 + C16-CL-M01 + M17-03: Centralized finite-pct + bound-provenance resolver!
   if (!nextRec.unavailable) {
     for (const pn of topology?.providers ?? []) {
       if (pn.provider !== 'claude' && pn.provider !== 'codex' && pn.provider !== 'gemini') continue;
-      const coordProv = adaptive?.weekly_coordinator?.providers.find((x) => x.provider === pn.provider);
-      const rawSrc = coordProv ? coordProv.data_source : pn.weekly_data_source;
-      const isTrusted =
-        rawSrc === 'live_telemetry' || rawSrc === 'user_calibrated' || rawSrc === 'mcp_report';
-      if (!isTrusted) continue;
-      const rawPct = coordProv ? coordProv.weekly_used_pct : pn.weekly_used_pct;
-      if (rawPct == null || !Number.isFinite(rawPct)) continue;
-      const pct = Math.round(rawPct);
+      const snap = resolveProviderQuotaSnapshot(pn.provider, adaptive, topology);
+      if (snap.isEstimate || snap.usedPct === null) continue;
+      const pct = snap.usedPct;
       if (pct >= 90 && pn.active_count > 0 && pn.provider !== nextRec.provider) {
         const aiLabel = providerName(pn.provider, locale);
         const id = `quota:${pn.provider}`;
         if (seen.has(id)) continue;
         seen.add(id);
-        const resetTxt =
-          (coordProv ? coordProv.reset_countdown_pt || coordProv.reset_day_label_pt : pn.reset_countdown_pt || pn.reset_day_label_pt) ||
-          t('esta semana', 'this week');
-        const srcWord =
-          rawSrc === 'live_telemetry'
-            ? t('medido', 'measured')
-            : t('calibrado', 'synced');
+        const resetTxt = snap.resetCountdown || snap.resetDayPt || t('esta semana', 'this week');
+        const srcWord = locale === 'en' ? snap.sourceWordEn : snap.sourceWordPt;
         const matchedProj = pn.current_project ? byName.get(pn.current_project.toLowerCase()) : undefined;
         cards.push({
           id,
@@ -627,7 +661,10 @@ export type VerifyStrengthKind = 'tests' | 'build' | 'lint' | 'whitespace' | 'cu
  * - Downgrades pipelines (`pytest | cat`), fallback masking (`pytest || npm run build`, `pytest || true`),
  *   unconditional `;` trailing commands (`pytest; true`), and guarded non-executing commands (`false && pytest`).
  */
-function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string | null }> {
+function splitShellCommands(raw: string): {
+  tokens: Array<{ seg: string; opBefore: string | null }>;
+  unclosedQuote: boolean;
+} {
   const out: Array<{ seg: string; opBefore: string | null }> = [];
   let cur = '';
   let quote: '"' | "'" | '`' | null = null;
@@ -654,23 +691,65 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
     }
     const two = raw.slice(i, i + 2);
     if (two === '&&' || two === '||') {
-      if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+      // L17-02: Always emit segment (even empty) so malformed/incomplete chains like `&& pytest` or `pytest && && jest` reject!
+      out.push({ seg: cur.trim(), opBefore });
       cur = '';
       opBefore = two;
       i++;
       continue;
     }
     if (ch === ';' || ch === '|' || ch === '&') {
-      if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
+      out.push({ seg: cur.trim(), opBefore });
       cur = '';
       opBefore = ch;
       continue;
     }
     cur += ch;
   }
-  // M16-04: Preserve trailing operators (e.g. `pytest &`!) so backgrounding never escapes classification
+  // M16-04 + L17-02: Preserve trailing operators (e.g. `pytest &`, `pytest &&`) as empty trailing segment!
   if (cur.trim() || opBefore) out.push({ seg: cur.trim(), opBefore });
-  return out;
+  return { tokens: out, unclosedQuote: quote !== null };
+}
+
+/// L17-02: Splits a single command segment into whitespace-delimited tokens, unquoting outer quotes
+/// on individual flags/args (e.g. `jest '--listTests=true'` -> `['jest', '--listTests=true']`)!
+function tokenizeShellArgs(seg: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < seg.length) {
+        cur += seg[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < seg.length) {
+      cur += seg[++i];
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        args.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) args.push(cur);
+  return args;
 }
 
 function isShortCircuitControlNoop(seg: string): boolean {
@@ -690,17 +769,18 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
   if (!s) return 'none';
   if (/^(?:echo|printf|true|false|:|exit|return|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
   // Preserve case for `-V` (version) so verbose `pytest -v` still counts as `'tests'`;
-  // M15-08 + M16-04: reject collection-only / dry-run flags including `=value` assignments (`--listTests=true`, `--co=1`)!
+  // M15-08 + M16-04 + L17-02: normalize quoted individual flags (e.g. `jest '--listTests=true'`) and reject dry-run/list flags!
+  const argTokens = tokenizeShellArgs(trimmed);
   if (
-    /(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--listTests|--list-tests|--collect-only|--co)(?:=\S+)?(?:\s|$)/.test(
-      trimmed
+    argTokens.some((tok) =>
+      /^(?:--help|-h|--version|-V|--dry-run|--list|--listTests|--list-tests|--collect-only|--co)(?:=.*)?$/.test(tok)
     )
   ) {
     return 'custom';
   }
   if (/^git\s+diff\b.*--check\b/.test(s)) return 'whitespace';
   if (/^cargo\s+test\b/.test(s)) {
-    if (/(?:^|\s)(?:--no-run|--list)\b/.test(s)) return 'build';
+    if (argTokens.some((tok) => /^(?:--no-run|--list)(?:=.*)?$/i.test(tok))) return 'build';
     return 'tests';
   }
   if (
@@ -732,7 +812,11 @@ export function verifyStrength(verifyCmd: string | null | undefined): VerifyStre
   if (!raw) return 'none';
   // M15-08: Reject subshell/background/redirection control constructs (`&`, `|`, `||`, `;`, newlines)
   if (/[\r\n]/.test(raw)) return 'custom';
-  const tokens = splitShellCommands(raw);
+  const { tokens, unclosedQuote } = splitShellCommands(raw);
+  // L17-02: Reject unclosed quotes AND incomplete/empty command chains (`pytest &&`, `&& pytest`, `pytest && && jest`)!
+  if (unclosedQuote || tokens.length === 0 || tokens.some((tok) => !tok.seg)) {
+    return 'custom';
+  }
   if (
     tokens.some(
       (tok) => tok.opBefore === '|' || tok.opBefore === '||' || tok.opBefore === ';' || tok.opBefore === '&'

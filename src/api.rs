@@ -2041,11 +2041,17 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
             let cfg_lock = state.cfg.clone();
             let engine = state.engine.clone();
             tokio::spawn(async move {
-                let cfg = cfg_lock.read().await.clone();
+                let (cfg, start_epoch) = {
+                    let g = cfg_lock.read().await;
+                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                };
                 let snap = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
                 if let Ok(v) = serde_json::to_value(&snap) {
-                    warm_cache::put("topology", v, 15);
-                    return;
+                    if EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                        warm_cache::put("topology", v, 15);
+                    }) {
+                        return;
+                    }
                 }
                 warm_cache::end_refresh("topology");
             });
@@ -2053,10 +2059,16 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
         return (StatusCode::OK, Json(hit.value)).into_response();
     }
     warm_cache::record_miss();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
     let snap = orchestrator::build_live_topology_snapshot(&state.db, &cfg, &state.engine).await;
     if let Ok(v) = serde_json::to_value(&snap) {
-        warm_cache::put("topology", v.clone(), 15);
+        let vc = v.clone();
+        EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+            warm_cache::put("topology", vc, 15);
+        });
         return (StatusCode::OK, Json(v)).into_response();
     }
     (StatusCode::OK, Json(snap)).into_response()
@@ -2429,11 +2441,17 @@ async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse 
             let db = state.db.clone();
             let cfg_lock = state.cfg.clone();
             tokio::spawn(async move {
-                let cfg = cfg_lock.read().await.clone();
+                let (cfg, start_epoch) = {
+                    let g = cfg_lock.read().await;
+                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                };
                 if let Ok(snap) = tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db, &cfg)).await {
                     if let Ok(v) = serde_json::to_value(&snap) {
-                        warm_cache::put("agora", v, 30);
-                        return;
+                        if EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                            warm_cache::put("agora", v, 30);
+                        }) {
+                            return;
+                        }
                     }
                 }
                 warm_cache::end_refresh("agora");
@@ -2443,11 +2461,17 @@ async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse 
     }
     warm_cache::record_miss();
     let db = state.db.clone();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
     match tokio::task::spawn_blocking(move || agora::build_agora_snapshot(&db, &cfg)).await {
         Ok(snap) => {
             if let Ok(v) = serde_json::to_value(&snap) {
-                warm_cache::put("agora", v.clone(), 30);
+                let vc = v.clone();
+                EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                    warm_cache::put("agora", vc, 30);
+                });
                 (StatusCode::OK, Json(v)).into_response()
             } else {
                 (StatusCode::OK, Json(snap)).into_response()
@@ -2458,10 +2482,15 @@ async fn get_agora_snapshot(State(state): State<AppState>) -> impl IntoResponse 
 }
 
 async fn summarize_agora_gpu(State(state): State<AppState>) -> impl IntoResponse {
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
     let snap = agora::summarize_agora_with_gpu(&state.db, &cfg, &state.engine).await;
     if let Ok(v) = serde_json::to_value(&snap) {
-        warm_cache::put("agora", v, 30);
+        EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+            warm_cache::put("agora", v, 30);
+        });
     }
     Json(snap)
 }
@@ -2664,15 +2693,21 @@ async fn get_economics_report(
             let cfg_lock = state.cfg.clone();
             let key_c = cache_key.clone();
             tokio::spawn(async move {
-                let cfg = cfg_lock.read().await.clone();
+                let (cfg, start_epoch) = {
+                    let g = cfg_lock.read().await;
+                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                };
                 if let Ok(rep) = tokio::task::spawn_blocking(move || {
                     economics::compute_economics_report_cached(&db, &cfg, days)
                 })
                 .await
                 {
                     if let Ok(v) = serde_json::to_value(&rep) {
-                        warm_cache::put(&key_c, v, 60);
-                        return;
+                        if EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                            warm_cache::put(&key_c, v, 60);
+                        }) {
+                            return;
+                        }
                     }
                 }
                 warm_cache::end_refresh(&key_c);
@@ -2682,13 +2717,19 @@ async fn get_economics_report(
     }
     warm_cache::record_miss();
     let db = state.db.clone();
-    let cfg = state.cfg.read().await.clone();
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
     match tokio::task::spawn_blocking(move || economics::compute_economics_report_cached(&db, &cfg, days))
         .await
     {
         Ok(report) => {
             if let Ok(v) = serde_json::to_value(&report) {
-                warm_cache::put(&cache_key, v.clone(), 60);
+                let vc = v.clone();
+                EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                    warm_cache::put(&cache_key, vc, 60);
+                });
                 (StatusCode::OK, Json(v)).into_response()
             } else {
                 (StatusCode::OK, Json(report)).into_response()
@@ -2713,56 +2754,75 @@ async fn update_economics_config(
     Json(req): Json<UpdateEconomicsConfigReq>,
 ) -> impl IntoResponse {
     let updated = {
+        // M17-06: Reload latest persisted config under interprocess file lock so concurrent
+        // standalone MCP fallback writes are never clobbered by an economics update!
         let mut cfg = state.cfg.write().await;
-        let mut candidate = cfg.clone();
-        if let Some(cur) = req.currency {
-            let norm = cur.trim().to_ascii_uppercase();
-            if norm == "USD" || norm == "BRL" {
-                candidate.economics.currency = norm;
-            }
-        }
-        if let Some(fx) = req.usd_to_brl {
-            if fx.is_finite() && (1.0..=20.0).contains(&fx) {
-                candidate.economics.usd_to_brl = fx;
-            }
-        }
-        // M15-02 + M16-02: Price-only updates compared in exact integer cents clear stale empirical calibration!
-        if let Some(v) = req.claude_monthly_usd {
-            if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v * 100.0).round() as i64 != (candidate.economics.claude_monthly_usd * 100.0).round() as i64 {
-                    candidate.weekly_quota.clear_reported_calibration("claude");
+        let saved_econ = crate::config::with_config_file_lock(|| {
+            let mut candidate = if !cfg!(test) && EquinoxConfig::config_path().exists() {
+                EquinoxConfig::load_from(&EquinoxConfig::config_path())
+                    .unwrap_or_else(|_| cfg.clone())
+            } else {
+                cfg.clone()
+            };
+            if let Some(ref cur) = req.currency {
+                let norm = cur.trim().to_ascii_uppercase();
+                if norm == "USD" || norm == "BRL" {
+                    candidate.economics.currency = norm;
                 }
-                candidate.economics.claude_monthly_usd = v;
             }
-        }
-        if let Some(v) = req.codex_monthly_usd {
-            if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v * 100.0).round() as i64 != (candidate.economics.codex_monthly_usd * 100.0).round() as i64 {
-                    candidate.weekly_quota.clear_reported_calibration("codex");
+            if let Some(fx) = req.usd_to_brl {
+                if fx.is_finite() && (1.0..=20.0).contains(&fx) {
+                    candidate.economics.usd_to_brl = fx;
                 }
-                candidate.economics.codex_monthly_usd = v;
             }
-        }
-        if let Some(v) = req.gemini_monthly_usd {
-            if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                if (v * 100.0).round() as i64 != (candidate.economics.gemini_monthly_usd * 100.0).round() as i64 {
-                    candidate.weekly_quota.clear_reported_calibration("gemini");
+            // M15-02 + M16-02 + H17-04 + C17-CL-L03: Price-only updates compared via `config::usd_cents`
+            // clear stale empirical calibration AND bump the provider revision!
+            if let Some(v) = req.claude_monthly_usd {
+                if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                    if crate::config::usd_cents(v)
+                        != crate::config::usd_cents(candidate.economics.claude_monthly_usd)
+                    {
+                        candidate.weekly_quota.clear_reported_calibration("claude");
+                    }
+                    candidate.economics.claude_monthly_usd = v;
                 }
-                candidate.economics.gemini_monthly_usd = v;
             }
-        }
-        if let Some(v) = req.electricity_kwh_usd {
-            if v.is_finite() && (0.0..=5.0).contains(&v) {
-                candidate.economics.electricity_kwh_usd = v;
+            if let Some(v) = req.codex_monthly_usd {
+                if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                    if crate::config::usd_cents(v)
+                        != crate::config::usd_cents(candidate.economics.codex_monthly_usd)
+                    {
+                        candidate.weekly_quota.clear_reported_calibration("codex");
+                    }
+                    candidate.economics.codex_monthly_usd = v;
+                }
             }
+            if let Some(v) = req.gemini_monthly_usd {
+                if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                    if crate::config::usd_cents(v)
+                        != crate::config::usd_cents(candidate.economics.gemini_monthly_usd)
+                    {
+                        candidate.weekly_quota.clear_reported_calibration("gemini");
+                    }
+                    candidate.economics.gemini_monthly_usd = v;
+                }
+            }
+            if let Some(v) = req.electricity_kwh_usd {
+                if v.is_finite() && (0.0..=5.0).contains(&v) {
+                    candidate.economics.electricity_kwh_usd = v;
+                }
+            }
+            candidate.save()?;
+            *cfg = candidate;
+            // M17-01: Invalidate caches BEFORE dropping locks so readers can never pair old config with new epoch!
+            EquinoxConfig::invalidate_quota_caches();
+            Ok(cfg.economics.clone())
+        });
+        match saved_econ {
+            Ok(econ) => econ,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        if let Err(e) = candidate.save() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        *cfg = candidate;
-        cfg.economics.clone()
     };
-    EquinoxConfig::invalidate_quota_caches();
     let _ = state.tx.send(json!({"type": "economics_updated"}).to_string());
     (StatusCode::OK, Json(json!({ "ok": true, "economics": updated }))).into_response()
 }
@@ -2773,14 +2833,20 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
             let db_c = state.db.clone();
             let cfg_lock = state.cfg.clone();
             tokio::spawn(async move {
-                let cfg = cfg_lock.read().await.clone();
+                // M17-01: Capture config snapshot AND quota epoch together under the read lock!
+                let (cfg, start_epoch) = {
+                    let g = cfg_lock.read().await;
+                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                };
                 if let Ok(dash) = tokio::task::spawn_blocking(move || {
-                    crate::adaptive::build_adaptive_dashboard(&db_c, &cfg)
+                    crate::adaptive::build_adaptive_dashboard_with_epoch(&db_c, &cfg, start_epoch)
                 })
                 .await
                 {
                     if let Ok(v) = serde_json::to_value(&dash) {
-                        warm_cache::put("adaptive", v, 20);
+                        EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                            warm_cache::put("adaptive", v, 20);
+                        });
                     }
                 }
                 warm_cache::end_refresh("adaptive");
@@ -2790,13 +2856,21 @@ async fn get_adaptive_dashboard_api(State(state): State<AppState>) -> impl IntoR
     }
     warm_cache::record_miss();
     let db = state.db.clone();
-    let cfg = state.cfg.read().await.clone();
-    match tokio::task::spawn_blocking(move || crate::adaptive::build_adaptive_dashboard(&db, &cfg))
-        .await
+    let (cfg, start_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
+    match tokio::task::spawn_blocking(move || {
+        crate::adaptive::build_adaptive_dashboard_with_epoch(&db, &cfg, start_epoch)
+    })
+    .await
     {
         Ok(dash) => {
             if let Ok(v) = serde_json::to_value(&dash) {
-                warm_cache::put("adaptive", v.clone(), 20);
+                let v_cache = v.clone();
+                EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+                    warm_cache::put("adaptive", v_cache, 20);
+                });
                 (StatusCode::OK, Json(v)).into_response()
             } else {
                 (StatusCode::OK, Json(dash)).into_response()
@@ -2850,13 +2924,10 @@ async fn update_adaptive_weekly_api(
 }
 
 async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResponse {
-    // M15-03 + M16-01 + H16-03: Probe off-lock, propagate scan JoinError, and check revision under write lock!
+    // M15-03 + M16-01 + H16-03 + H17-04: Probe off-lock, propagate scan JoinError, and check composite provider revision under write lock!
     let cfg_snapshot = state.cfg.read().await.clone();
-    let expected_codex_rev = cfg_snapshot
-        .weekly_quota
-        .reported
-        .get("codex")
-        .map(|s| s.reported_at.clone());
+    let expected_codex_rev =
+        crate::portfolio::capture_provider_quota_revision(&cfg_snapshot, "codex");
     let (live, pre_api_usd) = match tokio::task::spawn_blocking(move || {
         let live = crate::portfolio::read_codex_live_rate_limits();
         let pre_usd = live.as_ref().and_then(|cx| {
@@ -2879,7 +2950,7 @@ async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResp
             &state.tx,
             live,
             pre_api_usd,
-            expected_codex_rev.as_deref(),
+            &expected_codex_rev,
         )
     };
     match res {
@@ -2914,11 +2985,8 @@ async fn report_provider_quota_api(
         }
     };
     let cfg_snapshot = state.cfg.read().await.clone();
-    let expected_prev_rev = cfg_snapshot
-        .weekly_quota
-        .reported
-        .get(&validated.provider)
-        .map(|s| s.reported_at.clone());
+    let expected_prev_rev =
+        crate::portfolio::capture_provider_quota_revision(&cfg_snapshot, &validated.provider);
     let v_for_scan = validated.clone();
     let api_usd_week = match tokio::task::spawn_blocking(move || {
         crate::portfolio::measure_validated_quota_api_usd(&cfg_snapshot, &v_for_scan)
@@ -2934,7 +3002,7 @@ async fn report_provider_quota_api(
             &mut cfg,
             validated,
             api_usd_week,
-            expected_prev_rev.as_deref(),
+            &expected_prev_rev,
         )
     };
     match res {

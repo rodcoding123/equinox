@@ -761,17 +761,16 @@ fn max_hint_file_lines(repo_path: &str, files_hint: &[String]) -> usize {
 
 /// Records a completed local Work Order into the real-world trajectory log AND updates
 /// the `(provider, local_model)` AIMD Auto-Dialer state machine.
-/// M16-08: Explicit typed failure classification independent of step count so infrastructure,
-/// local-daemon transport, HTTP 5xx, RAM/VRAM envelope, and pre-flight scope-gate failures NEVER
-/// falsely demote a local model's AIMD complexity level (even if they occur after step 1)!
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkOrderFailureCategory {
-    ScopeGate,
-    Infrastructure,
-    ModelQuality,
-}
+/// M16-08 + M17-05: Prefers the originating typed `wo.failure_category` assigned at the failure
+/// site (persisted in SQLite), falling back to legacy prose heuristics ONLY for older rows with
+/// `failure_category == None`, so infrastructure, verification-queue exhaustion, RAM/VRAM envelope,
+/// and scope-gate rejections NEVER unfairly penalize AIMD model quality!
+pub use crate::db::WorkOrderFailureCategory;
 
 fn classify_work_order_failure(wo: &WorkOrder) -> WorkOrderFailureCategory {
+    if let Some(cat) = wo.failure_category {
+        return cat;
+    }
     let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
     if err.contains("gate de escopo") {
         return WorkOrderFailureCategory::ScopeGate;
@@ -793,6 +792,10 @@ fn classify_work_order_failure(wo: &WorkOrder) -> WorkOrderFailureCategory {
         || err.contains("bloqueou inferência")
         || err.contains("bloqueou destino")
         || err.contains("bloqueou redirecionamento")
+        || err.contains("fila de verificação")
+        || err.contains("fila da verificação")
+        || err.contains("git worktree")
+        || err.contains("repository path does not exist")
     {
         return WorkOrderFailureCategory::Infrastructure;
     }
@@ -1419,7 +1422,16 @@ fn format_countdown_pt(hours_left: i64) -> String {
 /// Evaluates staggered weekly quotas across Claude, Codex, and Antigravity/Gemini from real
 /// billable tokens since each provider's own weekly reset day.
 pub fn compute_weekly_coordinator(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordinatorSummary {
-    compute_weekly_coordinator_inner(db, cfg, !cfg!(test))
+    let start_epoch = EquinoxConfig::quota_cache_epoch();
+    compute_weekly_coordinator_inner(db, cfg, !cfg!(test), start_epoch)
+}
+
+pub fn compute_weekly_coordinator_with_epoch(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    start_epoch: u64,
+) -> WeeklyCoordinatorSummary {
+    compute_weekly_coordinator_inner(db, cfg, !cfg!(test), start_epoch)
 }
 
 /// Fast non-blocking weekly coordinator for hooks / MCP Turn-1 directives (<1ms, zero 400MB disk scan):
@@ -1450,15 +1462,16 @@ pub fn compute_weekly_coordinator_fast(db: &Db, cfg: &EquinoxConfig) -> WeeklyCo
             }
         }
     }
-    compute_weekly_coordinator_inner(db, cfg, false)
+    let start_epoch = EquinoxConfig::quota_cache_epoch();
+    compute_weekly_coordinator_inner(db, cfg, false, start_epoch)
 }
 
 fn compute_weekly_coordinator_inner(
     db: &Db,
     cfg: &EquinoxConfig,
     allow_disk_scan: bool,
+    start_epoch: u64,
 ) -> WeeklyCoordinatorSummary {
-    let start_epoch = EquinoxConfig::quota_cache_epoch();
     let now_local = Local::now();
     let now_utc = Utc::now();
     let facets = if allow_disk_scan {
@@ -1520,7 +1533,7 @@ fn compute_weekly_coordinator_inner(
                     let next_ok = chrono::DateTime::<Utc>::from_timestamp(live.resets_at_epoch, 0)
                         .map(|dt| dt > now_utc)
                         .unwrap_or(false);
-                    if !next_ok || live.window_minutes < 4320 {
+                    if !next_ok || live.window_minutes < crate::portfolio::MIN_WEEKLY_WINDOW_MINUTES {
                         return false;
                     }
                     !crate::portfolio::reported_is_newer_than_codex_live(reported, live)
@@ -1859,17 +1872,22 @@ fn compute_weekly_coordinator_inner(
         coordinator_headline_pt,
         trio_economics_note_pt,
     };
-    // M16-02: Only publish RAM + atomic disk cache if no quota/price invalidation happened during our scan!
-    if allow_disk_scan && EquinoxConfig::quota_cache_epoch() == start_epoch {
-        if let Ok(v) = serde_json::to_value(&summary) {
-            crate::warm_cache::put("weekly_coordinator", v, 35);
-        }
-        if let Ok(json_txt) = serde_json::to_string(&summary) {
-            let _ = crate::config::atomic_write_file(
-                &EquinoxConfig::home_dir().join("weekly_cache.json"),
-                json_txt.as_bytes(),
-            );
-        }
+    // M16-02 + M17-01: Serialize RAM + atomic disk cache publication with invalidation under the
+    // shared quota-cache epoch mutex so an in-flight scan can NEVER overwrite a newer invalidation!
+    if allow_disk_scan {
+        let summary_val = serde_json::to_value(&summary).ok();
+        let summary_json = serde_json::to_string(&summary).ok();
+        EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+            if let Some(v) = summary_val {
+                crate::warm_cache::put("weekly_coordinator", v, 35);
+            }
+            if let Some(json_txt) = summary_json {
+                let _ = crate::config::atomic_write_file(
+                    &EquinoxConfig::home_dir().join("weekly_cache.json"),
+                    json_txt.as_bytes(),
+                );
+            }
+        });
     }
     summary
 }
@@ -1878,91 +1896,142 @@ pub fn update_weekly_quota_config(
     cfg: &mut EquinoxConfig,
     req: UpdateWeeklyQuotaReq,
 ) -> Result<WeeklyQuotaConfig, String> {
-    let mut candidate = cfg.clone();
-    if let Some(ref bundle) = req.plan_bundle {
-        candidate.weekly_quota.apply_bundle(bundle, &mut candidate.economics);
-    }
-    let mut custom_caps = false;
-    if let Some(ref t) = req.claude_tier {
-        candidate.weekly_quota.apply_provider_tier("claude", t, &mut candidate.economics);
-        custom_caps = true;
-    }
-    if let Some(ref t) = req.codex_tier {
-        candidate.weekly_quota.apply_provider_tier("codex", t, &mut candidate.economics);
-        custom_caps = true;
-    }
-    if let Some(ref t) = req.gemini_tier {
-        candidate.weekly_quota.apply_provider_tier("gemini", t, &mut candidate.economics);
-        custom_caps = true;
-    }
-    // M15-02: Changing reset weekday clears any stale exact `reset_at_iso` anchor on that provider!
-    if let Some(d) = req.claude_reset_weekday {
-        let wd = d % 7;
-        if wd != candidate.weekly_quota.claude_reset_weekday {
-            candidate.weekly_quota.clear_reported_reset("claude");
+    let apply = |base: &EquinoxConfig| -> EquinoxConfig {
+        let mut candidate = base.clone();
+        if let Some(ref bundle) = req.plan_bundle {
+            candidate
+                .weekly_quota
+                .apply_bundle(bundle, &mut candidate.economics);
         }
-        candidate.weekly_quota.claude_reset_weekday = wd;
-    }
-    if let Some(d) = req.codex_reset_weekday {
-        let wd = d % 7;
-        if wd != candidate.weekly_quota.codex_reset_weekday {
-            candidate.weekly_quota.clear_reported_reset("codex");
+        let mut custom_caps = false;
+        if let Some(ref t) = req.claude_tier {
+            candidate
+                .weekly_quota
+                .apply_provider_tier("claude", t, &mut candidate.economics);
+            custom_caps = true;
         }
-        candidate.weekly_quota.codex_reset_weekday = wd;
-    }
-    if let Some(d) = req.gemini_reset_weekday {
-        let wd = d % 7;
-        if wd != candidate.weekly_quota.gemini_reset_weekday {
-            candidate.weekly_quota.clear_reported_reset("gemini");
+        if let Some(ref t) = req.codex_tier {
+            candidate
+                .weekly_quota
+                .apply_provider_tier("codex", t, &mut candidate.economics);
+            custom_caps = true;
         }
-        candidate.weekly_quota.gemini_reset_weekday = wd;
-    }
-    if let Some(c) = req.claude_weekly_cap {
-        candidate.weekly_quota.claude_weekly_cap = c.clamp(100_000, 200_000_000);
-        custom_caps = true;
-    }
-    if let Some(c) = req.codex_weekly_cap {
-        candidate.weekly_quota.codex_weekly_cap = c.clamp(100_000, 200_000_000);
-        custom_caps = true;
-    }
-    if let Some(c) = req.gemini_weekly_cap {
-        candidate.weekly_quota.gemini_weekly_cap = c.clamp(100_000, 200_000_000);
-        custom_caps = true;
-    }
-    // M15-02 + M16-02: Price-only edits compared in exact integer cents invalidate stale weekly calibration!
-    if let Some(m) = req.claude_monthly_usd {
-        let next = m.max(0.0);
-        if (next * 100.0).round() as i64 != (candidate.economics.claude_monthly_usd * 100.0).round() as i64 {
-            candidate.weekly_quota.clear_reported_calibration("claude");
+        if let Some(ref t) = req.gemini_tier {
+            candidate
+                .weekly_quota
+                .apply_provider_tier("gemini", t, &mut candidate.economics);
+            custom_caps = true;
         }
-        candidate.economics.claude_monthly_usd = next;
-        custom_caps = true;
-    }
-    if let Some(m) = req.codex_monthly_usd {
-        let next = m.max(0.0);
-        if (next * 100.0).round() as i64 != (candidate.economics.codex_monthly_usd * 100.0).round() as i64 {
-            candidate.weekly_quota.clear_reported_calibration("codex");
+        // M15-02 + H17-04: Changing reset weekday clears stale exact `reset_at_iso` and bumps provider revision!
+        if let Some(d) = req.claude_reset_weekday {
+            let wd = d % 7;
+            if wd != candidate.weekly_quota.claude_reset_weekday {
+                candidate.weekly_quota.clear_reported_reset("claude");
+            }
+            candidate.weekly_quota.claude_reset_weekday = wd;
         }
-        candidate.economics.codex_monthly_usd = next;
-        custom_caps = true;
-    }
-    if let Some(m) = req.gemini_monthly_usd {
-        let next = m.max(0.0);
-        if (next * 100.0).round() as i64 != (candidate.economics.gemini_monthly_usd * 100.0).round() as i64 {
-            candidate.weekly_quota.clear_reported_calibration("gemini");
+        if let Some(d) = req.codex_reset_weekday {
+            let wd = d % 7;
+            if wd != candidate.weekly_quota.codex_reset_weekday {
+                candidate.weekly_quota.clear_reported_reset("codex");
+            }
+            candidate.weekly_quota.codex_reset_weekday = wd;
         }
-        candidate.economics.gemini_monthly_usd = next;
-        custom_caps = true;
+        if let Some(d) = req.gemini_reset_weekday {
+            let wd = d % 7;
+            if wd != candidate.weekly_quota.gemini_reset_weekday {
+                candidate.weekly_quota.clear_reported_reset("gemini");
+            }
+            candidate.weekly_quota.gemini_reset_weekday = wd;
+        }
+        if let Some(c) = req.claude_weekly_cap {
+            let next_c = c.clamp(100_000, 200_000_000);
+            if next_c != candidate.weekly_quota.claude_weekly_cap {
+                candidate.weekly_quota.claude_weekly_cap = next_c;
+                candidate.weekly_quota.bump_provider_revision("claude");
+            }
+            custom_caps = true;
+        }
+        if let Some(c) = req.codex_weekly_cap {
+            let next_c = c.clamp(100_000, 200_000_000);
+            if next_c != candidate.weekly_quota.codex_weekly_cap {
+                candidate.weekly_quota.codex_weekly_cap = next_c;
+                candidate.weekly_quota.bump_provider_revision("codex");
+            }
+            custom_caps = true;
+        }
+        if let Some(c) = req.gemini_weekly_cap {
+            let next_c = c.clamp(100_000, 200_000_000);
+            if next_c != candidate.weekly_quota.gemini_weekly_cap {
+                candidate.weekly_quota.gemini_weekly_cap = next_c;
+                candidate.weekly_quota.bump_provider_revision("gemini");
+            }
+            custom_caps = true;
+        }
+        // M15-02 + M16-02 + H17-04 + C17-CL-L03: Price-only edits compared via `config::usd_cents`
+        // invalidate stale calibration AND bump the provider revision!
+        if let Some(m) = req.claude_monthly_usd {
+            let next = m.max(0.0);
+            if crate::config::usd_cents(next)
+                != crate::config::usd_cents(candidate.economics.claude_monthly_usd)
+            {
+                candidate.weekly_quota.clear_reported_calibration("claude");
+            }
+            candidate.economics.claude_monthly_usd = next;
+            custom_caps = true;
+        }
+        if let Some(m) = req.codex_monthly_usd {
+            let next = m.max(0.0);
+            if crate::config::usd_cents(next)
+                != crate::config::usd_cents(candidate.economics.codex_monthly_usd)
+            {
+                candidate.weekly_quota.clear_reported_calibration("codex");
+            }
+            candidate.economics.codex_monthly_usd = next;
+            custom_caps = true;
+        }
+        if let Some(m) = req.gemini_monthly_usd {
+            let next = m.max(0.0);
+            if crate::config::usd_cents(next)
+                != crate::config::usd_cents(candidate.economics.gemini_monthly_usd)
+            {
+                candidate.weekly_quota.clear_reported_calibration("gemini");
+            }
+            candidate.economics.gemini_monthly_usd = next;
+            custom_caps = true;
+        }
+        if custom_caps && req.plan_bundle.is_none() {
+            candidate.weekly_quota.plan_bundle = "custom".to_string();
+        }
+        candidate
+    };
+
+    if cfg!(test) {
+        let candidate = apply(cfg);
+        candidate
+            .save()
+            .map_err(|e| format!("Failed saving config: {e}"))?;
+        *cfg = candidate;
+        EquinoxConfig::invalidate_quota_caches();
+        return Ok(cfg.weekly_quota.clone());
     }
-    if custom_caps && req.plan_bundle.is_none() {
-        candidate.weekly_quota.plan_bundle = "custom".to_string();
-    }
-    candidate
-        .save()
-        .map_err(|e| format!("Failed saving config: {e}"))?;
-    *cfg = candidate;
-    EquinoxConfig::invalidate_quota_caches();
-    Ok(cfg.weekly_quota.clone())
+
+    crate::config::with_config_file_lock(|| {
+        let base = {
+            let p = EquinoxConfig::config_path();
+            if p.exists() {
+                EquinoxConfig::load_from(&p).unwrap_or_else(|_| cfg.clone())
+            } else {
+                cfg.clone()
+            }
+        };
+        let candidate = apply(&base);
+        candidate.save()?;
+        *cfg = candidate;
+        EquinoxConfig::invalidate_quota_caches();
+        Ok(cfg.weekly_quota.clone())
+    })
+    .map_err(|e| format!("Failed saving config: {e}"))
 }
 
 /// Builds a razor-short 2-line provider-specific adaptive directive injected into
@@ -2185,6 +2254,16 @@ pub fn collect_model_real_world_roi(db: &Db) -> HashMap<String, ModelRealWorldRo
 /// Builds the full `/api/adaptive` dashboard payload (envelope + per-provider profiles +
 /// applied Complexity × Net ROI frontier curve + trajectory log + Portuguese insights).
 pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboard {
+    let start_epoch = EquinoxConfig::quota_cache_epoch();
+    build_adaptive_dashboard_with_epoch(db, cfg, start_epoch)
+}
+
+/// M17-01: Builds the dashboard using an epoch captured atomically alongside the config snapshot.
+pub fn build_adaptive_dashboard_with_epoch(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    start_epoch: u64,
+) -> AdaptiveDashboard {
     ensure_bootstrapped(db, cfg);
     let envelope = sample_envelope(cfg, true);
     let active_model = if cfg.local_engine.model.trim().is_empty() {
@@ -2424,7 +2503,7 @@ pub fn build_adaptive_dashboard(db: &Db, cfg: &EquinoxConfig) -> AdaptiveDashboa
     let summary_totals_30d = compute_summary_totals(&all_traj, Some(30));
     let rework_events_caught = summary_totals.rework_events_caught;
 
-    let weekly_coordinator = compute_weekly_coordinator(db, cfg);
+    let weekly_coordinator = compute_weekly_coordinator_with_epoch(db, cfg, start_epoch);
     let portfolio_optimizer = crate::portfolio::compute_plan_portfolio_optimizer(db, cfg, !cfg!(test));
     let mut insights_pt = build_adaptive_insights(&envelope, &profiles, &curve, rework_events_caught);
     insights_pt.insert(0, weekly_coordinator.coordinator_headline_pt.clone());
@@ -2629,6 +2708,7 @@ mod tests {
             quality_score: if status == "failed" { 20 } else { 94 },
             audit_report: None,
             verified_patch_sha256: None,
+            failure_category: None,
             created_at: now.clone(),
             started_at: Some(now.clone()),
             finished_at: Some(now),
@@ -2730,6 +2810,33 @@ mod tests {
         assert_eq!(wq.distinct_reset_days, 3);
         assert!((wq.total_monthly_usd - 60.0).abs() < 0.01);
         assert!(wq.trio_economics_note_pt.contains("Trio Smart"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle18_typed_infrastructure_failure_never_penalizes_aimd() {
+        let dir = std::env::temp_dir().join(format!("eq_c18_aimd_{}", Uuid::new_v4().simple()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.model = "rnj-1:latest".into();
+
+        // Fail with arbitrary prose that prose heuristics wouldn't recognize, PLUS steps_taken = 4,
+        // but explicitly tagged as Infrastructure at the originating failure site!
+        let mut wo = sample_wo("wo_infra_typed", "claude", "rnj-1:latest", "failed", 0, 1200, vec!["a.ts"]);
+        wo.error = Some("opaque daemon hiccup #42".into());
+        wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
+        record_work_order_outcome(&db, &cfg, &wo);
+        assert!(
+            db.list_all_adaptive_trajectory().unwrap().is_empty(),
+            "Typed Infrastructure failures MUST NOT pollute trajectory or demote AIMD!"
+        );
+
+        let mut wo_scope = sample_wo("wo_scope_typed", "claude", "rnj-1:latest", "failed", 0, 1200, vec!["a.ts"]);
+        wo_scope.error = Some("policy limit reached".into());
+        wo_scope.failure_category = Some(WorkOrderFailureCategory::ScopeGate);
+        record_work_order_outcome(&db, &cfg, &wo_scope);
+        assert!(db.list_all_adaptive_trajectory().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

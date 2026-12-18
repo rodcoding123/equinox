@@ -40,7 +40,7 @@ import type { ShowToastFn } from '../App';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { nextAi, providerName, savedUsd } from '../selectors';
+import { nextAi, providerName, resolveProviderQuotaSnapshot, savedUsd } from '../selectors';
 
 const DailyTrendChart = lazy(() =>
   import('../components/InsightCharts').then((m) => ({ default: m.DailyTrendChart }))
@@ -109,12 +109,6 @@ function mapResetWeekday(labelPt: string | undefined, en: boolean): string {
   if (raw.startsWith('sáb') || raw.startsWith('sab')) return en ? 'Saturday' : 'sábado';
   if (raw.startsWith('dom')) return en ? 'Sunday' : 'domingo';
   return labelPt || (en ? 'this week' : 'esta semana');
-}
-
-function mapDataSourceWord(src: string | undefined, en: boolean): string {
-  if (src === 'live_telemetry') return en ? 'measured' : 'medido';
-  if (src === 'mcp_report' || src === 'user_calibrated') return en ? 'synced' : 'calibrado';
-  return en ? 'estimate' : 'estimativa';
 }
 
 function parseResetInput(
@@ -221,11 +215,12 @@ export function HealthView({
   const [granularErr, setGranularErr] = useState<string | null>(null);
   const granularGenRef = useRef(0);
 
-  // Inline quota calibration strip inside Health > Limits (M14-08 + M15-10: dirty-tracked + provider/gen guarded)
+  // Inline quota calibration strip inside Health > Limits (M14-08 + M15-10 + M17-02: separate edit generation from active request ownership!)
   const [syncProv, setSyncProv] = useState<string | null>(null);
   const syncProvRef = useRef<string | null>(null);
   syncProvRef.current = syncProv;
   const syncSaveGenRef = useRef(0);
+  const syncSaveReqIdRef = useRef(0);
   const [syncMode, setSyncMode] = useState<'left' | 'used'>('left');
   const [syncPct, setSyncPct] = useState('');
   const [syncReset, setSyncReset] = useState('');
@@ -535,7 +530,10 @@ export function HealthView({
         ...(parsed.reset_weekday != null ? { reset_weekday: parsed.reset_weekday } : {}),
       };
     }
-    const saveGen = ++syncSaveGenRef.current;
+    // M17-02: Track active save request ownership separately from form edit generation so switching
+    // or closing providers can NEVER strand `savingSync === true`!
+    const reqId = ++syncSaveReqIdRef.current;
+    const formGen = syncSaveGenRef.current;
     setSavingSync(true);
     try {
       await api.adaptiveReportQuota({
@@ -547,8 +545,8 @@ export function HealthView({
       invalidateCachedPrefix('adaptive');
       invalidateCachedPrefix('topology');
       invalidateCachedPrefix('agora');
-      // M15-10: Only clear the inline form if user is still editing this exact provider & save generation!
-      if (syncSaveGenRef.current === saveGen && syncProvRef.current === provider) {
+      // M15-10: Only clear the inline form if user is still editing this exact provider & form generation!
+      if (syncSaveGenRef.current === formGen && syncProvRef.current === provider) {
         setSyncProv(null);
         setSyncPct('');
         setSyncReset('');
@@ -564,7 +562,7 @@ export function HealthView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao calibrar limite.', 'Failed to sync limit.'));
     } finally {
-      if (syncSaveGenRef.current === saveGen) setSavingSync(false);
+      if (syncSaveReqIdRef.current === reqId) setSavingSync(false);
     }
   }
 
@@ -581,33 +579,37 @@ export function HealthView({
   const reconciled = useMemo(() => savedUsd(economics, adaptive, days, cur, fx), [economics, adaptive, days, cur, fx]);
   const nextRec = useMemo(() => nextAi(topology, setup, agora, adaptive), [topology, setup, agora, adaptive]);
 
-  // Weekly quota rows for Limits tab (uses adaptive.weekly_coordinator when loaded, falls back to topology)
+  // Weekly quota rows for Limits tab (M17-03: unified finite-pct + bound-provenance resolver!)
   const weeklyBars = useMemo(() => {
-    const coord = adaptive?.weekly_coordinator?.providers;
-    if (coord && coord.length > 0) {
-      return coord.map((p) => ({
-        provider: p.provider,
-        name: providerName(p.provider, locale),
-        pct: Math.min(100, Math.max(0, Math.round(p.weekly_used_pct))),
-        resetDay: p.reset_exact_label_pt
-          ? `${mapResetWeekday(p.reset_day_label_pt, isEn)} ${p.reset_exact_label_pt.split(' ')[1] ?? ''}`.trim()
-          : mapResetWeekday(p.reset_day_label_pt, isEn),
-        resetCountdown: p.reset_countdown_pt || '',
-        dataSource: p.data_source || 'estimated_api',
-        sourceWord: mapDataSourceWord(p.data_source, isEn),
-      }));
-    }
-    return (topology?.providers ?? [])
-      .filter((p) => p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini')
-      .map((p) => ({
-        provider: p.provider,
-        name: providerName(p.provider, locale),
-        pct: Math.min(100, Math.max(0, Math.round(p.weekly_used_pct ?? 0))),
-        resetDay: mapResetWeekday(p.reset_day_label_pt, isEn),
-        resetCountdown: p.reset_countdown_pt || '',
-        dataSource: p.weekly_data_source || 'estimated_api',
-        sourceWord: mapDataSourceWord(p.weekly_data_source, isEn),
-      }));
+    const coord = adaptive?.weekly_coordinator?.providers ?? [];
+    const topoProvs = (topology?.providers ?? []).filter(
+      (p) => p.provider === 'claude' || p.provider === 'codex' || p.provider === 'gemini'
+    );
+    const providerOrder: Array<'claude' | 'codex' | 'gemini'> =
+      coord.length > 0
+        ? coord
+            .map((p) => p.provider)
+            .filter((p): p is 'claude' | 'codex' | 'gemini' => p === 'claude' || p === 'codex' || p === 'gemini')
+        : topoProvs.map((p) => p.provider as 'claude' | 'codex' | 'gemini');
+    return providerOrder.map((prov) => {
+      const snap = resolveProviderQuotaSnapshot(prov, adaptive, topology);
+      const resetDay = snap.resetExactPt
+        ? `${mapResetWeekday(snap.resetDayPt || '', isEn)} ${snap.resetExactPt.split(' ')[1] ?? ''}`.trim()
+        : mapResetWeekday(snap.resetDayPt || '', isEn);
+      return {
+        provider: prov,
+        name: providerName(prov, locale),
+        pct: snap.usedPct,
+        remainingPct: snap.remainingPct,
+        resetDay,
+        resetCountdown: snap.resetCountdown || '',
+        dataSource: snap.dataSource,
+        isLive: snap.isLive,
+        isSynced: snap.isSynced,
+        isEstimate: snap.isEstimate,
+        sourceWord: isEn ? snap.sourceWordEn : snap.sourceWordPt,
+      };
+    });
   }, [adaptive, topology, locale, isEn]);
 
   return (
@@ -1168,14 +1170,16 @@ export function HealthView({
               <div className="eq-empty">{t('Calculando cotas semanais…', 'Calculating weekly limits…')}</div>
             ) : (
               weeklyBars.map((bar) => {
-                const isEst = bar.dataSource === 'estimated_api';
-                const fillColor = isEst
-                  ? 'var(--eq-ink-4)'
-                  : bar.pct >= 95
-                    ? 'var(--eq-fail)'
-                    : bar.pct >= 80
-                      ? 'var(--eq-need)'
-                      : 'var(--eq-ink-2)';
+                const isEst = bar.isEstimate;
+                const fillPct = bar.pct ?? 0;
+                const fillColor =
+                  isEst || bar.pct === null
+                    ? 'var(--eq-ink-4)'
+                    : bar.pct >= 95
+                      ? 'var(--eq-fail)'
+                      : bar.pct >= 80
+                        ? 'var(--eq-need)'
+                        : 'var(--eq-ink-2)';
                 const isSyncingThis = syncProv === bar.provider;
                 return (
                   <div
@@ -1186,12 +1190,12 @@ export function HealthView({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <span style={{ fontSize: 14, fontWeight: 600 }}>{bar.name}</span>
-                        {bar.dataSource === 'live_telemetry' && (
+                        {bar.isLive && (
                           <span className="eq-pill green" style={{ fontSize: 10, padding: '1px 6px' }}>
                             {t('ao vivo', 'live')}
                           </span>
                         )}
-                        {(bar.dataSource === 'user_calibrated' || bar.dataSource === 'mcp_report') && (
+                        {bar.isSynced && (
                           <span className="eq-pill blue" style={{ fontSize: 10, padding: '1px 6px' }}>
                             {t('calibrado', 'synced')}
                           </span>
@@ -1199,16 +1203,23 @@ export function HealthView({
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                         <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', fontVariantNumeric: 'tabular-nums' }}>
-                          {t(
-                            `${bar.pct}% usado (${100 - bar.pct}% livre) · renova ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`,
-                            `${bar.pct}% used (${100 - bar.pct}% left) · resets ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`
-                          )}
+                          {bar.pct !== null && bar.remainingPct !== null
+                            ? t(
+                                `${bar.pct}% usado (${bar.remainingPct}% livre) · renova ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`,
+                                `${bar.pct}% used (${bar.remainingPct}% left) · resets ${bar.resetDay}${bar.resetCountdown ? ` (${bar.resetCountdown})` : ''}${isEst ? ` · ${bar.sourceWord}` : ''}`
+                              )
+                            : t(
+                                `Sem leitura semanal${bar.resetDay ? ` · renova ${bar.resetDay}` : ''}`,
+                                `No weekly reading${bar.resetDay ? ` · resets ${bar.resetDay}` : ''}`
+                              )}
                         </span>
                         <button
                           type="button"
+                          disabled={savingSync}
                           className={`eq-btn ${isEst ? 'soft' : 'ghost'} sm`}
                           style={{ padding: '3px 9px', fontSize: 11.5 }}
                           onClick={() => {
+                            if (savingSync) return;
                             syncSaveGenRef.current += 1;
                             if (isSyncingThis) {
                               setSyncProv(null);
@@ -1216,7 +1227,11 @@ export function HealthView({
                             } else {
                               setSyncProv(bar.provider);
                               setSyncMode(bar.provider === 'claude' ? 'used' : 'left');
-                              setSyncPct(String(bar.provider === 'claude' ? bar.pct : 100 - bar.pct));
+                              setSyncPct(
+                                bar.pct !== null && bar.remainingPct !== null
+                                  ? String(bar.provider === 'claude' ? bar.pct : bar.remainingPct)
+                                  : ''
+                              );
                               setSyncReset(bar.resetCountdown || '');
                               setSyncResetDirty(false);
                             }
@@ -1238,7 +1253,7 @@ export function HealthView({
                     >
                       <div
                         style={{
-                          width: `${bar.pct}%`,
+                          width: `${fillPct}%`,
                           height: '100%',
                           borderRadius: 999,
                           background: fillColor,

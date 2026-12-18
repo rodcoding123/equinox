@@ -52,6 +52,36 @@ pub fn realized_work_order_tokens_saved(
     }
 }
 
+/// M17-05: Typed failure category assigned at the originating failure site so infrastructure,
+/// verification-queue exhaustion, RAM/VRAM envelope, and scope-gate rejections NEVER rely on
+/// fragile prose matching or unfairly penalize AIMD model quality scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkOrderFailureCategory {
+    ScopeGate,
+    Infrastructure,
+    ModelQuality,
+}
+
+impl WorkOrderFailureCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ScopeGate => "scope_gate",
+            Self::Infrastructure => "infrastructure",
+            Self::ModelQuality => "model_quality",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "scope_gate" => Some(Self::ScopeGate),
+            "infrastructure" => Some(Self::Infrastructure),
+            "model_quality" => Some(Self::ModelQuality),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkOrder {
     pub id: String,
@@ -96,6 +126,9 @@ pub struct WorkOrder {
     /// SHA-256 hex digest of the full untruncated git diff at the exact moment verification passed (TOCTOU apply guard).
     #[serde(default)]
     pub verified_patch_sha256: Option<String>,
+    /// M17-05: Typed originating failure category (persisted so AIMD & backfill never rely on error prose alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<WorkOrderFailureCategory>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -996,6 +1029,7 @@ impl Db {
             "ALTER TABLE work_orders ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE work_orders ADD COLUMN audit_report TEXT",
             "ALTER TABLE work_orders ADD COLUMN verified_patch_sha256 TEXT",
+            "ALTER TABLE work_orders ADD COLUMN failure_category TEXT",
             "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
             "ALTER TABLE events ADD COLUMN work_order_id TEXT",
         ] {
@@ -1250,9 +1284,9 @@ impl Db {
                 status, max_steps, steps_taken, local_tokens_in, local_tokens_out,
                 frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                 local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
-                tool_errors, quality_score, audit_report, verified_patch_sha256,
+                tool_errors, quality_score, audit_report, verified_patch_sha256, failure_category,
                 created_at, started_at, finished_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)",
             params![
                 wo.id,
                 wo.title,
@@ -1286,6 +1320,7 @@ impl Db {
                 wo.quality_score,
                 wo.audit_report,
                 wo.verified_patch_sha256,
+                wo.failure_category.map(|c| c.as_str()),
                 wo.created_at,
                 wo.started_at,
                 wo.finished_at
@@ -1305,7 +1340,7 @@ impl Db {
                 local_model = ?15, task_category = ?16, duration_ms = ?17,
                 diff_lines_added = ?18, diff_lines_removed = ?19, tool_errors = ?20,
                 quality_score = ?21, audit_report = ?22, verified_patch_sha256 = ?23,
-                started_at = ?24, finished_at = ?25
+                failure_category = ?24, started_at = ?25, finished_at = ?26
              WHERE id = ?1",
             params![
                 wo.id,
@@ -1331,6 +1366,7 @@ impl Db {
                 wo.quality_score,
                 wo.audit_report,
                 wo.verified_patch_sha256,
+                wo.failure_category.map(|c| c.as_str()),
                 wo.started_at,
                 wo.finished_at
             ],
@@ -1373,7 +1409,7 @@ impl Db {
                         frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                         local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                         tool_errors, quality_score, audit_report,
-                        created_at, started_at, finished_at, verified_patch_sha256
+                        created_at, started_at, finished_at, verified_patch_sha256, failure_category
                  FROM work_orders ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
             )?;
             let rows = stmt.query_map(params![limit as i64, offset as i64], map_work_order_row)?;
@@ -1396,7 +1432,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at, verified_patch_sha256
+                    created_at, started_at, finished_at, verified_patch_sha256, failure_category
              FROM work_orders WHERE id = ?1",
             params![id],
             map_work_order_row,
@@ -1414,7 +1450,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at, verified_patch_sha256
+                    created_at, started_at, finished_at, verified_patch_sha256, failure_category
              FROM work_orders ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_work_order_row)?;
@@ -1434,7 +1470,7 @@ impl Db {
                     frontier_tokens_saved, verify_passed, verify_output, git_diff, summary, error,
                     local_model, task_category, duration_ms, diff_lines_added, diff_lines_removed,
                     tool_errors, quality_score, audit_report,
-                    created_at, started_at, finished_at, verified_patch_sha256
+                    created_at, started_at, finished_at, verified_patch_sha256, failure_category
              FROM work_orders WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![since_iso, limit as i64], map_work_order_row)?;
@@ -4324,6 +4360,10 @@ fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
         quality_score: r.get::<_, i64>(29).unwrap_or(0),
         audit_report: r.get::<_, Option<String>>(30).unwrap_or(None),
         verified_patch_sha256: r.get::<_, Option<String>>(34).unwrap_or(None),
+        failure_category: r
+            .get::<_, Option<String>>(35)
+            .unwrap_or(None)
+            .and_then(|s| WorkOrderFailureCategory::from_db_str(&s)),
         created_at: r.get(31)?,
         started_at: r.get(32)?,
         finished_at: r.get(33)?,
@@ -4432,6 +4472,7 @@ mod tests {
             quality_score: 0,
             audit_report: None,
             verified_patch_sha256: None,
+            failure_category: None,
             created_at: now.clone(),
             started_at: Some(now),
             finished_at: None,

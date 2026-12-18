@@ -884,7 +884,16 @@ fn inspect_claude_session(
     }
 
     let git = repo_path.as_deref().map(Path::new).map(inspect_git_snapshot);
-    let project = infer_project_name(repo_path.as_deref(), path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()));
+    // H17-05: Normalize checkout identity to the discovered Git toplevel so two sessions inside
+    // sibling subdirectories (`repo/web` vs `repo/src`) group into one checkout in collision radar.
+    let effective_repo_path = git
+        .as_ref()
+        .and_then(|g| g.git_root.clone())
+        .or(repo_path);
+    let project = infer_project_name(
+        effective_repo_path.as_deref(),
+        path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+    );
     let title = if !first_user.is_empty() {
         first_user.clone()
     } else if !recent_user.is_empty() {
@@ -899,7 +908,7 @@ fn inspect_claude_session(
         session_id,
         source_path: path.to_string_lossy().to_string(),
         project,
-        repo_path,
+        repo_path: effective_repo_path,
         is_worktree: git.as_ref().map(|g| g.is_worktree).unwrap_or(false),
         git_branch: git.as_ref().and_then(|g| g.branch.clone()),
         git_head: git.as_ref().and_then(|g| g.head.clone()),
@@ -1030,7 +1039,11 @@ fn inspect_codex_session(
     }
 
     let git = repo_path.as_deref().map(Path::new).map(inspect_git_snapshot);
-    let project = infer_project_name(repo_path.as_deref(), None);
+    let effective_repo_path = git
+        .as_ref()
+        .and_then(|g| g.git_root.clone())
+        .or(repo_path);
+    let project = infer_project_name(effective_repo_path.as_deref(), None);
     let title = if !first_user.is_empty() {
         first_user.clone()
     } else if !recent_user.is_empty() {
@@ -1047,7 +1060,7 @@ fn inspect_codex_session(
         session_id,
         source_path: path.to_string_lossy().to_string(),
         project,
-        repo_path,
+        repo_path: effective_repo_path,
         is_worktree: git.as_ref().map(|g| g.is_worktree).unwrap_or(false),
         git_branch: git.as_ref().and_then(|g| g.branch.clone()),
         git_head: git.as_ref().and_then(|g| g.head.clone()),
@@ -1157,7 +1170,11 @@ fn inspect_gemini_session(
     }
 
     let git = repo_path.as_deref().map(Path::new).map(inspect_git_snapshot);
-    let project = infer_project_name(repo_path.as_deref(), None);
+    let effective_repo_path = git
+        .as_ref()
+        .and_then(|g| g.git_root.clone())
+        .or(repo_path);
+    let project = infer_project_name(effective_repo_path.as_deref(), None);
     let title = if !first_user.is_empty() {
         first_user.clone()
     } else {
@@ -1170,7 +1187,7 @@ fn inspect_gemini_session(
         session_id: conv_id,
         source_path: path.to_string_lossy().to_string(),
         project,
-        repo_path,
+        repo_path: effective_repo_path,
         is_worktree: git.as_ref().map(|g| g.is_worktree).unwrap_or(false),
         git_branch: git.as_ref().and_then(|g| g.branch.clone()),
         git_head: git.as_ref().and_then(|g| g.head.clone()),
@@ -1588,20 +1605,9 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
     let recent_commits = run_git(root_path, &["log", "-n", "4", "--oneline"])
         .map(|s| s.lines().map(String::from).collect())
         .unwrap_or_default();
-    let dirty_files = run_git(root_path, &["status", "--porcelain"])
-        .map(|s| {
-            s.lines()
-                .filter_map(|l| {
-                    let trimmed = l.trim_start();
-                    // `git status --porcelain` lines have 1-2 status chars followed by whitespace and path.
-                    // Using `split_once(' ')` avoids slicing off the first letter when `run_git` trims leading space.
-                    let (_, rest) = trimmed.split_once(char::is_whitespace)?;
-                    let clean = rest.trim().trim_matches('"');
-                    if clean.is_empty() { None } else { Some(clean.to_string()) }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // H17-05: Parse NUL-delimited `git status --porcelain=v1 -z -uall` preserving full dirty count
+    // so untracked directories expand and collision radar never undercounts huge dirty checkouts.
+    let dirty_files = crate::config::collect_git_dirty_paths_z_all(root_path).unwrap_or_default();
     let diff_stat = run_git(root_path, &["diff", "--stat"]).filter(|s| !s.trim().is_empty());
 
     GitSnapshot {

@@ -204,7 +204,11 @@ pub fn spawn_background_prewarmer(
             // Skip heavy refresh if a local GPU job is actively running right now
             if worker::queue_is_empty() {
                 let t0 = Instant::now();
-                let cfg = cfg_lock.read().await.clone();
+                // M17-01: Capture config snapshot AND quota epoch atomically under the read lock!
+                let (cfg, quota_epoch) = {
+                    let g = cfg_lock.read().await;
+                    (g.clone(), EquinoxConfig::quota_cache_epoch())
+                };
 
                 // 1. Warm the unified 30d session_facets RAM cache ONCE on a blocking thread
                 let db_f = db.clone();
@@ -236,14 +240,18 @@ pub fn spawn_background_prewarmer(
                         .await
                 {
                     if let Ok(v) = serde_json::to_value(&snap) {
-                        put("agora", v, 30);
+                        EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
+                            put("agora", v, 30);
+                        });
                     }
                 }
 
                 // 3b. Warm Live Flow Topology snapshot so /api/orchestrator/topology responds in <2ms!
                 let topo = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
                 if let Ok(v) = serde_json::to_value(&topo) {
-                    put("topology", v, 15);
+                    EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
+                        put("topology", v, 15);
+                    });
                 }
 
                 // 4. Warm Benchmarks (7d & 30d), Economics (7d & 30d), Context Diet, Kaizen — ALL instant from warm facets!
@@ -257,7 +265,9 @@ pub fn spawn_background_prewarmer(
                         }
                         let e = economics::compute_economics_report_cached(&db_h, &cfg_h, days);
                         if let Ok(v) = serde_json::to_value(&e) {
-                            put(&format!("economics:{days}"), v, 60);
+                            EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
+                                put(&format!("economics:{days}"), v, 60);
+                            });
                         }
                     }
                     let diet = insights::audit_context_diet(&db_h);
@@ -268,9 +278,15 @@ pub fn spawn_background_prewarmer(
                     if let Ok(v) = serde_json::to_value(&kz) {
                         put("kaizen", v, 55);
                     }
-                    let ad = crate::adaptive::build_adaptive_dashboard(&db_h, &cfg_h);
+                    let ad = crate::adaptive::build_adaptive_dashboard_with_epoch(
+                        &db_h,
+                        &cfg_h,
+                        quota_epoch,
+                    );
                     if let Ok(v) = serde_json::to_value(&ad) {
-                        put("adaptive", v, 25);
+                        EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
+                            put("adaptive", v, 25);
+                        });
                     }
                 })
                 .await;

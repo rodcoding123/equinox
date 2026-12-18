@@ -119,6 +119,11 @@ pub struct WeeklyQuotaConfig {
     /// Live MCP-reported or user-calibrated quota snapshots per provider ("claude"|"codex"|"gemini")
     #[serde(default)]
     pub reported: std::collections::HashMap<String, ReportedQuotaSnapshot>,
+    /// H17-04: Monotonic per-provider revision incremented on EVERY mutation to tier, price,
+    /// reset weekday, weekly cap, or reported quota snapshot (detects concurrent edits even when
+    /// `reported_at` is unchanged!).
+    #[serde(default)]
+    pub provider_revisions: std::collections::HashMap<String, u64>,
 }
 
 fn default_weekly_bundle() -> String {
@@ -166,21 +171,37 @@ impl Default for WeeklyQuotaConfig {
             codex_weekly_cap: default_codex_weekly_cap(),
             gemini_weekly_cap: default_gemini_weekly_cap(),
             reported: std::collections::HashMap::new(),
+            provider_revisions: std::collections::HashMap::new(),
         }
     }
 }
 
 impl WeeklyQuotaConfig {
+    pub fn provider_revision(&self, provider: &str) -> u64 {
+        self.provider_revisions.get(provider).copied().unwrap_or(0)
+    }
+
+    pub fn bump_provider_revision(&mut self, provider: &str) -> u64 {
+        let entry = self
+            .provider_revisions
+            .entry(provider.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     pub fn clear_reported_reset(&mut self, provider: &str) {
         if let Some(snap) = self.reported.get_mut(provider) {
             snap.reset_at_iso = None;
         }
+        self.bump_provider_revision(provider);
     }
 
     pub fn clear_reported_calibration(&mut self, provider: &str) {
         if let Some(snap) = self.reported.get_mut(provider) {
             snap.calibrated_weekly_api_usd = None;
         }
+        self.bump_provider_revision(provider);
     }
 
     pub fn apply_bundle(&mut self, bundle: &str, econ: &mut EconomicsConfig) {
@@ -215,6 +236,11 @@ impl WeeklyQuotaConfig {
             "codex" => self.codex_tier.clone(),
             _ => self.gemini_tier.clone(),
         };
+        let prev_price = match provider {
+            "claude" => econ.claude_monthly_usd,
+            "codex" => econ.codex_monthly_usd,
+            _ => econ.gemini_monthly_usd,
+        };
         match provider {
             "claude" => {
                 self.claude_tier = tier_id.to_string();
@@ -246,11 +272,18 @@ impl WeeklyQuotaConfig {
                 };
             }
         }
-        // M14-06: Switching plan tier invalidates stale empirical dollar capacity from the old tier!
-        if prev_tier != tier_id {
+        let new_price = match provider {
+            "claude" => econ.claude_monthly_usd,
+            "codex" => econ.codex_monthly_usd,
+            _ => econ.gemini_monthly_usd,
+        };
+        // M14-06 + H17-04: Switching plan tier or price invalidates stale empirical dollar capacity
+        // and bumps the provider revision so concurrent quota scans cannot restore stale state.
+        if prev_tier != tier_id || usd_cents(prev_price) != usd_cents(new_price) {
             if let Some(rep) = self.reported.get_mut(provider) {
                 rep.calibrated_weekly_api_usd = None;
             }
+            self.bump_provider_revision(provider);
         }
     }
 }
@@ -743,6 +776,14 @@ impl EquinoxConfig {
         Self::home_dir().join("equinox.db")
     }
 
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config {}", path.display()))?;
+        let cfg: EquinoxConfig = toml::from_str(&raw)
+            .with_context(|| format!("Invalid TOML in {}", path.display()))?;
+        Ok(cfg)
+    }
+
     pub fn load_or_init() -> Result<Self> {
         let dir = Self::home_dir();
         std::fs::create_dir_all(&dir)
@@ -750,11 +791,7 @@ impl EquinoxConfig {
 
         let path = Self::config_path();
         if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read config {}", path.display()))?;
-            let cfg: EquinoxConfig = toml::from_str(&raw)
-                .with_context(|| format!("Invalid TOML in {}", path.display()))?;
-            Ok(cfg)
+            Self::load_from(&path)
         } else {
             let cfg = Self::default();
             cfg.save()?;
@@ -797,16 +834,37 @@ impl EquinoxConfig {
         trimmed.to_string()
     }
 
-    /// M16-02: Monotonic generation counter incremented on every quota/price/reset invalidation
-    /// so in-flight background refreshes cannot republish pre-invalidation snapshots!
+    /// M16-02 + M17-01: Synchronized monotonic generation counter guarding RAM & disk quota/dashboard
+    /// cache publication against concurrent invalidation races.
     pub fn quota_cache_epoch() -> u64 {
-        QUOTA_CACHE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+        quota_cache_lock()
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|e| *e.into_inner())
     }
 
-    /// M15-02 + M16-02: Central cache invalidation for quota, weekly reset, tier, and monthly price
-    /// changes across warm RAM caches, generation epoch, and `weekly_cache.json`.
+    /// M17-01: Conditionally publishes RAM and/or disk cache updates ONLY while holding the
+    /// invalidation mutex and confirming `current_epoch == expected_epoch` (zero TOCTOU race!).
+    pub fn publish_if_quota_epoch<F: FnOnce()>(expected_epoch: u64, publish: F) -> bool {
+        let guard = match quota_cache_lock().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if *guard != expected_epoch {
+            return false;
+        }
+        publish();
+        true
+    }
+
+    /// M15-02 + M16-02 + M17-01: Serialized central cache invalidation across epoch, warm RAM caches,
+    /// economics cache, and `weekly_cache.json`.
     pub fn invalidate_quota_caches() {
-        QUOTA_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = match quota_cache_lock().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *guard = guard.saturating_add(1);
         crate::warm_cache::evict_prefix("adaptive");
         crate::warm_cache::evict_prefix("weekly_coordinator");
         crate::warm_cache::evict_prefix("economics:");
@@ -1056,17 +1114,57 @@ pub fn sample_cpu_load_pct(force_fresh: bool) -> u8 {
     guard.2
 }
 
-static QUOTA_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn quota_cache_lock() -> &'static Mutex<u64> {
+    static LOCK: OnceLock<Mutex<u64>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(1))
+}
 
-/// H16-04: Single canonical checkout identity shared across collision radar (`insights.rs`) and Agora (`agora.rs`).
+/// C17-CL-L03: Single integer-cent conversion helper shared across config, portfolio, adaptive, and API.
+pub fn usd_cents(v: f64) -> i64 {
+    (v * 100.0).round() as i64
+}
+
+/// H17-05: Fast, subprocess-free checkout root resolver (supports both main `.git` directories and
+/// linked worktree `.git` gitdir pointer files) so two subdirectories of one checkout resolve to
+/// the exact same Git root while separate linked worktrees keep their distinct roots.
+pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    for _ in 0..32 {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(cur);
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if raw.trim_start().starts_with("gitdir:") {
+                    return Some(cur);
+                }
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// H16-04 + H17-05: Single canonical checkout identity shared across collision radar (`insights.rs`),
+/// Agora (`agora.rs`), and session telemetry (`telemetry.rs`). Subdirectories of a Git checkout
+/// resolve to their canonical Git toplevel root.
 pub fn canonical_repo_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let resolved = std::fs::canonicalize(trimmed)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| trimmed.to_string());
+    let canon_path = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    let checkout_root = resolve_git_toplevel_path(&canon_path)
+        .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
+        .unwrap_or(canon_path);
+    let resolved = checkout_root.to_string_lossy().into_owned();
     let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
     stripped
         .replace('\\', "/")
@@ -1074,8 +1172,199 @@ pub fn canonical_repo_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// H16-03: Crash-safe same-directory atomic file replacement (`temp` + `sync_all` + atomic replace),
-/// guaranteeing operational config / cache files are NEVER left truncated on write failure!
+/// H17-02 + H17-05 + C17-CL-L02: Parses `git status --porcelain=v1 -z -uall` NUL-delimited output
+/// faithfully without ever splitting on `" -> "` or mangling quoted/spaced/unicode filenames.
+/// Properly consumes the trailing source-path token on rename (`R`) and copy (`C`) records.
+pub fn parse_git_porcelain_z(stdout: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < stdout.len() {
+        let Some(rel_nul) = stdout[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let entry = &stdout[i..i + rel_nul];
+        i += rel_nul + 1;
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path_str = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if !path_str.is_empty() && seen.insert(path_str.clone()) {
+            out.push(path_str);
+        }
+        // In `-z` porcelain v1 format, rename (`R`) and copy (`C`) entries emit a second
+        // NUL-terminated token containing the original path; consume it so it is never parsed
+        // as a status record.
+        if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+            if let Some(orig_nul) = stdout[i..].iter().position(|&b| b == 0) {
+                i += orig_nul + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// H17-05: Runs `git status --porcelain=v1 -z -uall` and returns all observed dirty/untracked
+/// repo-relative paths without silent truncation (for telemetry & collision radar).
+pub fn collect_git_dirty_paths_z_all(dir: &Path) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .with_context(|| format!("Failed executing git status -z in {}", dir.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("git status --porcelain=v1 -z -uall failed: {}", stderr.trim());
+    }
+    Ok(parse_git_porcelain_z(&out.stdout))
+}
+
+/// H17-02 + H17-05: Runs `git status --porcelain=v1 -z -uall` and fails closed when Git fails
+/// or when dirty file count exceeds `max_files` (ZERO silent truncation!).
+pub fn collect_git_dirty_paths_z(dir: &Path, max_files: usize) -> Result<Vec<String>> {
+    let paths = collect_git_dirty_paths_z_all(dir)?;
+    if paths.len() > max_files {
+        anyhow::bail!(
+            "Dirty file discovery exceeded safety limit ({} > {max_files} files)",
+            paths.len()
+        );
+    }
+    Ok(paths)
+}
+
+/// M17-06: Acquires an OS-enforced exclusive interprocess advisory lock on `lock_path` for the
+/// duration of `f` (`LockFileEx` on Windows, `flock(LOCK_EX)` on Unix), automatically released
+/// by the kernel on handle close or process crash.
+pub fn with_file_lock<T>(lock_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts
+        .open(lock_path)
+        .with_context(|| format!("Failed opening interprocess lock {}", lock_path.display()))?;
+
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut std::ffi::c_void,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LockFileEx(
+                h_file: *mut std::ffi::c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+            fn UnlockFileEx(
+                h_file: *mut std::ffi::c_void,
+                dw_reserved: u32,
+                n_number_of_bytes_to_unlock_low: u32,
+                n_number_of_bytes_to_unlock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+        let handle = lock_file.as_raw_handle();
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let ok = unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) };
+        if ok == 0 {
+            return Err(anyhow::anyhow!(
+                "LockFileEx failed on {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        struct WinLockGuard(std::fs::File);
+        impl Drop for WinLockGuard {
+            fn drop(&mut self) {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: std::ptr::null_mut(),
+                };
+                unsafe {
+                    UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut ov);
+                }
+            }
+        }
+        WinLockGuard(lock_file)
+    };
+
+    #[cfg(unix)]
+    let _guard = {
+        use std::os::unix::io::AsRawFd;
+        let fd = lock_file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!(
+                "flock(LOCK_EX) failed on {}: {err}",
+                lock_path.display()
+            ));
+        }
+        struct UnixLockGuard(std::fs::File);
+        impl Drop for UnixLockGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+        UnixLockGuard(lock_file)
+    };
+
+    f()
+}
+
+/// M17-06: Locks the operational config file across processes (`config.toml.lock`).
+/// In `cfg!(test)`, skips touching operational paths (tests use `with_file_lock` on temp paths).
+pub fn with_config_file_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if cfg!(test) {
+        return f();
+    }
+    let cfg_path = EquinoxConfig::config_path();
+    let lock_path = cfg_path.with_extension("toml.lock");
+    with_file_lock(&lock_path, f)
+}
+
+/// H16-03 + H17-06: Crash-safe same-directory atomic file replacement (`temp` + restrictive mode +
+/// `sync_all` + atomic replace), guaranteeing operational config / cache files are NEVER left
+/// truncated on write failure and NEVER widened past `0600` on Unix!
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1090,11 +1379,29 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = parent.join(tmp_name);
+    #[cfg(unix)]
+    let target_mode: u32 = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.permissions().mode() & 0o777) & 0o600)
+            .filter(|&m| (m & 0o200) != 0)
+            .unwrap_or(0o600)
+    };
     let write_res = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(target_mode);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(target_mode))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -1151,4 +1458,45 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle18_porcelain_z_and_git_toplevel_checkout_grouping() {
+        // H17-05 + C17-CL-L02: NUL-delimited porcelain parser handles renames, spaces, and literal ` -> ` in filenames!
+        let sample = b"R  src/new -> name.ts\0src/old.ts\0?? nested/dir/file with spaces.rs\0M  plain -> arrow.md\0";
+        let parsed = parse_git_porcelain_z(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                "src/new -> name.ts".to_string(),
+                "nested/dir/file with spaces.rs".to_string(),
+                "plain -> arrow.md".to_string(),
+            ]
+        );
+
+        // H17-05: Two sibling subdirectories of one Git checkout share the exact same canonical_repo_key!
+        let base = std::env::temp_dir().join(format!("eq_c18_git_{}", uuid::Uuid::new_v4().simple()));
+        let sub_a = base.join("web");
+        let sub_b = base.join("src").join("nested");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let init = Command::new("git").arg("-C").arg(&base).args(["init", "-q"]).output().unwrap();
+        assert!(init.status.success());
+        let k_root = canonical_repo_key(&base.to_string_lossy());
+        let k_a = canonical_repo_key(&sub_a.to_string_lossy());
+        let k_b = canonical_repo_key(&sub_b.to_string_lossy());
+        assert_eq!(k_root, k_a);
+        assert_eq!(k_root, k_b);
+
+        // M17-06: Interprocess file lock helper works cleanly on temp path
+        let lock_p = base.join("test.toml.lock");
+        let locked_val = with_file_lock(&lock_p, || Ok(42usize)).unwrap();
+        assert_eq!(locked_val, 42);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1452,6 +1452,7 @@ mod tests {
             quality_score: 0,
             audit_report: None,
             verified_patch_sha256: None,
+            failure_category: None,
             created_at: now.clone(),
             started_at: Some(now.clone()),
             finished_at: None,
