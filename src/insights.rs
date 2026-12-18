@@ -3811,6 +3811,7 @@ mod tests {
             subject: "Coordenação de escopo".into(),
             body: "Vamos dividir a frente e arquivos reservados".into(),
             kind: crate::db::AgentMessageKind::Coordination,
+            session_outcome: None,
             status: "unread".into(),
             created_at: now.to_rfc3339(),
         })
@@ -3940,6 +3941,7 @@ mod tests {
                 subject: "Scope split".into(),
                 body: "Claude owns backend, Codex owns tests".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -3963,6 +3965,7 @@ mod tests {
                 subject: "Handoff".into(),
                 body: "Passing baton for UI polish".into(),
                 kind: crate::db::AgentMessageKind::Handoff,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4012,6 +4015,7 @@ mod tests {
                     subject: "handoff".into(),
                     body: "explicit coordination".into(),
                     kind: crate::db::AgentMessageKind::Coordination,
+                    session_outcome: None,
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })
@@ -4064,6 +4068,7 @@ mod tests {
                 subject: "coord".into(),
                 body: "subdir should fail".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4083,6 +4088,7 @@ mod tests {
                 subject: "coord".into(),
                 body: "exact root succeeds".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4107,6 +4113,7 @@ mod tests {
                 subject: "coord".into(),
                 body: "coordinating backslash checkout only".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4152,6 +4159,7 @@ mod tests {
                 subject: "coord".into(),
                 body: "coordinating /repos/global only".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4184,6 +4192,7 @@ mod tests {
                 subject: "coord".into(),
                 body: "whitespace padded target rejected".into(),
                 kind: crate::db::AgentMessageKind::Coordination,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: now.to_rfc3339(),
             })
@@ -4247,6 +4256,7 @@ mod tests {
                     subject: (*subj).into(),
                     body: (*body).into(),
                     kind: crate::db::AgentMessageKind::parse(raw_kind),
+                    session_outcome: None,
                     status: "unread".into(),
                     created_at: now.to_rfc3339(),
                 })

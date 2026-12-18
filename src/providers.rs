@@ -726,23 +726,69 @@ async fn run_claude_arena_prompt(
         })
 }
 
-pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
-    let val: serde_json::Value = serde_json::from_str(stdout.trim())
-        .or_else(|_| {
-            stdout
-                .lines()
-                .rev()
-                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-                .ok_or_else(|| anyhow!("Saída JSON inválida do Claude CLI"))
-        })?;
-
-    if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-        let msg = val
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Erro retornado pelo Claude CLI");
-        return Err(anyhow!("{msg}"));
+fn extract_claude_json_objects(stdout: &str) -> Vec<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(arr) = val.as_array() {
+            return arr.iter().filter(|v| v.is_object()).cloned().collect();
+        }
+        if val.is_object() {
+            return vec![val];
+        }
+    }
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter(|v| v.is_object())
+        .collect()
+}
+
+fn find_claude_explicit_error(objs: &[serde_json::Value]) -> Option<String> {
+    for val in objs {
+        if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+            let msg = val
+                .get("result")
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Erro retornado pelo Claude CLI");
+            return Some(msg.to_string());
+        }
+        if val.get("type").and_then(|v| v.as_str()) == Some("error") {
+            let msg = val
+                .get("message")
+                .or_else(|| val.pointer("/error/message"))
+                .or_else(|| val.get("result"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Erro retornado pelo Claude CLI");
+            return Some(msg.to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_claude_json_output(stdout: &str, wall_ms: u64) -> Result<CloudPromptResult> {
+    let objs = extract_claude_json_objects(stdout);
+    if objs.is_empty() {
+        return Err(anyhow!("Saída JSON inválida do Claude CLI"));
+    }
+    // M34-05: Scan ALL JSON objects for explicit errors FIRST so trailing metadata lines
+    // (e.g. `{"session_id":"..."}`) can NEVER conceal an earlier `{"is_error":true,...}`!
+    if let Some(err_msg) = find_claude_explicit_error(&objs) {
+        return Err(anyhow!("{err_msg}"));
+    }
+    // M34-05: Require a valid Claude result envelope (`result` string or `type=="result"`) rather
+    // than accepting an arbitrary trailing metadata JSON line as an empty successful completion!
+    let val = objs
+        .iter()
+        .rev()
+        .find(|v| {
+            v.get("result").and_then(|r| r.as_str()).is_some()
+                || v.get("type").and_then(|t| t.as_str()) == Some("result")
+        })
+        .ok_or_else(|| anyhow!("Saída JSON do Claude CLI sem envelope `result` válido"))?;
 
     let content = val
         .get("result")
@@ -1005,7 +1051,7 @@ pub fn launch_autonomous_provider_process(
     prompt: &str,
 ) -> Result<LaunchedAutonomousProcess> {
     let repo_dir = std::path::Path::new(repo_path);
-    if repo_path.trim().is_empty() || !repo_dir.is_absolute() || !repo_dir.is_dir() {
+    if repo_path.trim().is_empty() || !crate::config::validate_checkout_git_integrity(repo_dir) {
         return Err(anyhow::Error::new(PreLaunchError(format!(
             "Diretório de checkout ausente ou inválido (`{repo_path}`) — execução autônoma abortada."
         ))));
@@ -1180,38 +1226,28 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     format_diag(stdout)
                 ));
             }
+            let objs = extract_claude_json_objects(stdout);
+            // M34-05 + L34-02: Always surface any explicit JSON error across ALL lines AND preserve
+            // shared exit-code/stderr diagnostics!
+            if let Some(explicit_err) = find_claude_explicit_error(&objs) {
+                return Err(anyhow!(
+                    "Claude retornou erro explícito ({explicit_err}; {})",
+                    format_diag(stdout)
+                ));
+            }
             match parse_claude_json_output(stdout, 1000) {
                 Ok(parsed) => {
                     if !ok {
                         return Err(anyhow!("Claude falhou ({})", format_diag(&parsed.content)));
                     }
-                    let sid = serde_json::from_str::<serde_json::Value>(stdout.trim())
-                        .or_else(|_| {
-                            stdout
-                                .lines()
-                                .rev()
-                                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-                                .ok_or_else(|| anyhow!("no json"))
-                        })
-                        .ok()
-                        .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from));
+                    let sid = objs.iter().rev().find_map(|v| {
+                        v.get("session_id")
+                            .and_then(|s| s.as_str())
+                            .map(String::from)
+                    });
                     Ok((parsed.content, sid))
                 }
-                Err(parse_err) => {
-                    let explicit_json_error = serde_json::from_str::<serde_json::Value>(stdout.trim())
-                        .or_else(|_| {
-                            stdout
-                                .lines()
-                                .rev()
-                                .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-                                .ok_or_else(|| anyhow!("no json"))
-                        })
-                        .ok()
-                        .and_then(|v| v.get("is_error").and_then(|b| b.as_bool()))
-                        == Some(true);
-                    if explicit_json_error {
-                        return Err(anyhow!("Claude retornou is_error=true: {parse_err}"));
-                    }
+                Err(_) => {
                     if !ok {
                         return Err(anyhow!("Claude falhou ({})", format_diag(stdout)));
                     }
@@ -1240,14 +1276,16 @@ pub(crate) fn classify_autonomous_cli_outcome(
                     None
                 }
             });
-            if !ok || stdin_err.is_some() {
-                return Err(anyhow!("Codex falhou ({})", format_diag(&parsed.content)));
-            }
-            if let Some(stream_err) = explicit_stream_err {
-                return Err(anyhow!(
-                    "Codex retornou erro no stream ({stream_err}; {})",
-                    format_diag(&parsed.content)
-                ));
+            // L34-02: Include parsed stream error alongside exit status, stderr, and partial output
+            // so error-only JSONL streams with empty stderr NEVER lose their actual failure reason!
+            if !ok || stdin_err.is_some() || explicit_stream_err.is_some() {
+                return match explicit_stream_err {
+                    Some(stream_err) => Err(anyhow!(
+                        "Codex falhou ({stream_err}; {})",
+                        format_diag(&parsed.content)
+                    )),
+                    None => Err(anyhow!("Codex falhou ({})", format_diag(&parsed.content))),
+                };
             }
             Ok((parsed.content, tid))
         }

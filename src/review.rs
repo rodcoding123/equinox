@@ -1980,6 +1980,7 @@ pub async fn generate_adversarial_council_review(
                 body,
                 thread_id: format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8]),
                 kind: crate::db::AgentMessageKind::Note,
+                session_outcome: None,
                 status: "unread".to_string(),
                 created_at: Utc::now().to_rfc3339(),
             };
@@ -2054,6 +2055,7 @@ pub fn request_fix_from_review_card(
         body,
         thread_id: format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8]),
         kind: crate::db::AgentMessageKind::Note,
+        session_outcome: None,
         status: "unread".to_string(),
         created_at: Utc::now().to_rfc3339(),
     };

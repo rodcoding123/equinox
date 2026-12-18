@@ -923,6 +923,7 @@ pub fn apply_ask_providers_for_quota(
                 body,
                 thread_id: id,
                 kind: crate::db::AgentMessageKind::Note,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: Utc::now().to_rfc3339(),
             });

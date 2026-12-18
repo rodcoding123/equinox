@@ -63,6 +63,10 @@ pub struct SendAgentMsgReq {
     /// Explicit structured message kind: `Note` (default) | `Coordination` | `Handoff`.
     #[serde(default)]
     pub kind: Option<crate::db::AgentMessageKind>,
+    /// M34-01: Explicit structured session outcome (`progress` | `blocked` | `succeeded` | `failed`).
+    /// Only terminal outcomes (`succeeded` | `failed`) complete active `antigravity_queue` sessions!
+    #[serde(default)]
+    pub session_outcome: Option<crate::db::AgentMessageOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +447,7 @@ pub fn send_agent_message(
             .map(String::from)
             .unwrap_or_else(|| format!("thr_{}", &Uuid::new_v4().simple().to_string()[..8])),
         kind: norm_kind,
+        session_outcome: req.session_outcome,
         status: "unread".into(),
         created_at: Utc::now().to_rfc3339(),
     };
@@ -457,14 +462,16 @@ pub fn send_agent_message(
             &msg.project,
             Some(&msg.thread_id),
         );
-        // M33-03: Automatically complete active `antigravity_queue` sessions on verified,
-        // checkout-matched peer reply so dispatched relay slots never stay wedged!
+        // M33-03 + M34-01 + M34-04: Complete active `antigravity_queue` sessions ONLY when the
+        // reply carries an explicit terminal `session_outcome` (`succeeded` | `failed`) from a
+        // verified canonical peer provider on the matching checkout!
         if db
             .complete_relay_session_on_verified_reply(
                 &msg.from_provider,
                 &msg.to_provider,
                 &msg.project,
                 &msg.thread_id,
+                msg.session_outcome,
                 &format!("Concluído via resposta inbox: {}", msg.subject),
                 &msg.created_at,
             )

@@ -1179,14 +1179,20 @@ pub fn usd_cents(v: f64) -> i64 {
 }
 
 fn is_worktree_container_dir(dir: &Path) -> bool {
-    let name = dir
+    let Some(name) = dir
         .file_name()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(name.as_deref(), Some(".worktrees")) {
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if matches!(name.as_str(), ".worktrees" | ".equinox-worktrees")
+        || name.ends_with("-worktrees")
+        || name.ends_with("_worktrees")
+    {
         return true;
     }
-    if name.as_deref() == Some("worktrees") {
+    if name == "worktrees" {
         if let Some(parent_name) = dir
             .parent()
             .and_then(|p| p.file_name())
@@ -1202,6 +1208,35 @@ fn is_worktree_container_dir(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// H34-01: Returns `true` when `path` sits inside a recognized Git worktree container directory
+/// (e.g. `.equinox-worktrees`, `.claude/worktrees`, `.worktrees`, `.git/worktrees`).
+pub fn is_inside_worktree_container(path: &Path) -> bool {
+    let mut cur = path.to_path_buf();
+    for _ in 0..32 {
+        if !cur.pop() {
+            break;
+        }
+        if is_worktree_container_dir(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// H34-01: Distinguishes invalidated worktrees (inside a worktree container whose `.git` marker
+/// disappeared) from ordinary non-Git directories! Returns `true` ONLY when `path` is an existing
+/// absolute directory AND, if inside a worktree container, still has an intact Git root inside
+/// that container.
+pub fn validate_checkout_git_integrity(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_dir() {
+        return false;
+    }
+    if is_inside_worktree_container(path) {
+        return resolve_git_toplevel_path(path).is_some();
+    }
+    true
 }
 
 /// H17-05 + H32-01 + H33-02: Fast, subprocess-free checkout root resolver (supports both main

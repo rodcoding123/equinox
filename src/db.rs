@@ -291,6 +291,68 @@ impl<'de> Deserialize<'de> for AgentMessageKind {
     }
 }
 
+/// M34-01: Explicit structured session outcome carried by peer replies so progress/blocked
+/// updates NEVER prematurely complete or release an active `antigravity_queue` reservation!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMessageOutcome {
+    Progress,
+    Blocked,
+    Succeeded,
+    Failed,
+}
+
+impl AgentMessageOutcome {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "progress" => Some(Self::Progress),
+            "blocked" => Some(Self::Blocked),
+            "succeeded" | "completed" | "done" => Some(Self::Succeeded),
+            "failed" | "error" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Progress => "progress",
+            Self::Blocked => "blocked",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl Serialize for AgentMessageOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentMessageOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Invalid session_outcome `{s}` (expected progress|blocked|succeeded|failed)"
+            ))
+        })
+    }
+}
+
+/// M34-04: Exact canonical provider identity normalizer using an explicit allowlist ONLY (NEVER
+/// substring matching, so arbitrary labels like `"not-codex"` or `"openai-observer"` can NEVER
+/// spoof a canonical provider identity in lifecycle or acknowledgement decisions!).
+pub fn canonical_peer_provider(p: &str) -> Option<&'static str> {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude_code" => Some("claude"),
+        "codex" | "openai" => Some("codex"),
+        "gemini" | "antigravity" | "agy" => Some("gemini"),
+        "dashboard" => Some("dashboard"),
+        "local" | "local_gpu" => Some("local"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub id: String,
@@ -305,8 +367,24 @@ pub struct AgentMessage {
     /// ordinary `Note` messages never suppress concurrent-edit collision alerts.
     #[serde(default)]
     pub kind: AgentMessageKind,
+    /// M34-01: Optional structured session outcome (`progress` | `blocked` | `succeeded` | `failed`).
+    /// Only explicit terminal outcomes (`succeeded` | `failed`) complete active relay sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_outcome: Option<AgentMessageOutcome>,
     pub status: String, // "unread" | "read" | "ack"
     pub created_at: String,
+}
+
+/// M34-02 + M34-03: Returned by `expire_stale_spawned_session_atomic` when a live session actually
+/// expired inside SQLite, carrying any revoked uncollected `delivered_msg_ids` for retry recovery.
+#[derive(Debug, Clone)]
+pub struct ExpiredSpawnedSession {
+    pub id: String,
+    pub mode: String,
+    pub prior_status: String,
+    pub target_provider: String,
+    pub repo_path: String,
+    pub revoked_msg_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -932,6 +1010,7 @@ impl Db {
                 body TEXT NOT NULL,
                 thread_id TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'note',
+                session_outcome TEXT,
                 status TEXT NOT NULL DEFAULT 'unread',
                 created_at TEXT NOT NULL
             );
@@ -954,7 +1033,8 @@ impl Db {
                 started_at TEXT,
                 finished_at TEXT,
                 delivered_msg_ids TEXT NOT NULL DEFAULT '[]',
-                delivery_trusted INTEGER NOT NULL DEFAULT 0
+                delivery_trusted INTEGER NOT NULL DEFAULT 0,
+                state_updated_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -1151,8 +1231,10 @@ impl Db {
             "ALTER TABLE events ADD COLUMN work_order_id TEXT",
             "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
+            "ALTER TABLE agent_messages ADD COLUMN session_outcome TEXT",
             "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -3185,9 +3267,10 @@ impl Db {
 
     pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let outcome_str = msg.session_outcome.map(|o| o.as_str());
         conn.execute(
-            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO agent_messages (id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 msg.id,
                 msg.from_provider,
@@ -3197,6 +3280,7 @@ impl Db {
                 msg.body,
                 msg.thread_id,
                 msg.kind.as_str(),
+                outcome_str,
                 msg.status,
                 msg.created_at
             ],
@@ -3206,6 +3290,7 @@ impl Db {
 
     fn row_to_agent_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
         let raw_kind: String = r.get(7)?;
+        let raw_outcome: Option<String> = r.get(8).unwrap_or(None);
         Ok(AgentMessage {
             id: r.get(0)?,
             from_provider: r.get(1)?,
@@ -3215,8 +3300,9 @@ impl Db {
             body: r.get(5)?,
             thread_id: r.get(6)?,
             kind: AgentMessageKind::parse(&raw_kind),
-            status: r.get(8)?,
-            created_at: r.get(9)?,
+            session_outcome: raw_outcome.as_deref().and_then(AgentMessageOutcome::parse),
+            status: r.get(9)?,
+            created_at: r.get(10)?,
         })
     }
 
@@ -3235,7 +3321,7 @@ impl Db {
         let rows: Vec<AgentMessage> = match (unread_only, tf) {
             (true, Some(target)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE status = 'unread'
                        AND (LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all')
@@ -3247,7 +3333,7 @@ impl Db {
             }
             (true, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE status = 'unread'
                      ORDER BY created_at DESC LIMIT ?1",
@@ -3258,7 +3344,7 @@ impl Db {
             }
             (false, Some(target)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      WHERE LOWER(to_provider) = ?1 OR LOWER(to_provider) = 'all'
                      ORDER BY created_at DESC LIMIT ?2",
@@ -3269,7 +3355,7 @@ impl Db {
             }
             (false, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+                    "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
                      FROM agent_messages
                      ORDER BY created_at DESC LIMIT ?1",
                 )?;
@@ -3287,7 +3373,7 @@ impl Db {
     pub fn list_unread_agent_messages_since(&self, since_iso: &str) -> Result<Vec<AgentMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, status, created_at
+            "SELECT id, from_provider, to_provider, project, subject, body, thread_id, kind, session_outcome, status, created_at
              FROM agent_messages
              WHERE status = 'unread' AND created_at >= ?1
              ORDER BY created_at ASC, id ASC",
@@ -3327,21 +3413,6 @@ impl Db {
             .get(..4)
             .map(|prefix| prefix.eq_ignore_ascii_case(b"ses_"))
             .unwrap_or(false)
-    }
-
-    fn norm_session_provider(p: &str) -> String {
-        let l = p.trim().to_ascii_lowercase();
-        if l.contains("claude") {
-            "claude".into()
-        } else if l.contains("codex") || l.contains("openai") {
-            "codex".into()
-        } else if l.contains("gemini") || l.contains("antigravity") || l.contains("agy") {
-            "gemini".into()
-        } else if l.contains("local") {
-            "local".into()
-        } else {
-            l
-        }
     }
 
     fn classify_session_ack_scope_conn(
@@ -3394,8 +3465,13 @@ impl Db {
         } else {
             String::new()
         };
-        let target_matches =
-            Self::norm_session_provider(&target_prov) == Self::norm_session_provider(replier);
+        let target_matches = match (
+            canonical_peer_provider(&target_prov),
+            canonical_peer_provider(replier),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
         let checkout_matches = !sess_canon.is_empty() && reply_is_path && reply_canon == sess_canon;
         if target_matches && checkout_matches && !ids.is_empty() {
             SessionAckScope::DeliveredIds(ids)
@@ -3514,12 +3590,13 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
+        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
         conn.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, state_updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 s.id,
                 s.target_provider,
@@ -3538,7 +3615,8 @@ impl Db {
                 s.started_at,
                 s.finished_at,
                 delivered_json,
-                trusted
+                trusted,
+                state_ts
             ],
         )?;
         Ok(())
@@ -3579,12 +3657,13 @@ impl Db {
         }
         let delivered_json = serde_json::to_string(&s.delivered_msg_ids).unwrap_or_else(|_| "[]".into());
         let trusted: i64 = if s.delivery_trusted { 1 } else { 0 };
+        let state_ts = s.started_at.as_deref().unwrap_or(&s.created_at);
         tx.execute(
             "INSERT INTO spawned_sessions (
                 id, target_provider, requested_by, model, repo_path, project, title, prompt,
                 mode, status, external_session_id, output_summary, error,
-                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                created_at, started_at, finished_at, delivered_msg_ids, delivery_trusted, state_updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 s.id,
                 s.target_provider,
@@ -3603,7 +3682,8 @@ impl Db {
                 s.started_at,
                 s.finished_at,
                 delivered_json,
-                trusted
+                trusted,
+                state_ts
             ],
         )?;
         tx.commit()?;
@@ -3704,7 +3784,7 @@ impl Db {
         tx.execute(
             "UPDATE spawned_sessions
              SET status = 'failed', output_summary = ?2, error = ?3, finished_at = ?4,
-                 delivered_msg_ids = '[]', delivery_trusted = 0
+                 delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?4
              WHERE id = ?1",
             params![cur.id, cur.output_summary, cur.error, cur.finished_at],
         )?;
@@ -3712,26 +3792,44 @@ impl Db {
         Ok(cur)
     }
 
-    /// M33-03: Completes an active `antigravity_queue` session (`queued` / `dispatched_to_app` /
-    /// `running`) when the target provider sends a verified, checkout-matched non-synthetic reply
-    /// referencing that session's `thread_id`, preventing abandoned relay reservations from wedging
-    /// the checkout! Never alters daemon-managed `cli_autonomous` or `local_worker` sessions.
+    /// M33-03 + M34-01 + M34-04: Completes an active `antigravity_queue` session (`queued` /
+    /// `dispatched_to_app` / `running`) ONLY when a verified canonical peer provider sends a
+    /// checkout-matched non-synthetic reply carrying an EXPLICIT terminal `session_outcome`
+    /// (`Succeeded` -> `'succeeded'`, `Failed` -> `'failed'`).
+    /// Progress, blocked, and untagged replies (`None` | `Progress` | `Blocked`) NEVER prematurely
+    /// release the reservation!
     pub fn complete_relay_session_on_verified_reply(
         &self,
         replier: &str,
         recipient: &str,
         project: &str,
         thread_id: &str,
+        session_outcome: Option<AgentMessageOutcome>,
         summary: &str,
         reply_at_iso: &str,
     ) -> Result<bool> {
+        let terminal_status = match session_outcome {
+            Some(AgentMessageOutcome::Succeeded) => "succeeded",
+            Some(AgentMessageOutcome::Failed) => "failed",
+            None | Some(AgentMessageOutcome::Progress) | Some(AgentMessageOutcome::Blocked) => {
+                return Ok(false);
+            }
+        };
         let tid = thread_id.trim();
         if tid.is_empty() || !Self::is_session_shaped_thread_id(tid) {
             return Ok(false);
         }
-        let r_from = Self::norm_session_provider(replier);
-        let r_to = Self::norm_session_provider(recipient);
-        if r_from.is_empty() || r_to.is_empty() || r_from == r_to || r_to == "all" {
+        // M34-04: Exact canonical provider allowlist (NO substring matching!).
+        let Some(r_from) = canonical_peer_provider(replier) else {
+            return Ok(false);
+        };
+        let Some(r_to) = canonical_peer_provider(recipient) else {
+            return Ok(false);
+        };
+        if !matches!(r_from, "claude" | "codex" | "gemini")
+            || !matches!(r_to, "claude" | "codex" | "gemini" | "dashboard")
+            || r_from == r_to
+        {
             return Ok(false);
         }
         let reply_is_path = project.contains('/') || project.contains('\\');
@@ -3767,9 +3865,9 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         }
-        let target_matches = Self::norm_session_provider(&cur.target_provider) == r_from;
+        let target_matches = canonical_peer_provider(&cur.target_provider) == Some(r_from);
         let requester_matches = cur.requested_by.trim().is_empty()
-            || Self::norm_session_provider(&cur.requested_by) == r_to;
+            || canonical_peer_provider(&cur.requested_by) == Some(r_to);
         let sess_canon = crate::config::canonical_repo_key(&cur.repo_path);
         let checkout_matches = !sess_canon.is_empty() && reply_canon == sess_canon;
         let reply_not_older = match (
@@ -3788,24 +3886,140 @@ impl Db {
         let out_summary = if clean_summary.is_empty() {
             cur.output_summary.clone()
         } else {
-            Some(clean_summary)
+            Some(clean_summary.clone())
+        };
+        let err_val = if terminal_status == "failed" {
+            Some(if clean_summary.is_empty() {
+                "Sessão reportou falha via inbox.".to_string()
+            } else {
+                clean_summary
+            })
+        } else {
+            None
         };
         tx.execute(
             "UPDATE spawned_sessions
-             SET status = 'succeeded', output_summary = ?2, finished_at = ?3
+             SET status = ?2, output_summary = ?3, error = ?4, finished_at = ?5, state_updated_at = ?5
              WHERE id = ?1",
-            params![cur.id, out_summary, reply_at_iso],
+            params![cur.id, terminal_status, out_summary, err_val, reply_at_iso],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// M32-05 + M33-02 + CL-L33-01 + CL-L33-02: Atomically validates execution ownership and
-    /// monotonic forward-only session lifecycle transitions inside one SQLite `BEGIN IMMEDIATE`
-    /// transaction. Because `is_legal_session_transition` strictly forbids every terminal/non-active
-    /// -> active transition, active-session uniqueness established at insertion is preserved
-    /// inductively without dead re-activation branches.
-    pub fn transition_spawned_session_atomic(
+    /// M34-02 + M34-03: Evaluates stale timeout eligibility AND applies terminal `failed` transition
+    /// inside ONE SQLite `BEGIN IMMEDIATE` transaction using live state & state-specific timestamps
+    /// (`state_updated_at`). If the session was still uncollected (`queued`), atomically revokes
+    /// `delivery_trusted = 0` and clears `delivered_msg_ids = '[]'`, returning the revoked IDs so
+    /// the watchdog restores full retry eligibility!
+    pub fn expire_stale_spawned_session_atomic(
+        &self,
+        id: &str,
+        now_utc: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<ExpiredSpawnedSession>> {
+        let now_iso = now_utc.to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row_opt: Option<(String, String, String, String, String, Option<String>, Option<String>, String)> = tx
+            .query_row(
+                "SELECT mode, status, target_provider, repo_path, created_at, started_at,
+                        state_updated_at, COALESCE(delivered_msg_ids, '[]')
+                 FROM spawned_sessions WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((mode, live_status, target_provider, repo_path, created_at, started_at, state_updated_at, delivered_raw)) =
+            row_opt
+        else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+
+        let (max_age_secs, ref_ts, timeout_msg) = match live_status.as_str() {
+            "running" => (
+                1500i64,
+                state_updated_at
+                    .as_deref()
+                    .or(started_at.as_deref())
+                    .unwrap_or(created_at.as_str()),
+                "Timeout proativo do Watchdog (>25m sem retorno).",
+            ),
+            "dispatched_to_app" => (
+                2700i64,
+                state_updated_at
+                    .as_deref()
+                    .or(started_at.as_deref())
+                    .unwrap_or(created_at.as_str()),
+                "Timeout proativo do Watchdog (>45m em `dispatched_to_app` sem conclusão).",
+            ),
+            "queued" => (
+                3600i64,
+                state_updated_at.as_deref().unwrap_or(created_at.as_str()),
+                "Timeout proativo do Watchdog (>60m na fila sem coleta do Relay).",
+            ),
+            _ => {
+                tx.rollback()?;
+                return Ok(None);
+            }
+        };
+        let age_secs = chrono::DateTime::parse_from_rfc3339(ref_ts)
+            .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_seconds())
+            .unwrap_or(0);
+        if age_secs <= max_age_secs {
+            tx.rollback()?;
+            return Ok(None);
+        }
+
+        let is_uncollected_queue = live_status == "queued";
+        let revoked_msg_ids: Vec<String> = if is_uncollected_queue {
+            serde_json::from_str(&delivered_raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if is_uncollected_queue {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = 'failed', error = ?2, finished_at = ?3, state_updated_at = ?3,
+                     delivered_msg_ids = '[]', delivery_trusted = 0
+                 WHERE id = ?1",
+                params![id, timeout_msg, now_iso],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = 'failed', error = ?2, finished_at = ?3, state_updated_at = ?3
+                 WHERE id = ?1",
+                params![id, timeout_msg, now_iso],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(ExpiredSpawnedSession {
+            id: id.to_string(),
+            mode,
+            prior_status: live_status,
+            target_provider,
+            repo_path,
+            revoked_msg_ids,
+        }))
+    }
+
+    /// M32-05 + M33-02 + M34-02 + M34-03 + CL-L33-01..02: Atomically validates execution ownership,
+    /// monotonic forward-only transitions, state-specific `state_updated_at` timestamps, AND revokes
+    /// undelivered authority if an uncollected `queued` session fails directly (`queued -> failed`).
+    pub fn transition_spawned_session_with_revoked(
         &self,
         id: &str,
         next_status_raw: &str,
@@ -3814,7 +4028,7 @@ impl Db {
         error: Option<String>,
         now_iso: &str,
         actor: SessionTransitionActor,
-    ) -> std::result::Result<SpawnedSession, SessionTransitionError> {
+    ) -> std::result::Result<(SpawnedSession, Vec<String>), SessionTransitionError> {
         let next_status = next_status_raw.trim().to_ascii_lowercase();
         if !matches!(
             next_status.as_str(),
@@ -3859,6 +4073,17 @@ impl Db {
             });
         }
 
+        let status_changed = cur.status != next_status;
+        let failed_before_collection = cur.status == "queued" && next_status == "failed";
+        let revoked_ids = if failed_before_collection {
+            let ids = cur.delivered_msg_ids.clone();
+            cur.delivered_msg_ids.clear();
+            cur.delivery_trusted = false;
+            ids
+        } else {
+            Vec::new()
+        };
+
         cur.status = next_status;
         if let Some(ext) = external_session_id {
             cur.external_session_id = Some(ext);
@@ -3877,23 +4102,82 @@ impl Db {
             cur.started_at = Some(now_iso.to_string());
         }
 
-        tx.execute(
-            "UPDATE spawned_sessions
-             SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
-                 started_at = ?6, finished_at = ?7
-             WHERE id = ?1",
-            params![
-                cur.id,
-                cur.status,
-                cur.external_session_id,
-                cur.output_summary,
-                cur.error,
-                cur.started_at,
-                cur.finished_at
-            ],
-        )?;
+        if failed_before_collection {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                     started_at = ?6, finished_at = ?7,
+                     delivered_msg_ids = '[]', delivery_trusted = 0, state_updated_at = ?8
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.status,
+                    cur.external_session_id,
+                    cur.output_summary,
+                    cur.error,
+                    cur.started_at,
+                    cur.finished_at,
+                    now_iso
+                ],
+            )?;
+        } else if status_changed {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                     started_at = ?6, finished_at = ?7, state_updated_at = ?8
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.status,
+                    cur.external_session_id,
+                    cur.output_summary,
+                    cur.error,
+                    cur.started_at,
+                    cur.finished_at,
+                    now_iso
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE spawned_sessions
+                 SET status = ?2, external_session_id = ?3, output_summary = ?4, error = ?5,
+                     started_at = ?6, finished_at = ?7
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.status,
+                    cur.external_session_id,
+                    cur.output_summary,
+                    cur.error,
+                    cur.started_at,
+                    cur.finished_at
+                ],
+            )?;
+        }
         tx.commit()?;
-        Ok(cur)
+        Ok((cur, revoked_ids))
+    }
+
+    pub fn transition_spawned_session_atomic(
+        &self,
+        id: &str,
+        next_status_raw: &str,
+        external_session_id: Option<String>,
+        output_summary: Option<String>,
+        error: Option<String>,
+        now_iso: &str,
+        actor: SessionTransitionActor,
+    ) -> std::result::Result<SpawnedSession, SessionTransitionError> {
+        self.transition_spawned_session_with_revoked(
+            id,
+            next_status_raw,
+            external_session_id,
+            output_summary,
+            error,
+            now_iso,
+            actor,
+        )
+        .map(|(sess, _)| sess)
     }
 
     fn row_to_spawned_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpawnedSession> {

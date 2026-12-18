@@ -495,6 +495,7 @@ pub async fn run_patrol_once(
                     body: whisper_pt.clone(),
                     thread_id: msg_id,
                     kind: crate::db::AgentMessageKind::Note,
+                    session_outcome: None,
                     status: "unread".into(),
                     created_at: Utc::now().to_rfc3339(),
                 });
@@ -821,6 +822,7 @@ async fn run_next_shadow_stage_for_repo(
                 body: findings.clone(),
                 thread_id: shd_msg_id,
                 kind: crate::db::AgentMessageKind::Note,
+                session_outcome: None,
                 status: "unread".into(),
                 created_at: Utc::now().to_rfc3339(),
             });

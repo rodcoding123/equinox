@@ -669,6 +669,15 @@ async fn dispatch_tool_call(
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .map(crate::db::AgentMessageKind::parse),
+                session_outcome: match args.get("session_outcome").and_then(|v| v.as_str()) {
+                    Some(raw) => Some(crate::db::AgentMessageOutcome::parse(raw).ok_or((
+                        -32602,
+                        format!(
+                            "Invalid `session_outcome` `{raw}` (expected progress|blocked|succeeded|failed)"
+                        ),
+                    ))?),
+                    None => None,
+                },
             };
             let saved = crate::orchestrator::send_agent_message(db, tx, req)
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -1544,6 +1553,11 @@ fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["note", "coordination", "handoff"],
                         "description": "Structured message kind: use 'coordination' or 'handoff' (with exact checkout repo_path in `project`) to declare active cross-AI coordination; defaults to 'note'."
+                    },
+                    "session_outcome": {
+                        "type": "string",
+                        "enum": ["progress", "blocked", "succeeded", "failed"],
+                        "description": "Explicit structured lifecycle outcome for relay sessions: use 'progress' or 'blocked' for intermediate updates (keeps reservation active), and 'succeeded' or 'failed' ONLY when the session reaches its terminal outcome."
                     }
                 },
                 "required": ["from_provider", "to_provider", "subject", "body"]

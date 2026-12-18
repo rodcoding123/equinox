@@ -633,6 +633,7 @@ async fn main() -> Result<()> {
                             body: text,
                             thread_id: None,
                             kind: None,
+                            session_outcome: None,
                         },
                     )?,
                 };
