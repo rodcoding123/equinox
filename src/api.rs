@@ -2138,7 +2138,14 @@ async fn ack_orchestrator_message(
     Path(id): Path<String>,
     Json(body): Json<AckMsgBody>,
 ) -> impl IntoResponse {
-    let st = body.status.as_deref().unwrap_or("ack");
+    let st = body.status.as_deref().unwrap_or("ack").trim();
+    // H47-03: Validate REST message status against explicit allowlist (`unread` | `read` | `ack`).
+    if !matches!(st, "unread" | "read" | "ack") {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            format!("Status de mensagem inválido `{st}` — valores permitidos: `unread`, `read`, `ack`."),
+        );
+    }
     match state.db.mark_agent_message_status_authorized_gen(
         &id,
         st,

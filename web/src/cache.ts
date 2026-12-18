@@ -18,6 +18,7 @@ export function isStaleError(err: unknown): boolean {
 
 const store = new Map<string, Entry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+const inflightForced = new Map<string, Promise<unknown>>();
 const epochs = new Map<string, number>();
 
 export function getCached<T>(key: string): T | null {
@@ -31,18 +32,26 @@ export function setCached<T>(key: string, data: T): void {
 }
 
 export function invalidateCachedPrefix(prefix: string): void {
-  for (const k of new Set([...store.keys(), ...inflight.keys(), ...epochs.keys()])) {
+  for (const k of new Set([
+    ...store.keys(),
+    ...inflight.keys(),
+    ...inflightForced.keys(),
+    ...epochs.keys(),
+  ])) {
     if (k.startsWith(prefix)) {
       epochs.set(k, (epochs.get(k) ?? 0) + 1);
       store.delete(k);
       inflight.delete(k);
+      inflightForced.delete(k);
     }
   }
 }
 
 /**
- * Stale-While-Revalidate deduplicated fetch helper with epoch guard:
- * - Older in-flight responses invalidated mid-flight NEVER overwrite fresh state!
+ * Stale-While-Revalidate deduplicated fetch helper with epoch & forced-in-flight guard (M47-01):
+ * - Non-forced consumers ALWAYS join a pending forced (or in-flight) refresh BEFORE consulting
+ *   cached entries so a forced snapshot can NEVER be superseded by older cached data!
+ * - Older in-flight responses invalidated or superseded mid-flight NEVER overwrite fresh state!
  */
 export async function fetchCached<T>(
   key: string,
@@ -50,15 +59,18 @@ export async function fetchCached<T>(
   opts?: { maxAgeMs?: number; force?: boolean }
 ): Promise<T> {
   const maxAge = opts?.maxAgeMs ?? 25_000;
-  const hit = store.get(key);
-  if (!opts?.force && hit && Date.now() - hit.ts < maxAge) {
-    return hit.data as T;
-  }
-
   if (!opts?.force) {
+    const pendingForced = inflightForced.get(key);
+    if (pendingForced) {
+      return pendingForced as Promise<T>;
+    }
     const running = inflight.get(key);
     if (running) {
       return running as Promise<T>;
+    }
+    const hit = store.get(key);
+    if (hit && Date.now() - hit.ts < maxAge) {
+      return hit.data as T;
     }
   }
 
@@ -75,7 +87,7 @@ export async function fetchCached<T>(
         return data;
       }
       // Request was superseded or invalidated mid-flight: NEVER return stale/invalidated payload!
-      const active = inflight.get(key);
+      const active = inflightForced.get(key) ?? inflight.get(key);
       if (active && active !== p) {
         return active as Promise<T>;
       }
@@ -92,9 +104,15 @@ export async function fetchCached<T>(
       if (inflight.get(key) === p) {
         inflight.delete(key);
       }
+      if (inflightForced.get(key) === p) {
+        inflightForced.delete(key);
+      }
     });
 
   inflight.set(key, p);
+  if (opts?.force) {
+    inflightForced.set(key, p);
+  }
   return p;
 }
 

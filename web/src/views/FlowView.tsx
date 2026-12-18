@@ -285,12 +285,21 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
   const [selectedNode, setSelectedNode] = useState<MissionNode | null>(null);
 
+  // M47-01: Per-resource monotonic ordering guards shared across loadAll, SSE loadTopology,
+  // and refreshWorkOrders so independent writers can NEVER overwrite a newer snapshot!
+  const orchSeqRef = useRef(0);
+  const topoSeqRef = useRef(0);
+  const tasksSeqRef = useRef(0);
+  const woSeqRef = useRef(0);
+
   async function loadTopology(force = false) {
+    const seq = ++topoSeqRef.current;
     try {
       const snap = await fetchCached('topology', () => api.orchestratorTopology(), {
         maxAgeMs: 6_000,
         force,
       });
+      if (seq !== topoSeqRef.current) return;
       setTopology(snap);
     } catch {
       // keep existing snapshot
@@ -298,11 +307,12 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   }
 
   async function refreshWorkOrders(force = false, limit = 30) {
+    const seq = ++woSeqRef.current;
     const wos = await fetchCached('work_orders', () => api.workOrdersList(limit, 0), {
       maxAgeMs: 20_000,
       force,
     }).catch(() => null);
-    if (!wos) return;
+    if (!wos || seq !== woSeqRef.current) return;
     setWorkOrders((prev) => {
       if (prev.length <= wos.items.length || limit > 30) return wos.items;
       const freshById = new Map(wos.items.map((w) => [w.id, w]));
@@ -368,24 +378,35 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
-  const loadAllSeqRef = useRef(0);
-
   async function loadAll(force = false) {
-    const seq = ++loadAllSeqRef.current;
+    const orchSeq = ++orchSeqRef.current;
+    const topoSeq = ++topoSeqRef.current;
     // Keep default Map view strictly <= 2 requests; load runs & routines lazily when opened.
-    const [o, topo] = await Promise.all([
-      fetchCached('orch', () => api.orchestratorOverview(), { maxAgeMs: 20_000, force }).catch(() => null),
-      fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 6_000, force }).catch(() => null),
-    ]);
-    // M46-04: Never let an older overlapping refresh overwrite a newer 409/forced snapshot!
-    if (seq !== loadAllSeqRef.current) return;
-    if (o) setOrch(o);
-    if (topo) setTopology(topo);
+    const orchPromise = fetchCached('orch', () => api.orchestratorOverview(), {
+      maxAgeMs: 20_000,
+      force,
+    })
+      .then((o) => {
+        if (o && orchSeq === orchSeqRef.current) setOrch(o);
+      })
+      .catch(() => {});
+    const topoPromise = fetchCached('topology', () => api.orchestratorTopology(), {
+      maxAgeMs: 6_000,
+      force,
+    })
+      .then((topo) => {
+        if (topo && topoSeq === topoSeqRef.current) setTopology(topo);
+      })
+      .catch(() => {});
+    await Promise.all([orchPromise, topoPromise]);
 
     if (sub === 'automations') {
-      const tsk = await fetchCached('tasks', () => api.tasksList(), { maxAgeMs: 25_000, force }).catch(() => null);
-      if (seq !== loadAllSeqRef.current) return;
-      if (tsk) setTasks(tsk.tasks);
+      const tasksSeq = ++tasksSeqRef.current;
+      const tsk = await fetchCached('tasks', () => api.tasksList(), {
+        maxAgeMs: 25_000,
+        force,
+      }).catch(() => null);
+      if (tsk && tasksSeq === tasksSeqRef.current) setTasks(tsk.tasks);
     } else if (sub === 'runs') {
       await refreshWorkOrders(force, Math.max(30, workOrders.length || 30));
     }
