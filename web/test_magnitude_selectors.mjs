@@ -55,6 +55,8 @@ const {
   mergeInstallJobState,
   reconcileSetupSnapshot,
   reconcileSseInstallJob,
+  isTerminalOrSupersededJob,
+  selectDistinctBlindDuelPair,
   createSetupSyncState,
   applySetupSnapshot,
   applySetupSseEvent,
@@ -1801,7 +1803,7 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
       blind_votes: {},
     })),
   };
-  cacheMod.applyArenaRunLedger(ack, mergeSingleArenaRun);
+  cacheMod.applyArenaRunLedger(ack, mergeSingleArenaRun, { pruneFromRaw: true });
   assert.equal(cacheMod.getArenaRunLedgerSize(), 0, 'C16-L03: Server-acknowledged entries MUST be pruned!');
 }
 
@@ -1815,4 +1817,121 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(r.accepted, false, 'C16-L05: Retired daemon MUST be rejected even with undefined prevJob!');
 }
 
-console.log('CYCLE17_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 17a. C17-M02: Terminal/superseded barrier persists across subsequent `running` rev 3 & `idle/activation_superseded`!
+{
+  assert.equal(
+    isTerminalOrSupersededJob({ instance_id: 'B', revision: 1, state: 'idle', percent: 0, step: '', message: '', outcome_code: 'activation_superseded' }),
+    true,
+    'C17-M02: idle/activation_superseded MUST count as terminal/superseded!'
+  );
+  assert.equal(
+    isTerminalOrSupersededJob({ instance_id: 'B', revision: 1, state: 'running', percent: 10, step: 'pull', message: '' }),
+    false
+  );
+
+  // Case 1: Cold-start (setupInst=null) -> B terminal rev 2 -> B running rev 3 -> delayed B rev 1 MUST NOT overwrite!
+  let sCold = createSetupSyncState();
+  sCold = applySetupSseEvent(sCold, { instance_id: 'B', revision: 2, state: 'done', percent: 100, step: 'done', message: '' }).nextState;
+  assert.equal(sCold.pendingTerminalBarrier?.instanceId, 'B');
+  assert.equal(sCold.pendingTerminalBarrier?.minRevision, 2);
+  sCold = applySetupSseEvent(sCold, { instance_id: 'B', revision: 3, state: 'running', percent: 15, step: 'pull', message: '' }).nextState;
+  assert.equal(sCold.pendingTerminalBarrier?.instanceId, 'B', 'C17-M02: Barrier MUST survive subsequent running progress!');
+  assert.equal(sCold.pendingTerminalBarrier?.minRevision, 2);
+  const coldStale = applySetupSnapshot(sCold, {
+    instance_id: 'B',
+    install_job: { instance_id: 'B', revision: 1, state: 'running', percent: 5, step: 'old', message: '' },
+  });
+  assert.equal(coldStale.accepted, false, 'C17-M02: Delayed B rev 1 MUST be blocked after terminal rev 2 + running rev 3!');
+  assert.equal(coldStale.nextState.pendingTerminalBarrier?.minRevision, 2);
+
+  // Case 2: A -> B with idle/activation_superseded -> delayed B rev 1 blocked!
+  let sAB = createSetupSyncState();
+  sAB = applySetupSnapshot(sAB, { instance_id: 'A', install_job: { instance_id: 'A', revision: 1, state: 'idle', percent: 0, step: '', message: '' } }).nextState;
+  sAB = applySetupSseEvent(sAB, { instance_id: 'B', revision: 2, state: 'idle', percent: 0, step: '', message: '', outcome_code: 'activation_superseded' }).nextState;
+  assert.equal(sAB.pendingTerminalBarrier?.instanceId, 'B');
+  sAB = applySetupSseEvent(sAB, { instance_id: 'B', revision: 3, state: 'running', percent: 20, step: 'pull', message: '' }).nextState;
+  const abStale = applySetupSnapshot(sAB, {
+    instance_id: 'B',
+    install_job: { instance_id: 'B', revision: 1, state: 'running', percent: 10, step: 'old', message: '' },
+  });
+  assert.equal(abStale.accepted, false, 'C17-M02: A -> B delayed pre-terminal rev 1 MUST be blocked!');
+
+  // Case 3: A -> A same instance -> terminal rev 2 -> running rev 3 -> delayed rev 1 blocked, rev 3 accepted!
+  let sAA = createSetupSyncState();
+  sAA = applySetupSnapshot(sAA, { instance_id: 'A', install_job: { instance_id: 'A', revision: 1, state: 'running', percent: 10, step: 'pull', message: '' } }).nextState;
+  sAA = applySetupSseEvent(sAA, { instance_id: 'A', revision: 2, state: 'error', percent: 40, step: 'err', message: 'fail' }).nextState;
+  sAA = applySetupSseEvent(sAA, { instance_id: 'A', revision: 3, state: 'running', percent: 12, step: 'retry', message: '' }).nextState;
+  const aaStale = applySetupSnapshot(sAA, {
+    instance_id: 'A',
+    install_job: { instance_id: 'A', revision: 1, state: 'running', percent: 10, step: 'old', message: '' },
+  });
+  assert.equal(aaStale.accepted, false, 'C17-M02: A -> A delayed rev 1 MUST be blocked!');
+  const aaFresh = applySetupSnapshot(sAA, {
+    instance_id: 'A',
+    install_job: { instance_id: 'A', revision: 3, state: 'running', percent: 12, step: 'retry', message: '' },
+  });
+  assert.equal(aaFresh.accepted, true, 'C17-M02: A -> A rev 3 (>= barrier) MUST be accepted!');
+}
+
+// 17b. C17-M04: `selectDistinctBlindDuelPair` skips canonical duplicates & returns null on duplicate-only runs!
+{
+  const dupOnly = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      { model: 'model-a:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't1' }] },
+      { model: 'MODEL-A:7B', provider_kind: 'local', endpoint_base: 'HTTP://127.0.0.1:11434', tasks: [{ task_id: 't2' }] },
+    ],
+  };
+  assert.equal(
+    selectDistinctBlindDuelPair(dupOnly),
+    null,
+    'C17-M04: Duplicate-only run MUST return null for blind duel pair!'
+  );
+
+  const mixed = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      { model: 'model-a:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't1' }] },
+      { model: 'MODEL-A:7B', provider_kind: 'local', endpoint_base: 'HTTP://127.0.0.1:11434', tasks: [{ task_id: 't2' }] },
+      { model: 'other:8b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't1' }, { task_id: 't2' }] },
+    ],
+  };
+  const pair = selectDistinctBlindDuelPair(mixed);
+  assert.ok(pair, 'C17-M04: Mixed run MUST yield a distinct pair!');
+  assert.equal(pair[0].model.toLowerCase(), 'model-a:7b');
+  assert.equal(pair[0].tasks.length, 2, 'C17-M04: Tasks from duplicate canonical rows MUST merge by task_id!');
+  assert.equal(pair[1].model, 'other:8b');
+}
+
+// 17c. C17-L03: `applyArenaRunLedger` prunes ONLY when `pruneFromRaw: true` and raw rev >= ledger rev!
+{
+  cacheMod.clearArenaRunLedger();
+  cacheMod.recordArenaRunMutation(
+    { id: 'r17', mutation_revision: 2, ollama_base: null, results: [], blind_votes: { t1: 'tie' } },
+    (ex, inc) => mergeSingleArenaRun(inc, ex)
+  );
+  assert.equal(cacheMod.getArenaRunLedgerSize(), 1);
+  // pruneFromRaw: false MUST NOT prune even if rev >= 2
+  cacheMod.applyArenaRunLedger(
+    { runs: [{ id: 'r17', mutation_revision: 2, ollama_base: null, results: [], blind_votes: {} }] },
+    mergeSingleArenaRun,
+    { pruneFromRaw: false }
+  );
+  assert.equal(cacheMod.getArenaRunLedgerSize(), 1, 'C17-L03: pruneFromRaw=false MUST keep ledger entry!');
+  // pruneFromRaw: true with older raw rev 0 MUST NOT prune
+  cacheMod.applyArenaRunLedger(
+    { runs: [{ id: 'r17', mutation_revision: 0, ollama_base: null, results: [], blind_votes: {} }] },
+    mergeSingleArenaRun,
+    { pruneFromRaw: true }
+  );
+  assert.equal(cacheMod.getArenaRunLedgerSize(), 1, 'C17-L03: raw rev 0 < ledger rev 2 MUST NOT prune!');
+  // pruneFromRaw: true with raw rev 2 MUST prune
+  cacheMod.applyArenaRunLedger(
+    { runs: [{ id: 'r17', mutation_revision: 2, ollama_base: null, results: [], blind_votes: {} }] },
+    mergeSingleArenaRun,
+    { pruneFromRaw: true }
+  );
+  assert.equal(cacheMod.getArenaRunLedgerSize(), 0, 'C17-L03: raw rev 2 >= ledger rev 2 MUST prune!');
+}
+
+console.log('CYCLE18_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

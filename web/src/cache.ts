@@ -42,7 +42,11 @@ export function recordArenaRunMutation<R extends { id: string; mutation_revision
 export function applyArenaRunLedger<
   R extends { id: string; mutation_revision?: number },
   T extends { runs: R[] },
->(overview: T, merger: (incoming: R, existing: R) => R): T {
+>(
+  overview: T,
+  merger: (incoming: R, existing: R) => R,
+  opts?: { pruneFromRaw?: boolean }
+): T {
   if (arenaRunMutations.size === 0 || !overview.runs?.length) return overview;
   let changed = false;
   const mergedRuns = overview.runs.map((inRun) => {
@@ -51,8 +55,8 @@ export function applyArenaRunLedger<
     const inRev = inRun.mutation_revision ?? 0;
     const ledRev = ledgerEntry.mutation_revision ?? 0;
     const next = merger(inRun, ledgerEntry);
-    // C16-L03: Server overview has acknowledged this mutation revision -> prune from ledger!
-    if (inRev >= ledRev) {
+    // C16-L03 + C17-L03: Prune ONLY against raw server overview revisions (never locally merged)!
+    if (opts?.pruneFromRaw && inRev >= ledRev) {
       arenaRunMutations.delete(inRun.id);
     }
     if (next !== inRun) changed = true;

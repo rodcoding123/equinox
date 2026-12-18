@@ -352,7 +352,10 @@ export default function App() {
     } catch (err) {
       if (reqSetupSeq === setupLoadSeqRef.current && lastCommittedSetupSeqRef.current < reqSetupSeq) {
         setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
-        if (setupSyncRef.current.pendingSseJob !== null) {
+        if (
+          setupSyncRef.current.pendingSseJob !== null ||
+          setupSyncRef.current.pendingTerminalBarrier !== null
+        ) {
           if (isStaleError(err)) {
             setRefreshTick((n) => n + 1);
           } else if (pendingSetupRetryCountRef.current < 4) {

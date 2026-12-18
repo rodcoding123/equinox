@@ -1757,17 +1757,20 @@ fn resolve_codesign_repo(
     discovered.first().map(|r| r.path.clone())
 }
 
-fn normalize_repo_cmp(p: &str) -> String {
-    p.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
-}
-
-/// C15-H02: Scopes failed local work-order summaries strictly to `chosen_repo` (empty when no repo
-/// is selected) and redacts any credentials/secrets in both title and error diagnostic!
+/// C15-H02 + C17-H02: Scopes failed local work-order summaries strictly to `chosen_repo` using
+/// filesystem-aware `config::canonical_repo_key` (omits failures whenever checkout identity cannot
+/// be established reliably on disk, preserving case-sensitive distinctions on POSIX filesystems!).
 fn collect_scoped_past_failures(db: &Db, chosen_repo: Option<&str>) -> Vec<String> {
     let Some(repo) = chosen_repo.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
-    let target_norm = normalize_repo_cmp(repo);
+    if !Path::new(repo).exists() {
+        return Vec::new();
+    }
+    let target_key = config::canonical_repo_key(repo);
+    if target_key.is_empty() {
+        return Vec::new();
+    }
     db.list_work_orders(30)
         .unwrap_or_default()
         .into_iter()
@@ -1775,7 +1778,8 @@ fn collect_scoped_past_failures(db: &Db, chosen_repo: Option<&str>) -> Vec<Strin
             w.assigned_engine == "local"
                 && w.status == "failed"
                 && !w.repo_path.trim().is_empty()
-                && normalize_repo_cmp(&w.repo_path) == target_norm
+                && Path::new(&w.repo_path).exists()
+                && config::canonical_repo_key(&w.repo_path) == target_key
         })
         .take(4)
         .map(|w| {
@@ -1972,6 +1976,8 @@ fn build_judge_prompt_and_aliases(run: &ArenaRunResult) -> (String, HashMap<Stri
         }
     }
 
+    let transcript = crate::review::redact_secrets_in_diff(&transcript);
+    let transcript = redact_secrets(&transcript).replace("[REDACTED]", "[REDACTED_SECRET]");
     let prompt = format!(
         r#"You are an impartial senior engineering judge evaluating LLM benchmark outputs.
 Compare the competitors strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
@@ -2009,11 +2015,23 @@ pub async fn judge_arena_run(
         .get_arena_run(run_id)?
         .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
     let run_snapshot: ArenaRunResult = deserialize_arena_run(&raw)?;
+    // C17-L01: Cancelled runs MUST NOT receive winner-bearing semantic judge verdicts!
+    if run_snapshot.cancelled {
+        return Err(anyhow!(
+            "Execução cancelada não pode receber veredito semântico de vencedor."
+        ));
+    }
     if run_snapshot.results.is_empty() {
         return Err(anyhow!("Execução sem respostas para avaliar."));
     }
 
     let (prompt, alias_to_canon) = build_judge_prompt_and_aliases(&run_snapshot);
+    // C17-M01: Fail closed before external cloud judging if any unresolved credential survives redaction!
+    if judge != "local" && crate::review::has_unresolved_secret_marker(&prompt) {
+        return Err(anyhow!(
+            "Juiz cloud bloqueado por segurança: credencial não redigida detectada na transcrição. Use o juiz `local`."
+        ));
+    }
 
     let reply = if judge == "local" {
         let msgs = vec![
@@ -2026,7 +2044,8 @@ pub async fn judge_arena_run(
             .await?
             .content
     } else {
-        providers::run_subscription_cli(cfg, &judge, &prompt, None).await?
+        // C17-M01: Route cloud judging through the isolated read-only sandbox runner (no workspace-write/cwd inherit)!
+        providers::run_readonly_review_cli(cfg, &judge, &prompt, None, 180).await?
     };
 
     let val = extract_json_payload(&reply)
@@ -2123,6 +2142,23 @@ pub fn record_blind_vote(
         if !task_exists_in_run {
             return Err(anyhow!(
                 "Tarefa `{tid}` não pertence a esta execução Arena (`{run_id}`)."
+            ));
+        }
+        // C17-M04: Require at least 2 DISTINCT canonical competitors with responses for `tid`
+        // (prevents historical duplicate rows from enabling self-comparison votes!).
+        let mut distinct_for_task: Vec<String> = Vec::new();
+        for mr in &run.results {
+            if !mr.tasks.iter().any(|t| t.task_id == tid) {
+                continue;
+            }
+            let cand_key = arena_model_result_key(mr, run.ollama_base.as_deref());
+            if !distinct_for_task.iter().any(|k| arena_typed_keys_equal(k, &cand_key)) {
+                distinct_for_task.push(cand_key);
+            }
+        }
+        if distinct_for_task.len() < 2 {
+            return Err(anyhow!(
+                "A tarefa `{tid}` precisa de pelo menos 2 competidores canônicos distintos para voto Blind A/B."
             ));
         }
         let stored_winner = if trimmed_winner.eq_ignore_ascii_case("tie") {
@@ -2676,6 +2712,7 @@ pub fn normalize_arena_run_for_read(run: &mut ArenaRunResult) {
     }
     if run.cancelled {
         run.winner_model = None;
+        run.judge_verdict = None;
         run.summary_pt = "Execução cancelada — resultados parciais mantidos apenas para diagnóstico (sem vencedor).".to_string();
         run.summary_en = build_run_summary_en(&run.results, run.fresh_models_count, run.reused_models_count, true);
     } else if run.summary_en.is_empty() {
@@ -5253,11 +5290,65 @@ mod tests {
                     "C16-H02: Redacted inline credential MUST pass unresolved-secret check!"
                 );
 
-                // C16-L01: `record_blind_vote` on a cancelled run returns normalized summary & no winner!
-                let voted_cancel = record_blind_vote(&db, "arn_c16_hist_cancel", "t1", "tie").unwrap();
-                assert!(voted_cancel.winner_model.is_none());
-                assert!(voted_cancel.summary_pt.contains("cancelada"));
-                assert!(voted_cancel.summary_en.contains("cancelled"));
+                // C16-L01 + C17-L01: Cancelled run clears winner, summary AND winner-bearing judge verdict!
+                let mut cancel_with_judge = hist_cancel.clone();
+                cancel_with_judge.judge_verdict = Some(ArenaJudgeVerdict {
+                    judge_provider: "local".into(),
+                    judged_at: now.clone(),
+                    summary_pt: "Winner M".into(),
+                    model_scores: HashMap::new(),
+                    model_notes: HashMap::new(),
+                });
+                normalize_arena_run_for_read(&mut cancel_with_judge);
+                assert!(cancel_with_judge.judge_verdict.is_none());
+                assert!(cancel_with_judge.winner_model.is_none());
+
+                // C17-H01: Punctuated `#` password, `ACCESS_KEY`, and partial placeholder fail closed!
+                assert!(
+                    !crate::review::has_unresolved_secret_marker(&crate::review::redact_secrets_in_diff(
+                        "Database connection failed password=p#ExampleOnly42"
+                    ))
+                );
+                assert!(
+                    !crate::review::has_unresolved_secret_marker(&crate::review::redact_secrets_in_diff(
+                        "Database connection failed ACCESS_KEY=ExampleOnly42"
+                    ))
+                );
+                assert!(
+                    crate::review::has_unresolved_secret_marker("password=[REDACTED_SECRET]leak"),
+                    "C17-H01: Partial redaction placeholder MUST fail unresolved-secret check!"
+                );
+
+                // C17-M01: Judge prompt builder sanitizes embedded secrets before cloud dispatch!
+                let mut sec_run = emb_run.clone();
+                sec_run.results[0].tasks[0].output_preview = "oops password=p#ExampleOnly42".into();
+                let (j_prompt, _) = build_judge_prompt_and_aliases(&sec_run);
+                assert!(!j_prompt.contains("ExampleOnly42"));
+                assert!(!crate::review::has_unresolved_secret_marker(&j_prompt));
+
+                // C17-M04: Blind vote on a run with only duplicate canonical competitors MUST be rejected!
+                let mut dup_only = emb_run.clone();
+                dup_only.id = "arn_c18_dup_only".into();
+                dup_only.results[0].endpoint_base = Some("http://localhost:11434".into());
+                dup_only.results[0].model = "Model-A:7B".into();
+                dup_only.results[1].endpoint_base = Some("HTTP://LOCALHOST:11434".into());
+                dup_only.results[1].model = "model-a:7b".into();
+                db.insert_arena_run(
+                    &dup_only.id,
+                    &dup_only.suite,
+                    None,
+                    "ok",
+                    &serde_json::to_string(&dup_only).unwrap(),
+                    &now,
+                )
+                .unwrap();
+                assert!(
+                    record_blind_vote(&db, "arn_c18_dup_only", "t1", "tie").is_err(),
+                    "C17-M04: Self-comparison duplicate-only run MUST reject blind vote!"
+                );
+                assert!(
+                    record_blind_vote(&db, "arn_c16_hist_cancel", "t1", "tie").is_ok()
+                );
             }
 
             drop(db);

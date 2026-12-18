@@ -639,7 +639,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   className="eq-btn soft sm"
                   disabled={refreshingIntel}
                   title="Atualizar scores ao vivo do Hugging Face, Aider Polyglot, EvalPlus e Artificial Analysis"
-                  onClick={() => loadCatalog(useCase, true)}
+                  onClick={() => loadCatalog(activeUseCaseRef.current, true)}
                 >
                   <RefreshCw size={12} className={refreshingIntel ? 'spin' : ''} />
                   {refreshingIntel ? 'Sincronizando…' : 'Scores'}

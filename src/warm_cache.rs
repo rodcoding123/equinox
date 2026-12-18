@@ -272,13 +272,26 @@ pub fn spawn_background_prewarmer(
                 .await;
 
                 // 2. Warm Overview & Setup Status (parallel!)
-                let (ov_json, setup_st) = tokio::join!(
+                let (ov_json, (setup_st, act_gen, cfg_rev, job_rev, job_inst, coherent)) = tokio::join!(
                     compute_overview_json(&db, &cfg, &engine),
-                    setup::get_setup_status(&cfg, &engine, &install_job),
+                    setup::get_setup_status_coherent(&cfg_lock, &engine, &install_job),
                 );
                 put_if_epoch("overview", ov_json, 25, warm_epoch);
-                if let Ok(v) = serde_json::to_value(&setup_st) {
-                    put_if_epoch("setup:status", v, 25, warm_epoch);
+                if coherent && setup_st.install_job.state != "running" {
+                    if let Ok(v) = serde_json::to_value(&setup_st) {
+                        put_if_epoch(
+                            "setup:status:v2",
+                            json!({
+                                "status": v,
+                                "act_gen": act_gen,
+                                "cfg_rev": cfg_rev,
+                                "job_rev": job_rev,
+                                "job_inst": job_inst,
+                            }),
+                            25,
+                            warm_epoch,
+                        );
+                    }
                 }
 
                 // 3. Warm Agora snapshot (blocking git/session scan off async pool)

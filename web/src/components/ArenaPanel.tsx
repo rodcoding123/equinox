@@ -59,6 +59,7 @@ import {
   resolveArenaBlindVoteMatchesTarget,
   resolveArenaJudgeEntry,
   resolveArenaModelEndpoint,
+  selectDistinctBlindDuelPair,
   setArenaLocalSelection,
   toggleArenaCloudSelection,
   toggleArenaLocalSelection,
@@ -279,15 +280,20 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         force,
         // C14-M01 + C15-M01: Apply durable mutation ledger + existing cache so delayed rev-0
         // overviews AFTER cache invalidation STILL preserve accepted votes & judge verdicts!
-        mergeIntoCache: (incoming, existing) =>
-          applyArenaRunLedger(
-            mergeArenaOverviewRuns(incoming, existing),
-            (inRun: ArenaRunResult, exRun: ArenaRunResult) => mergeSingleArenaRun(inRun, exRun)
-          ),
+        mergeIntoCache: (incoming, existing) => {
+          const fromRaw = applyArenaRunLedger(
+            incoming,
+            (inRun: ArenaRunResult, exRun: ArenaRunResult) => mergeSingleArenaRun(inRun, exRun),
+            { pruneFromRaw: true }
+          );
+          return mergeArenaOverviewRuns(fromRaw, existing);
+        },
       });
       if (reqSeq !== arenaLoadSeqRef.current) return;
-      const withLedger = applyArenaRunLedger(ov, (inRun: ArenaRunResult, exRun: ArenaRunResult) =>
-        mergeSingleArenaRun(inRun, exRun)
+      const withLedger = applyArenaRunLedger(
+        ov,
+        (inRun: ArenaRunResult, exRun: ArenaRunResult) => mergeSingleArenaRun(inRun, exRun),
+        { pruneFromRaw: false }
       );
       setData((prev) => mergeArenaOverviewRuns(withLedger, prev));
       setProgress(ov.progress);
@@ -772,8 +778,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     return 'gray';
   };
 
-  // C11-M08: Typed Blind A/B summary tally (separates local vs cloud competitors with identical names!)
+  // C11-M08 + C17-M04 + C17-L04: Typed Blind A/B summary tally & distinct canonical competitor pair!
   const blindTally = useMemo(() => computeArenaBlindTally(activeRun), [activeRun]);
+  const duelPair = useMemo(() => selectDistinctBlindDuelPair(activeRun), [activeRun]);
+  const canBlindDuel = duelPair !== null;
+  const effectiveBlindMode = blindMode && canBlindDuel;
+
+  useEffect(() => {
+    if (!canBlindDuel && blindMode) {
+      setBlindMode(false);
+      setBlindReveal(false);
+    }
+  }, [canBlindDuel, blindMode]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -1215,17 +1231,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </span>
               </div>
               <div className="st-row-sub" style={{ marginTop: 2, color: 'var(--eq-ink-1)' }}>
-                {blindMode && !blindReveal
+                {effectiveBlindMode && !blindReveal
                   ? tr('Modo Cego ativo — nomes ocultos até você votar ou revelar.', 'Blind mode active — names stay hidden until you vote or reveal.')
                   : pickEn(activeRun.summary_pt, activeRun.summary_en)}
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center', flexWrap: 'wrap' }}>
-              {activeRun.results.length >= 2 && (
+              {canBlindDuel && (
                 <button
                   type="button"
-                  className={`eq-btn sm ${blindMode ? 'primary' : 'soft'}`}
+                  className={`eq-btn sm ${effectiveBlindMode ? 'primary' : 'soft'}`}
                   onClick={() => {
                     setBlindMode((v) => !v);
                     setBlindReveal(false);
@@ -1233,25 +1249,27 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   }}
                   title={tr('Esconde os nomes dos modelos e mostra respostas lado a lado (A vs B) para voto humano imparcial', 'Hide model names and compare answers side by side (A vs B) for unbiased voting')}
                 >
-                  {blindMode ? <Eye size={12} /> : <EyeOff size={12} />}
-                  {blindMode ? tr('Ver pódio', 'View podium') : tr('Modo Cego (A vs B)', 'Blind Duel (A vs B)')}
+                  {effectiveBlindMode ? <Eye size={12} /> : <EyeOff size={12} />}
+                  {effectiveBlindMode ? tr('Ver pódio', 'View podium') : tr('Modo Cego (A vs B)', 'Blind Duel (A vs B)')}
                 </button>
               )}
 
-              <button
-                type="button"
-                className={`eq-btn sm ${judgePickerOpen ? 'primary' : 'soft'}`}
-                disabled={busy?.startsWith('judge_')}
-                onClick={() => setJudgePickerOpen((v) => !v)}
-                title={tr('Peça ao Claude, Codex, Antigravity ou GPU Local para julgar semanticamente as respostas', 'Ask Claude, Codex, Antigravity, or Local GPU to score the answers semantically')}
-              >
-                <Scale size={12} />
-                {busy?.startsWith('judge_')
-                  ? tr('Julgando…', 'Judging…')
-                  : activeRun.judge_verdict
-                    ? tr('Re-julgar IA', 'Re-judge AI')
-                    : tr('Juiz IA', 'AI Judge')}
-              </button>
+              {!activeRun.cancelled && (
+                <button
+                  type="button"
+                  className={`eq-btn sm ${judgePickerOpen ? 'primary' : 'soft'}`}
+                  disabled={busy?.startsWith('judge_')}
+                  onClick={() => setJudgePickerOpen((v) => !v)}
+                  title={tr('Peça ao Claude, Codex, Antigravity ou GPU Local para julgar semanticamente as respostas', 'Ask Claude, Codex, Antigravity, or Local GPU to score the answers semantically')}
+                >
+                  <Scale size={12} />
+                  {busy?.startsWith('judge_')
+                    ? tr('Julgando…', 'Judging…')
+                    : activeRun.judge_verdict
+                      ? tr('Re-julgar IA', 'Re-judge AI')
+                      : tr('Juiz IA', 'AI Judge')}
+                </button>
+              )}
 
               {runs.length > 1 && (
                 <select
@@ -1270,13 +1288,13 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       {r.system_context
                         ? ` · ${pickEn(r.system_context.label_pt, r.system_context.label_en).split(' · ')[0]}`
                         : ''}
-                      {blindMode && !blindReveal ? '' : ` (${r.winner_model || '—'})`}
+                      {effectiveBlindMode && !blindReveal ? '' : ` (${r.winner_model || '—'})`}
                     </option>
                   ))}
                 </select>
               )}
 
-              {!blindMode &&
+              {!effectiveBlindMode &&
                 !activeRun.cancelled &&
                 activeRun.winner_model &&
                 (() => {
@@ -1383,8 +1401,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             </div>
           )}
 
-          {/* Inline Cross-Provider Judge Picker Strip (only when toggled) */}
-          {judgePickerOpen && (
+          {/* Inline Cross-Provider Judge Picker Strip (only when toggled and not cancelled) */}
+          {judgePickerOpen && !activeRun.cancelled && (
             <div
               style={{
                 padding: '10px 16px',
@@ -1420,8 +1438,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             </div>
           )}
 
-          {/* Semantic Judge Verdict Banner (when present and not hidden in blind mode) */}
-          {activeRun.judge_verdict && (!blindMode || blindReveal) && (
+          {/* Semantic Judge Verdict Banner (when present, not cancelled, and not hidden in blind mode) */}
+          {!activeRun.cancelled && activeRun.judge_verdict && (!effectiveBlindMode || blindReveal) && (
             <div
               style={{
                 padding: '10px 16px',
@@ -1442,14 +1460,39 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           )}
 
           {/* BLIND A/B HUMAN DUEL VIEW */}
-          {blindMode && activeRun.results.length >= 2 ? (
+          {effectiveBlindMode && duelPair ? (() => {
+            const [m0, m1] = duelPair;
+            // C16-M06 + C17-M04: Join Blind A/B Duel pairs strictly by `task_id` across two DISTINCT canonical competitors.
+            const duelTasks: ArenaTaskOutcome[] = [];
+            const seenTaskIds = new Set<string>();
+            for (const t of [...(m0?.tasks ?? []), ...(m1?.tasks ?? [])]) {
+              if (t.task_id && !seenTaskIds.has(t.task_id)) {
+                seenTaskIds.add(t.task_id);
+                duelTasks.push(t);
+              }
+            }
+            const eligibleDuelTasks = duelTasks.filter(
+              (tRef) =>
+                m0.tasks.some((t) => t.task_id === tRef.task_id) &&
+                m1.tasks.some((t) => t.task_id === tRef.task_id)
+            );
+            const eligibleVotesCount = eligibleDuelTasks.filter((tRef) => {
+              const v = activeRun.blind_votes?.[tRef.task_id];
+              const nv = (v ?? '').trim().toLowerCase();
+              return (
+                nv === 'tie' ||
+                resolveArenaBlindVoteMatchesTarget(v, m0, activeRun) ||
+                resolveArenaBlindVoteMatchesTarget(v, m1, activeRun)
+              );
+            }).length;
+            return (
             <div style={{ padding: '14px 16px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
                   <strong>{tr('Duelo Cego:', 'Blind Duel:')}</strong>{' '}
                   {tr(
-                    `leia Modelo A vs Modelo B em cada tarefa e vote no melhor resultado (${blindTally.totalVotes}/${activeRun.results[0].tasks.length} votadas).`,
-                    `compare Model A vs Model B on each task and vote for the best answer (${blindTally.totalVotes}/${activeRun.results[0].tasks.length} voted).`
+                    `leia Modelo A vs Modelo B em cada tarefa e vote no melhor resultado (${eligibleVotesCount}/${eligibleDuelTasks.length} votadas).`,
+                    `compare Model A vs Model B on each task and vote for the best answer (${eligibleVotesCount}/${eligibleDuelTasks.length} voted).`
                   )}
                 </div>
                 <button
@@ -1477,7 +1520,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   }}
                 >
                   <strong>{tr('Placar Cego:', 'Blind Score:')}</strong>
-                  {activeRun.results.slice(0, 2).map((mr) => {
+                  {duelPair.map((mr) => {
                     const mrKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
                     const mrIsCloud = isArenaResultCloud(mr);
                     const mrBadge = cloudProviderBadge(mr.provider_kind, isEn);
@@ -1496,19 +1539,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </div>
               )}
 
-              {(() => {
-                const m0 = activeRun.results[0];
-                const m1 = activeRun.results[1];
-                // C16-M06: Join Blind A/B Duel pairs strictly by `task_id` (NEVER by array index!).
-                const duelTasks: ArenaTaskOutcome[] = [];
-                const seenTaskIds = new Set<string>();
-                for (const t of [...(m0?.tasks ?? []), ...(m1?.tasks ?? [])]) {
-                  if (t.task_id && !seenTaskIds.has(t.task_id)) {
-                    seenTaskIds.add(t.task_id);
-                    duelTasks.push(t);
-                  }
-                }
-                return duelTasks.map((tRef) => {
+              {duelTasks.map((tRef) => {
                   const flipped = isFlippedPair(activeRun.id, tRef.task_id);
                   const leftModel = flipped ? m1 : m0;
                   const rightModel = flipped ? m0 : m1;
@@ -1621,10 +1652,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       </div>
                     </div>
                   );
-                });
-              })()}
+                })}
             </div>
-          ) : (
+            );
+          })() : (
             <>
               {/* Local vs Cloud Head-to-Head Summary Banner (only when both Local & Cloud ran together!) */}
               {(() => {
@@ -1876,7 +1907,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               })}
 
               {/* Interactive Task × Model Comparison Matrix */}
-              {activeRun.results[0]?.tasks.length > 0 && (
+              {activeRun.results.some((mr) => (mr.tasks?.length ?? 0) > 0) && (
                 <div style={{ padding: '12px 16px', borderTop: '1px solid var(--eq-line)', overflowX: 'auto' }}>
                   <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: 8 }}>
                     {tr(

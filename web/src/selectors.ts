@@ -1270,9 +1270,19 @@ export function reconcileSseInstallJob(
  *   progress updates from daemon B NEVER abort/starve snapshot adoption (`C10-M08`)!
  * - Deduplicates terminal SSE notifications/toasts by `(instance_id, revision, state, outcome_code)`!
  */
+export function isTerminalOrSupersededJob(job: InstallJobState | null | undefined): boolean {
+  if (!job) return false;
+  return (
+    job.state === 'done' ||
+    job.state === 'error' ||
+    job.outcome_code === 'activation_superseded'
+  );
+}
+
 export interface SetupSyncState<T extends { install_job: InstallJobState } = SetupStatus> {
   setup: T | null;
   pendingSseJob: InstallJobState | null;
+  pendingTerminalBarrier: { instanceId: string; minRevision: number } | null;
   inFlightRefreshInstanceId: string | null;
   retiredInstanceIds: ReadonlySet<string>;
   handledTerminalKeys: ReadonlySet<string>;
@@ -1282,6 +1292,7 @@ export function createSetupSyncState<T extends { install_job: InstallJobState } 
   return {
     setup: null,
     pendingSseJob: null,
+    pendingTerminalBarrier: null,
     inFlightRefreshInstanceId: null,
     retiredInstanceIds: new Set<string>(),
     handledTerminalKeys: new Set<string>(),
@@ -1340,15 +1351,33 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     };
   }
 
-  // C15-M02 + C16-M02: Apply the terminal snapshot barrier against `state.pendingSseJob`
-  // independently of `setupInst` (covering cold-start, cross-daemon A -> B, and same-daemon A -> A!),
-  // while preserving non-terminal cross-daemon B adoption (Cycle 9).
+  // C15-M02 + C16-M02 + C17-M02: Enforce `pendingTerminalBarrier` independently of `setupInst`
+  // AND independently of subsequent `running` progress events (covers `done`, `error`, AND
+  // `idle/activation_superseded` across cold-start, cross-daemon A -> B, and same-daemon A -> A!).
+  const barrier = state.pendingTerminalBarrier;
+  if (barrier && inInst && inInst === barrier.instanceId) {
+    const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
+    const belowBarrier = !inHasRev || (incoming.install_job.revision as number) < barrier.minRevision;
+    if (belowBarrier || staleSnapshot) {
+      return {
+        nextState: {
+          ...state,
+          retiredInstanceIds: effectiveRetired,
+          inFlightRefreshInstanceId: barrier.instanceId,
+        },
+        accepted: false,
+        shouldRefetch: true,
+      };
+    }
+  }
+
+  // Non-barrier same-daemon behind-revision guard:
   const setupInst = (state.setup?.install_job?.instance_id || '').trim();
   if (baseInst && inInst && baseInst === inInst) {
     const baseHasRev = typeof baselineJob?.revision === 'number' && Number.isFinite(baselineJob.revision);
     const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
     const behindRev = baseHasRev && inHasRev && (incoming.install_job.revision as number) < (baselineJob!.revision as number);
-    const pendingTerminal = state.pendingSseJob !== null && isTerminalInstallState(state.pendingSseJob.state);
+    const pendingTerminal = isTerminalOrSupersededJob(state.pendingSseJob);
     if ((pendingTerminal && (behindRev || staleSnapshot)) || (setupInst && setupInst === inInst && behindRev)) {
       return {
         nextState: {
@@ -1386,6 +1415,7 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
       nextState: {
         setup: { ...incoming, install_job: mergedJob },
         pendingSseJob: null,
+        pendingTerminalBarrier: null,
         inFlightRefreshInstanceId: null,
         retiredInstanceIds: effectiveRetired,
         handledTerminalKeys: state.handledTerminalKeys,
@@ -1399,6 +1429,7 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     nextState: {
       setup: { ...incoming, install_job: mergedJob },
       pendingSseJob: null,
+      pendingTerminalBarrier: null,
       inFlightRefreshInstanceId: null,
       retiredInstanceIds: effectiveRetired,
       handledTerminalKeys: state.handledTerminalKeys,
@@ -1477,56 +1508,67 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   const setupInst = (curSetup?.install_job?.instance_id || '').trim();
   const nextInst = (rec.merged.instance_id || '').trim();
 
+  const isTerminal = isTerminalOrSupersededJob(rec.merged);
+  const prevBarrier = state.pendingTerminalBarrier;
+  const nextBarrier = isTerminal
+    ? {
+        instanceId: nextInst,
+        minRevision:
+          prevBarrier && prevBarrier.instanceId === nextInst
+            ? Math.max(prevBarrier.minRevision, rec.merged.revision ?? 0)
+            : (rec.merged.revision ?? 0),
+      }
+    : prevBarrier && prevBarrier.instanceId === nextInst
+      ? prevBarrier
+      : null;
+
   if (curSetup && setupInst && nextInst && setupInst !== nextInst) {
-    // F-M02 + C10-M08 + C11-M09: New daemon instance detected via SSE — retire previous daemon and
-    // buffer the new daemon's latest job WITHOUT mutating `curSetup` into a mixed-instance object:
-    // - Non-terminal progress events (`!tKey`) coalesce into any already in-flight refresh (`shouldRefetch: false`)
-    //   without invalidating `setup:`, preventing progress storms from starving adoption (`C10-M08`).
-    // - Terminal events (`Boolean(tKey)`) ALWAYS return `shouldRefetch: true` so the post-terminal
-    //   invalidation of `setup:` schedules an immediate fresh replacement snapshot instead of stranding
-    //   the previous daemon on `StaleRequestError` (`C11-M09`)!
+    // F-M02 + C10-M08 + C11-M09 + C17-M02: New daemon instance detected via SSE — retire previous daemon,
+    // buffer the new daemon's latest job, and preserve `nextBarrier` across subsequent progress events!
     retired.add(setupInst);
     const alreadyFetchingTarget = state.inFlightRefreshInstanceId === nextInst;
-    const shouldRefetch = Boolean(tKey) || !alreadyFetchingTarget;
+    const shouldRefetch = isTerminal || !alreadyFetchingTarget;
     return {
       nextState: {
         setup: curSetup,
         pendingSseJob: rec.merged,
+        pendingTerminalBarrier: nextBarrier,
         inFlightRefreshInstanceId: nextInst,
         retiredInstanceIds: retired,
         handledTerminalKeys: handled,
       },
       accepted: true,
-      emitTerminalEffects: Boolean(tKey),
+      emitTerminalEffects: isTerminal,
       shouldRefetch,
     };
   }
 
   if (!curSetup) {
-    const triggerFetch = Boolean(tKey);
+    const triggerFetch = isTerminal;
     return {
       nextState: {
         setup: null,
         pendingSseJob: rec.merged,
+        pendingTerminalBarrier: nextBarrier,
         inFlightRefreshInstanceId: triggerFetch ? (nextInst || state.inFlightRefreshInstanceId) : state.inFlightRefreshInstanceId,
         retiredInstanceIds: retired,
         handledTerminalKeys: handled,
       },
       accepted: true,
-      emitTerminalEffects: Boolean(tKey),
+      emitTerminalEffects: isTerminal,
       shouldRefetch: triggerFetch,
     };
   }
 
-  // C15-M02 + C16-M02: On a same-daemon terminal SSE event, buffer `pendingSseJob` without mutating
-  // `curSetup` into a transient mixed state (old settings + rev 2 terminal job), and keep refetching
-  // until a coherent full snapshot at `revision >= rec.merged.revision` arrives!
-  const isTerminal = Boolean(tKey);
+  // C15-M02 + C16-M02 + C17-M02: Keep `curSetup` unchanged whenever a terminal barrier is active
+  // (whether this event is terminal OR subsequent progress before a coherent full snapshot arrives!).
+  const holdForBarrier = isTerminal || nextBarrier !== null;
   return {
     nextState: {
-      setup: isTerminal ? curSetup : { ...curSetup, install_job: rec.merged },
-      pendingSseJob: isTerminal ? rec.merged : null,
-      inFlightRefreshInstanceId: isTerminal ? (nextInst || setupInst || null) : null,
+      setup: holdForBarrier ? curSetup : { ...curSetup, install_job: rec.merged },
+      pendingSseJob: holdForBarrier ? rec.merged : null,
+      pendingTerminalBarrier: nextBarrier,
+      inFlightRefreshInstanceId: holdForBarrier ? (nextInst || setupInst || null) : null,
       retiredInstanceIds: retired,
       handledTerminalKeys: handled,
     },
@@ -2267,6 +2309,42 @@ export function resolveArenaBlindVoteMatchesTarget(
   const resolved = resolveArenaBlindVoteKeyForRun(rawVote, run);
   if (!resolved || resolved === 'tie' || !run) return false;
   return arenaTypedKeyMatchesResult(resolved, mr, run.ollama_base);
+}
+
+/**
+ * C17-M04: Selects two DISTINCT canonical competitors for Blind A/B Duel (merging tasks by `task_id`
+ * across any historical duplicate rows of the same canonical identity). Returns `null` when fewer
+ * than 2 distinct canonical competitors exist, preventing meaningless self-comparison votes!
+ */
+export function selectDistinctBlindDuelPair<M extends ArenaTargetLike>(
+  run: { ollama_base?: string | null; results: M[] } | null | undefined
+): [M, M] | null {
+  if (!run || !run.results?.length) return null;
+  const byKey = new Map<string, M>();
+  const orderedKeys: string[] = [];
+  for (const mr of run.results) {
+    const k = arenaModelHistoryKey(mr, run.ollama_base);
+    const prev = byKey.get(k);
+    if (!prev) {
+      byKey.set(k, { ...mr, tasks: [...(mr.tasks || [])] });
+      orderedKeys.push(k);
+    } else {
+      const mergedTasks = [...(prev.tasks || [])];
+      const seen = new Set(mergedTasks.map((t) => (t.task_id || '').trim()).filter(Boolean));
+      for (const t of mr.tasks || []) {
+        const tid = (t.task_id || '').trim();
+        if (tid && !seen.has(tid)) {
+          seen.add(tid);
+          mergedTasks.push(t);
+        }
+      }
+      byKey.set(k, { ...prev, tasks: mergedTasks });
+    }
+  }
+  if (orderedKeys.length < 2) return null;
+  const a = byKey.get(orderedKeys[0]);
+  const b = byKey.get(orderedKeys[1]);
+  return a && b ? [a, b] : null;
 }
 
 export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {

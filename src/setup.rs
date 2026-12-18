@@ -505,10 +505,54 @@ async fn configure_dual_lane_with_gen(
     Ok((saved, status, act_gen))
 }
 
+/// C17-M03: Collects a generation-coherent `SetupStatus` snapshot by verifying that neither
+/// `ACTIVATION_GENERATION`, `local_engine.config_revision`, nor `install_job` mutated during
+/// asynchronous backend discovery (retrying up to 3 times instead of mixing A settings + B job!).
+/// The trailing `bool` (`coherent`) is `true` only when a retry observed identical state before
+/// and after discovery, and `false` on the post-loop fallback.
+pub async fn get_setup_status_coherent(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    job: &Arc<RwLock<InstallJobState>>,
+) -> (SetupStatus, u64, u64, u64, String, bool) {
+    for _ in 0..3 {
+        let g0 = current_activation_generation();
+        let cfg_snap = cfg_lock.read().await.clone();
+        let rev0 = cfg_snap.local_engine.config_revision;
+        let j0 = job.read().await.clone();
+        let status = get_setup_status_with_job(&cfg_snap, engine, j0.clone()).await;
+        let g1 = current_activation_generation();
+        let rev1 = cfg_lock.read().await.local_engine.config_revision;
+        let j1 = job.read().await.clone();
+        if g1 == g0
+            && rev1 == rev0
+            && j1.revision == j0.revision
+            && j1.instance_id == j0.instance_id
+        {
+            return (status, g0, rev0, j0.revision, j0.instance_id, true);
+        }
+    }
+    let g = current_activation_generation();
+    let cfg_snap = cfg_lock.read().await.clone();
+    let rev = cfg_snap.local_engine.config_revision;
+    let j = job.read().await.clone();
+    let status = get_setup_status_with_job(&cfg_snap, engine, j.clone()).await;
+    (status, g, rev, j.revision, j.instance_id, false)
+}
+
 pub async fn get_setup_status(
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
     job: &Arc<RwLock<InstallJobState>>,
+) -> SetupStatus {
+    let j0 = job.read().await.clone();
+    get_setup_status_with_job(cfg, engine, j0).await
+}
+
+async fn get_setup_status_with_job(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    job_snap: InstallJobState,
 ) -> SetupStatus {
     let eng_status = engine.status(&cfg.local_engine).await;
     // F-M06: Query the configured Ollama origin directly without gating on `which_binary("ollama")`
@@ -609,7 +653,7 @@ pub async fn get_setup_status(
         active_local_model: eng_status.active_model,
         active_local_endpoint: eng_status.active_endpoint,
         configured_local_endpoint: cfg.local_engine.endpoint.clone(),
-        install_job: job.read().await.clone(),
+        install_job: job_snap,
     }
 }
 

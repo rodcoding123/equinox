@@ -1030,46 +1030,73 @@ async fn trigger_task_run(
 }
 
 async fn get_setup_status(State(state): State<AppState>) -> impl IntoResponse {
-    // Always serve live uncached status while an install download is actively streaming progress
+    // C17-M03: Never overlay a newer `install_job` onto a cached status from an older generation!
+    // Store status + generation metadata inside ONE atomic `"setup:status:v2"` envelope and serve it
+    // ONLY when `activation_generation`, `config_revision`, and `install_job (instance_id, revision)`
+    // match live state exactly; otherwise compute a coherent snapshot!
     let live_job = state.install_job.read().await.clone();
+    let live_act_gen = setup::current_activation_generation();
+    let live_cfg_rev = state.cfg.read().await.local_engine.config_revision;
     let installing = live_job.state == "running";
     if !installing {
-        if let Some(hit) = warm_cache::get("setup:status") {
-            if hit.stale && warm_cache::try_begin_refresh("setup:status") {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    let (cfg, start_epoch) = {
-                        let g = st.cfg.read().await;
-                        (g.clone(), warm_cache::current_epoch())
-                    };
-                    let status = setup::get_setup_status(&cfg, &st.engine, &st.install_job).await;
-                    if let Ok(v) = serde_json::to_value(&status) {
-                        warm_cache::put_if_epoch("setup:status", v, 25, start_epoch);
-                    } else {
-                        warm_cache::end_refresh("setup:status");
+        if let Some(hit) = warm_cache::get("setup:status:v2") {
+            let meta_matches = hit.value.get("act_gen").and_then(|v| v.as_u64()) == Some(live_act_gen)
+                && hit.value.get("cfg_rev").and_then(|v| v.as_u64()) == Some(live_cfg_rev)
+                && hit.value.get("job_rev").and_then(|v| v.as_u64()) == Some(live_job.revision)
+                && hit.value.get("job_inst").and_then(|v| v.as_str()) == Some(live_job.instance_id.as_str());
+            if meta_matches {
+                if let Some(status_val) = hit.value.get("status").cloned() {
+                    if hit.stale && warm_cache::try_begin_refresh("setup:status:v2") {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let start_epoch = warm_cache::current_epoch();
+                            let (status, act_gen, cfg_rev, job_rev, job_inst, coherent) =
+                                setup::get_setup_status_coherent(&st.cfg, &st.engine, &st.install_job).await;
+                            if coherent && status.install_job.state != "running" {
+                                if let Ok(v) = serde_json::to_value(&status) {
+                                    warm_cache::put_if_epoch(
+                                        "setup:status:v2",
+                                        json!({
+                                            "status": v,
+                                            "act_gen": act_gen,
+                                            "cfg_rev": cfg_rev,
+                                            "job_rev": job_rev,
+                                            "job_inst": job_inst,
+                                        }),
+                                        25,
+                                        start_epoch,
+                                    );
+                                } else {
+                                    warm_cache::end_refresh("setup:status:v2");
+                                }
+                            } else {
+                                warm_cache::end_refresh("setup:status:v2");
+                            }
+                        });
                     }
-                });
-            }
-            // M-08: Always overlay live `install_job` onto cached setup payloads so completed/errored
-            // jobs can NEVER regress to stale `"running"` state from a prewarmer snapshot!
-            let mut val = hit.value;
-            if let Ok(job_val) = serde_json::to_value(&live_job) {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("install_job".to_string(), job_val);
+                    return Json(status_val);
                 }
             }
-            return Json(val);
         }
     }
     warm_cache::record_miss();
-    let (cfg, start_epoch) = {
-        let g = state.cfg.read().await;
-        (g.clone(), warm_cache::current_epoch())
-    };
-    let status = setup::get_setup_status(&cfg, &state.engine, &state.install_job).await;
+    let start_epoch = warm_cache::current_epoch();
+    let (status, act_gen, cfg_rev, job_rev, job_inst, coherent) =
+        setup::get_setup_status_coherent(&state.cfg, &state.engine, &state.install_job).await;
     let val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
-    if !installing {
-        warm_cache::put_if_epoch("setup:status", val.clone(), 25, start_epoch);
+    if coherent && status.install_job.state != "running" {
+        warm_cache::put_if_epoch(
+            "setup:status:v2",
+            json!({
+                "status": val.clone(),
+                "act_gen": act_gen,
+                "cfg_rev": cfg_rev,
+                "job_rev": job_rev,
+                "job_inst": job_inst,
+            }),
+            25,
+            start_epoch,
+        );
     }
     Json(val)
 }

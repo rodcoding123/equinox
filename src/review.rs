@@ -183,7 +183,8 @@ fn redact_regexes() -> &'static RedactRegexes {
 
         // Unified credential keyword core + assignment operator (supports JS/TS/Rust/Python type annotations
         // like `const token: string = // rotated\n "..."` AND multiline assignments including unified diff `+` continuations!).
-        const KW: &str = r"(?:password|passwd|secret|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
+        // C17-H01: Includes `access[-_]?key`, `auth[-_]?key`, and `secret[-_]?key` across ALL redaction rules!
+        const KW: &str = r"(?:password|passwd|secret[-_]?key|secret|api[-_]?key|access[-_]?key|auth[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|bearer[-_]?token|private[-_]?key|client[-_]?secret|signing[-_]?key|jwt|session|cookie|authorization|token)";
         const CMT: &str = r"(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|/\*[^\r\n]*))?";
         const OP: &str = r#"(?:\s*(?::\s*[^=\r\n"'`{;]{1,64}\s*=|[:=])(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|(?s:/\*.*?\*/)[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|#[^\r\n]*|--[^\r\n]*|(?s:/\*.*?\*/))[ \t]*)?)+|(?:[ \t]*(?s:/\*.*?\*/)[ \t]*)+))"#;
         const JSON_COLON: &str = r"(?:\s*:(?:[ \t]*|(?:[ \t]*(?://[^\r\n]*|(?s:/\*.*?\*/)[ \t]*))?(?:\r?\n[+\- \t]*(?:(?://[^\r\n]*|(?s:/\*.*?\*/))[ \t]*)?)+|(?:[ \t]*(?s:/\*.*?\*/)[ \t]*)+))";
@@ -229,11 +230,11 @@ fn redact_regexes() -> &'static RedactRegexes {
             r##"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*)([^\s'"#;\r\n]{4,})"##,
         )
         .expect("env_unquoted");
-        // C16-H02: Redacts inline unquoted credentials appearing after ordinary prose/diagnostics
-        // (e.g. `Database connection failed password=examplePrivateValue42`), while keeping `]` inside
-        // values so `[REDACTED_SECRET]` is captured whole and skipping TS/Rust type keywords.
+        // C16-H02 + C17-H01: Redacts inline unquoted credentials appearing after ordinary prose/diagnostics
+        // (including `#` inside secret values like `password=p#ExampleOnly42` and short values >= 2 chars),
+        // keeping `]` inside values so `[REDACTED_SECRET]` is captured whole and skipping TS/Rust type keywords.
         let inline_unquoted = Regex::new(&format!(
-            r##"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*\s*[:=]\s*)([^\s'"`#;,)\}}\r\n]{{4,}})"##
+            r##"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*\s*[:=]\s*)([^\s'"`,;)\}}\r\n]{{2,}})"##
         ))
         .expect("inline_unquoted");
         let unresolved_markers = [
@@ -902,8 +903,8 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
                         | "readonly"
                 );
             if is_type_annot
-                || val.contains("[REDACTED_SECRET]")
-                || val.contains("[REDACTED]")
+                || val == "[REDACTED_SECRET]"
+                || val == "[REDACTED]"
                 || matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
             {
                 caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
@@ -943,13 +944,13 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
             .or_else(|| cap.get(3))
             .map(|m| m.as_str())
             .unwrap_or("");
-        if !val.contains("[REDACTED_SECRET]") {
+        if val != "[REDACTED_SECRET]" {
             return true;
         }
     }
     for cap in re.unresolved_trunc.captures_iter(text) {
         let val = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        if !val.contains("[REDACTED_SECRET]") {
+        if val != "[REDACTED_SECRET]" {
             return true;
         }
     }
@@ -982,8 +983,8 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
                     | "readonly"
             );
         if !is_type_annot
-            && !val.contains("[REDACTED_SECRET]")
-            && !val.contains("[REDACTED]")
+            && val != "[REDACTED_SECRET]"
+            && val != "[REDACTED]"
             && !matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
         {
             return true;
