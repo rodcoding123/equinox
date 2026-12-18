@@ -1517,13 +1517,46 @@ fn strip_git_config_inline_comment(line: &str) -> std::result::Result<&str, ()> 
     Ok(line)
 }
 
-/// M42-04: Parses and unquotes a Git config value (preserving characters inside balanced `"..."`,
-/// decoding `\"`, `\\`, `\n`, `\t`, `\b`, and failing closed on unterminated quotes/escapes).
+/// M42-04 + M43-01: Parses and unquotes a Git config value strictly matching `git-config(1)`:
+/// - Strips unquoted leading/trailing whitespace BEFORE unquoting, preserving significant
+///   whitespace inside balanced `"..."` (so `" false "` stays `" false "` and fails boolean parse!)
+/// - Decodes ONLY valid Git config escapes (`\"`, `\\`, `\n`, `\t`, `\b`) and rejects unknown
+///   escapes (`\s`, `\0`, etc.) REGARDLESS of quote state!
+/// - Fails closed on unterminated quotes or trailing escape.
 fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
-    let s = raw.trim();
-    let mut out = String::with_capacity(s.len());
+    let s = raw.trim_start();
+    // Trim trailing unquoted whitespace while keeping quoted whitespace intact!
+    let mut in_quotes_scan = false;
+    let mut escaped_scan = false;
+    let mut last_sig_end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if escaped_scan {
+            escaped_scan = false;
+            last_sig_end = idx + ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped_scan = true;
+                last_sig_end = idx + 1;
+            }
+            '"' => {
+                in_quotes_scan = !in_quotes_scan;
+                last_sig_end = idx + 1;
+            }
+            c if !in_quotes_scan && c.is_whitespace() => {}
+            c => {
+                last_sig_end = idx + c.len_utf8();
+            }
+        }
+    }
+    if in_quotes_scan || escaped_scan {
+        return Err(());
+    }
+    let slice = &s[..last_sig_end];
+    let mut out = String::with_capacity(slice.len());
     let mut in_quotes = false;
-    let mut chars = s.chars();
+    let mut chars = slice.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '"' => in_quotes = !in_quotes,
@@ -1537,12 +1570,8 @@ fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
                     'n' => out.push('\n'),
                     't' => out.push('\t'),
                     'b' => out.push('\x08'),
-                    other => {
-                        if in_quotes {
-                            return Err(());
-                        }
-                        out.push(other);
-                    }
+                    // M43-01: Reject unknown escapes both inside AND outside quotes (matches Git!)
+                    _ => return Err(()),
                 }
             }
             c => out.push(c),
@@ -1554,137 +1583,231 @@ fn unquote_git_config_value(raw: &str) -> std::result::Result<String, ()> {
     Ok(out)
 }
 
-/// M41-04 + M42-04: Parses a Git-compatible boolean value (`git-config(1)`):
-/// - Valueless declaration (`bare` without `=`) -> `Ok(true)` (handled by caller)
+/// M41-04 + M42-04 + M43-01: Parses a Git-compatible boolean value (`git-config(1)`):
+/// - Preserves quoted whitespace (does NOT re-trim `val`, so `" false "` fails closed!)
 /// - `true | yes | on` (case-insensitive) -> `Ok(true)`
 /// - `false | no | off | ""` (case-insensitive) -> `Ok(false)`
 /// - Signed decimal or `0x`/`0X` hex integers with optional `k`/`m`/`g` suffix (`0x1` -> `true`,
-///   `0k` -> `false`, `1m` -> `true`)
+///   `0k` -> `false`, `1m` -> `true`), validating strict digit & overflow grammar
 /// - Unrecognized values -> `Err(())` (fail closed!)
 fn parse_git_config_bool(val: &str) -> std::result::Result<bool, ()> {
-    let trimmed = val.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("no")
-        || trimmed.eq_ignore_ascii_case("off")
+    if val.is_empty()
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+        || val.eq_ignore_ascii_case("off")
     {
         return Ok(false);
     }
-    if trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-        || trimmed.eq_ignore_ascii_case("on")
+    if val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+        || val.eq_ignore_ascii_case("on")
     {
         return Ok(true);
     }
     // Optional leading sign + optional single trailing scale unit (`k`/`m`/`g`) + dec or `0x` hex!
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+    let (neg, rest) = if let Some(r) = val.strip_prefix('-') {
         (true, r)
-    } else if let Some(r) = trimmed.strip_prefix('+') {
+    } else if let Some(r) = val.strip_prefix('+') {
         (false, r)
     } else {
-        (false, trimmed)
+        (false, val)
     };
-    let _ = neg;
     if rest.is_empty() {
         return Err(());
     }
-    let (digits_part, _has_unit) = match rest.as_bytes().last().copied() {
-        Some(b'k' | b'K' | b'm' | b'M' | b'g' | b'G') if rest.len() > 1 => {
-            (&rest[..rest.len() - 1], true)
-        }
-        _ => (rest, false),
+    let (digits_part, scale_shift): (&str, u32) = match rest.as_bytes().last().copied() {
+        Some(b'k' | b'K') if rest.len() > 1 => (&rest[..rest.len() - 1], 10),
+        Some(b'm' | b'M') if rest.len() > 1 => (&rest[..rest.len() - 1], 20),
+        Some(b'g' | b'G') if rest.len() > 1 => (&rest[..rest.len() - 1], 30),
+        _ => (rest, 0),
     };
-    let parsed_u128 = if let Some(hex) = digits_part
+    if digits_part.is_empty() || digits_part.starts_with('+') || digits_part.starts_with('-') {
+        return Err(());
+    }
+    let parsed_u64 = if let Some(hex) = digits_part
         .strip_prefix("0x")
         .or_else(|| digits_part.strip_prefix("0X"))
     {
-        if hex.is_empty() {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(());
         }
-        u128::from_str_radix(hex, 16).map_err(|_| ())?
+        u64::from_str_radix(hex, 16).map_err(|_| ())?
     } else {
-        digits_part.parse::<u128>().map_err(|_| ())?
+        if !digits_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        digits_part.parse::<u64>().map_err(|_| ())?
     };
-    Ok(parsed_u128 != 0)
+    // Match Git's signed 64-bit scaled integer overflow check (`git_parse_int64`)
+    let max_mag: u64 = if neg {
+        (i64::MAX as u64) + 1
+    } else {
+        i64::MAX as u64
+    };
+    let scaled = parsed_u64.checked_shl(scale_shift).ok_or(())?;
+    if scale_shift > 0 && (scaled >> scale_shift) != parsed_u64 {
+        return Err(());
+    }
+    if scaled > max_mag {
+        return Err(());
+    }
+    Ok(scaled != 0)
 }
 
-/// M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + CL-L38-04: Parses ALL `[core] worktree = <path>`
-/// and `[core] bare` declarations in `<git_dir>/config`, honoring UTF-8 BOM, inline `#`/`;`
-/// comments, same-line `[core] bare = true`, ALL Git boolean forms (`bare`, `on`, `0x1`, `0k`),
-/// strict quote/escape validation, failing closed on non-NotFound config read/parse errors, and
-/// rejecting conflicting `worktree`!
-fn parse_git_config_core_worktree_and_bare(
-    git_dir: &Path,
-) -> std::result::Result<(CoreWorktreeConfig, bool), ()> {
-    let cfg_path = git_dir.join("config");
-    let raw_full = match std::fs::read_to_string(&cfg_path) {
-        Ok(s) => s,
+#[derive(Debug, Clone)]
+struct ParsedGitConfigFile {
+    worktree: CoreWorktreeConfig,
+    bare: Option<bool>,
+    worktree_config_ext: Option<bool>,
+}
+
+/// M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + M43-01 + M43-02: Parses a single Git config file
+/// (`config` or `config.worktree`), honoring UTF-8 BOM, inline `#`/`;` comments, same-line
+/// `[core] bare = true`, strict quote/escape/boolean grammar, rejecting symlinked config files and
+/// non-NotFound metadata/I/O errors!
+fn parse_git_config_file(
+    cfg_path: &Path,
+    worktree_base_dir: &Path,
+) -> std::result::Result<ParsedGitConfigFile, ()> {
+    match cfg_path.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file() || !path_resolves_without_leaf_redirect(cfg_path) {
+                return Err(());
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((CoreWorktreeConfig::None, false));
+            return Ok(ParsedGitConfigFile {
+                worktree: CoreWorktreeConfig::None,
+                bare: None,
+                worktree_config_ext: None,
+            });
         }
         Err(_) => return Err(()),
-    };
+    }
+    let raw_full = std::fs::read_to_string(cfg_path).map_err(|_| ())?;
     let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
-    let mut in_core = false;
-    let mut is_bare = false;
+    let mut section_kind: u8 = 0; // 0 = other, 1 = core, 2 = extensions
+    let mut bare: Option<bool> = None;
+    let mut worktree_config_ext: Option<bool> = None;
     let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
+    let mut ambiguous_wt = false;
     for line in raw.lines() {
         let stripped = strip_git_config_inline_comment(line)?.trim();
         if stripped.is_empty() {
             continue;
         }
-        // M42-04: Support both standalone `[core]` AND same-line `[core] bare = true`!
+        // Support both standalone `[core]` and same-line `[core] bare = true`
         let mut remainder = stripped;
         while remainder.starts_with('[') {
             let Some(close_idx) = remainder.find(']') else {
                 return Err(());
             };
             let section = remainder[1..close_idx].trim();
-            in_core = section.eq_ignore_ascii_case("core");
+            section_kind = if section.eq_ignore_ascii_case("core") {
+                1
+            } else if section.eq_ignore_ascii_case("extensions") {
+                2
+            } else {
+                0
+            };
             remainder = remainder[close_idx + 1..].trim();
         }
-        if remainder.is_empty() || !in_core {
+        if remainder.is_empty() || section_kind == 0 {
             continue;
         }
         if let Some((k, v)) = remainder.split_once('=') {
             let key = k.trim();
             let val = unquote_git_config_value(v)?;
-            if key.eq_ignore_ascii_case("bare") {
-                is_bare = parse_git_config_bool(&val)?;
-            } else if key.eq_ignore_ascii_case("worktree") {
-                if val.is_empty() {
-                    return Ok((CoreWorktreeConfig::Ambiguous, is_bare));
-                }
-                let wp = Path::new(&val);
-                let resolved = if wp.is_absolute() {
-                    wp.to_path_buf()
-                } else {
-                    git_dir.join(wp)
-                };
-                let canon = std::fs::canonicalize(&resolved).ok();
-                match &found {
-                    None => found = Some((resolved, canon)),
-                    Some((prev_raw, prev_canon)) => {
-                        let same = match (prev_canon, &canon) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => prev_raw == &resolved,
-                        };
-                        if !same {
-                            return Ok((CoreWorktreeConfig::Ambiguous, is_bare));
+            if section_kind == 1 {
+                if key.eq_ignore_ascii_case("bare") {
+                    bare = Some(parse_git_config_bool(&val)?);
+                } else if key.eq_ignore_ascii_case("worktree") {
+                    if val.is_empty() {
+                        ambiguous_wt = true;
+                        continue;
+                    }
+                    let wp = Path::new(&val);
+                    let resolved = if wp.is_absolute() {
+                        wp.to_path_buf()
+                    } else {
+                        worktree_base_dir.join(wp)
+                    };
+                    let canon = std::fs::canonicalize(&resolved).ok();
+                    match &found {
+                        None => found = Some((resolved, canon)),
+                        Some((prev_raw, prev_canon)) => {
+                            let same = match (prev_canon, &canon) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => prev_raw == &resolved,
+                            };
+                            if !same {
+                                ambiguous_wt = true;
+                            }
                         }
                     }
                 }
+            } else if section_kind == 2 && key.eq_ignore_ascii_case("worktreeconfig") {
+                worktree_config_ext = Some(parse_git_config_bool(&val)?);
             }
-        } else if remainder.eq_ignore_ascii_case("bare") {
-            // M41-04: Git treats valueless boolean key `bare` (no `=`) as `true`!
-            is_bare = true;
+        } else if section_kind == 1 && remainder.eq_ignore_ascii_case("bare") {
+            bare = Some(true);
+        } else if section_kind == 2 && remainder.eq_ignore_ascii_case("worktreeconfig") {
+            worktree_config_ext = Some(true);
         }
     }
-    let wt_cfg = match found {
-        Some((p, _)) => CoreWorktreeConfig::Unique(p),
-        None => CoreWorktreeConfig::None,
+    let worktree = if ambiguous_wt {
+        CoreWorktreeConfig::Ambiguous
+    } else if let Some((p, _)) = found {
+        CoreWorktreeConfig::Unique(p)
+    } else {
+        CoreWorktreeConfig::None
     };
-    Ok((wt_cfg, is_bare))
+    Ok(ParsedGitConfigFile {
+        worktree,
+        bare,
+        worktree_config_ext,
+    })
+}
+
+fn parse_git_config_core_worktree_and_bare(
+    git_dir: &Path,
+) -> std::result::Result<(CoreWorktreeConfig, bool), ()> {
+    let parsed = parse_git_config_file(&git_dir.join("config"), git_dir)?;
+    Ok((parsed.worktree, parsed.bare.unwrap_or(false)))
+}
+
+/// M42-03 + M43-02: Resolves `$GIT_COMMON_DIR` from `<git_dir>/commondir` if present:
+/// - `Ok(Some(common_dir))` when `commondir` exists and passes strict non-redirected validation
+/// - `Ok(None)` ONLY when `commondir` genuinely does not exist (`ErrorKind::NotFound`)
+/// - `Err(())` on ANY metadata/I/O error, symlink/junction redirect, or missing `objects/` dir!
+fn resolve_validated_git_common_dir(git_dir: &Path) -> std::result::Result<Option<PathBuf>, ()> {
+    let commondir_file = git_dir.join("commondir");
+    match commondir_file.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file() || !path_resolves_without_leaf_redirect(&commondir_file) {
+                return Err(());
+            }
+            let raw = std::fs::read_to_string(&commondir_file).map_err(|_| ())?;
+            let first = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()).ok_or(())?;
+            let common_p = Path::new(first);
+            let resolved_common = if common_p.is_absolute() {
+                common_p.to_path_buf()
+            } else {
+                git_dir.join(common_p)
+            };
+            let common_objects = resolved_common.join("objects");
+            if path_resolves_without_leaf_redirect(&resolved_common)
+                && common_objects.is_dir()
+                && path_resolves_without_leaf_redirect(&common_objects)
+            {
+                Ok(Some(resolved_common))
+            } else {
+                Err(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// CL-L39-02 + M39-04 + M41-04: Validates directory `.git` entries, enforcing ownership when `.git`
@@ -1744,36 +1867,19 @@ fn is_valid_git_admin_dir(git_dir: &Path) -> bool {
     if !is_valid_git_head_content(&head_raw) {
         return false;
     }
-    let commondir_file = git_dir.join("commondir");
-    if commondir_file.symlink_metadata().is_ok() {
-        // M42-03: If `commondir` is present, validate it strictly BEFORE checking `objects/`!
-        if !commondir_file.is_file() || !path_resolves_without_leaf_redirect(&commondir_file) {
-            return false;
-        }
-        let Ok(raw) = std::fs::read_to_string(&commondir_file) else {
-            return false;
-        };
-        let Some(first) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let common_p = Path::new(first);
-        let resolved_common = if common_p.is_absolute() {
-            common_p.to_path_buf()
-        } else {
-            git_dir.join(common_p)
-        };
-        let common_objects = resolved_common.join("objects");
-        return path_resolves_without_leaf_redirect(&resolved_common)
-            && common_objects.is_dir()
-            && path_resolves_without_leaf_redirect(&common_objects);
+    match resolve_validated_git_common_dir(git_dir) {
+        Ok(Some(_)) => return true,
+        Err(()) => return false,
+        Ok(None) => {}
     }
     let local_objects = git_dir.join("objects");
     local_objects.is_dir() && path_resolves_without_leaf_redirect(&local_objects)
 }
 
-/// M37-01 + M38-04 + M41-03 + M41-04 + M42-04 + CL-L38-04: Validates a `.git` gitdir pointer file
-/// AND enforces checkout ownership, config integrity, and bare-repository rejection across BOTH
-/// linked worktrees (`commondir` + `gitdir` back-pointer) AND submodule / separate-git-dir pointers!
+/// M37-01 + M38-04 + M41-03 + M41-04 + M42-04 + M43-02 + CL-L38-04: Validates a `.git` gitdir
+/// pointer file AND enforces checkout ownership, effective Git config integrity (`$GIT_COMMON_DIR/config`
+/// + optional `$GIT_DIR/config.worktree` when `extensions.worktreeConfig = true`), and bare-repository
+/// rejection across BOTH linked worktrees (`commondir` + `gitdir` back-pointer) AND separate-git-dir pointers!
 fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> bool {
     // M40-04: Reject symlinked `.git` files so `/Fake/.git -> /Real/.git` can never satisfy
     // canonicalized back-pointer ownership checks!
@@ -1802,19 +1908,69 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
     if !is_valid_git_admin_dir(&resolved) {
         return false;
     }
-    // M42-04: Validate `<resolved>/config` (rejecting unreadable/malformed config or `bare = true`)
-    // BEFORE accepting EITHER linked-worktree Case A OR separate-git-dir Case B!
-    let Ok((wt_cfg, is_bare)) = parse_git_config_core_worktree_and_bare(&resolved) else {
+    let Ok(common_dir_opt) = resolve_validated_git_common_dir(&resolved) else {
         return false;
     };
-    if is_bare {
-        return false;
-    }
     // Case A: Linked worktree admin dir (`commondir` or `gitdir` back-pointer must reference THIS
     // non-symlink checkout `.git` file!).
     let back_ptr_file = resolved.join("gitdir");
-    if resolved.join("commondir").is_file() || back_ptr_file.is_file() {
-        if let CoreWorktreeConfig::Ambiguous = wt_cfg {
+    let has_back_ptr = match back_ptr_file.symlink_metadata() {
+        Ok(m) => {
+            if !m.is_file() || !path_resolves_without_leaf_redirect(&back_ptr_file) {
+                return false;
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return false,
+    };
+    if common_dir_opt.is_some() || has_back_ptr {
+        // M43-02: Follow real Git linked-worktree effective config precedence:
+        // 1) Parse `$GIT_COMMON_DIR/config` (rejecting unreadable/malformed common config!).
+        //    Note: a linked worktree attached to a bare common repo (`git -C bare.git worktree add wt`)
+        //    is legitimately non-bare in Git unless overridden in `config.worktree`.
+        // 2) If `extensions.worktreeConfig = true`, parse `$GIT_DIR/config.worktree` and reject
+        //    `bare = true`, malformed config, or mismatched/ambiguous `core.worktree`.
+        // 3) If `$GIT_DIR/config` itself exists (non-standard), also reject malformed config or `bare = true`.
+        let effective_common = common_dir_opt.as_deref().unwrap_or(&resolved);
+        let Ok(common_cfg) = parse_git_config_file(&effective_common.join("config"), effective_common) else {
+            return false;
+        };
+        if common_cfg.worktree_config_ext == Some(true) {
+            let Ok(wt_override) = parse_git_config_file(&resolved.join("config.worktree"), &resolved) else {
+                return false;
+            };
+            if wt_override.bare == Some(true) {
+                return false;
+            }
+            match wt_override.worktree {
+                CoreWorktreeConfig::Ambiguous => return false,
+                CoreWorktreeConfig::Unique(cfg_wt) => {
+                    let (Ok(expected_wt), Ok(actual_wt)) = (
+                        std::fs::canonicalize(worktree_root),
+                        std::fs::canonicalize(&cfg_wt),
+                    ) else {
+                        return false;
+                    };
+                    if actual_wt != expected_wt {
+                        return false;
+                    }
+                }
+                CoreWorktreeConfig::None => {}
+            }
+        }
+        if common_dir_opt.is_some() {
+            // Also validate non-standard `$GIT_DIR/config` if present (NotFound -> Ok defaults)
+            let Ok(local_cfg) = parse_git_config_file(&resolved.join("config"), &resolved) else {
+                return false;
+            };
+            if local_cfg.bare == Some(true) || matches!(local_cfg.worktree, CoreWorktreeConfig::Ambiguous) {
+                return false;
+            }
+        } else if common_cfg.bare == Some(true) || matches!(common_cfg.worktree, CoreWorktreeConfig::Ambiguous) {
+            return false;
+        }
+        if !has_back_ptr {
             return false;
         }
         let Ok(back_raw) = std::fs::read_to_string(&back_ptr_file) else {
@@ -1837,7 +1993,14 @@ fn validate_linked_gitdir_file(worktree_root: &Path, dot_git_file: &Path) -> boo
         };
         return actual_canon == expected_canon;
     }
-    // Case B (M38-04 + M39-04 + M40-04 + M41-04 + CL-L38-04):
+    // Case B (M38-04 + M39-04 + M40-04 + M41-04 + M42-04 + CL-L38-04):
+    // Separate-git-dir / submodule pointer (no `commondir` and no `gitdir` back-pointer).
+    let Ok((wt_cfg, is_bare)) = parse_git_config_core_worktree_and_bare(&resolved) else {
+        return false;
+    };
+    if is_bare {
+        return false;
+    }
     // - If `[core] worktree` is configured, it MUST uniquely resolve back to `worktree_root`.
     // - If `[core] worktree` is absent (e.g. `git init --separate-git-dir=/path/sep.git`), allow
     //   ONLY genuine non-bare separate git directories (NOT another checkout's main `.git` dir and
@@ -2779,6 +2942,68 @@ mod tests {
         assert!(
             !validate_linked_gitdir_file(&wt_obj_cd, &wt_obj_cd.join(".git")),
             "M42-03: Local `objects/` MUST NOT bypass redirected `commondir` validation!"
+        );
+
+        // M42-04 + M43-01 + M43-02:
+        // 1) Invalid unquoted escapes (`fal\se`, `\0`) and quoted whitespace (`" false "`) MUST fail closed!
+        // 2) Linked worktree attached to bare common repo (real `git -C bare.git worktree add`) is ACCEPTED!
+        // 3) Linked worktree with corrupt `$GIT_COMMON_DIR/config` is REJECTED!
+        // 4) Linked worktree with `extensions.worktreeConfig = true` + `config.worktree` `bare = true` is REJECTED!
+        for (label, cfg_body) in [
+            ("unquoted_bad_escape", "[core]\n\tbare = fal\\se\n"),
+            ("unquoted_zero_escape", "[core]\n\tbare = \\0\n"),
+            ("quoted_ws_false", "[core]\n\tbare = \" false \"\n"),
+            ("overflow_int_g", "[core]\n\tbare = 9999999999999999g\n"),
+        ] {
+            let wt = base.join(format!("wt_m43_{label}"));
+            let gd = base.join(format!("gd_m43_{label}.git"));
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::create_dir_all(gd.join("objects")).unwrap();
+            std::fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(gd.join("config"), cfg_body).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+            assert!(
+                !validate_linked_gitdir_file(&wt, &wt.join(".git")),
+                "M43-01: Malformed Git config `{label}` MUST be rejected!"
+            );
+        }
+
+        // M43-02a: Linked worktree attached to a bare common repo -> ACCEPTED (matches Git 2.49!)
+        let bare_common = base.join("common_bare.git");
+        let wt_from_bare = base.join("wt_from_bare");
+        let gd_from_bare = bare_common.join("worktrees").join("wt_from_bare");
+        std::fs::create_dir_all(bare_common.join("objects")).unwrap();
+        std::fs::create_dir_all(&wt_from_bare).unwrap();
+        std::fs::create_dir_all(&gd_from_bare).unwrap();
+        std::fs::write(bare_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare_common.join("config"), "[core]\n\tbare = true\n").unwrap();
+        std::fs::write(gd_from_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(gd_from_bare.join("commondir"), "../..\n").unwrap();
+        std::fs::write(gd_from_bare.join("gitdir"), format!("{}\n", wt_from_bare.join(".git").display())).unwrap();
+        std::fs::write(wt_from_bare.join(".git"), format!("gitdir: {}\n", gd_from_bare.display())).unwrap();
+        assert!(
+            validate_linked_gitdir_file(&wt_from_bare, &wt_from_bare.join(".git")),
+            "M43-02: Genuine linked worktree attached to a bare common repo MUST be accepted!"
+        );
+
+        // M43-02b: Linked worktree with `extensions.worktreeConfig = true` + `config.worktree` `bare = true` -> REJECTED!
+        std::fs::write(
+            bare_common.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        std::fs::write(gd_from_bare.join("config.worktree"), "[core]\n\tbare = true\n").unwrap();
+        assert!(
+            !validate_linked_gitdir_file(&wt_from_bare, &wt_from_bare.join(".git")),
+            "M43-02: Linked worktree with `extensions.worktreeConfig=true` and `config.worktree` `bare=true` MUST be rejected!"
+        );
+
+        // M43-02c: Linked worktree with corrupt `$GIT_COMMON_DIR/config` -> REJECTED!
+        let _ = std::fs::remove_file(gd_from_bare.join("config.worktree"));
+        std::fs::write(bare_common.join("config"), "[core]\n\tbare = \"unterminated\n").unwrap();
+        assert!(
+            !validate_linked_gitdir_file(&wt_from_bare, &wt_from_bare.join(".git")),
+            "M43-02: Linked worktree with corrupt `$GIT_COMMON_DIR/config` MUST fail closed!"
         );
 
         // M42-04: Linked worktree back-pointer branch MUST also reject `bare = true` in admin config!

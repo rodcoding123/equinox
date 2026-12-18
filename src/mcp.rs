@@ -692,24 +692,27 @@ async fn dispatch_tool_call(
             let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
             let mark_read = args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(false);
             let session_claim_token = args.get("session_claim_token").and_then(|v| v.as_str());
-            let msgs = db
-                .list_agent_messages(provider, unread_only, 20)
+            // H43-04 + L43-02: Single `BEGIN IMMEDIATE` transaction combines inbox snapshot and
+            // generation-checked conditional `mark_read` so concurrent `/rearm` CANNOT interleave,
+            // AND explicitly reports marked vs protected-skipped message IDs when `mark_read=true`!
+            let outcome = db
+                .read_agent_inbox_atomic(provider, unread_only, 20, mark_read, session_claim_token)
                 .map_err(|e| (-32000, e.to_string()))?;
             if mark_read {
-                for m in &msgs {
-                    // H42-01: Never silently consume reserved Relay deliveries via generic inbox
-                    // `mark_read`; authorized collector tokens or non-reserved notes still update!
-                    if let Err(e) = db.mark_agent_message_status_authorized(
-                        &m.id,
-                        "read",
-                        session_claim_token,
-                    ) {
-                        tracing::warn!(msg_id = %m.id, error = %e, "Failed to mark inbox message read");
-                    }
-                }
                 crate::master_relay::sync_urgent_inbox_disk_cache(db);
+                let payload = json!({
+                    "messages": outcome.messages,
+                    "marked_read_ids": outcome.marked_read_ids,
+                    "protected_skipped": outcome
+                        .protected_conflicts
+                        .into_iter()
+                        .map(|(id, reason)| json!({ "id": id, "reason": reason }))
+                        .collect::<Vec<_>>(),
+                });
+                Ok(tool_text_ok(&serde_json::to_string_pretty(&payload).unwrap()))
+            } else {
+                Ok(tool_text_ok(&serde_json::to_string_pretty(&outcome.messages).unwrap()))
             }
-            Ok(tool_text_ok(&serde_json::to_string_pretty(&msgs).unwrap()))
         }
         "equinox_search_output" => {
             let blob_id = args
