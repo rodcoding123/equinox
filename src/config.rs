@@ -855,8 +855,48 @@ impl LocalEngineConfig {
         }
     }
 
-    /// M-04: Single canonical `llama-server` executable resolver shared by `llm.rs`, `setup.rs`,
-    /// and `hooks.rs` so readiness checks and managed startup NEVER disagree!
+    /// H5: Canonical native Ollama API base URL that normalizes scheme/host/default-port and strips
+    /// ONE trailing `/v1` or `/api` segment while PRESERVING any case-sensitive gateway path prefix!
+    /// Examples:
+    /// - `http://127.0.0.1:18080/Team/v1` -> `http://127.0.0.1:18080/Team`
+    /// - `http://127.0.0.1:18080/v1`      -> `http://127.0.0.1:18080`
+    /// - `http://127.0.0.1:11434`         -> `http://127.0.0.1:11434`
+    pub fn ollama_native_api_base(raw: &str) -> Option<String> {
+        let url = Self::parse_http_endpoint_url(raw).ok()?;
+        let scheme = url.scheme().to_ascii_lowercase();
+        let host = url.host_str()?.to_ascii_lowercase();
+        let port = url.port_or_known_default()?;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let trimmed_path = url.path().trim_end_matches('/');
+        let base_path = if let Some(prefix) = trimmed_path.strip_suffix("/v1") {
+            prefix
+        } else if let Some(prefix) = trimmed_path.strip_suffix("/api") {
+            prefix
+        } else {
+            trimmed_path
+        };
+        let base_path = base_path.trim_end_matches('/');
+        if port == default_port {
+            Some(format!("{scheme}://{host}{base_path}"))
+        } else {
+            Some(format!("{scheme}://{host}:{port}{base_path}"))
+        }
+    }
+
+    /// M6: Returns `true` ONLY for the canonical default local IPv4/localhost Ollama endpoint
+    /// (`http://127.0.0.1:11434/v1` or `http://localhost:11434/v1`, with NO custom path prefix).
+    /// Excludes secondary loopback aliases (`127.0.0.2`), IPv6-only (`[::1]`), custom ports, and
+    /// path-prefixed gateways (`/Team/v1`) so automatic startup/label fallback NEVER hijacks them!
+    pub fn is_canonical_default_ipv4_ollama_endpoint(endpoint: &str) -> bool {
+        matches!(
+            Self::ollama_native_api_base(endpoint).as_deref(),
+            Some("http://127.0.0.1:11434" | "http://localhost:11434")
+        )
+    }
+
+    /// M-04 + L1: Single canonical `llama-server` executable resolver shared by `llm.rs`, `setup.rs`,
+    /// and `hooks.rs` so readiness checks and managed startup NEVER disagree — enforces
+    /// `is_launchable_file` (regular file + Unix exec bit) on BOTH explicit AND bundled paths!
     pub fn resolve_llama_server_bin(&self) -> Option<PathBuf> {
         let local_default_bin = EquinoxConfig::home_dir()
             .join("bin")
@@ -877,7 +917,7 @@ impl LocalEngineConfig {
                 return which_binary(configured);
             }
         }
-        if local_default_bin.is_file() {
+        if is_launchable_file(&local_default_bin) {
             return Some(local_default_bin);
         }
         which_binary("llama-server")
@@ -918,19 +958,27 @@ impl LocalEngineConfig {
 
     /// Effective resolved origin of the coder lane (explicit `coder_endpoint` if set, otherwise
     /// preset default for `coder_backend`, otherwise inherited primary `endpoint`).
+    #[allow(dead_code)]
     pub fn effective_coder_origin(&self) -> Option<(String, String, u16)> {
         let coder = self.for_coder_role();
         Self::endpoint_origin(&coder.endpoint)
     }
 
-    /// C2-H01 + H-01: Centralized primary-endpoint setter — normalizes endpoint and AUTOMATICALLY clears
-    /// `api_key` whenever the primary origin changes AND clears `coder_api_key` whenever the coder lane
-    /// implicitly inherits the primary endpoint (so inherited coder credentials NEVER cross origins)!
+    /// H1 (residual H-08): Effective resolved canonical endpoint identity (including case-sensitive
+    /// HTTP path!) of the coder lane — used for credential inheritance, preservation & invalidation!
+    pub fn effective_coder_identity(&self) -> Option<String> {
+        let coder = self.for_coder_role();
+        Self::canonical_endpoint_identity(&coder.endpoint)
+    }
+
+    /// C2-H01 + H-01 + H1: Centralized primary-endpoint setter — normalizes endpoint and AUTOMATICALLY
+    /// clears `api_key` whenever the canonical endpoint identity (origin OR case-sensitive path) changes
+    /// AND clears `coder_api_key` whenever the coder lane implicitly inherits the primary endpoint!
     pub fn set_primary_endpoint(&mut self, new_endpoint: String, new_mode: Option<&str>) {
         self.set_primary_endpoint_with_backend(new_endpoint, new_mode, None);
     }
 
-    /// M-06 + H-01: Origin-safe primary-endpoint setter that also persists explicit `primary_backend`
+    /// M-06 + H-01 + H1: Path-and-origin-safe primary-endpoint setter persisting explicit `primary_backend`
     /// identity (e.g. `Some("ollama")` for a custom-port loopback Ollama daemon)!
     pub fn set_primary_endpoint_with_backend(
         &mut self,
@@ -938,12 +986,12 @@ impl LocalEngineConfig {
         new_mode: Option<&str>,
         new_backend: Option<&str>,
     ) {
-        let prev_primary_origin = Self::endpoint_origin(&self.endpoint);
-        let prev_eff_coder_origin = self.effective_coder_origin();
+        let prev_primary_id = Self::canonical_endpoint_identity(&self.endpoint);
+        let prev_eff_coder_id = self.effective_coder_identity();
         let eff_mode = new_mode.unwrap_or(&self.mode).to_string();
         let norm = EquinoxConfig::normalize_local_endpoint(&new_endpoint, &eff_mode);
-        let next_primary_origin = Self::endpoint_origin(&norm);
-        if next_primary_origin != prev_primary_origin {
+        let next_primary_id = Self::canonical_endpoint_identity(&norm);
+        if next_primary_id != prev_primary_id {
             self.api_key = None;
         }
         self.endpoint = norm;
@@ -961,21 +1009,22 @@ impl LocalEngineConfig {
                     Some(inferred.to_string())
                 }
             });
-        // H-01: If the coder lane inherits the primary endpoint (no explicit coder_endpoint/preset),
-        // changing the primary origin also changes the effective coder origin -> clear `coder_api_key`!
-        let next_eff_coder_origin = self.effective_coder_origin();
-        if next_eff_coder_origin != prev_eff_coder_origin {
+        // H-01 + H1: If the coder lane inherits the primary endpoint, changing the primary identity
+        // (origin OR case-sensitive path) also changes effective coder identity -> clear `coder_api_key`!
+        let next_eff_coder_id = self.effective_coder_identity();
+        if next_eff_coder_id != prev_eff_coder_id {
             self.coder_api_key = None;
         }
     }
 
-    /// C2-H01 + H-01: Centralized coder-endpoint setter — compares EFFECTIVE coder origin before & after!
+    /// C2-H01 + H-01 + H1: Centralized coder-endpoint setter — compares EFFECTIVE canonical coder
+    /// identity (origin + case-sensitive path) before & after!
     pub fn set_coder_endpoint(
         &mut self,
         new_endpoint: Option<String>,
         new_backend: Option<String>,
     ) {
-        let prev_eff_origin = self.effective_coder_origin();
+        let prev_eff_id = self.effective_coder_identity();
         let norm_ep = new_endpoint
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -984,8 +1033,8 @@ impl LocalEngineConfig {
         self.coder_backend = new_backend
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let next_eff_origin = self.effective_coder_origin();
-        if next_eff_origin != prev_eff_origin {
+        let next_eff_id = self.effective_coder_identity();
+        if next_eff_id != prev_eff_id {
             self.coder_api_key = None;
         }
     }
@@ -1011,11 +1060,12 @@ impl LocalEngineConfig {
 
     /// P1 Dual-Lane: Returns a cloned config targeting `coder_model`, `coder_endpoint`, and
     /// `coder_backend` when configured (for Work Order code editing), isolating credentials strictly
-    /// by origin so primary `api_key` NEVER leaks to a different coder backend/origin (`H-01`).
+    /// by canonical endpoint identity (origin + case-sensitive path) so primary `api_key` NEVER leaks
+    /// to a different coder backend, origin, or sibling gateway path (`H-01` + `H1`).
     pub fn for_coder_role(&self) -> Self {
         let mut c = self.clone();
         let primary_ep_norm = EquinoxConfig::normalize_local_endpoint(&self.endpoint, &self.mode);
-        let primary_origin = Self::endpoint_origin(&primary_ep_norm);
+        let primary_id = Self::canonical_endpoint_identity(&primary_ep_norm);
 
         if let Some(ref cm) = self.coder_model {
             let trimmed = cm.trim();
@@ -1073,9 +1123,9 @@ impl LocalEngineConfig {
             };
         }
 
-        // H-01 Origin-scoped credential isolation:
+        // H-01 + H1 Canonical endpoint identity (origin + case-sensitive path) credential isolation:
         let coder_ep_norm = EquinoxConfig::normalize_local_endpoint(&c.endpoint, &c.mode);
-        let coder_origin = Self::endpoint_origin(&coder_ep_norm);
+        let coder_id = Self::canonical_endpoint_identity(&coder_ep_norm);
         if self
             .coder_api_key
             .as_deref()
@@ -1083,7 +1133,7 @@ impl LocalEngineConfig {
             .unwrap_or(false)
         {
             c.api_key = self.coder_api_key.clone();
-        } else if coder_origin.is_some() && coder_origin == primary_origin {
+        } else if coder_id.is_some() && coder_id == primary_id {
             c.api_key = self.api_key.clone();
         } else {
             c.api_key = None;
@@ -1541,6 +1591,133 @@ impl EquinoxConfig {
         None
     }
 
+    /// M9: Bounded GGUF v2/v3 metadata header reader extracting `*.block_count` (transformer layer count)
+    /// without loading tensors or allocating large strings. Returns `None` cleanly for non-GGUF or unreadable files.
+    pub(crate) fn read_gguf_block_count(path: &Path) -> Option<u32> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut hdr = [0u8; 24];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != b"GGUF" {
+            return None;
+        }
+        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if !(2..=3).contains(&version) {
+            return None;
+        }
+        let kv_count = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+        let max_kvs = kv_count.min(256);
+
+        fn read_u32_le(f: &mut std::fs::File) -> Option<u32> {
+            let mut b = [0u8; 4];
+            f.read_exact(&mut b).ok()?;
+            Some(u32::from_le_bytes(b))
+        }
+        fn read_u64_le(f: &mut std::fs::File) -> Option<u64> {
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        }
+        fn scalar_size(vtype: u32) -> Option<u64> {
+            match vtype {
+                0 | 1 | 7 => Some(1),
+                2 | 3 => Some(2),
+                4 | 5 | 6 => Some(4),
+                10 | 11 | 12 => Some(8),
+                _ => None,
+            }
+        }
+
+        for _ in 0..max_kvs {
+            let klen = read_u64_le(&mut f)?;
+            if klen == 0 || klen > 512 {
+                return None;
+            }
+            let mut kbuf = vec![0u8; klen as usize];
+            f.read_exact(&mut kbuf).ok()?;
+            let key = std::str::from_utf8(&kbuf).ok()?;
+            let vtype = read_u32_le(&mut f)?;
+
+            if key.ends_with(".block_count") {
+                let blocks = match vtype {
+                    4 => read_u32_le(&mut f)?,
+                    5 => u32::try_from(read_u32_le(&mut f)? as i32).ok()?,
+                    10 => u32::try_from(read_u64_le(&mut f)?).ok()?,
+                    11 => u32::try_from(read_u64_le(&mut f)? as i64).ok()?,
+                    _ => return None,
+                };
+                if (1..=512).contains(&blocks) {
+                    return Some(blocks);
+                }
+                return None;
+            }
+
+            if let Some(sz) = scalar_size(vtype) {
+                f.seek(SeekFrom::Current(sz as i64)).ok()?;
+            } else if vtype == 8 {
+                let slen = read_u64_le(&mut f)?;
+                if slen > 16 * 1024 * 1024 {
+                    return None;
+                }
+                f.seek(SeekFrom::Current(slen as i64)).ok()?;
+            } else if vtype == 9 {
+                let elem_type = read_u32_le(&mut f)?;
+                let elem_count = read_u64_le(&mut f)?;
+                if let Some(esz) = scalar_size(elem_type) {
+                    let total = elem_count.checked_mul(esz)?;
+                    if total > 256 * 1024 * 1024 {
+                        return None;
+                    }
+                    f.seek(SeekFrom::Current(total as i64)).ok()?;
+                } else if elem_type == 8 && elem_count <= 2048 {
+                    for _ in 0..elem_count {
+                        let slen = read_u64_le(&mut f)?;
+                        if slen > 1024 * 1024 {
+                            return None;
+                        }
+                        f.seek(SeekFrom::Current(slen as i64)).ok()?;
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// M9 + H-05: Computes maximum model weight MiB that can reside in GPU VRAM for `managed_llama_server`,
+    /// strictly honoring `gpu_layers == 0` (CPU-only -> 0 VRAM), `gpu_layers < 0` (`-fit on` -> `usable_vram_mb`),
+    /// and partial `gpu_layers > 0` scaled by actual GGUF `block_count` (or conservative 64-layer fallback when
+    /// layer metadata is unavailable so `-ngl 1` on a 16 GiB GPU NEVER understates host RAM spill!).
+    fn managed_max_vram_weights_mb(
+        gpu_layers: i32,
+        usable_vram_mb: u64,
+        weights_mb: u64,
+        model_path: Option<&str>,
+    ) -> u64 {
+        if gpu_layers == 0 || usable_vram_mb == 0 {
+            return 0;
+        }
+        if gpu_layers < 0 {
+            return usable_vram_mb;
+        }
+        const CONSERVATIVE_UNKNOWN_TOTAL_LAYERS: u32 = 64;
+        let effective_total_layers = model_path
+            .and_then(|p| Self::read_gguf_block_count(Path::new(p)))
+            .map(|b| b.saturating_add(1))
+            .unwrap_or(CONSERVATIVE_UNKNOWN_TOTAL_LAYERS)
+            .max(1);
+        let req_layers = gpu_layers as u32;
+        if req_layers >= effective_total_layers {
+            return usable_vram_mb;
+        }
+        let frac = (req_layers as f64) / (effective_total_layers as f64);
+        let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
+        layer_offload_mb.min(usable_vram_mb)
+    }
+
     /// P2: Classifies where the active local coding model lives (`VramOnly | VramRam | VramRamNvme | Unknown`),
     /// honoring BOTH managed GGUF files AND external Magnitude/Ollama/LM Studio models (for_coder_role)!
     pub fn estimated_model_placement(&self, vram_total_mb: Option<u64>) -> ModelPlacement {
@@ -1549,13 +1726,6 @@ impl EquinoxConfig {
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
 
         if le.mode == "managed_llama_server" {
-            let managed_usable_vram = if le.gpu_layers == 0 {
-                0
-            } else if le.gpu_layers > 0 && le.gpu_layers <= 16 {
-                usable_vram_mb / 2
-            } else {
-                usable_vram_mb
-            };
             let mut weights_bytes = 0u64;
             if let Some(p) = le.model_path.as_deref() {
                 if let Ok(meta) = std::fs::metadata(p) {
@@ -1571,7 +1741,13 @@ impl EquinoxConfig {
                 return ModelPlacement::Unknown;
             }
             let weights_mb = weights_bytes / (1024 * 1024);
-            if managed_usable_vram > 0 && weights_mb <= managed_usable_vram {
+            let max_vram_weights_mb = Self::managed_max_vram_weights_mb(
+                le.gpu_layers,
+                usable_vram_mb,
+                weights_mb,
+                le.model_path.as_deref(),
+            );
+            if max_vram_weights_mb > 0 && weights_mb <= max_vram_weights_mb {
                 return ModelPlacement::VramOnly;
             }
             return ModelPlacement::VramRam;
@@ -1612,15 +1788,6 @@ impl EquinoxConfig {
         let usable_vram_mb = vram_total_mb.unwrap_or(0).saturating_sub(1536);
 
         if le.mode == "managed_llama_server" {
-            // H-05: Respect explicit GPU offload setting (`gpu_layers == 0` is CPU-only -> 0 VRAM used,
-            // 100% of weights spill to system RAM!).
-            let managed_usable_vram = if le.gpu_layers == 0 {
-                0
-            } else if le.gpu_layers > 0 && le.gpu_layers <= 16 {
-                usable_vram_mb / 2
-            } else {
-                usable_vram_mb
-            };
             let mut weights_bytes = 0u64;
             if let Some(p) = le.model_path.as_deref() {
                 if let Ok(meta) = std::fs::metadata(p) {
@@ -1633,13 +1800,24 @@ impl EquinoxConfig {
                 }
             }
             if weights_bytes == 0 {
-                // H-05: Never return 0 spill for unmeasured/unknown managed weights (`ModelPlacement::Unknown`)!
-                return Self::estimate_external_model_footprint_mb(&le.model)
-                    .map(|est| est.saturating_sub(managed_usable_vram).max(2048))
-                    .unwrap_or(6144);
+                // H-05 + M9: Never return 0 spill for unmeasured/unknown managed weights (`ModelPlacement::Unknown`)!
+                let est = Self::estimate_external_model_footprint_mb(&le.model).unwrap_or(6144);
+                let max_vram = Self::managed_max_vram_weights_mb(
+                    le.gpu_layers,
+                    usable_vram_mb,
+                    est,
+                    le.model_path.as_deref(),
+                );
+                return est.saturating_sub(max_vram).max(2048);
             }
             let weights_mb = weights_bytes / (1024 * 1024);
-            return weights_mb.saturating_sub(managed_usable_vram);
+            let max_vram_weights_mb = Self::managed_max_vram_weights_mb(
+                le.gpu_layers,
+                usable_vram_mb,
+                weights_mb,
+                le.model_path.as_deref(),
+            );
+            return weights_mb.saturating_sub(max_vram_weights_mb);
         }
 
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
@@ -4890,5 +5068,142 @@ mod tests {
             None,
             "M-06: Coder custom MUST clear inherited primary_backend = ollama!"
         );
+
+        // Cycle 8 H1 (residual H-08): Sibling case-sensitive gateway paths `/Team/v1` vs `/team/v1`
+        // MUST NOT inherit, preserve, or share credentials!
+        let mut h1 = EquinoxConfig::default().local_engine;
+        h1.mode = "external".into();
+        h1.endpoint = "https://gateway.example/Team/v1".into();
+        h1.api_key = Some("primary-team-secret".into());
+        h1.coder_endpoint = Some("https://gateway.example/team/v1".into());
+        h1.coder_backend = Some("custom".into());
+        h1.coder_api_key = None;
+        let h1_coder = h1.for_coder_role();
+        assert_eq!(
+            h1_coder.api_key, None,
+            "H1: Primary credential for `/Team/v1` MUST NOT leak into sibling `/team/v1` coder lane!"
+        );
+        // Changing primary path case MUST clear `api_key` and inherited `coder_api_key`!
+        let mut h1_upd = EquinoxConfig::default().local_engine;
+        h1_upd.mode = "external".into();
+        h1_upd.endpoint = "https://gateway.example/Team/v1".into();
+        h1_upd.api_key = Some("primary-secret".into());
+        h1_upd.coder_api_key = Some("inherited-coder-secret".into());
+        h1_upd.set_primary_endpoint("https://gateway.example/team/v1".into(), Some("external"));
+        assert_eq!(h1_upd.api_key, None, "H1: Path change `/Team/v1` -> `/team/v1` MUST clear primary api_key!");
+        assert_eq!(
+            h1_upd.coder_api_key, None,
+            "H1: Path change on inherited coder endpoint MUST clear coder_api_key!"
+        );
+        let mut h1_coder_upd = EquinoxConfig::default().local_engine;
+        h1_coder_upd.mode = "external".into();
+        h1_coder_upd.coder_endpoint = Some("https://gateway.example/Team/v1".into());
+        h1_coder_upd.coder_backend = Some("custom".into());
+        h1_coder_upd.coder_api_key = Some("coder-team-secret".into());
+        h1_coder_upd.set_coder_endpoint(
+            Some("https://gateway.example/team/v1".into()),
+            Some("custom".into()),
+        );
+        assert_eq!(
+            h1_coder_upd.coder_api_key, None,
+            "H1: Coder path change `/Team/v1` -> `/team/v1` MUST clear coder_api_key!"
+        );
+
+        // Cycle 8 H5 + M6: Canonical native Ollama API base preserves case-sensitive gateway prefixes!
+        assert_eq!(
+            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/Team/v1").as_deref(),
+            Some("http://127.0.0.1:18080/Team")
+        );
+        assert_eq!(
+            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/team/v1/").as_deref(),
+            Some("http://127.0.0.1:18080/team")
+        );
+        assert_eq!(
+            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/v1").as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+        assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://localhost:11434/v1"));
+        assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.2:11434/v1"));
+        assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://[::1]:11434/v1"));
+        assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/Team/v1"));
+        assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:18080/v1"));
+
+        // Cycle 8 M9: Partial GPU offload (`gpu_layers = 1`) on 16 GiB GPU with 6 GiB model MUST NOT
+        // estimate 0 RAM spill — both with unknown metadata AND with parsed GGUF `block_count`!
+        {
+            let tmp_unknown = std::env::temp_dir().join(format!(
+                "equinox_c8_m9_unknown_{}.gguf",
+                uuid::Uuid::new_v4()
+            ));
+            let f = std::fs::File::create(&tmp_unknown).unwrap();
+            f.set_len(10 * 1024 * 1024).unwrap(); // lightweight 10 MiB file for end-to-end spill check
+            drop(f);
+            // Exact 16 GiB GPU (`usable = 14848 MiB`) + 6 GiB (`6144 MiB`) model + `gpu_layers = 1` counterexample:
+            let max_vram_unk = EquinoxConfig::managed_max_vram_weights_mb(
+                1,
+                16_384u64.saturating_sub(1536),
+                6144,
+                Some(&tmp_unknown.to_string_lossy()),
+            );
+            assert!(
+                6144u64.saturating_sub(max_vram_unk) >= 5800,
+                "M9: Unknown-metadata 6 GiB model at gpu_layers=1 on 16 GiB GPU MUST estimate heavy RAM spill! max_vram={max_vram_unk}"
+            );
+            let mut m9_unk = EquinoxConfig::default();
+            m9_unk.local_engine.mode = "managed_llama_server".into();
+            m9_unk.local_engine.gpu_layers = 1;
+            m9_unk.local_engine.model_path = Some(tmp_unknown.to_string_lossy().to_string());
+            assert!(
+                m9_unk.estimated_ram_spill_mb(Some(16_384)) >= 9,
+                "M9: End-to-end estimated_ram_spill_mb MUST NOT return 0 for gpu_layers=1 on 16 GiB GPU!"
+            );
+            assert_eq!(m9_unk.estimated_model_placement(Some(16_384)), ModelPlacement::VramRam);
+            let _ = std::fs::remove_file(&tmp_unknown);
+
+            // Real GGUF v3 header with `llama.block_count = 32` (10 MiB file + exact 6 GiB calculation):
+            let tmp_gguf = std::env::temp_dir().join(format!(
+                "equinox_c8_m9_gguf32_{}.gguf",
+                uuid::Uuid::new_v4()
+            ));
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(b"GGUF");
+            hdr.extend_from_slice(&3u32.to_le_bytes()); // version 3
+            hdr.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+            hdr.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+            let key = b"llama.block_count";
+            hdr.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(key);
+            hdr.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+            hdr.extend_from_slice(&32u32.to_le_bytes()); // 32 blocks
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp_gguf).unwrap();
+                f.write_all(&hdr).unwrap();
+                f.set_len(10 * 1024 * 1024).unwrap();
+            }
+            assert_eq!(EquinoxConfig::read_gguf_block_count(&tmp_gguf), Some(32));
+            let max_vram_1 = EquinoxConfig::managed_max_vram_weights_mb(
+                1,
+                16_384u64.saturating_sub(1536),
+                6144,
+                Some(&tmp_gguf.to_string_lossy()),
+            );
+            let spill_1_6gb = 6144u64.saturating_sub(max_vram_1);
+            assert!(
+                (5800..=6100).contains(&spill_1_6gb),
+                "M9: 32-layer GGUF (6 GiB) at gpu_layers=1 MUST keep ~32/33 in RAM (~5958 MiB)! got={spill_1_6gb}"
+            );
+            let mut m9_meta = EquinoxConfig::default();
+            m9_meta.local_engine.mode = "managed_llama_server".into();
+            m9_meta.local_engine.gpu_layers = 1;
+            m9_meta.local_engine.model_path = Some(tmp_gguf.to_string_lossy().to_string());
+            assert!(m9_meta.estimated_ram_spill_mb(Some(16_384)) >= 9);
+            assert_eq!(m9_meta.estimated_model_placement(Some(16_384)), ModelPlacement::VramRam);
+            m9_meta.local_engine.gpu_layers = 33;
+            assert_eq!(m9_meta.estimated_ram_spill_mb(Some(16_384)), 0);
+            assert_eq!(m9_meta.estimated_model_placement(Some(16_384)), ModelPlacement::VramOnly);
+            let _ = std::fs::remove_file(&tmp_gguf);
+        }
     }
 }

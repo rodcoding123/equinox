@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Overlay } from './Overlay';
 import {
   Check,
@@ -207,6 +207,38 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     }
   }
 
+  const hfQueryRef = useRef(hfQuery);
+  const hfHasResultsRef = useRef(false);
+  const hfSearchSeqRef = useRef(0);
+  useEffect(() => {
+    hfQueryRef.current = hfQuery;
+  }, [hfQuery]);
+  useEffect(() => {
+    hfHasResultsRef.current = hfSearchResults !== null;
+  }, [hfSearchResults]);
+
+  // L4: Keep active Hugging Face search results synchronized after model activation, install, or uninstall!
+  async function refreshActiveHfSearch() {
+    if (!hfHasResultsRef.current) return;
+    const q = hfQueryRef.current.trim();
+    if (!q) {
+      setHfSearchResults(null);
+      return;
+    }
+    const seq = ++hfSearchSeqRef.current;
+    try {
+      const r = await api.modelsHfSearch(q);
+      if (seq === hfSearchSeqRef.current) {
+        setHfSearchResults(r.gems);
+      }
+    } catch {
+      // If refresh fails, invalidate stale results rather than keeping outdated Active badges
+      if (seq === hfSearchSeqRef.current) {
+        setHfSearchResults(null);
+      }
+    }
+  }
+
   useEffect(() => {
     loadCatalog(useCase, false);
   }, [useCase]);
@@ -217,6 +249,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
       loadCatalog(useCase, true);
+      void refreshActiveHfSearch();
     };
     window.addEventListener('equinox:setup-done', onSetupDone);
     return () => window.removeEventListener('equinox:setup-done', onSetupDone);
@@ -297,7 +330,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       const feedback = formatInstallJobFeedback(res, locale, displayName, opts?.backend);
       onToast(feedback);
       onRefresh();
-      await loadCatalog(useCase, true);
+      await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
     } catch (err) {
       onToast(
         err instanceof Error
@@ -331,7 +364,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       onToast(r.message);
       setConfirmDeleteId(null);
       onRefresh();
-      await loadCatalog(useCase, true);
+      await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao remover modelo.', 'Failed to remove model.'));
     } finally {
@@ -394,10 +427,13 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       setHfSearchResults(null);
       return;
     }
+    const seq = ++hfSearchSeqRef.current;
     setSearchingHf(true);
     try {
       const r = await api.modelsHfSearch(q);
-      setHfSearchResults(r.gems);
+      if (seq === hfSearchSeqRef.current) {
+        setHfSearchResults(r.gems);
+      }
     } catch (err) {
       onToast(
         err instanceof Error

@@ -707,24 +707,29 @@ async fn update_queue_config(
     State(state): State<AppState>,
     Json(body): Json<QueueConfigBody>,
 ) -> impl IntoResponse {
-    {
+    let updated_min_ram = {
         let mut cfg = state.cfg.write().await;
-        if let Err(e) = cfg.mutate_locked(|c| {
+        match cfg.mutate_locked(|c| {
             if let Some(mc) = body.max_concurrent_local_jobs {
                 c.routing.max_concurrent_local_jobs = mc.clamp(1, 3);
             }
             if let Some(mr) = body.min_free_ram_mb {
                 c.routing.min_free_ram_mb = mr.clamp(1024, 16384);
             }
-            Ok(())
+            Ok(c.routing.min_free_ram_mb)
         }) {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            Ok(mr) => {
+                // H-05 + H4: Sync live manager RAM reserve & advance policy epoch INSIDE the config
+                // write lock so every subsequent reader or queued startup sees the authoritative reserve!
+                state.engine.set_min_free_ram_mb(mr);
+                mr
+            }
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-    }
+    };
+    let _ = updated_min_ram;
     worker::notify_queue_changed();
     let cfg = state.cfg.read().await.clone();
-    // H-05: Keep live `LocalEngineManager` RAM floor synced with operator-configured `routing.min_free_ram_mb`!
-    state.engine.set_min_free_ram_mb(cfg.routing.min_free_ram_mb);
     let st = worker::queue_status(&cfg, &state.engine).await;
     let _ = state.tx.send(json!({"type": "queue_updated", "data": st}).to_string());
     (StatusCode::OK, Json(json!({"ok": true, "queue": st}))).into_response()
@@ -1443,17 +1448,18 @@ async fn update_local_engine_config(
     let saved_le = {
         let mut cfg = state.cfg.write().await;
         match cfg.mutate_locked(|c| {
-            // Preserve existing secret keys ONLY when omitted by redacted UI AND EFFECTIVE origin did not change (`H-01`).
-            let old_primary_origin = LocalEngineConfig::endpoint_origin(&c.local_engine.endpoint);
-            let new_primary_origin = LocalEngineConfig::endpoint_origin(&new_le.endpoint);
-            if new_le.api_key.is_none() && old_primary_origin.is_some() && old_primary_origin == new_primary_origin {
+            // Preserve existing secret keys ONLY when omitted by redacted UI AND canonical endpoint
+            // identity (origin + case-sensitive path!) did not change (`H-01` + `H1`).
+            let old_primary_id = LocalEngineConfig::canonical_endpoint_identity(&c.local_engine.endpoint);
+            let new_primary_id = LocalEngineConfig::canonical_endpoint_identity(&new_le.endpoint);
+            if new_le.api_key.is_none() && old_primary_id.is_some() && old_primary_id == new_primary_id {
                 new_le.api_key = c.local_engine.api_key.clone();
             }
-            let old_eff_coder_origin = c.local_engine.effective_coder_origin();
-            let new_eff_coder_origin = new_le.effective_coder_origin();
+            let old_eff_coder_id = c.local_engine.effective_coder_identity();
+            let new_eff_coder_id = new_le.effective_coder_identity();
             if new_le.coder_api_key.is_none()
-                && old_eff_coder_origin.is_some()
-                && old_eff_coder_origin == new_eff_coder_origin
+                && old_eff_coder_id.is_some()
+                && old_eff_coder_id == new_eff_coder_id
             {
                 new_le.coder_api_key = c.local_engine.coder_api_key.clone();
             }
@@ -3534,7 +3540,8 @@ async fn start_arena_run_api(
     State(state): State<AppState>,
     Json(req): Json<arena::StartArenaRunReq>,
 ) -> impl IntoResponse {
-    match arena::start_arena_run(state.db.clone(), state.engine.clone(), state.tx.clone(), req).await {
+    let cfg = state.cfg.read().await.clone();
+    match arena::start_arena_run_with_config(state.db.clone(), cfg, state.engine.clone(), state.tx.clone(), req).await {
         Ok(progress) => (StatusCode::ACCEPTED, Json(progress)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }

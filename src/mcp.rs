@@ -884,8 +884,10 @@ async fn dispatch_tool_call(
                 .unwrap_or(115)
                 .clamp(10, 180);
 
-            let progress = crate::arena::start_arena_run(
+            let cfg_snap = cfg_lock.read().await.clone();
+            let progress = crate::arena::start_arena_run_with_config(
                 db.clone(),
+                cfg_snap,
                 engine.clone(),
                 tx.clone(),
                 crate::arena::StartArenaRunReq {
@@ -1802,6 +1804,7 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
     let _ = brain::seed_defaults_if_empty(&db);
     let cfg_lock = Arc::new(RwLock::new(cfg.clone()));
     let engine = LocalEngineManager::new(&cfg.local_engine);
+    engine.sync_policy_from_config(&cfg);
     let (tx, _) = broadcast::channel::<String>(32);
 
     let stdin = io::stdin();
@@ -1854,14 +1857,13 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
         let response = match forwarded {
             Some(resp) => resp,
             None => {
-                // M17-06 + L18-01: In standalone fallback, reload latest persisted config before
-                // config/quota-reading or mutating calls (lightweight TOML read; interprocess lock
-                // inside `mutate_locked` / `apply_validated_quota_report` prevents clobbers).
+                // M17-06 + L18-01 + H4: In standalone fallback, reload latest persisted config AND
+                // synchronize the existing engine's live RAM admission reserve before tool dispatch!
                 if !cfg!(test) {
                     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
                     if method == "tools/call" {
                         if let Ok(fresh_cfg) = EquinoxConfig::load_or_init() {
-                            *cfg_lock.write().await = fresh_cfg;
+                            sync_standalone_config_and_engine(&cfg_lock, &engine, fresh_cfg).await;
                         }
                     }
                 }
@@ -1875,6 +1877,17 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// H4: Atomically refreshes `cfg_lock` AND synchronizes the live `LocalEngineManager` RAM admission
+/// floor whenever standalone MCP reloads persisted configuration from disk!
+async fn sync_standalone_config_and_engine(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    fresh_cfg: EquinoxConfig,
+) {
+    engine.sync_policy_from_config(&fresh_cfg);
+    *cfg_lock.write().await = fresh_cfg;
 }
 
 /// M22-01: Formats the MCP `equinox_offload_task(wait=true)` report with authoritative failure
@@ -2225,5 +2238,55 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h4_standalone_mcp_config_reload_syncs_engine_ram_reserve() {
+        let mut init_cfg = EquinoxConfig::default();
+        init_cfg.routing.min_free_ram_mb = 3072;
+        init_cfg.local_engine.mode = "external".into();
+        init_cfg.local_engine.model = "granite4:tiny-h".into();
+        let cfg_lock = Arc::new(RwLock::new(init_cfg.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"data":[{"id":"granite4:tiny-h"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let ep = format!("http://{addr}/v1");
+        let mut updated_cfg = init_cfg.clone();
+        updated_cfg.routing.min_free_ram_mb = 12_288;
+        updated_cfg.local_engine.endpoint = ep.clone();
+
+        let engine = LocalEngineManager::new_for_test(&init_cfg.local_engine, Some(16_384), None)
+            .with_ram_available_override_mb(6144);
+        sync_standalone_config_and_engine(&cfg_lock, &engine, updated_cfg.clone()).await;
+        assert_eq!(cfg_lock.read().await.routing.min_free_ram_mb, 12_288);
+
+        let msgs = vec![json!({"role":"user","content":"compress"})];
+        let err = engine
+            .chat_loopback_only(&cfg_lock.read().await.local_engine, &msgs, None, 0.1, 64)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Proteção anti-crash"),
+            "H4-B: Standalone MCP reload MUST enforce newly persisted 12 GiB RAM reserve on chat! got: {err}"
+        );
+        srv.abort();
     }
 }

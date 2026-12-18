@@ -1525,8 +1525,10 @@ USER CONTEXT:
             json!({"role": "system", "content": "Return ONLY a valid raw JSON array of 5 benchmark tasks. No markdown fences, no preamble."}),
             json!({"role": "user", "content": co_design_prompt}),
         ];
+        // H2 (residual H-07A): Local Arena co-design carries repository snippets, recent prompts,
+        // past failures, and shared memory — MUST enforce strict loopback-only execution!
         engine
-            .chat(&cfg.local_engine, &messages, None, 0.25, 2200)
+            .chat_loopback_only(&cfg.local_engine, &messages, None, 0.25, 2200)
             .await?
             .content
     } else {
@@ -1617,7 +1619,11 @@ OUTPUTS TO JUDGE:
             json!({"role": "system", "content": "Return ONLY valid raw JSON matching the schema. No markdown."}),
             json!({"role": "user", "content": prompt}),
         ];
-        engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1000).await?.content
+        // H2 (residual H-07A): Local Arena semantic judge MUST enforce strict loopback-only execution!
+        engine
+            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1000)
+            .await?
+            .content
     } else {
         providers::run_subscription_cli(cfg, &judge, &prompt, None).await?
     };
@@ -2107,7 +2113,10 @@ pub fn find_reusable_model_results(
 pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let _ = ensure_builtin_tasks(db);
     let tasks = db.list_arena_tasks().unwrap_or_default();
-    let installed_models = setup::detect_ollama_models().await;
+    // M5 (residual H-07A): Discover Arena picker models from the EXACT same configured loopback
+    // Ollama origin used by Arena execution!
+    let ollama_base = resolve_arena_local_ollama_base(&cfg.local_engine);
+    let installed_models = setup::detect_ollama_models_at(&ollama_base).await;
     let detected_repos = discover_active_repos(db);
 
     // Detect which frontier subscription CLIs are available for Co-Design & Cross-Judge
@@ -2282,9 +2291,9 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     }
 }
 
-/// H-07A: Strictly resolves a validated LOOPBACK Ollama origin for local Arena execution &
-/// discovery — NEVER routes locally presented benchmark prompts (including real prompt replay!)
-/// to a non-loopback remote endpoint!
+/// H-07A + H5 + M5: Strictly resolves a validated LOOPBACK native Ollama API base (preserving
+/// case-sensitive gateway path prefixes!) for BOTH Arena overview discovery AND Arena execution —
+/// NEVER routes locally presented benchmark prompts to a non-loopback remote endpoint!
 pub(crate) fn resolve_arena_local_ollama_base(le: &crate::config::LocalEngineConfig) -> String {
     let is_ollama = crate::config::LocalEngineConfig::is_ollama_endpoint(&le.endpoint)
         || le
@@ -2293,13 +2302,49 @@ pub(crate) fn resolve_arena_local_ollama_base(le: &crate::config::LocalEngineCon
             .map(|b| b.eq_ignore_ascii_case("ollama"))
             .unwrap_or(false);
     if is_ollama && crate::llm::LocalEngineManager::is_loopback_endpoint(&le.endpoint) {
-        if let Some(origin) = crate::llm::endpoint_origin_base(&le.endpoint) {
-            if crate::llm::LocalEngineManager::is_loopback_endpoint(&origin) {
-                return origin;
+        if let Some(base) = crate::config::LocalEngineConfig::ollama_native_api_base(&le.endpoint) {
+            if crate::llm::LocalEngineManager::is_loopback_endpoint(&base) {
+                return base;
             }
         }
     }
     "http://127.0.0.1:11434".to_string()
+}
+
+/// M5: Validates explicitly requested Arena local models against the live inventory of `ollama_base`
+/// (passing cloud targets through unchanged) so models from another Ollama daemon are rejected clearly!
+pub(crate) fn validate_arena_requested_models(
+    requested: &[String],
+    installed_on_target: &[String],
+    ollama_base: &str,
+) -> Result<Vec<String>> {
+    let mut validated = Vec::new();
+    let mut missing = Vec::new();
+    for raw in requested {
+        let m = raw.trim();
+        if m.is_empty() {
+            continue;
+        }
+        if providers::parse_cloud_target(m).is_some() {
+            validated.push(m.to_string());
+            continue;
+        }
+        if let Some(found) = installed_on_target
+            .iter()
+            .find(|im| crate::llm::ollama_model_matches(im, m))
+        {
+            validated.push(found.clone());
+        } else {
+            missing.push(m.to_string());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(anyhow!(
+            "Modelo(s) local(is) [{}] não encontrado(s) no servidor Ollama selecionado ({ollama_base}). Atualize a lista da Arena ou instale o modelo nesse servidor.",
+            missing.join(", ")
+        ));
+    }
+    Ok(validated)
 }
 
 async fn run_single_ollama_prompt(
@@ -2369,8 +2414,20 @@ async fn run_single_ollama_prompt(
     Ok((content, wall_ms, tps, out_toks))
 }
 
+#[allow(dead_code)]
 pub async fn start_arena_run(
     db: Db,
+    engine: crate::llm::LocalEngineManager,
+    tx: broadcast::Sender<String>,
+    req: StartArenaRunReq,
+) -> Result<ArenaProgressState> {
+    let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
+    start_arena_run_with_config(db, run_cfg, engine, tx, req).await
+}
+
+pub async fn start_arena_run_with_config(
+    db: Db,
+    run_cfg: EquinoxConfig,
     engine: crate::llm::LocalEngineManager,
     tx: broadcast::Sender<String>,
     req: StartArenaRunReq,
@@ -2420,15 +2477,18 @@ pub async fn start_arena_run(
         return Err(anyhow!("Nenhuma tarefa ativa encontrada nesta suite. Ative ou crie pelo menos 1 tarefa."));
     }
 
-    let run_cfg = EquinoxConfig::load_or_init().unwrap_or_default();
     let ollama_base = resolve_arena_local_ollama_base(&run_cfg.local_engine);
-    let installed = setup::detect_ollama_models_at(&ollama_base).await;
+    let installed = setup::detect_ollama_models_live_http(&ollama_base)
+        .await
+        .unwrap_or_default();
     let models: Vec<String> = if !req.models.is_empty() {
-        req.models
-            .into_iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .collect()
+        match validate_arena_requested_models(&req.models, &installed, &ollama_base) {
+            Ok(v) => v,
+            Err(e) => {
+                ARENA_RUNNING.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
     } else {
         installed
             .into_iter()
@@ -3181,5 +3241,202 @@ mod tests {
             err.contains("não-loopback"),
             "H-07A: run_single_ollama_prompt MUST reject non-loopback origin! got: {err}"
         );
+
+        // Cycle 8 H2: Local Arena co-design AND local semantic judge MUST enforce strict loopback-only
+        // execution and reject a remote HTTPS primary backend with ZERO outbound transmission!
+        {
+            let db_path = std::env::temp_dir().join(format!(
+                "equinox_c8_arena_h2_{}.db",
+                uuid::Uuid::new_v4()
+            ));
+            let db = Db::open(&db_path).unwrap();
+            let mut remote_cfg = EquinoxConfig::default();
+            remote_cfg.local_engine.mode = "external".into();
+            remote_cfg.local_engine.endpoint = "https://remote-llm.example/v1".into();
+            remote_cfg.local_engine.model = "remote-coder".into();
+            let engine = crate::llm::LocalEngineManager::new_for_test(
+                &remote_cfg.local_engine,
+                Some(16_384),
+                None,
+            );
+            let (tx, _) = broadcast::channel::<String>(8);
+
+            let codesign_err = co_design_suite_with_ai(
+                &db,
+                &remote_cfg,
+                &engine,
+                &tx,
+                CoDesignReq {
+                    architect: "local".into(),
+                    repo_path: None,
+                    focus_note: Some("private secret test".into()),
+                    language: "en".into(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                codesign_err.to_ascii_lowercase().contains("loopback")
+                    || codesign_err.contains("--local-only")
+                    || codesign_err.contains("remoto"),
+                "H2: Local Arena co-design MUST block remote HTTPS primary! got: {codesign_err}"
+            );
+
+            // Seed a completed Arena run and attempt `judge_arena_run(..., "local")` on remote primary:
+            let now = chrono::Utc::now().to_rfc3339();
+            let sample_run = ArenaRunResult {
+                id: "arn_h2_judge".into(),
+                suite: "codigo_tools".into(),
+                suite_label_pt: "Código & Tools".into(),
+                suite_label_en: "Code & Tools".into(),
+                models_tested: vec!["qwen3.5:9b".into()],
+                tasks_count: 1,
+                winner_model: Some("qwen3.5:9b".into()),
+                summary_pt: "ok".into(),
+                summary_en: "ok".into(),
+                duration_secs: 1.0,
+                cancelled: false,
+                results: vec![ArenaModelResult {
+                    model: "qwen3.5:9b".into(),
+                    rank: 1,
+                    overall_score: 80.0,
+                    quality_avg: 80.0,
+                    speed_avg_tps: 40.0,
+                    avg_latency_secs: 1.0,
+                    checks_passed: 1,
+                    checks_total: 1,
+                    pass_rate_pct: 100.0,
+                    tasks: vec![ArenaTaskOutcome {
+                        task_id: "t1".into(),
+                        task_title: "Private Task".into(),
+                        category: "coding".into(),
+                        weight: 1,
+                        quality_score: 80,
+                        speed_score: 80,
+                        total_score: 80,
+                        passed_checks: 1,
+                        total_checks: 1,
+                        checks: vec![],
+                        duration_ms: 1000,
+                        tokens_per_sec: 40.0,
+                        output_tokens: 50,
+                        output_preview: "private repo output".into(),
+                        error: None,
+                        correctness_score: 80,
+                        compliance_score: 80,
+                        resilience_score: 80,
+                        efficiency_score: 80,
+                        strict_passed: true,
+                        verified_by: "static_rubric".into(),
+                    }],
+                    system_context: None,
+                    tested_at: Some(now.clone()),
+                    reused_from_run_id: None,
+                    correctness_avg: 80.0,
+                    compliance_avg: 80.0,
+                    resilience_avg: 80.0,
+                    efficiency_avg: 80.0,
+                    strict_pass_count: 1,
+                    strict_pass_rate_pct: 100.0,
+                    provider_kind: "local".into(),
+                    resolved_model: None,
+                    total_input_tokens: 100,
+                    total_output_tokens: 50,
+                    est_cost_usd: 0.0,
+                }],
+                blind_votes: HashMap::new(),
+                judge_verdict: None,
+                tasks_fingerprint: "fp".into(),
+                system_context: None,
+                fresh_models_count: 1,
+                reused_models_count: 0,
+                rubric_version: "v2".into(),
+                created_at: now.clone(),
+            };
+            db.insert_arena_run(
+                &sample_run.id,
+                &sample_run.suite,
+                sample_run.winner_model.as_deref(),
+                &sample_run.summary_pt,
+                &serde_json::to_string(&sample_run).unwrap(),
+                &now,
+            )
+            .unwrap();
+            let judge_err = judge_arena_run(&db, &remote_cfg, &engine, "arn_h2_judge", "local")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                judge_err.to_ascii_lowercase().contains("loopback")
+                    || judge_err.contains("--local-only")
+                    || judge_err.contains("remoto"),
+                "H2: Local Arena semantic judge MUST block remote HTTPS primary! got: {judge_err}"
+            );
+            drop(db);
+            let _ = std::fs::remove_file(&db_path);
+        }
+
+        // Cycle 8 M5: Arena overview discovers from configured custom-port Ollama AND explicit local
+        // selection validation rejects models missing from that exact server!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"models":[{"name":"custom-port-coder:7b"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let db_path = std::env::temp_dir().join(format!(
+                "equinox_c8_arena_m5_{}.db",
+                uuid::Uuid::new_v4()
+            ));
+            let db = Db::open(&db_path).unwrap();
+            let mut custom_cfg = EquinoxConfig::default();
+            custom_cfg.local_engine.set_primary_endpoint_with_backend(
+                format!("http://{addr}/v1"),
+                Some("auto"),
+                Some("ollama"),
+            );
+            let ov = get_arena_overview(&db, &custom_cfg).await;
+            assert_eq!(
+                ov.installed_models,
+                vec!["custom-port-coder:7b".to_string()],
+                "M5: Arena overview MUST discover models from configured custom-port Ollama!"
+            );
+            let ok_sel = validate_arena_requested_models(
+                &["custom-port-coder:7b".into(), "claude/opus".into()],
+                &ov.installed_models,
+                &format!("http://{addr}"),
+            )
+            .unwrap();
+            assert_eq!(ok_sel.len(), 2);
+            let err_sel = validate_arena_requested_models(
+                &["model-only-on-default-11434:9b".into()],
+                &ov.installed_models,
+                &format!("http://{addr}"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err_sel.contains("model-only-on-default-11434:9b"),
+                "M5: Explicit local model absent from execution server MUST be rejected! got: {err_sel}"
+            );
+            srv.abort();
+            drop(db);
+            let _ = std::fs::remove_file(&db_path);
+        }
     }
 }

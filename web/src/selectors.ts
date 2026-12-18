@@ -1099,42 +1099,51 @@ function isTerminalInstallState(state: string | undefined): boolean {
 }
 
 /**
- * M-08: Durable, restart-aware monotonic installation-job merger preventing:
+ * M-08 + M3: Durable, restart-aware monotonic installation-job merger preventing:
  * - Same-job terminal (`done`/`error`) regression back to `running`
  * - Stale instantaneous activation A overwriting newer instantaneous activation B
- * - Old-daemon stuck `running` state blocking a fresh restarted daemon (`instance_id` changed!)
+ * - Stale snapshot or retired daemon `instance_id` A overwriting a newer daemon B
+ * - Same-instance revision `0` (idle) overwriting revision `>= 1` (running/done)
  */
 export function mergeInstallJobState(
   prev: InstallJobState | undefined,
   incoming: InstallJobState,
-  opts?: { staleSnapshot?: boolean }
+  opts?: { staleSnapshot?: boolean; retiredInstanceIds?: ReadonlySet<string> }
 ): InstallJobState {
   if (!prev) return incoming;
 
-  // Daemon restarted: a new `instance_id` always supersedes the previous daemon's job sequence!
   const prevInst = (prev.instance_id || '').trim();
   const inInst = (incoming.instance_id || '').trim();
   if (prevInst && inInst && prevInst !== inInst) {
+    // M3: Reject cross-instance transitions when incoming snapshot is stale OR from an already-retired daemon!
+    if (opts?.staleSnapshot || opts?.retiredInstanceIds?.has(inInst)) {
+      return prev;
+    }
     return incoming;
   }
 
-  // Within the same daemon instance, monotonic `revision` orders EVERY state change (including instant activations)!
-  const prevRev = prev.revision ?? 0;
-  const inRev = incoming.revision ?? 0;
-  if (prevRev > 0 && inRev > 0) {
-    if (inRev < prevRev) return prev;
-    if (inRev === prevRev) {
-      if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
-        return prev;
+  // Within the same daemon instance, monotonic `revision` (including `0` as the valid ordered
+  // initial state!) orders EVERY state change — preventing `(B, rev 0, idle)` from regressing `(B, rev 1, running)`!
+  const prevHasRev = typeof prev.revision === 'number' && Number.isFinite(prev.revision);
+  const inHasRev = typeof incoming.revision === 'number' && Number.isFinite(incoming.revision);
+  if (prevHasRev && inHasRev) {
+    const prevRev = prev.revision as number;
+    const inRev = incoming.revision as number;
+    if (prevInst || inInst || prevRev > 0 || inRev > 0) {
+      if (inRev < prevRev) return prev;
+      if (inRev === prevRev) {
+        if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+          return prev;
+        }
+        if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
+          return prev;
+        }
+        if (opts?.staleSnapshot) {
+          return prev;
+        }
       }
-      if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
-        return prev;
-      }
-      if (opts?.staleSnapshot) {
-        return prev;
-      }
+      return incoming;
     }
-    return incoming;
   }
 
   const prevId = prev.job_id ?? 0;
@@ -1213,12 +1222,12 @@ export function formatInstallJobFeedback(
         : `${name || 'Modelo local'} instalado e ativado como sua IA local gratuita.`;
     case 'qwen4_configured':
       return isEn
-        ? `${name || 'Qwen4-35B Coding (Fable-5)'} configured as your local AI (loads on demand on your GPU).`
-        : `${name || 'Qwen4-35B Coding (Fable-5)'} agora é sua IA local ativa (carrega sob demanda na GPU).`;
+        ? `${name || 'Qwen4-35B Coding (Fable-5)'} configured as your local AI (loads on demand on your local engine).`
+        : `${name || 'Qwen4-35B Coding (Fable-5)'} agora é sua IA local ativa (carrega sob demanda no motor local).`;
     case 'qwen4_ready':
       return isEn
-        ? `${name || 'Qwen4-35B Coding (Fable-5)'} is ready on your GPU.`
-        : `${name || 'Qwen4-35B Coding (Fable-5)'} está pronto na sua GPU.`;
+        ? `${name || 'Qwen4-35B Coding (Fable-5)'} is ready on your local engine.`
+        : `${name || 'Qwen4-35B Coding (Fable-5)'} está pronto no motor local.`;
     case 'install_error':
       if (!isEn) return job.message || 'Erro na instalação do modelo.';
       return job.message

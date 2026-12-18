@@ -16,6 +16,7 @@ use tokio::sync::{RwLock, broadcast};
 
 static NEXT_INSTALL_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INSTALL_REVISION: AtomicU64 = AtomicU64::new(1);
+static ACTIVATION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DAEMON_INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn next_install_job_id() -> u64 {
@@ -24,6 +25,16 @@ fn next_install_job_id() -> u64 {
 
 pub(crate) fn next_install_revision() -> u64 {
     NEXT_INSTALL_REVISION.fetch_add(1, Ordering::SeqCst)
+}
+
+/// M4: Monotonic generation assigned INSIDE `cfg_lock.write()` at activation config commit time so
+/// slow/out-of-order backend discovery from an earlier activation A can NEVER overwrite activation B!
+pub(crate) fn next_activation_generation() -> u64 {
+    ACTIVATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub(crate) fn current_activation_generation() -> u64 {
+    ACTIVATION_GENERATION.load(Ordering::SeqCst)
 }
 
 pub(crate) fn daemon_instance_id() -> String {
@@ -227,87 +238,7 @@ pub async fn configure_dual_lane(
         validate_backend_endpoint_consistency(b, ep)?;
     }
 
-    let saved = {
-        let mut cfg = cfg_lock.write().await;
-        cfg.mutate_locked(|c| {
-            let prev_eff_coder_origin = c.local_engine.effective_coder_origin();
-
-            if let Some(ref ep) = norm_primary_ep {
-                let next_mode = if config::LocalEngineConfig::is_magnitude_endpoint(ep) {
-                    Some("external")
-                } else if config::LocalEngineConfig::is_ollama_endpoint(ep)
-                    && c.local_engine.mode == "managed_llama_server"
-                {
-                    Some("auto")
-                } else {
-                    None
-                };
-                c.local_engine.set_primary_endpoint(ep.clone(), next_mode);
-            }
-            if let Some(ref pm) = req.primary_model {
-                let t = pm.trim();
-                if !t.is_empty() {
-                    c.local_engine.model = t.to_string();
-                }
-            }
-            if req.clear_coder_lane {
-                c.local_engine.clear_coder_lane();
-            } else {
-                if let Some(ref cm) = req.coder_model {
-                    let t = cm.trim();
-                    c.local_engine.coder_model = if t.is_empty() { None } else { Some(t.to_string()) };
-                }
-                // M-06 + M-03: Changing `coder_backend` without an explicit `coder_endpoint` ALWAYS updates
-                // to the new backend's canonical endpoint. Switching to `"custom"` without an explicit endpoint
-                // ONLY preserves an existing endpoint if the lane was ALREADY `"custom"`!
-                if let Some(ref cep) = norm_coder_ep {
-                    c.local_engine.coder_endpoint = Some(cep.clone());
-                } else if let Some(ref b) = norm_coder_backend {
-                    if let Some(default_ep) = config::LocalEngineConfig::default_endpoint_for_backend(b) {
-                        c.local_engine.coder_endpoint = Some(default_ep.to_string());
-                    } else if b == "custom" {
-                        let already_custom = c
-                            .local_engine
-                            .coder_backend
-                            .as_deref()
-                            .map(|cb| cb.eq_ignore_ascii_case("custom"))
-                            .unwrap_or(false);
-                        let has_ep = c
-                            .local_engine
-                            .coder_endpoint
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .is_some();
-                        if !already_custom || !has_ep {
-                            return Err(anyhow!(
-                                "Backend `custom` exige informar um `coder_endpoint` explícito."
-                            ));
-                        }
-                    }
-                }
-                if let Some(ref b) = norm_coder_backend {
-                    c.local_engine.coder_backend = Some(b.clone());
-                } else if let Some(ref cep) = c.local_engine.coder_endpoint {
-                    c.local_engine.coder_backend = Some(
-                        config::LocalEngineConfig::backend_kind_for_endpoint(cep, "external").to_string(),
-                    );
-                }
-                // Final consistency guard against any retained stale combination (`M-06`)
-                if let (Some(ref b), Some(ref cep)) = (
-                    c.local_engine.coder_backend.as_deref(),
-                    c.local_engine.coder_endpoint.as_deref(),
-                ) {
-                    validate_backend_endpoint_consistency(b, cep)?;
-                }
-                let next_eff_coder_origin = c.local_engine.effective_coder_origin();
-                if next_eff_coder_origin != prev_eff_coder_origin {
-                    c.local_engine.coder_api_key = None;
-                }
-            }
-            Ok(c.local_engine.clone())
-        })?
-    };
+    let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, req, norm_coder_backend, norm_primary_ep, norm_coder_ep).await?;
 
     let _ = engine.status(&saved).await;
     EquinoxConfig::invalidate_quota_caches();
@@ -315,8 +246,143 @@ pub async fn configure_dual_lane(
     crate::warm_cache::evict_prefix("topology");
     crate::warm_cache::evict_prefix("adaptive");
     crate::warm_cache::evict_prefix("models:");
-    let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
+    if current_activation_generation() == act_gen {
+        let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
+    }
     Ok(saved)
+}
+
+async fn configure_dual_lane_inner(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    req: DualLaneConfigReq,
+    norm_coder_backend: Option<String>,
+    norm_primary_ep: Option<String>,
+    norm_coder_ep: Option<String>,
+) -> Result<(config::LocalEngineConfig, u64)> {
+    let mut cfg = cfg_lock.write().await;
+    let saved = cfg.mutate_locked(|c| {
+        let prev_eff_coder_id = c.local_engine.effective_coder_identity();
+
+        if let Some(ref ep) = norm_primary_ep {
+            let next_mode = if config::LocalEngineConfig::is_magnitude_endpoint(ep) {
+                Some("external")
+            } else if config::LocalEngineConfig::is_ollama_endpoint(ep)
+                && c.local_engine.mode == "managed_llama_server"
+            {
+                Some("auto")
+            } else {
+                None
+            };
+            c.local_engine.set_primary_endpoint(ep.clone(), next_mode);
+        }
+        if let Some(ref pm) = req.primary_model {
+            let t = pm.trim();
+            if !t.is_empty() {
+                c.local_engine.model = t.to_string();
+            }
+        }
+        if req.clear_coder_lane {
+            c.local_engine.clear_coder_lane();
+        } else {
+            if let Some(ref cm) = req.coder_model {
+                let t = cm.trim();
+                c.local_engine.coder_model = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+            // M-06 + M-03: Changing `coder_backend` without an explicit `coder_endpoint` ALWAYS updates
+            // to the new backend's canonical endpoint. Switching to `"custom"` without an explicit endpoint
+            // ONLY preserves an existing endpoint if the lane was ALREADY `"custom"`!
+            if let Some(ref cep) = norm_coder_ep {
+                c.local_engine.coder_endpoint = Some(cep.clone());
+            } else if let Some(ref b) = norm_coder_backend {
+                if let Some(default_ep) = config::LocalEngineConfig::default_endpoint_for_backend(b) {
+                    c.local_engine.coder_endpoint = Some(default_ep.to_string());
+                } else if b == "custom" {
+                    let already_custom = c
+                        .local_engine
+                        .coder_backend
+                        .as_deref()
+                        .map(|cb| cb.eq_ignore_ascii_case("custom"))
+                        .unwrap_or(false);
+                    let has_ep = c
+                        .local_engine
+                        .coder_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some();
+                    if !already_custom || !has_ep {
+                        return Err(anyhow!(
+                            "Backend `custom` exige informar um `coder_endpoint` explícito."
+                        ));
+                    }
+                }
+            }
+            if let Some(ref b) = norm_coder_backend {
+                c.local_engine.coder_backend = Some(b.clone());
+            } else if let Some(ref cep) = c.local_engine.coder_endpoint {
+                c.local_engine.coder_backend = Some(
+                    config::LocalEngineConfig::backend_kind_for_endpoint(cep, "external").to_string(),
+                );
+            }
+            // Final consistency guard against any retained stale combination (`M-06`)
+            if let (Some(ref b), Some(ref cep)) = (
+                c.local_engine.coder_backend.as_deref(),
+                c.local_engine.coder_endpoint.as_deref(),
+            ) {
+                validate_backend_endpoint_consistency(b, cep)?;
+            }
+            let next_eff_coder_id = c.local_engine.effective_coder_identity();
+            if next_eff_coder_id != prev_eff_coder_id {
+                c.local_engine.coder_api_key = None;
+            }
+        }
+        Ok(c.local_engine.clone())
+    })?;
+    let act_gen = next_activation_generation();
+    Ok((saved, act_gen))
+}
+
+async fn configure_dual_lane_with_gen(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    req: DualLaneConfigReq,
+) -> Result<(config::LocalEngineConfig, u64)> {
+    let norm_coder_backend = match req.coder_backend.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let b = raw.to_ascii_lowercase();
+            if !matches!(b.as_str(), "ollama" | "magnitude" | "llama-server" | "lm-studio" | "custom") {
+                return Err(anyhow!(
+                    "Backend coder inválido: `{raw}`. Use ollama, magnitude, llama-server, lm-studio ou custom."
+                ));
+            }
+            Some(b)
+        }
+        None => None,
+    };
+    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep, !req.allow_remote_endpoint)?),
+        None => None,
+    };
+    let coder_require_loopback = !(req.allow_remote_endpoint && norm_coder_backend.as_deref() == Some("custom"));
+    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep, coder_require_loopback)?),
+        None => None,
+    };
+    if let (Some(b), Some(ep)) = (norm_coder_backend.as_deref(), norm_coder_ep.as_deref()) {
+        validate_backend_endpoint_consistency(b, ep)?;
+    }
+    let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, req, norm_coder_backend, norm_primary_ep, norm_coder_ep).await?;
+    let _ = engine.status(&saved).await;
+    EquinoxConfig::invalidate_quota_caches();
+    crate::warm_cache::evict_prefix("setup");
+    crate::warm_cache::evict_prefix("topology");
+    crate::warm_cache::evict_prefix("adaptive");
+    crate::warm_cache::evict_prefix("models:");
+    if current_activation_generation() == act_gen {
+        let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
+    }
+    Ok((saved, act_gen))
 }
 
 pub async fn get_setup_status(
@@ -835,28 +901,36 @@ pub(crate) fn is_path_inside_dir(candidate: &std::path::Path, dir_root: &std::pa
     !root_c.is_empty() && cand_c.len() >= root_c.len() && cand_c[..root_c.len()] == root_c[..]
 }
 
-/// C2-M11 + M-08: Publishes an instant config activation result WITHOUT overwriting an unrelated
-/// actively running download job in shared `InstallJobState`, assigning a monotonic `revision` and
-/// `instance_id` so stale snapshots can NEVER overwrite newer instantaneous activations!
+/// C2-M11 + M-08 + M4: Publishes an instant config activation result WITHOUT overwriting an unrelated
+/// actively running download job, gating publication on the activation generation committed at config
+/// write time AND allocating monotonic `revision` STRICTLY INSIDE the job write lock so overlapping
+/// instant activations can NEVER publish out of order!
 async fn publish_instant_activation_result(
     job: &Arc<RwLock<InstallJobState>>,
     tx: &broadcast::Sender<String>,
     done: &mut InstallJobState,
-) {
-    done.instance_id = daemon_instance_id();
-    done.revision = next_install_revision();
+    expected_activation_gen: u64,
+) -> bool {
     let mut j = job.write().await;
+    if current_activation_generation() != expected_activation_gen {
+        // M4: A newer activation already committed configuration — drop stale discovery result!
+        return false;
+    }
+    done.instance_id = daemon_instance_id();
     if j.state != "running" {
+        done.revision = next_install_revision();
         *j = done.clone();
         drop(j);
         crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+        true
     } else {
         drop(j);
         crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(
             json!({"type": "setup_updated", "data": {"activated_while_downloading": true}}).to_string(),
         );
+        false
     }
 }
 
@@ -936,7 +1010,7 @@ pub async fn install_or_activate_model_with_backend(
             .map(str::to_string)
             .or_else(|| config::LocalEngineConfig::default_endpoint_for_backend(&bh).map(str::to_string));
 
-        let saved = configure_dual_lane(
+        let (saved, act_gen) = configure_dual_lane_with_gen(
             &cfg_lock,
             &engine,
             &tx,
@@ -1012,7 +1086,7 @@ pub async fn install_or_activate_model_with_backend(
             model_name: Some(runtime_model.clone()),
             backend: Some(bh.clone()),
         };
-        publish_instant_activation_result(&job, &tx, &mut done).await;
+        let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
         let _ = db.log_event(
             "engine",
             "local",
@@ -1024,7 +1098,7 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06`, strictly loopback!)
+    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06` + `H5`, strictly loopback!)
     let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => {
             let norm = validate_local_http_endpoint(ep, true)?;
@@ -1033,10 +1107,31 @@ pub async fn install_or_activate_model_with_backend(
         }
         None => "http://127.0.0.1:11434/v1".to_string(),
     };
-    let target_ollama_origin = crate::llm::endpoint_origin_base(&target_ollama_ep)
+    let target_ollama_origin = config::LocalEngineConfig::ollama_native_api_base(&target_ollama_ep)
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let is_default_ollama_origin = is_default_ollama_installation_origin(&target_ollama_origin);
     let should_reconcile_coder_to_ollama = norm_hint.as_deref() == Some("ollama");
+
+    // M7: Probe LIVE HTTP inventory at the exact selected `target_ollama_origin` FIRST so a live
+    // IPv6 (`[::1]:11434`) or custom server NEVER requires local CLI or probes hardcoded IPv4,
+    // and stale filesystem manifests NEVER override an authoritative empty live `/api/tags`!
+    let resolve_live_ollama_inventory = |origin: String, is_default: bool| async move {
+        if let Ok(live) = detect_ollama_models_live_http(&origin).await {
+            return Ok(live);
+        }
+        if is_default {
+            let bin = which_binary("ollama").ok_or_else(|| {
+                anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
+            })?;
+            ensure_ollama_running_at(&bin, &origin).await?;
+            return detect_ollama_models_live_http(&origin)
+                .await
+                .map_err(|e| anyhow!("Ollama ({origin}) não respondeu em /api/tags após inicialização: {e}"));
+        }
+        Err(anyhow!(
+            "Servidor Ollama selecionado ({origin}) está offline ou não respondeu em /api/tags."
+        ))
+    };
 
     let spec = if let Some(found) = catalog_spec {
         found
@@ -1045,22 +1140,20 @@ pub async fn install_or_activate_model_with_backend(
         if !safe_ref {
             return Err(anyhow!("Identificador de modelo inválido: `{model_id}`."));
         }
-        if is_default_ollama_origin {
-            let bin = which_binary("ollama").ok_or_else(|| {
-                anyhow!("Modelo `{model_id}` não encontrado no catálogo e Ollama não está instalado.")
-            })?;
-            ensure_ollama_running(&bin).await?;
-        }
-        let existing = detect_ollama_models_at(&target_ollama_origin).await;
+        let existing = resolve_live_ollama_inventory(
+            target_ollama_origin.clone(),
+            is_default_ollama_origin,
+        )
+        .await?;
         if let Some(matched) = existing.iter().find(|im| {
             im.eq_ignore_ascii_case(trimmed)
                 || im.to_ascii_lowercase().starts_with(&format!("{}:", trimmed.to_ascii_lowercase()))
         }) {
             let _ = engine.unload_managed().await;
-            {
+            let act_gen = {
                 let mut cfg = cfg_lock.write().await;
                 cfg.mutate_locked(|c| {
-                    // C2-H01 + C2-M08 + M-06: Origin-safe setter persisting explicit `ollama` primary_backend!
+                    // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
                     c.local_engine.set_primary_endpoint_with_backend(
                         target_ollama_ep.clone(),
                         Some("auto"),
@@ -1072,7 +1165,8 @@ pub async fn install_or_activate_model_with_backend(
                     }
                     Ok(())
                 })?;
-            }
+                next_activation_generation()
+            };
             crate::warm_cache::evict_local_engine_caches();
             let mut done = InstallJobState {
                 state: "done".to_string(),
@@ -1086,7 +1180,7 @@ pub async fn install_or_activate_model_with_backend(
                 model_name: Some(matched.clone()),
                 backend: Some("ollama".to_string()),
             };
-            publish_instant_activation_result(&job, &tx, &mut done).await;
+            let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
             let _ = db.log_event("engine", "local", &format!("Modelo ativo: {matched}"), &target_ollama_ep, 0, 0);
             return Ok(done);
         }
@@ -1149,7 +1243,7 @@ pub async fn install_or_activate_model_with_backend(
                     }
                 }
                 if let Some(mpath) = model_gguf {
-                    {
+                    let act_gen = {
                         let mut cfg = cfg_lock.write().await;
                         cfg.mutate_locked(|c| {
                             // H-01: Route managed endpoint change through credential-clearing setter!
@@ -1167,24 +1261,26 @@ pub async fn install_or_activate_model_with_backend(
                             c.local_engine.extra_args = vec![];
                             Ok(())
                         })?;
-                    }
+                        next_activation_generation()
+                    };
                     crate::warm_cache::evict_local_engine_caches();
                     let mut done = InstallJobState {
                         state: "done".to_string(),
                         percent: 100,
                         step: "Configurado!".to_string(),
-                        message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda na GPU).".to_string(),
+                        // L5: Hardware-neutral wording since GPU placement is not verified at config time!
+                        message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda no motor local).".to_string(),
                         job_id: 0,
                         instance_id: daemon_instance_id(),
                         revision: 0,
-                        // N-L01: Deferred on-demand activation uses `qwen4_configured` (reserve `qwen4_ready` for confirmed GPU runtime!).
+                        // N-L01: Deferred on-demand activation uses `qwen4_configured` (reserve `qwen4_ready` for verified live runtime!).
                         outcome_code: Some("qwen4_configured".to_string()),
                         model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
                         backend: Some("llama-server".to_string()),
                     };
-                    // M-09: Never overwrite an unrelated active download job!
-                    publish_instant_activation_result(&job, &tx, &mut done).await;
-                    let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server CUDA", 0, 0);
+                    // M-09 + M4: Never overwrite an unrelated active download job or a newer activation!
+                    let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
+                    let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server", 0, 0);
                     return Ok(done);
                 }
             }
@@ -1192,23 +1288,19 @@ pub async fn install_or_activate_model_with_backend(
         return start_qwen4_install(cfg_lock, engine, job, db, tx).await;
     }
 
-    // Ollama model path (`M-06`: strictly target `target_ollama_origin`!)
-    if is_default_ollama_origin {
-        let bin = which_binary("ollama").ok_or_else(|| {
-            anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
-        })?;
-        ensure_ollama_running(&bin).await?;
-    }
-
-    // Check if already installed on target origin -> activate instantaneously!
-    let existing = detect_ollama_models_at(&target_ollama_origin).await;
+    // Ollama model path (`M-06` + `M7`: authoritative live HTTP inventory at `target_ollama_origin`!)
+    let existing = resolve_live_ollama_inventory(
+        target_ollama_origin.clone(),
+        is_default_ollama_origin,
+    )
+    .await?;
     if let Some(matched) = existing.iter().find(|im| {
         im.as_str() == spec.source_ref || im.starts_with(&format!("{}:", spec.source_ref))
     }) {
-        {
+        let act_gen = {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                // C2-H01 + C2-M08 + M-06: Origin-safe setter persisting explicit `ollama` primary_backend!
+                // C2-H01 + C2-M08 + M-06: Identity-safe setter persisting explicit `ollama` primary_backend!
                 c.local_engine.set_primary_endpoint_with_backend(
                     target_ollama_ep.clone(),
                     Some("auto"),
@@ -1220,7 +1312,8 @@ pub async fn install_or_activate_model_with_backend(
                 }
                 Ok(())
             })?;
-        }
+            next_activation_generation()
+        };
         crate::warm_cache::evict_local_engine_caches();
         let mut done = InstallJobState {
             state: "done".to_string(),
@@ -1234,32 +1327,33 @@ pub async fn install_or_activate_model_with_backend(
             model_name: Some(spec.name.clone()),
             backend: Some("ollama".to_string()),
         };
-        publish_instant_activation_result(&job, &tx, &mut done).await;
+        let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
         let _ = db.log_event("engine", "local", &format!("Modelo ativo: {}", spec.name), matched, 0, 0);
         return Ok(done);
     }
 
-    // C2-M11 + M-09: Reserve installation state atomically under a SINGLE write lock with unique `job_id`!
-    let my_job_id = next_install_job_id();
-    let initial = InstallJobState {
-        state: "running".to_string(),
-        percent: 2,
-        step: format!("Iniciando download de {}…", spec.name),
-        message: format!("Baixando via Ollama (~{:.0} GB). Você pode continuar usando o app.", spec.size_gb),
-        job_id: my_job_id,
-        instance_id: daemon_instance_id(),
-        revision: next_install_revision(),
-        outcome_code: None,
-        model_name: Some(spec.name.clone()),
-        backend: Some("ollama".to_string()),
-    };
-    {
+    // C2-M11 + M-09 + M4: Reserve installation state & monotonic `revision` atomically INSIDE the job write lock!
+    let (my_job_id, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
-        *cur = initial.clone();
-    }
+        let jid = next_install_job_id();
+        let st = InstallJobState {
+            state: "running".to_string(),
+            percent: 2,
+            step: format!("Iniciando download de {}…", spec.name),
+            message: format!("Baixando via Ollama (~{:.0} GB). Você pode continuar usando o app.", spec.size_gb),
+            job_id: jid,
+            instance_id: daemon_instance_id(),
+            revision: next_install_revision(),
+            outcome_code: None,
+            model_name: Some(spec.name.clone()),
+            backend: Some("ollama".to_string()),
+        };
+        *cur = st.clone();
+        (jid, st)
+    };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
     tokio::spawn(async move {
@@ -1304,15 +1398,15 @@ pub async fn install_or_activate_model_with_backend(
             }
         };
 
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut last_emit = Instant::now();
         let mut last_frame_status: Option<String> = None;
         let mut saw_terminal_success = false;
 
-        // M-10: Strict NDJSON validation — bounded header + chunk inactivity timeout, strict 64 KiB
-        // cap checked BEFORE parsing on BOTH newline-delimited lines AND trailing buffers, structural
-        // validation of EVERY non-empty frame (rejecting non-null `error` values & statusless `{}`),
-        // AND strict finality of `status == "success"` (rejecting ANY subsequent non-empty frame)!
+        // M-10 + L3: Strict raw-byte NDJSON framing — bounded header + chunk inactivity timeout,
+        // strict 64 KiB byte cap checked BEFORE decoding, strict UTF-8 validation ONCE per complete
+        // frame (preserving split multibyte UTF-8 across chunks while rejecting invalid bytes!),
+        // structural validation of EVERY non-empty frame, AND strict finality of `status == "success"`!
         loop {
             match tokio::time::timeout(PULL_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
                 Ok(Ok(Some(bytes))) => {
@@ -1326,10 +1420,9 @@ pub async fn install_or_activate_model_with_backend(
                         .await;
                         return;
                     }
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(nl) = buf.find('\n') {
-                        let raw_line = &buf[..nl];
-                        if raw_line.len() > MAX_PULL_FRAME_BYTES {
+                    buf.extend_from_slice(&bytes);
+                    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        if nl > MAX_PULL_FRAME_BYTES {
                             set_job_error_owned(
                                 &job,
                                 &tx,
@@ -1339,9 +1432,22 @@ pub async fn install_or_activate_model_with_backend(
                             .await;
                             return;
                         }
-                        let line = raw_line.trim().to_string();
-                        buf = buf[nl + 1..].to_string();
-                        if line.is_empty() {
+                        let raw_line: Vec<u8> = buf.drain(..=nl).collect();
+                        let line_bytes = raw_line[..nl].strip_suffix(b"\r").unwrap_or(&raw_line[..nl]);
+                        let line_str = match std::str::from_utf8(line_bytes) {
+                            Ok(s) => s.trim(),
+                            Err(e) => {
+                                set_job_error_owned(
+                                    &job,
+                                    &tx,
+                                    my_job_id,
+                                    format!("Frame NDJSON do Ollama contém UTF-8 inválido: {e}"),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        if line_str.is_empty() {
                             continue;
                         }
                         if saw_terminal_success {
@@ -1355,7 +1461,7 @@ pub async fn install_or_activate_model_with_backend(
                             .await;
                             return;
                         }
-                        let frame = match parse_ollama_pull_frame(&line) {
+                        let frame = match parse_ollama_pull_frame(line_str) {
                             Ok(f) => f,
                             Err(e) => {
                                 set_job_error_owned(&job, &tx, my_job_id, e.to_string()).await;
@@ -1433,8 +1539,20 @@ pub async fn install_or_activate_model_with_backend(
             .await;
             return;
         }
-        let trailing = buf.trim();
-        if !trailing.is_empty() {
+        let trailing_str = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(e) => {
+                set_job_error_owned(
+                    &job,
+                    &tx,
+                    my_job_id,
+                    format!("Frame final NDJSON do Ollama contém UTF-8 inválido: {e}"),
+                )
+                .await;
+                return;
+            }
+        };
+        if !trailing_str.is_empty() {
             if saw_terminal_success {
                 set_job_error_owned(
                     &job,
@@ -1446,7 +1564,7 @@ pub async fn install_or_activate_model_with_backend(
                 .await;
                 return;
             }
-            match parse_ollama_pull_frame(trailing) {
+            match parse_ollama_pull_frame(trailing_str) {
                 Ok(frame) => {
                     if frame.status == "success" {
                         saw_terminal_success = true;
@@ -1549,6 +1667,7 @@ pub async fn install_or_activate_model_with_backend(
                 );
                 return;
             }
+            let _ = next_activation_generation();
         }
         let cfg_now = cfg_lock.read().await.clone();
         let _ = engine.status(&cfg_now.local_engine).await;
@@ -1560,7 +1679,7 @@ pub async fn install_or_activate_model_with_backend(
             message: format!("{} instalado e ativado como sua IA local gratuita!", spec.name),
             job_id: my_job_id,
             instance_id: daemon_instance_id(),
-            revision: next_install_revision(),
+            revision: 0,
             outcome_code: Some("ollama_downloaded".to_string()),
             model_name: Some(spec.name.clone()),
             backend: Some("ollama".to_string()),
@@ -1631,8 +1750,8 @@ pub(crate) async fn probe_magnitude_for_onboarding(
         Some(magnitude_endpoint.to_string()),
         Some("magnitude".to_string()),
     );
-    let mag_origin = config::LocalEngineConfig::endpoint_origin(magnitude_endpoint);
-    if config::LocalEngineConfig::endpoint_origin(&probe_cfg.endpoint) != mag_origin {
+    let mag_id = config::LocalEngineConfig::canonical_endpoint_identity(magnitude_endpoint);
+    if config::LocalEngineConfig::canonical_endpoint_identity(&probe_cfg.endpoint) != mag_id {
         probe_cfg.api_key = None;
     }
     let engine_probe = LocalEngineManager::new(&probe_cfg);
@@ -1660,9 +1779,9 @@ pub(crate) fn reconcile_managed_qwen4_uninstall_config(
         .as_deref()
         .map(|p| is_path_inside_dir(std::path::Path::new(p), models_dir))
         .unwrap_or(false);
-    let primary_origin_before = config::LocalEngineConfig::endpoint_origin(&le.endpoint);
-    let unloaded_origin = unloaded_managed_ep.and_then(config::LocalEngineConfig::endpoint_origin);
-    let coder_origin_before = le.effective_coder_origin();
+    let primary_id_before = config::LocalEngineConfig::canonical_endpoint_identity(&le.endpoint);
+    let unloaded_id = unloaded_managed_ep.and_then(config::LocalEngineConfig::canonical_endpoint_identity);
+    let coder_id_before = le.effective_coder_identity();
     let coder_inherits_primary = le.coder_endpoint.is_none() && le.coder_backend.is_none();
 
     let primary_is_managed_qwen4 = le.mode == "managed_llama_server"
@@ -1693,10 +1812,10 @@ pub(crate) fn reconcile_managed_qwen4_uninstall_config(
         })
         .unwrap_or(false);
     let coder_targets_unloaded_managed =
-        unloaded_origin.is_some() && coder_origin_before == unloaded_origin;
+        unloaded_id.is_some() && coder_id_before == unloaded_id;
     let coder_targets_removed_primary = primary_is_managed_qwen4
         && (coder_inherits_primary
-            || (primary_origin_before.is_some() && coder_origin_before == primary_origin_before));
+            || (primary_id_before.is_some() && coder_id_before == primary_id_before));
     if coder_is_qwen4_name && (coder_targets_unloaded_managed || coder_targets_removed_primary) {
         le.clear_coder_lane();
     }
@@ -1866,7 +1985,8 @@ pub async fn uninstall_model_with_backend(
             primary_cleared,
         )
     } else {
-        // H-06: Honor explicit loopback Ollama endpoint or reject incompatible endpoint-qualified deletion!
+        // H-06 + H5: Preserve case-sensitive gateway path prefix via canonical `ollama_native_api_base`
+        // so deleting a model from `http://127.0.0.1:18080/Team/v1` NEVER hits `/api/delete` on root `/v1`!
         let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ep) => {
                 let norm = validate_local_http_endpoint(ep, true)?;
@@ -1880,20 +2000,31 @@ pub async fn uninstall_model_with_backend(
             }
             None => "http://127.0.0.1:11434/v1".to_string(),
         };
-        let target_ollama_origin = crate::llm::endpoint_origin_base(&target_ollama_ep)
+        let target_ollama_origin = config::LocalEngineConfig::ollama_native_api_base(&target_ollama_ep)
             .ok_or_else(|| anyhow!("Endpoint Ollama inválido para desinstalação: `{target_ollama_ep}`."))?;
-        let is_default_ollama = target_ollama_origin.eq_ignore_ascii_case("http://127.0.0.1:11434");
+        let is_default_ollama = is_default_ollama_installation_origin(&target_ollama_origin);
 
-        let bin = if is_default_ollama {
-            let b = which_binary("ollama")
-                .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
-            ensure_ollama_running(&b).await?;
-            Some(b)
-        } else {
-            None
+        // M7: Query live HTTP first so a functioning IPv6 or prefixed gateway doesn't probe hardcoded IPv4!
+        let (existing, bin) = match detect_ollama_models_live_http(&target_ollama_origin).await {
+            Ok(live) => {
+                let b = if is_default_ollama { which_binary("ollama") } else { None };
+                (live, b)
+            }
+            Err(_) if is_default_ollama => {
+                let b = which_binary("ollama")
+                    .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
+                ensure_ollama_running_at(&b, &target_ollama_origin).await?;
+                let live = detect_ollama_models_live_http(&target_ollama_origin)
+                    .await
+                    .unwrap_or_default();
+                (live, Some(b))
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "Não foi possível consultar o inventário Ollama em `{target_ollama_origin}/api/tags`: {e}"
+                ));
+            }
         };
-
-        let existing = detect_ollama_models_at(&target_ollama_origin).await;
         let target_ref = ollama_spec
             .as_ref()
             .map(|s| s.source_ref.as_str())
@@ -1943,13 +2074,12 @@ pub async fn uninstall_model_with_backend(
         let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
             cfg.mutate_locked(|c| {
-                // H-06: Reconcile primary ONLY if primary's active origin + backend ACTUALLY match the deleted Ollama target!
-                let primary_origin = crate::llm::endpoint_origin_base(&c.local_engine.endpoint);
+                // H-06 + H5: Reconcile primary ONLY if primary's canonical native Ollama base (including
+                // case-sensitive gateway prefix!) ACTUALLY matches the deleted Ollama target!
+                let primary_base =
+                    config::LocalEngineConfig::ollama_native_api_base(&c.local_engine.endpoint);
                 let primary_is_target_ollama = c.local_engine.mode != "managed_llama_server"
-                    && primary_origin
-                        .as_deref()
-                        .map(|o| o.eq_ignore_ascii_case(&target_ollama_origin))
-                        .unwrap_or(false);
+                    && primary_base.as_deref() == Some(target_ollama_origin.as_str());
                 let primary_model_matches = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
                     || c.local_engine.model.eq_ignore_ascii_case(trimmed)
                     || c.local_engine.model.eq_ignore_ascii_case(target_ref);
@@ -1958,15 +2088,13 @@ pub async fn uninstall_model_with_backend(
                     c.local_engine.model.clear();
                 }
 
-                // H-06: Reconcile coder lane ONLY if the effective coder lane resolves to the exact deleted Ollama origin!
+                // H-06 + H5: Reconcile coder lane ONLY if the effective coder lane resolves to the exact deleted Ollama base!
                 let effective_coder = c.local_engine.for_coder_role();
-                let coder_origin = crate::llm::endpoint_origin_base(&effective_coder.endpoint);
+                let coder_base =
+                    config::LocalEngineConfig::ollama_native_api_base(&effective_coder.endpoint);
                 let coder_is_target_ollama = c.local_engine.coder_model.is_some()
                     && effective_coder.mode != "managed_llama_server"
-                    && coder_origin
-                        .as_deref()
-                        .map(|o| o.eq_ignore_ascii_case(&target_ollama_origin))
-                        .unwrap_or(false)
+                    && coder_base.as_deref() == Some(target_ollama_origin.as_str())
                     && c.local_engine
                         .coder_backend
                         .as_deref()
@@ -2078,20 +2206,35 @@ fn select_fallback_model_after_uninstall(ollama_models: &[String]) -> Option<Str
     ollama_models.first().cloned()
 }
 
-async fn ensure_ollama_running(bin: &PathBuf) -> Result<()> {
+async fn ensure_ollama_running_at(bin: &PathBuf, ollama_base: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()?;
-    let tags_url = "http://127.0.0.1:11434/api/tags";
-    if client.get(tags_url).send().await.is_err() {
-        let mut cmd = std::process::Command::new(bin);
-        cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
-        let _ = cmd.spawn();
-        for _ in 0..16 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if client.get(tags_url).send().await.is_ok() {
-                return Ok(());
-            }
+    let tags_url = format!("{}/api/tags", ollama_base.trim_end_matches('/'));
+    if client
+        .get(&tags_url)
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = cmd.spawn();
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if client
+            .get(&tags_url)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            return Ok(());
         }
     }
     Ok(())
@@ -2111,27 +2254,28 @@ pub async fn start_qwen4_install(
         anyhow!("Não encontrei `uvx` nem `hf` para baixar do Hugging Face. Instale `uv` ou escolha Qwen 4 via Ollama.")
     })?;
 
-    // M-09: Reserve installation job atomically under a SINGLE write lock with unique `job_id`!
-    let my_job_id = next_install_job_id();
-    let initial = InstallJobState {
-        state: "running".to_string(),
-        percent: 5,
-        step: "Preparando motor CUDA e modelo Qwen4-35B…".to_string(),
-        message: "Tudo será instalado dentro de ~/.equinox sem alterar seu sistema.".to_string(),
-        job_id: my_job_id,
-        instance_id: daemon_instance_id(),
-        revision: next_install_revision(),
-        outcome_code: None,
-        model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
-        backend: Some("llama-server".to_string()),
-    };
-    {
+    // M-09 + M4: Reserve installation job & monotonic revision atomically INSIDE the job write lock!
+    let (my_job_id, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
-        *cur = initial.clone();
-    }
+        let jid = next_install_job_id();
+        let st = InstallJobState {
+            state: "running".to_string(),
+            percent: 5,
+            step: "Preparando motor local e modelo Qwen4-35B…".to_string(),
+            message: "Tudo será instalado dentro de ~/.equinox sem alterar seu sistema.".to_string(),
+            job_id: jid,
+            instance_id: daemon_instance_id(),
+            revision: next_install_revision(),
+            outcome_code: None,
+            model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
+            backend: Some("llama-server".to_string()),
+        };
+        *cur = st.clone();
+        (jid, st)
+    };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
     tokio::spawn(async move {
@@ -2315,6 +2459,7 @@ pub async fn start_qwen4_install(
                     );
                     return;
                 }
+                let _ = next_activation_generation();
             }
             crate::warm_cache::evict_local_engine_caches();
 
@@ -2323,12 +2468,13 @@ pub async fn start_qwen4_install(
                 &tx,
                 my_job_id,
                 92,
-                "Iniciando Qwen4-35B na sua placa de vídeo…",
-                "Carregando pesos na GPU com tabela PLE na RAM.",
+                "Iniciando Qwen4-35B no motor local…",
+                "Carregando modelo no llama-server gerenciado.",
             )
             .await;
 
-            // M-11 + H-05: Preserve full `routing.min_free_ram_mb` AND verify `status == "ready"`!
+            // M-11 + H-05 + L5: Preserve full `routing.min_free_ram_mb`, verify `status == "ready"`,
+            // and keep success wording hardware-neutral unless GPU placement is measured!
             let cfg_now = cfg_lock.read().await.clone();
             match engine.start_managed_for_config(&cfg_now).await {
                 Ok(st) if st.status == "ready" => {
@@ -2336,10 +2482,10 @@ pub async fn start_qwen4_install(
                         state: "done".to_string(),
                         percent: 100,
                         step: "Pronto!".to_string(),
-                        message: "Qwen4-35B Coding (Fable-5) instalado e rodando na sua GPU!".to_string(),
+                        message: "Qwen4-35B Coding (Fable-5) instalado e pronto no motor local!".to_string(),
                         job_id: my_job_id,
                         instance_id: daemon_instance_id(),
-                        revision: next_install_revision(),
+                        revision: 0,
                         outcome_code: Some("qwen4_ready".to_string()),
                         model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
                         backend: Some("llama-server".to_string()),
@@ -2348,7 +2494,7 @@ pub async fn start_qwen4_install(
                     let _ = db.log_event("engine", "local", "Qwen4-35B Coding (Fable-5) pronto", &done.message, 0, 0);
                     notify::send_desktop_notification(
                         "Equinox — Qwen4-35B pronto!",
-                        "Qwen4-35B Coding (Fable-5) instalado e pronto na sua GPU.",
+                        "Qwen4-35B Coding (Fable-5) instalado e pronto no motor local.",
                     );
                 }
                 Ok(st) => {
@@ -2371,7 +2517,7 @@ pub async fn start_qwen4_install(
                         &tx,
                         my_job_id,
                         format!(
-                            "Qwen4-35B foi baixado e configurado, mas falhou ao iniciar na GPU: {e}"
+                            "Qwen4-35B foi baixado e configurado, mas falhou ao iniciar no motor local: {e}"
                         ),
                     )
                     .await;
@@ -2580,13 +2726,18 @@ pub(crate) async fn detect_ollama_models() -> Vec<String> {
     detect_ollama_models_at("http://127.0.0.1:11434").await
 }
 
-/// N-M05: Returns `true` ONLY for the verified default local Ollama installation (`http://127.0.0.1:11434`,
-/// `http://localhost:11434`, or `http://[::1]:11434`) — NEVER for secondary loopback aliases like `127.0.0.2:11434`!
+/// N-M05 + H5: Returns `true` ONLY for the verified default local Ollama installation (`http://127.0.0.1:11434`,
+/// `http://localhost:11434`, or `http://[::1]:11434`, with NO custom path prefix!) — NEVER for secondary
+/// loopback aliases like `127.0.0.2:11434` or path-prefixed gateways like `127.0.0.1:11434/Team`!
 pub(crate) fn is_default_ollama_installation_origin(origin_base: &str) -> bool {
     let Ok(u) = config::LocalEngineConfig::parse_http_endpoint_url(origin_base.trim_end_matches('/')) else {
         return false;
     };
     if !u.scheme().eq_ignore_ascii_case("http") || u.port_or_known_default() != Some(11434) {
+        return false;
+    }
+    let trimmed_path = u.path().trim_end_matches('/');
+    if !trimmed_path.is_empty() {
         return false;
     }
     let Some(host) = u.host_str() else {
@@ -2633,15 +2784,21 @@ pub(crate) async fn detect_ollama_models_live_http(origin_base: &str) -> Result<
     Ok(found)
 }
 
-/// M-06 + H-06 + L-05 + N-M05: Origin-qualified Ollama inventory lookup restricting filesystem
-/// `~/.ollama/models/manifests` scanning strictly to the verified default installation (`127.0.0.1`,
-/// `localhost`, `[::1]` on `:11434`, never `127.0.0.2:11434` and never under `cfg!(test)`!).
+/// M-06 + H-06 + L-05 + N-M05 + M7: Authoritative live HTTP `/api/tags` inventory lookup with
+/// advisory filesystem manifest fallback ONLY when the canonical default local Ollama daemon is offline!
+/// When the selected daemon answers live (even with an empty `[]` list!), live inventory is authoritative
+/// and NEVER merged with stale `~/.ollama/models/manifests` entries!
 pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
     let base = origin_base.trim_end_matches('/');
-    let is_default_inst = is_default_ollama_installation_origin(base);
+    // 1. Live HTTP `/api/tags` at the exact `origin_base` is ALWAYS authoritative when reachable!
+    if let Ok(live) = detect_ollama_models_live_http(base).await {
+        return live;
+    }
 
-    // 1. Instant (<1ms) filesystem scan of ~/.ollama/models/manifests ONLY for the verified default installation!
+    // 2. Advisory filesystem scan of ~/.ollama/models/manifests ONLY when the verified default local
+    //    Ollama daemon is genuinely offline (never in tests, never for non-default/prefixed servers!).
+    let mut found: Vec<String> = Vec::new();
+    let is_default_inst = is_default_ollama_installation_origin(base);
     if is_default_inst && !cfg!(test) {
         if let Some(home) = dirs::home_dir() {
             let lib_dir = home
@@ -2668,15 +2825,6 @@ pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    // 2. Query live Ollama HTTP /api/tags at the exact `origin_base` (hermetic in tests for default installation!)
-    if let Ok(live) = detect_ollama_models_live_http(base).await {
-        for s in live {
-            if !found.contains(&s) {
-                found.push(s);
             }
         }
     }
@@ -4262,9 +4410,8 @@ async fn set_job_done_owned(
     let mut cur = job.write().await;
     if cur.job_id == owner_job_id {
         done.instance_id = daemon_instance_id();
-        if done.revision == 0 {
-            done.revision = next_install_revision();
-        }
+        // M4: Always allocate monotonic `revision` STRICTLY INSIDE the job mutation lock!
+        done.revision = next_install_revision();
         *cur = done.clone();
         drop(cur);
         // M-08: Always evict cached setup status on terminal job completion!
@@ -5832,6 +5979,330 @@ mod tests {
                 "N-M05: Secondary 127.0.0.2:11434 MUST NOT scan local default ~/.ollama manifests!"
             );
             assert!(!is_default_ollama_installation_origin("http://127.0.0.1:11435"));
+            assert!(
+                !is_default_ollama_installation_origin("http://127.0.0.1:11434/Team"),
+                "H5: Path-prefixed gateway MUST NOT be classified as default local Ollama installation!"
+            );
+        }
+
+        // Cycle 8 H5: Path-prefixed Ollama uninstall (`http://127.0.0.1:<port>/Team/v1` vs root `/v1`)
+        // MUST query `/Team/api/tags`, delete via `/Team/api/delete`, send ZERO requests to root `/api/delete`,
+        // AND preserve an independent primary model configured on root `/v1`!
+        {
+            use std::sync::atomic::AtomicUsize;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let team_delete_hits = Arc::new(AtomicUsize::new(0));
+            let root_delete_hits = Arc::new(AtomicUsize::new(0));
+            let td_c = team_delete_hits.clone();
+            let rd_c = root_delete_hits.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let td_c = td_c.clone();
+                    let rd_c = rd_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first = req.lines().next().unwrap_or("");
+                        let resp = if first.starts_with("GET /Team/api/tags") {
+                            let body = r#"{"models":[{"name":"shared-coder:7b"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if first.starts_with("DELETE /Team/api/delete") {
+                            td_c.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string()
+                        } else if first.starts_with("DELETE /api/delete") {
+                            rd_c.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let mut h5_cfg = EquinoxConfig::default();
+            // Primary points to root `/v1`, Coder points to `/Team/v1` (both using `shared-coder:7b`)
+            h5_cfg.local_engine.set_primary_endpoint_with_backend(
+                format!("http://{addr}/v1"),
+                Some("auto"),
+                Some("ollama"),
+            );
+            h5_cfg.local_engine.model = "shared-coder:7b".into();
+            h5_cfg.local_engine.coder_endpoint = Some(format!("http://{addr}/Team/v1"));
+            h5_cfg.local_engine.coder_backend = Some("ollama".into());
+            h5_cfg.local_engine.coder_model = Some("shared-coder:7b".into());
+
+            let h5_cfg_lock = Arc::new(RwLock::new(h5_cfg.clone()));
+            let h5_eng = LocalEngineManager::new_for_test(&h5_cfg.local_engine, Some(16_384), None);
+            let _ = uninstall_model_with_backend(
+                "shared-coder:7b",
+                Some("ollama"),
+                Some(&format!("http://{addr}/Team/v1")),
+                h5_cfg_lock.clone(),
+                h5_eng,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                team_delete_hits.load(Ordering::SeqCst),
+                1,
+                "H5: Prefixed Ollama uninstall MUST send DELETE to `/Team/api/delete`!"
+            );
+            assert_eq!(
+                root_delete_hits.load(Ordering::SeqCst),
+                0,
+                "H5: Prefixed Ollama uninstall MUST NEVER send DELETE to root `/api/delete`!"
+            );
+            let after_h5 = h5_cfg_lock.read().await;
+            assert_eq!(
+                after_h5.local_engine.model, "shared-coder:7b",
+                "H5: Deleting from `/Team/v1` MUST NOT clear primary model on root `/v1`!"
+            );
+            assert_eq!(
+                after_h5.local_engine.coder_model, None,
+                "H5: Deleting from `/Team/v1` SHOULD clear the matching `/Team/v1` coder lane!"
+            );
+            srv.abort();
+        }
+
+        // Cycle 8 M4 (Out-of-order concurrent instant activations):
+        // Activation A commits (`gen_a`), pauses, Activation B commits (`gen_b`) & publishes ->
+        // Activation A resumes late and MUST NOT overwrite B in shared `InstallJobState`!
+        {
+            let m4_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let gen_a = next_activation_generation();
+            let gen_b = next_activation_generation();
+            let mut done_b = InstallJobState {
+                state: "done".into(),
+                percent: 100,
+                step: "B ready".into(),
+                message: "Model B".into(),
+                job_id: 0,
+                instance_id: String::new(),
+                revision: 0,
+                outcome_code: Some("ollama_activated".into()),
+                model_name: Some("model-b".into()),
+                backend: Some("ollama".into()),
+            };
+            assert!(
+                publish_instant_activation_result(&m4_job, &tx, &mut done_b, gen_b).await,
+                "M4: Latest activation B MUST publish!"
+            );
+            let rev_b = m4_job.read().await.revision;
+            let mut done_a = InstallJobState {
+                state: "done".into(),
+                percent: 100,
+                step: "A ready".into(),
+                message: "Model A (stale)".into(),
+                job_id: 0,
+                instance_id: String::new(),
+                revision: 0,
+                outcome_code: Some("ollama_activated".into()),
+                model_name: Some("model-a".into()),
+                backend: Some("ollama".into()),
+            };
+            assert!(
+                !publish_instant_activation_result(&m4_job, &tx, &mut done_a, gen_a).await,
+                "M4: Superseded activation A MUST NOT publish over newer activation B!"
+            );
+            let cur = m4_job.read().await;
+            assert_eq!(cur.model_name.as_deref(), Some("model-b"));
+            assert_eq!(cur.revision, rev_b);
+        }
+
+        // Cycle 8 L3 (Strict raw-byte NDJSON framing: split multibyte UTF-8 succeeds; invalid UTF-8 rejected!):
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Case 1: Split multibyte UTF-8 (`é` = 0xC3 0xA9) across two TCP writes + terminal success -> SUCCEEDS!
+            let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ok_addr = ok_listener.local_addr().unwrap();
+            let ok_pulled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ok_pulled_c = ok_pulled.clone();
+            let ok_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = ok_listener.accept().await else { break };
+                    let p_c = ok_pulled_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /api/tags") {
+                            let body = if p_c.load(Ordering::SeqCst) {
+                                r#"{"models":[{"name":"utf8-ok:latest"}]}"#
+                            } else {
+                                r#"{"models":[]}"#
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("POST /api/pull") {
+                            p_c.store(true, Ordering::SeqCst);
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n")
+                                .await;
+                            // Split `café` (`0xC3` in chunk 1, `0xA9` in chunk 2)
+                            let c1: &[u8] = b"{\"status\":\"caf\xC3";
+                            let c2: &[u8] = b"\xA9\"}\n{\"status\":\"success\"}\n";
+                            let _ = sock.write_all(format!("{:x}\r\n", c1.len()).as_bytes()).await;
+                            let _ = sock.write_all(c1).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            let _ = sock.write_all(format!("{:x}\r\n", c2.len()).as_bytes()).await;
+                            let _ = sock.write_all(c2).await;
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                        }
+                    });
+                }
+            });
+            let l3_cfg = EquinoxConfig::default();
+            let l3_lock = Arc::new(RwLock::new(l3_cfg.clone()));
+            let l3_eng = LocalEngineManager::new_for_test(&l3_cfg.local_engine, Some(16_384), None);
+            let l3_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let _ = install_or_activate_model_with_backend(
+                "utf8-ok:latest",
+                Some("ollama"),
+                Some(&format!("http://{ok_addr}/v1")),
+                l3_lock.clone(),
+                l3_eng.clone(),
+                l3_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            for _ in 0..40 {
+                if l3_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                l3_job.read().await.state,
+                "done",
+                "L3: Valid multibyte UTF-8 split across chunks MUST succeed cleanly! state={:?}",
+                *l3_job.read().await
+            );
+            ok_srv.abort();
+
+            // Case 2: Invalid raw UTF-8 byte `0xFF` inside NDJSON frame MUST fail closed!
+            let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bad_addr = bad_listener.local_addr().unwrap();
+            let bad_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = bad_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /api/tags") {
+                            let body = r#"{"models":[]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("POST /api/pull") {
+                            let mut payload: Vec<u8> = b"{\"status\":\"bad".to_vec();
+                            payload.push(0xFF);
+                            payload.extend_from_slice(b"\"}\n{\"status\":\"success\"}\n");
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&payload).await;
+                        }
+                    });
+                }
+            });
+            let bad_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let _ = install_or_activate_model_with_backend(
+                "utf8-bad:latest",
+                Some("ollama"),
+                Some(&format!("http://{bad_addr}/v1")),
+                l3_lock.clone(),
+                l3_eng,
+                bad_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            for _ in 0..40 {
+                if bad_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                bad_job.read().await.state,
+                "error",
+                "L3: Malformed UTF-8 byte 0xFF in NDJSON pull stream MUST be rejected!"
+            );
+            bad_srv.abort();
+        }
+
+        // Cycle 8 M7 (Live HTTP inventory authoritative over stale manifests; live IPv6 server works directly):
+        if let Ok(v6_listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let v6_addr = v6_listener.local_addr().unwrap();
+            let v6_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = v6_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"models":[{"name":"ipv6-live-coder:7b"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let v6_base = format!("http://[::1]:{}", v6_addr.port());
+            let v6_models = detect_ollama_models_at(&v6_base).await;
+            assert_eq!(
+                v6_models,
+                vec!["ipv6-live-coder:7b".to_string()],
+                "M7: Live IPv6 Ollama server inventory MUST be discovered directly!"
+            );
+            let v6_cfg = EquinoxConfig::default();
+            let v6_lock = Arc::new(RwLock::new(v6_cfg.clone()));
+            let v6_eng = LocalEngineManager::new_for_test(&v6_cfg.local_engine, Some(16_384), None);
+            let v6_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let v6_res = install_or_activate_model_with_backend(
+                "ipv6-live-coder:7b",
+                Some("ollama"),
+                Some(&format!("{v6_base}/v1")),
+                v6_lock.clone(),
+                v6_eng,
+                v6_job,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(v6_res.outcome_code.as_deref(), Some("ollama_activated"));
+            assert_eq!(v6_lock.read().await.local_engine.endpoint, format!("{v6_base}/v1"));
+            v6_srv.abort();
         }
 
         drop(db);

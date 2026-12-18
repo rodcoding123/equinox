@@ -257,15 +257,37 @@ export default function App() {
     }, action ? 6500 : 3800);
   }, []);
 
-  // M-08 + L-04: Track monotonic load + SSE setup generations, buffer early SSE install states
-  // arriving before initial `setup` loads, and track latest locale ref for SSE handlers!
+  // M-08 + M3 + L-04: Track monotonic load + SSE setup generations, retire superseded daemon
+  // `instance_id`s so late cross-instance responses can NEVER regress a restarted daemon's live job,
+  // buffer early SSE install states arriving before initial `setup` loads, and track latest locale ref!
   const loadSeqRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
   const pendingSseJobRef = useRef<SetupStatus['install_job'] | null>(null);
+  const retiredInstanceIdsRef = useRef<Set<string>>(new Set());
   const localeRef = useRef(locale);
   useEffect(() => {
     localeRef.current = locale;
   }, [locale]);
+
+  const mergeWithInstanceTracking = useCallback(
+    (
+      baseline: SetupStatus['install_job'] | undefined,
+      incoming: SetupStatus['install_job'],
+      staleSnapshot: boolean
+    ): SetupStatus['install_job'] => {
+      const merged = mergeInstallJobState(baseline, incoming, {
+        staleSnapshot,
+        retiredInstanceIds: retiredInstanceIdsRef.current,
+      });
+      const prevInst = (baseline?.instance_id || '').trim();
+      const nextInst = (merged.instance_id || '').trim();
+      if (prevInst && nextInst && prevInst !== nextInst) {
+        retiredInstanceIdsRef.current.add(prevInst);
+      }
+      return merged;
+    },
+    []
+  );
 
   const loadCore = useCallback(async (force = false) => {
     const reqLoadSeq = ++loadSeqRef.current;
@@ -284,14 +306,14 @@ export default function App() {
         pendingSseJobRef.current = null;
         return {
           ...st,
-          install_job: mergeInstallJobState(baselineJob, st.install_job, { staleSnapshot }),
+          install_job: mergeWithInstanceTracking(baselineJob, st.install_job, staleSnapshot),
         };
       });
       setNeedsPairing(false);
     } catch {
       // handled by auth-required event if remote 401
     }
-  }, []);
+  }, [mergeWithInstanceTracking]);
 
   // Auto-pair if phone scanned QR link `/?remote=1&pin=123456`
   useEffect(() => {
@@ -402,13 +424,17 @@ export default function App() {
           if (job && typeof job === 'object' && typeof job.state === 'string') {
             setSetup((prev) => {
               if (!prev) {
-                pendingSseJobRef.current = mergeInstallJobState(
+                pendingSseJobRef.current = mergeWithInstanceTracking(
                   pendingSseJobRef.current ?? undefined,
-                  job
+                  job,
+                  false
                 );
                 return prev;
               }
-              return { ...prev, install_job: mergeInstallJobState(prev.install_job, job) };
+              return {
+                ...prev,
+                install_job: mergeWithInstanceTracking(prev.install_job, job, false),
+              };
             });
             if (job.state === 'running') return;
             if (job.state === 'done' || job.state === 'error') {

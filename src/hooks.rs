@@ -761,11 +761,12 @@ fn probe_hook_env(
     let coder_cfg = cfg.local_engine.for_coder_role();
     let endpoint_probe = probe_coder_endpoint_readiness(&coder_cfg);
     let local_endpoint_online = endpoint_probe == EndpointProbeOutcome::Ready;
-    // M-04: Managed cold-start readiness requires:
-    // 1) Endpoint is NOT already occupied by an unrelated server advertising an incompatible model
+    // M-04 + M2: Managed cold-start readiness requires:
+    // 1) Endpoint is CONFIRMED offline (`ConnectionRefused`) — NEVER occupied by an unrelated,
+    //    unresponsive, timing-out, or TLS-failing listener!
     // 2) `managed_llama_server` mode with valid GGUF (`b"GGUF"` + > 1 MiB)
     // 3) Launchable regular file from the SINGLE canonical `resolve_llama_server_bin`!
-    let local_model_on_disk = endpoint_probe == EndpointProbeOutcome::Offline
+    let local_model_on_disk = endpoint_probe == EndpointProbeOutcome::ConfirmedOffline
         && coder_cfg.mode == "managed_llama_server"
         && coder_cfg
             .model_path
@@ -844,21 +845,42 @@ fn probe_hook_env(
 enum EndpointProbeOutcome {
     Ready,
     OccupiedWrongModel,
-    Offline,
+    /// M2: Timeout, TLS error, protocol error, invalid URL, or indeterminate failure —
+    /// NEVER permits managed cold-start disk fallback!
+    Indeterminate,
+    /// M2: Confirmed TCP `ConnectionRefused` on a valid loopback endpoint — safe for cold-start fallback.
+    ConfirmedOffline,
 }
 
-/// C2-M05 + M-04 + M-11: Bounded HTTP(S) `/models` readiness probe distinguishing:
+fn is_confirmed_connection_refused(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return false;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// C2-M05 + M-04 + M-11 + M2: Bounded HTTP(S) `/models` readiness probe distinguishing:
 /// - `Ready`: valid OpenAI `/models` JSON advertising the configured model (or managed GGUF match)
-/// - `OccupiedWrongModel`: live server occupying the endpoint with an incompatible model / payload
-/// - `Offline`: connection refused / unreachable (eligible for managed cold-start if GGUF + bin exist!)
+/// - `OccupiedWrongModel`: live HTTP server occupying the endpoint with an incompatible model / payload
+/// - `Indeterminate`: unresponsive listener (timeout), TLS/protocol error, invalid URL, or non-HTTPS remote
+/// - `ConfirmedOffline`: confirmed TCP `ConnectionRefused` (the ONLY offline state eligible for managed cold-start!)
 fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) -> EndpointProbeOutcome {
     let Ok(url) = crate::config::LocalEngineConfig::parse_http_endpoint_url(&coder_cfg.endpoint) else {
-        return EndpointProbeOutcome::Offline;
+        return EndpointProbeOutcome::Indeterminate;
     };
     let is_loopback = crate::config::LocalEngineConfig::is_loopback_url(&url);
     // H-07: Never send hook discovery probes to plaintext non-loopback `http://` endpoints!
     if !is_loopback && !url.scheme().eq_ignore_ascii_case("https") {
-        return EndpointProbeOutcome::Offline;
+        return EndpointProbeOutcome::Indeterminate;
     }
     let models_url = format!("{}/models", coder_cfg.endpoint.trim_end_matches('/'));
     let want = coder_cfg.model.trim().to_string();
@@ -878,25 +900,50 @@ fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) 
             .enable_all()
             .build()
         else {
-            return EndpointProbeOutcome::Offline;
+            return EndpointProbeOutcome::Indeterminate;
         };
         rt.block_on(async move {
             let mut builder = reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(180))
-                .timeout(Duration::from_millis(320))
+                .connect_timeout(Duration::from_millis(250))
+                .timeout(Duration::from_millis(380))
                 .redirect(reqwest::redirect::Policy::none());
             if is_loopback {
                 builder = builder.no_proxy();
             }
             let Ok(client) = builder.build() else {
-                return EndpointProbeOutcome::Offline;
+                return EndpointProbeOutcome::Indeterminate;
             };
             let mut req = client.get(&models_url);
             if let Some(ref k) = auth_key {
                 req = req.bearer_auth(k);
             }
-            let Ok(resp) = req.send().await else {
-                return EndpointProbeOutcome::Offline;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_loopback && is_confirmed_connection_refused(&e) {
+                        return EndpointProbeOutcome::ConfirmedOffline;
+                    }
+                    // M2: On Windows, TCP loopback `WSAECONNREFUSED` takes ~2050ms due to SYN
+                    // retransmits, whereas an occupied/hanging/TLS-failing listener completes TCP
+                    // connect in <5ms (`e.is_connect() == false`). Only when TCP connect itself
+                    // failed on a managed loopback endpoint do we confirm genuine `ConnectionRefused`!
+                    if is_loopback && is_managed && e.is_connect() {
+                        if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+                            let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+                            let tcp_res = tokio::time::timeout(
+                                Duration::from_millis(2400),
+                                tokio::net::TcpStream::connect((clean_host, port)),
+                            )
+                            .await;
+                            if let Ok(Err(io_err)) = tcp_res {
+                                if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                                    return EndpointProbeOutcome::ConfirmedOffline;
+                                }
+                            }
+                        }
+                    }
+                    return EndpointProbeOutcome::Indeterminate;
+                }
             };
             if !resp.status().is_success() {
                 return EndpointProbeOutcome::OccupiedWrongModel;
@@ -931,7 +978,7 @@ fn probe_coder_endpoint_readiness(coder_cfg: &crate::config::LocalEngineConfig) 
         })
     })
     .join()
-    .unwrap_or(EndpointProbeOutcome::Offline)
+    .unwrap_or(EndpointProbeOutcome::Indeterminate)
 }
 
 /// M-04: Verifies `model_path` is a real GGUF weight file (`b"GGUF"` 4-byte magic header + > 1 MiB)
@@ -1668,5 +1715,61 @@ mod tests {
             "M-04: Occupied managed port serving unrelated model MUST return OccupiedWrongModel!"
         );
         let _ = srv_handle.join();
+
+        // Cycle 8 M2: Occupied port that accepts TCP connection and hangs (timeout > 380ms) MUST
+        // return `Indeterminate` (NOT `ConfirmedOffline`!) so disk cold-start fallback is BLOCKED!
+        let hang_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let hang_handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = hang_listener.accept() {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        });
+        let mut hang_cfg = crate::config::EquinoxConfig::default().local_engine;
+        hang_cfg.mode = "managed_llama_server".into();
+        hang_cfg.endpoint = format!("http://{hang_addr}/v1");
+        hang_cfg.model = "expected-qwen4".into();
+        assert_eq!(
+            probe_coder_endpoint_readiness(&hang_cfg),
+            EndpointProbeOutcome::Indeterminate,
+            "M2: Occupied unresponsive port timing out MUST return Indeterminate, NEVER ConfirmedOffline!"
+        );
+        let _ = hang_handle.join();
+
+        // M2: Garbage/protocol-failing listener (accepts TCP and writes invalid non-HTTP bytes)
+        // MUST also return `Indeterminate` (NOT `ConfirmedOffline`)!
+        let proto_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proto_addr = proto_listener.local_addr().unwrap();
+        let proto_handle = std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok((mut stream, _)) = proto_listener.accept() {
+                let _ = stream.write_all(b"\x16\x03\x01NOT_HTTP_GARBAGE\r\n");
+            }
+        });
+        let mut proto_cfg = crate::config::EquinoxConfig::default().local_engine;
+        proto_cfg.mode = "managed_llama_server".into();
+        proto_cfg.endpoint = format!("http://{proto_addr}/v1");
+        proto_cfg.model = "expected-qwen4".into();
+        assert_eq!(
+            probe_coder_endpoint_readiness(&proto_cfg),
+            EndpointProbeOutcome::Indeterminate,
+            "M2: Protocol/TLS-failing listener MUST return Indeterminate, NEVER ConfirmedOffline!"
+        );
+        let _ = proto_handle.join();
+
+        // Confirmed unbound port (ConnectionRefused) MUST return ConfirmedOffline!
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let mut closed_cfg = crate::config::EquinoxConfig::default().local_engine;
+        closed_cfg.mode = "managed_llama_server".into();
+        closed_cfg.endpoint = format!("http://{closed_addr}/v1");
+        closed_cfg.model = "expected-qwen4".into();
+        let closed_res = probe_coder_endpoint_readiness(&closed_cfg);
+        assert_eq!(
+            closed_res,
+            EndpointProbeOutcome::ConfirmedOffline,
+            "M2: Closed loopback port MUST confirm ConnectionRefused -> ConfirmedOffline! got: {closed_res:?}"
+        );
     }
 }

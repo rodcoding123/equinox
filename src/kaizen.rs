@@ -884,7 +884,7 @@ pub async fn run_autoresearch_shootout(
             let mut measured = false;
             if let (Some(c), Some(origin)) = (
                 ps_client.as_ref(),
-                crate::llm::endpoint_origin_base(endpoint),
+                crate::config::LocalEngineConfig::ollama_native_api_base(endpoint),
             ) {
                 if let Ok(r) = c.get(format!("{origin}/api/ps")).send().await {
                     if r.status().is_success() {
