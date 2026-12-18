@@ -2143,4 +2143,109 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(resolveNormalizedArenaBlindVote(run.blind_votes, 'x'), 'tie');
 }
 
-console.log('CYCLE20_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 20a. C20-M01: Delayed earlier-job HTTP snapshot MUST NOT regress committed config during newer job!
+{
+  let s = createSetupSyncState();
+  const done1 = applySetupSnapshot(s, {
+    instance_id: 'A',
+    coder_model: 'new',
+    install_job: { instance_id: 'A', job_id: 1, revision: 8, state: 'done', percent: 100, step: 'done', message: '' },
+  });
+  assert.equal(done1.accepted, true);
+  s = done1.nextState;
+  const run2 = applySetupSseEvent(s, {
+    instance_id: 'A',
+    job_id: 2,
+    revision: 9,
+    state: 'running',
+    percent: 15,
+    step: 'pull',
+    message: '',
+  });
+  assert.equal(run2.accepted, true);
+  s = run2.nextState;
+  const stale1 = applySetupSnapshot(s, {
+    instance_id: 'A',
+    coder_model: 'old',
+    install_job: { instance_id: 'A', job_id: 1, revision: 7, state: 'running', percent: 80, step: 'pull', message: '' },
+  });
+  assert.equal(stale1.accepted, false, 'C20-M01: Delayed job 1 rev 7 MUST be rejected!');
+  assert.equal(stale1.nextState.setup.coder_model, 'new', 'C20-M01: Committed config MUST stay new!');
+}
+
+// 20b. C20-M02: Strict ordinal tie-breaking makes byte-distinct equal-score duplicates order-independent!
+{
+  const a1 = {
+    model: 'A',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+    overall_score: 80,
+    tasks: [{ task_id: 't1', total_score: 80, output_preview: 'return 10;', duration_ms: 1000 }],
+  };
+  const a2 = {
+    model: 'A',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+    overall_score: 80,
+    tasks: [{ task_id: 't1', total_score: 80, output_preview: 'return 1\u200b0;', duration_ms: 2000 }],
+  };
+  const c = {
+    model: 'C',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:11434',
+    overall_score: 50,
+    tasks: [{ task_id: 't1', total_score: 50, output_preview: 'mid', duration_ms: 1500 }],
+  };
+  const p1 = selectDistinctBlindDuelPair({ ollama_base: 'http://127.0.0.1:11434', results: [a1, a2, c] });
+  const p2 = selectDistinctBlindDuelPair({ ollama_base: 'http://127.0.0.1:11434', results: [a2, a1, c] });
+  assert.equal(p1[0].tasks[0].output_preview, p2[0].tasks[0].output_preview, 'C20-M02: Byte-distinct tie MUST be order-independent!');
+  assert.equal(p1[0].tasks[0].duration_ms, p2[0].tasks[0].duration_ms);
+}
+
+// 20c. C20-M03: Colliding padded historical tasks (`"x"` Sort vs `" x "` Parse) MUST be excluded from duels & tallies!
+{
+  const clashRun = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      {
+        model: 'A',
+        provider_kind: 'local',
+        endpoint_base: 'http://127.0.0.1:11434',
+        tasks: [
+          { task_id: 'x', task_title: 'Sort', total_score: 90, output_preview: 'a_sort' },
+          { task_id: ' x ', task_title: 'Parse', total_score: 20, output_preview: 'a_parse' },
+        ],
+      },
+      {
+        model: 'C',
+        provider_kind: 'local',
+        endpoint_base: 'http://127.0.0.1:11434',
+        tasks: [
+          { task_id: 'x', task_title: 'Sort', total_score: 10, output_preview: 'c_sort' },
+          { task_id: ' x ', task_title: 'Parse', total_score: 85, output_preview: 'c_parse' },
+        ],
+      },
+    ],
+    blind_votes: { x: 'tie' },
+  };
+  assert.equal(selectDistinctBlindDuelPair(clashRun), null, 'C20-M03: Conflicting task IDs MUST NOT pair into an invalid duel!');
+  assert.equal(computeArenaBlindTally(clashRun).totalVotes, 0, 'C20-M03: Conflicting task IDs MUST NOT count votes!');
+}
+
+// 20d. C20-L02: Case-insensitive `" TIE "` canonicalizes to lowercase `'tie'` across ALL consumers!
+{
+  const rTie = {
+    ollama_base: 'http://127.0.0.1:11434',
+    results: [
+      { model: 'Alpha', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 'x', output_preview: 'a' }] },
+      { model: 'Beta', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 'x', output_preview: 'b' }] },
+    ],
+    blind_votes: { ' x ': ' TIE ' },
+  };
+  const pair = selectDistinctBlindDuelPair(rTie);
+  assert.equal(computeArenaBlindTally(rTie).ties, 1);
+  assert.equal(computeArenaBlindDuelPairTally(rTie, pair).ties, 1);
+  assert.equal(resolveNormalizedArenaBlindVote(rTie.blind_votes, 'x'), 'tie', 'C20-L02: Uppercase TIE MUST canonicalize to lowercase tie!');
+}
+
+console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

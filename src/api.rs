@@ -3422,7 +3422,10 @@ async fn upsert_arena_task_api(
     let now = chrono::Utc::now().to_rfc3339();
     let id = req
         .id
-        .filter(|s| !s.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
         .unwrap_or_else(|| format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let suite = req
         .suite
@@ -3434,7 +3437,11 @@ async fn upsert_arena_task_api(
         .unwrap_or_else(|| "user".to_string());
     let curated_low = curated_by.trim().to_ascii_lowercase();
     let local_only = suite.trim().eq_ignore_ascii_case("personal")
-        || matches!(curated_low.as_str(), "repo_dna" | "replay" | "local" | "ai_codesign");
+        || matches!(
+            curated_low.as_str(),
+            "repo_dna" | "replay" | "local" | "ai_codesign" | "frontier" | "claude" | "codex" | "gemini"
+        )
+        || !matches!(curated_low.as_str(), "builtin" | "user");
     let row = crate::db::ArenaTaskRow {
         id,
         suite,
@@ -3453,12 +3460,20 @@ async fn upsert_arena_task_api(
         created_at: now.clone(),
         updated_at: now,
     };
-    match state.db.upsert_arena_task(&row) {
-        Ok(()) => {
+    match state.db.upsert_arena_task_returning(&row) {
+        Ok(persisted) => {
             let _ = state.tx.send(json!({"type": "arena_updated"}).to_string());
-            (StatusCode::CREATED, Json(row)).into_response()
+            (StatusCode::CREATED, Json(persisted)).into_response()
         }
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("Conflito ambíguo") || msg.contains("vazio") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_json(status, msg)
+        }
     }
 }
 

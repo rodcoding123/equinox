@@ -900,8 +900,8 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
             let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
             let ls = inline_src[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
             let le = inline_src[m.end()..].find('\n').map(|i| m.end() + i).unwrap_or(inline_src.len());
-            let in_decl = line_is_code_decl(&inline_src[ls..le]);
-            match classify_inline_unquoted(op, ws, val, in_decl) {
+            let in_type_pos = is_in_syntactic_type_position(&inline_src[ls..le], m.start() - ls);
+            match classify_inline_unquoted(op, ws, val, in_type_pos) {
                 InlineUnquotedClass::Safe => m.as_str().to_string(),
                 InlineUnquotedClass::Secret { trailing } => {
                     format!("{head}{op}{ws}[REDACTED_SECRET]{trailing}")
@@ -949,20 +949,145 @@ fn line_is_code_decl(line: &str) -> bool {
     .any(|p| stripped.starts_with(p))
 }
 
-/// C18-H01 + C18-L01 + C19-H01 + C19-L02: Single shared classifier used 1:1 by both
+/// C20-H02: Walks the declaration line up to `match_offset` (outside strings and comments) so
+/// custom identifier-type exemptions (`token: ID`) apply ONLY in genuine syntactic type positions —
+/// NEVER inside comments, string literals, or diagnostic lines like `auth err: token: Secret;`.
+fn is_in_syntactic_type_position(line: &str, match_offset: usize) -> bool {
+    if !line_is_code_decl(line) {
+        return false;
+    }
+    let prefix_len = if line.starts_with('+') || line.starts_with('-') { 1 } else { 0 };
+    let rest = &line[prefix_len..];
+    let adj_offset = match_offset.saturating_sub(prefix_len).min(rest.len());
+    let trim_lead = rest.len() - rest.trim_start().len();
+    let stripped = rest.trim_start();
+    let is_func_decl = [
+        "function ",
+        "async function ",
+        "export function ",
+        "export async function ",
+        "fn ",
+        "pub fn ",
+        "pub async fn ",
+        "async fn ",
+        "def ",
+        "async def ",
+        "constructor(",
+    ]
+    .iter()
+    .any(|p| stripped.starts_with(p));
+    let is_type_decl = [
+        "interface ",
+        "export interface ",
+        "type ",
+        "export type ",
+        "struct ",
+        "pub struct ",
+        "class ",
+    ]
+    .iter()
+    .any(|p| stripped.starts_with(p));
+    if !is_func_decl && !is_type_decl {
+        return false;
+    }
+    if adj_offset <= trim_lead {
+        return false;
+    }
+    let slice = &rest[trim_lead..adj_offset];
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut in_block = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut colon_since_sep = false;
+
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_block {
+            if b == b'*' && next == Some(b'/') {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq || in_dq || in_bt {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if (in_sq && b == b'\'') || (in_dq && b == b'"') || (in_bt && b == b'`') {
+                in_sq = false;
+                in_dq = false;
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && next == Some(b'/') {
+            return false;
+        }
+        if b == b'/' && next == Some(b'*') {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'`' => in_bt = true,
+            b'(' => {
+                paren_depth += 1;
+                colon_since_sep = false;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                colon_since_sep = false;
+            }
+            b'{' => {
+                brace_depth += 1;
+                colon_since_sep = false;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                colon_since_sep = false;
+            }
+            b',' | b';' => colon_since_sep = false,
+            b':' => colon_since_sep = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_sq || in_dq || in_bt || in_block {
+        return false;
+    }
+    if is_func_decl {
+        brace_depth == 0 && paren_depth > 0 && !colon_since_sep
+    } else {
+        brace_depth <= 1 && !colon_since_sep
+    }
+}
+
+/// C18-H01 + C18-L01 + C19-H01 + C19-L02 + C20-H02: Single shared classifier used 1:1 by both
 /// `redact_secrets_in_diff` and `has_unresolved_secret_marker_single`:
 /// - Excludes comparison/arrow operators ONLY with exact operator adjacency (`ws.is_empty()` and
 ///   `val` strictly `"=" | "==" | ">"` — NEVER `password = >secret` or `password=>secret`).
 /// - Rejects partial placeholder continuations like `[REDACTED_SECRET]leak` or `[REDACTED_SECRET]'s`.
 /// - Splits trailing punctuation ONLY from the end of `val` so interior punctuation/quotes inside
 ///   credential values are 100% consumed and redacted with zero suffix leakage.
-/// - Exempts primitive/type keywords and short alphabetic identifier types after `:` only (allowing
-///   trailing `,` only on recognized declaration lines).
+/// - Exempts primitive/type keywords after `:` and custom alphabetic identifier types ONLY when
+///   `in_type_pos == true` (verified syntactically outside comments & strings!).
 fn classify_inline_unquoted<'a>(
     op: &str,
     ws: &str,
     val: &'a str,
-    in_decl_line: bool,
+    in_type_pos: bool,
 ) -> InlineUnquotedClass<'a> {
     if op == "=" && ws.is_empty() && matches!(val, "=" | "==" | ">") {
         return InlineUnquotedClass::Safe;
@@ -1031,9 +1156,12 @@ fn classify_inline_unquoted<'a>(
                 | "f64"
                 | "readonly"
         );
-        let is_decl_ident_type = trailing.chars().next().is_some_and(|c| {
-            matches!(c, ')' | ';' | '{' | '|' | '&' | '>') || (in_decl_line && c == ',')
-        }) && !core.is_empty()
+        let is_decl_ident_type = in_type_pos
+            && trailing
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ')' | ',' | ';' | '{' | '|' | '&' | '>'))
+            && !core.is_empty()
             && core.len() <= 24
             && core.chars().all(|c| c.is_ascii_alphabetic());
         if is_known_type || is_decl_ident_type {
@@ -1088,9 +1216,9 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
         let val = cap.get(4).map(|m| m.as_str()).unwrap_or("");
         let ls = text[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let le = text[m.end()..].find('\n').map(|i| m.end() + i).unwrap_or(text.len());
-        let in_decl = line_is_code_decl(&text[ls..le]);
+        let in_type_pos = is_in_syntactic_type_position(&text[ls..le], m.start() - ls);
         if matches!(
-            classify_inline_unquoted(op, ws, val, in_decl),
+            classify_inline_unquoted(op, ws, val, in_type_pos),
             InlineUnquotedClass::Secret { .. }
         ) {
             return true;
@@ -4073,6 +4201,10 @@ mod tests {
             ("Database failed password=[REDACTED_SECRET]'ExampleOnly42", "ExampleOnly42"),
             ("Database failed password = >ExampleOnly42", "ExampleOnly42"),
             ("Database failed password=>ExampleOnly42", "ExampleOnly42"),
+            ("auth err: token: ExampleOnly; retry", "ExampleOnly"),
+            ("auth err: token: ExampleOnly)", "ExampleOnly"),
+            ("function f() { /* auth err: token: ExampleOnly, retry */ }", "ExampleOnly"),
+            ("function f() { const s = \"token: ExampleOnly)\"; }", "ExampleOnly"),
         ];
         for (raw, forbidden) in cases {
             assert!(

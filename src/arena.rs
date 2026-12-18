@@ -1248,7 +1248,6 @@ fn generate_profile_suite_inner(
 ) -> Result<Vec<ArenaTaskRow>> {
     let now = Utc::now().to_rfc3339();
     let is_en = req.language.eq_ignore_ascii_case("en");
-    let _ = db.delete_arena_tasks_by_suite("personal");
 
     let mut tasks: Vec<ArenaTaskRow> = Vec::new();
     let mk = |id: &str, title: &str, cat: &str, prompt: String, mc: Vec<&str>, mnc: Vec<&str>, json_req: bool, max_w: Option<u32>, weight: u8, by: &str| ArenaTaskRow {
@@ -1617,10 +1616,7 @@ fn generate_profile_suite_inner(
         ));
     }
 
-    for t in &tasks {
-        db.upsert_arena_task(t)?;
-    }
-    Ok(tasks)
+    db.replace_personal_arena_tasks(&tasks)
 }
 
 /// Convenience wrapper preserved for backward compatibility (`POST /api/arena/tasks/generate-personal`).
@@ -1708,21 +1704,21 @@ pub fn curate_tasks_from_frontier_with_sensitivity(
     if incoming.is_empty() {
         return Err(anyhow!("Envie pelo menos 1 tarefa em `tasks`."));
     }
-    if replace_personal {
-        let _ = db.delete_arena_tasks_by_suite("personal");
-    }
     let now = Utc::now().to_rfc3339();
     let curator = curated_by.trim().to_ascii_lowercase();
     let curator = if curator.is_empty() { "frontier".to_string() } else { curator };
 
-    let mut saved = Vec::new();
+    let mut prepared = Vec::new();
     for (idx, item) in incoming.into_iter().take(8).enumerate() {
         if item.title.trim().is_empty() || item.prompt.trim().is_empty() {
             continue;
         }
         let id = item
             .id
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
             .unwrap_or_else(|| format!("cur_{}_{}", &Uuid::new_v4().simple().to_string()[..6], idx));
         let suite = item
             .suite
@@ -1734,9 +1730,10 @@ pub fn curate_tasks_from_frontier_with_sensitivity(
             || suite.trim().eq_ignore_ascii_case("personal")
             || matches!(
                 task_curator_low.as_str(),
-                "local" | "repo_dna" | "replay" | "ai_codesign"
-            );
-        let row = ArenaTaskRow {
+                "local" | "repo_dna" | "replay" | "ai_codesign" | "frontier" | "claude" | "codex" | "gemini"
+            )
+            || !matches!(task_curator_low.as_str(), "builtin" | "user");
+        prepared.push(ArenaTaskRow {
             id,
             suite,
             title: item.title.trim().to_string(),
@@ -1757,14 +1754,21 @@ pub fn curate_tasks_from_frontier_with_sensitivity(
             local_only,
             created_at: now.clone(),
             updated_at: now.clone(),
-        };
-        db.upsert_arena_task(&row)?;
-        saved.push(row);
+        });
     }
 
-    if saved.is_empty() {
+    if prepared.is_empty() {
         return Err(anyhow!("Nenhuma tarefa válida encontrada no payload."));
     }
+    let saved = if replace_personal {
+        db.replace_personal_arena_tasks(&prepared)?
+    } else {
+        let mut out = Vec::with_capacity(prepared.len());
+        for row in &prepared {
+            out.push(db.upsert_arena_task_returning(row)?);
+        }
+        out
+    };
     let _ = db.log_event(
         "arena",
         &curator,
@@ -2242,6 +2246,49 @@ fn parse_judge_maps_typed(
 /// C11-M08 + C12-M08 + C12-M09 + C12-M10: Executes inside an atomic SQLite `BEGIN IMMEDIATE`
 /// transaction, validates `task_id` membership on the run and eligible competitor, resolves votes
 /// onto case-sensitive-path canonical typed keys (or `"tie"`), and never erases concurrent writes!
+/// C20-M03: Detects trimmed `task_id` collisions in historical Arena runs so distinct prompts
+/// (`"x"` = Sort vs `" x "` = Parse) can NEVER collapse into an invalid duel or accept votes.
+fn conflicting_trimmed_task_ids(run: &ArenaRunResult) -> HashSet<String> {
+    let mut conflicts: HashSet<String> = HashSet::new();
+    let mut raws_by_comp_tid: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    let mut titles_by_tid: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut raws_by_tid: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for mr in &run.results {
+        let comp_key = arena_model_result_key(mr, run.ollama_base.as_deref());
+        for t in &mr.tasks {
+            let tid = t.task_id.trim();
+            if tid.is_empty() {
+                continue;
+            }
+            let rset = raws_by_comp_tid
+                .entry((comp_key.clone(), tid.to_string()))
+                .or_default();
+            rset.insert(t.task_id.clone());
+            if rset.len() > 1 {
+                conflicts.insert(tid.to_string());
+            }
+            raws_by_tid
+                .entry(tid.to_string())
+                .or_default()
+                .insert(t.task_id.clone());
+            let title = t.task_title.trim();
+            if !title.is_empty() {
+                titles_by_tid
+                    .entry(tid.to_string())
+                    .or_default()
+                    .insert(title.to_string());
+            }
+        }
+    }
+    for (tid, raws) in raws_by_tid {
+        if raws.len() > 1 && titles_by_tid.get(&tid).is_some_and(|ts| ts.len() > 1) {
+            conflicts.insert(tid);
+        }
+    }
+    conflicts
+}
+
 pub fn record_blind_vote(
     db: &Db,
     run_id: &str,
@@ -2255,6 +2302,11 @@ pub fn record_blind_vote(
     let trimmed_winner = winner_model.trim();
     db.update_arena_run_payload_txn(run_id, |raw| {
         let mut run: ArenaRunResult = deserialize_arena_run(raw)?;
+        if conflicting_trimmed_task_ids(&run).contains(tid) {
+            return Err(anyhow!(
+                "Tarefa `{tid}` possui colisão ambígua de IDs históricos nesta execução Arena; voto bloqueado."
+            ));
+        }
         let task_exists_in_run = run
             .results
             .iter()
@@ -2826,11 +2878,12 @@ pub fn find_reusable_model_results(
 /// C16-L01: Canonical read-side normalizer shared across `get_arena_overview`, `judge_arena_run`,
 /// and `record_blind_vote` so cancelled runs NEVER regain a stale winner or winner summary!
 pub fn normalize_arena_run_for_read(run: &mut ArenaRunResult) {
-    // C19-M04: Normalize stored task IDs consistently on read!
+    // C19-M04 + C20-M03: Normalize non-conflicting stored task IDs consistently on read!
+    let conflicts = conflicting_trimmed_task_ids(run);
     for mr in &mut run.results {
         for t in &mut mr.tasks {
             let trimmed = t.task_id.trim();
-            if trimmed.len() != t.task_id.len() {
+            if trimmed.len() != t.task_id.len() && !conflicts.contains(trimmed) {
                 t.task_id = trimmed.to_string();
             }
         }
@@ -5584,6 +5637,91 @@ mod tests {
 
                 let san = prepare_arena_cloud_prompt("oops password=p,ExampleOnly42").unwrap();
                 assert!(!san.contains("ExampleOnly42"));
+
+                // C20-H01: Legacy Cycle-19 DB schema migration backfill + sticky upsert + replace_personal!
+                let mig_path = dir.join("legacy_c19.db");
+                {
+                    let raw_conn = rusqlite::Connection::open(&mig_path).unwrap();
+                    raw_conn.execute_batch(
+                        "CREATE TABLE arena_tasks (
+                            id TEXT PRIMARY KEY,
+                            suite TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            category TEXT NOT NULL,
+                            prompt TEXT NOT NULL,
+                            must_contain_json TEXT NOT NULL DEFAULT '[]',
+                            must_not_contain_json TEXT NOT NULL DEFAULT '[]',
+                            require_json INTEGER NOT NULL DEFAULT 0,
+                            max_words INTEGER,
+                            weight INTEGER NOT NULL DEFAULT 2,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            is_builtin INTEGER NOT NULL DEFAULT 0,
+                            curated_by TEXT NOT NULL DEFAULT 'builtin',
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        );
+                        INSERT INTO arena_tasks VALUES (
+                            'leg_dna_1', 'personal', 'Legacy DNA', 'coding', 'secret snippet',
+                            '[]', '[]', 0, NULL, 2, 1, 0, 'repo_dna', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                        );",
+                    ).unwrap();
+                }
+                let mig_db = Db::open(&mig_path).unwrap();
+                let leg_row = mig_db
+                    .list_arena_tasks()
+                    .unwrap()
+                    .into_iter()
+                    .find(|t| t.id == "leg_dna_1")
+                    .unwrap();
+                assert!(leg_row.local_only, "C20-H01: Migrated legacy personal/repo_dna task MUST backfill local_only=true!");
+                let mut try_down = leg_row.clone();
+                try_down.suite = "custom".into();
+                try_down.curated_by = "user".into();
+                try_down.local_only = false;
+                let persisted = mig_db.upsert_arena_task_returning(&try_down).unwrap();
+                assert!(persisted.local_only, "C20-H01 + C20-L01: Returned row MUST reflect sticky local_only=true!");
+                let replaced = mig_db.replace_personal_arena_tasks(&[try_down.clone()]).unwrap();
+                assert!(replaced[0].local_only, "C20-H01: replace_personal MUST preserve sticky local_only on reused ID!");
+                drop(mig_db);
+
+                // C20-M03: Canonicalize padded ID & reject collision + conflicting historical duel vote!
+                let padded_ins = mk_task(" canon_t ", "custom", "user");
+                let persisted_canon = db.upsert_arena_task_returning(&padded_ins).unwrap();
+                assert_eq!(persisted_canon.id, "canon_t");
+                {
+                    let raw_conn = rusqlite::Connection::open(dir.join("arena_c12.db")).unwrap();
+                    raw_conn.execute(
+                        "INSERT INTO arena_tasks (id, suite, title, category, prompt, must_contain_json, must_not_contain_json, require_json, max_words, weight, enabled, is_builtin, curated_by, local_only, created_at, updated_at)
+                         VALUES (' raw_col ', 'custom', 'Raw', 'coding', 'p', '[]', '[]', 0, NULL, 1, 1, 0, 'user', 0, ?1, ?1)",
+                        rusqlite::params![now],
+                    ).unwrap();
+                }
+                let col_attempt = mk_task("raw_col", "custom", "user");
+                assert!(
+                    db.upsert_arena_task_returning(&col_attempt).is_err(),
+                    "C20-M03: Colliding padded task ID MUST be rejected!"
+                );
+
+                let mut clash_run = emb_run.clone();
+                clash_run.id = "arn_c20_clash".into();
+                let mut t_parse = clash_run.results[0].tasks[0].clone();
+                t_parse.task_id = " t1 ".into();
+                t_parse.task_title = "Parse".into();
+                clash_run.results[0].tasks[0].task_title = "Sort".into();
+                clash_run.results[0].tasks.push(t_parse);
+                db.insert_arena_run(
+                    &clash_run.id,
+                    &clash_run.suite,
+                    None,
+                    "ok",
+                    &serde_json::to_string(&clash_run).unwrap(),
+                    &now,
+                )
+                .unwrap();
+                assert!(
+                    record_blind_vote(&db, "arn_c20_clash", "t1", "tie").is_err(),
+                    "C20-M03: Conflicting historical task IDs MUST block blind vote!"
+                );
             }
 
             drop(db);

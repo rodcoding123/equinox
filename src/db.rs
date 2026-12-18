@@ -1617,6 +1617,20 @@ impl Db {
             }
         }
 
+        // C20-H01: Idempotent sensitivity backfill for legacy/migrated `arena_tasks` rows so
+        // pre-Cycle-20 personal/repo_dna/replay/local/uncertain-provenance rows never lose protection!
+        tx.execute(
+            "UPDATE arena_tasks
+             SET local_only = 1
+             WHERE local_only = 0
+               AND (
+                 LOWER(TRIM(suite)) = 'personal'
+                 OR LOWER(TRIM(curated_by)) IN ('repo_dna', 'replay', 'local', 'ai_codesign', 'frontier', 'claude', 'codex', 'gemini')
+                 OR (is_builtin = 0 AND LOWER(TRIM(curated_by)) NOT IN ('builtin', 'user'))
+               )",
+            [],
+        )?;
+
         // M39-02 + M39-07: Create sargable nanosecond-timestamp indexes AFTER ensuring columns exist!
         tx.execute_batch(
             r#"
@@ -9635,7 +9649,116 @@ impl Db {
     }
 
     pub fn upsert_arena_task(&self, t: &ArenaTaskRow) -> Result<()> {
+        let _ = self.upsert_arena_task_returning(t)?;
+        Ok(())
+    }
+
+    /// C20-H01 + C20-M03 + C20-L01: Canonicalizes `id`, rejects ambiguous collisions against
+    /// existing uncanonicalized padded IDs, preserves sticky `local_only` (even for migrated rows),
+    /// and returns the ACTUAL persisted row from SQLite!
+    pub fn upsert_arena_task_returning(&self, t: &ArenaTaskRow) -> Result<ArenaTaskRow> {
+        let canon_id = t.id.trim();
+        if canon_id.is_empty() {
+            return Err(anyhow!("ID de tarefa Arena vazio."));
+        }
         let conn = self.conn.lock().unwrap();
+        let collision: Option<String> = conn
+            .query_row(
+                "SELECT id FROM arena_tasks WHERE TRIM(id) = ?1 AND id != ?1 LIMIT 1",
+                params![canon_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(existing_raw) = collision {
+            return Err(anyhow!(
+                "Conflito ambíguo de ID de tarefa Arena para `{canon_id}` (registro existente: `{existing_raw}`)."
+            ));
+        }
+        Self::upsert_arena_task_conn(&conn, t, canon_id, t.local_only)?;
+        Self::get_arena_task_by_id_conn(&conn, canon_id)
+    }
+
+    /// C20-H01 + C20-M03: Atomically replaces the `personal` suite inside `BEGIN IMMEDIATE` while
+    /// preserving sticky `local_only` flags on any reused canonical IDs and rejecting collisions!
+    pub fn replace_personal_arena_tasks(&self, rows: &[ArenaTaskRow]) -> Result<Vec<ArenaTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<Vec<ArenaTaskRow>> {
+            let mut protected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT TRIM(id) FROM arena_tasks
+                     WHERE local_only = 1
+                        OR LOWER(TRIM(suite)) = 'personal'
+                        OR LOWER(TRIM(curated_by)) IN ('repo_dna', 'replay', 'local', 'ai_codesign', 'frontier', 'claude', 'codex', 'gemini')
+                        OR (is_builtin = 0 AND LOWER(TRIM(curated_by)) NOT IN ('builtin', 'user'))",
+                )?;
+                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for id in ids {
+                    protected_ids.insert(id?);
+                }
+            }
+            let mut batch_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut normalized: Vec<(String, &ArenaTaskRow)> = Vec::with_capacity(rows.len());
+            for row in rows {
+                let canon_id = row.id.trim().to_string();
+                if canon_id.is_empty() {
+                    return Err(anyhow!("ID de tarefa Arena vazio."));
+                }
+                if !batch_ids.insert(canon_id.clone()) {
+                    return Err(anyhow!(
+                        "Conflito ambíguo de ID duplicado na suite pessoal: `{canon_id}`."
+                    ));
+                }
+                let collision: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM arena_tasks WHERE TRIM(id) = ?1 AND id != ?1 LIMIT 1",
+                        params![canon_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(existing_raw) = collision {
+                    return Err(anyhow!(
+                        "Conflito ambíguo de ID de tarefa Arena para `{canon_id}` (registro existente: `{existing_raw}`)."
+                    ));
+                }
+                normalized.push((canon_id, row));
+            }
+            conn.execute("DELETE FROM arena_tasks WHERE LOWER(TRIM(suite)) = 'personal'", [])?;
+            let mut saved = Vec::with_capacity(normalized.len());
+            for (canon_id, row) in normalized {
+                let sticky_flag = row.local_only || protected_ids.contains(&canon_id);
+                Self::upsert_arena_task_conn(&conn, row, &canon_id, sticky_flag)?;
+                saved.push(Self::get_arena_task_by_id_conn(&conn, &canon_id)?);
+            }
+            Ok(saved)
+        })();
+        match res {
+            Ok(saved) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(saved)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    fn upsert_arena_task_conn(
+        conn: &Connection,
+        t: &ArenaTaskRow,
+        canon_id: &str,
+        force_local_only: bool,
+    ) -> Result<()> {
+        let row_sensitive = force_local_only
+            || t.suite.trim().eq_ignore_ascii_case("personal")
+            || matches!(
+                t.curated_by.trim().to_ascii_lowercase().as_str(),
+                "repo_dna" | "replay" | "local" | "ai_codesign" | "frontier" | "claude" | "codex" | "gemini"
+            )
+            || (!t.is_builtin
+                && !matches!(t.curated_by.trim().to_ascii_lowercase().as_str(), "builtin" | "user"));
         conn.execute(
             "INSERT INTO arena_tasks (
                 id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
@@ -9648,10 +9771,19 @@ impl Db {
                 require_json=excluded.require_json, max_words=excluded.max_words,
                 weight=excluded.weight, enabled=excluded.enabled,
                 curated_by=excluded.curated_by,
-                local_only=MAX(arena_tasks.local_only, excluded.local_only),
+                local_only=MAX(
+                    arena_tasks.local_only,
+                    excluded.local_only,
+                    CASE
+                        WHEN LOWER(TRIM(arena_tasks.suite)) = 'personal'
+                          OR LOWER(TRIM(arena_tasks.curated_by)) IN ('repo_dna', 'replay', 'local', 'ai_codesign', 'frontier', 'claude', 'codex', 'gemini')
+                          OR (arena_tasks.is_builtin = 0 AND LOWER(TRIM(arena_tasks.curated_by)) NOT IN ('builtin', 'user'))
+                        THEN 1 ELSE 0
+                    END
+                ),
                 updated_at=excluded.updated_at",
             params![
-                t.id,
+                canon_id,
                 t.suite,
                 t.title,
                 t.category,
@@ -9664,7 +9796,7 @@ impl Db {
                 if t.enabled { 1 } else { 0 },
                 if t.is_builtin { 1 } else { 0 },
                 t.curated_by,
-                if t.local_only { 1 } else { 0 },
+                if row_sensitive { 1 } else { 0 },
                 t.created_at,
                 t.updated_at,
             ],
@@ -9672,16 +9804,42 @@ impl Db {
         Ok(())
     }
 
+    fn get_arena_task_by_id_conn(conn: &Connection, id: &str) -> Result<ArenaTaskRow> {
+        let row = conn.query_row(
+            "SELECT id, suite, title, category, prompt, must_contain_json, must_not_contain_json,
+                    require_json, max_words, weight, enabled, is_builtin, curated_by, created_at, updated_at, local_only
+             FROM arena_tasks WHERE id = ?1",
+            params![id],
+            |r| {
+                let mc_raw: String = r.get(5)?;
+                let mnc_raw: String = r.get(6)?;
+                Ok(ArenaTaskRow {
+                    id: r.get(0)?,
+                    suite: r.get(1)?,
+                    title: r.get(2)?,
+                    category: r.get(3)?,
+                    prompt: r.get(4)?,
+                    must_contain: serde_json::from_str(&mc_raw).unwrap_or_default(),
+                    must_not_contain: serde_json::from_str(&mnc_raw).unwrap_or_default(),
+                    require_json: r.get::<_, i64>(7)? != 0,
+                    max_words: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                    weight: (r.get::<_, i64>(9)?).clamp(1, 3) as u8,
+                    enabled: r.get::<_, i64>(10)? != 0,
+                    is_builtin: r.get::<_, i64>(11)? != 0,
+                    curated_by: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
+                    local_only: r.get::<_, i64>(15).unwrap_or(0) != 0,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
     pub fn delete_arena_task(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute("DELETE FROM arena_tasks WHERE id = ?1", params![id])?;
         Ok(changed > 0)
-    }
-
-    pub fn delete_arena_tasks_by_suite(&self, suite: &str) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute("DELETE FROM arena_tasks WHERE suite = ?1", params![suite])?;
-        Ok(changed)
     }
 
     pub fn insert_arena_run(
