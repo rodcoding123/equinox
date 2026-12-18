@@ -142,6 +142,7 @@ struct RedactRegexes {
     env_dq: Regex,
     env_sq: Regex,
     env_unquoted: Regex,
+    inline_unquoted: Regex,
     unresolved_markers: Vec<Regex>,
     unresolved_kv: Regex,
     unresolved_trunc: Regex,
@@ -228,6 +229,13 @@ fn redact_regexes() -> &'static RedactRegexes {
             r##"(?im)^([+\-\s]*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_KEY|SIGNING_KEY|JWT|AUTHORIZATION|COOKIE|SESSION)[A-Z0-9_]*\s*[:=]\s*)([^\s'"#;\r\n]{4,})"##,
         )
         .expect("env_unquoted");
+        // C16-H02: Redacts inline unquoted credentials appearing after ordinary prose/diagnostics
+        // (e.g. `Database connection failed password=examplePrivateValue42`), while keeping `]` inside
+        // values so `[REDACTED_SECRET]` is captured whole and skipping TS/Rust type keywords.
+        let inline_unquoted = Regex::new(&format!(
+            r##"(?i)(\b[A-Za-z0-9_.\-]*{KW}[A-Za-z0-9_.\-]*\s*[:=]\s*)([^\s'"`#;,)\}}\r\n]{{4,}})"##
+        ))
+        .expect("inline_unquoted");
         let unresolved_markers = [
             r"\bsk-proj-[A-Za-z0-9_\-]{12,}\b",
             r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b",
@@ -275,6 +283,7 @@ fn redact_regexes() -> &'static RedactRegexes {
             env_dq,
             env_sq,
             env_unquoted,
+            inline_unquoted,
             unresolved_markers,
             unresolved_kv,
             unresolved_trunc,
@@ -862,6 +871,47 @@ pub fn redact_secrets_in_diff(diff: &str) -> String {
         .env_unquoted
         .replace_all(&out, "${1}[REDACTED_SECRET]")
         .into_owned();
+    out = re
+        .inline_unquoted
+        .replace_all(&out, |caps: &regex::Captures| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let vl = val.to_ascii_lowercase();
+            let is_type_annot = prefix.trim_end().ends_with(':')
+                && matches!(
+                    vl.as_str(),
+                    "string"
+                        | "number"
+                        | "boolean"
+                        | "unknown"
+                        | "object"
+                        | "symbol"
+                        | "bigint"
+                        | "never"
+                        | "void"
+                        | "undefined"
+                        | "null"
+                        | "bool"
+                        | "float"
+                        | "bytes"
+                        | "list"
+                        | "dict"
+                        | "char"
+                        | "usize"
+                        | "isize"
+                        | "readonly"
+                );
+            if is_type_annot
+                || val.contains("[REDACTED_SECRET]")
+                || val.contains("[REDACTED]")
+                || matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
+            {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{prefix}[REDACTED_SECRET]")
+            }
+        })
+        .into_owned();
     out
 }
 
@@ -900,6 +950,42 @@ fn has_unresolved_secret_marker_single(text: &str) -> bool {
     for cap in re.unresolved_trunc.captures_iter(text) {
         let val = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         if !val.contains("[REDACTED_SECRET]") {
+            return true;
+        }
+    }
+    for cap in re.inline_unquoted.captures_iter(text) {
+        let prefix = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let val = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let vl = val.to_ascii_lowercase();
+        let is_type_annot = prefix.trim_end().ends_with(':')
+            && matches!(
+                vl.as_str(),
+                "string"
+                    | "number"
+                    | "boolean"
+                    | "unknown"
+                    | "object"
+                    | "symbol"
+                    | "bigint"
+                    | "never"
+                    | "void"
+                    | "undefined"
+                    | "null"
+                    | "bool"
+                    | "float"
+                    | "bytes"
+                    | "list"
+                    | "dict"
+                    | "char"
+                    | "usize"
+                    | "isize"
+                    | "readonly"
+            );
+        if !is_type_annot
+            && !val.contains("[REDACTED_SECRET]")
+            && !val.contains("[REDACTED]")
+            && !matches!(vl.as_str(), "null" | "none" | "true" | "false" | "undefined")
+        {
             return true;
         }
     }

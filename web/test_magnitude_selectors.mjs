@@ -1716,4 +1716,103 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(isArenaResultAllErrors({ tasks: [{ verified_by: ' error ', error: null }] }), true);
 }
 
-console.log('CYCLE16_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 16a. C16-M02: Cold-start & cross-daemon (A -> B) terminal SSE reject stale B rev-1 snapshots!
+{
+  const mkJob = (instance_id, revision, state, outcome_code) => ({
+    instance_id,
+    revision,
+    state,
+    percent: state === 'done' ? 100 : 0,
+    step: state,
+    message: state,
+    ...(outcome_code ? { outcome_code } : {}),
+  });
+  // Cold start: setup === null -> terminal B rev 2 -> stale B rev 1 snapshot rejected!
+  let cold = createSetupSyncState();
+  const coldSse = applySetupSseEvent(cold, mkJob('B', 2, 'done', 'ollama_activated'));
+  assert.equal(coldSse.accepted, true);
+  assert.equal(coldSse.shouldRefetch, true);
+  const coldStale = applySetupSnapshot(coldSse.nextState, { coder_model: 'old', install_job: mkJob('B', 1, 'idle') }, false);
+  assert.equal(coldStale.accepted, false, 'C16-M02: Cold-start stale B rev-1 MUST be rejected!');
+  assert.equal(coldStale.shouldRefetch, true);
+  assert.ok(coldStale.nextState.pendingSseJob);
+  const coldFresh = applySetupSnapshot(coldStale.nextState, { coder_model: 'new', install_job: mkJob('B', 2, 'done', 'ollama_activated') }, false);
+  assert.equal(coldFresh.accepted, true);
+  assert.equal(coldFresh.nextState.setup.coder_model, 'new');
+  assert.equal(coldFresh.nextState.pendingSseJob, null);
+
+  // Cross-daemon: setup A -> terminal B rev 2 -> stale B rev 1 snapshot rejected!
+  let cross = applySetupSnapshot(createSetupSyncState(), { coder_model: 'A', install_job: mkJob('A', 1, 'idle') }, false).nextState;
+  const crossSse = applySetupSseEvent(cross, mkJob('B', 2, 'done', 'ollama_activated'));
+  assert.equal(crossSse.accepted, true);
+  const crossStale = applySetupSnapshot(crossSse.nextState, { coder_model: 'old-B', install_job: mkJob('B', 1, 'idle') }, false);
+  assert.equal(crossStale.accepted, false, 'C16-M02: Cross-daemon stale B rev-1 MUST be rejected!');
+  assert.equal(crossStale.shouldRefetch, true);
+  assert.equal(crossStale.nextState.setup.coder_model, 'A');
+  const crossFresh = applySetupSnapshot(crossStale.nextState, { coder_model: 'new-B', install_job: mkJob('B', 2, 'done', 'ollama_activated') }, false);
+  assert.equal(crossFresh.accepted, true);
+  assert.equal(crossFresh.nextState.setup.coder_model, 'new-B');
+
+  // Same-daemon terminal SSE does NOT mutate `curSetup` into mixed state (old settings + rev 2)!
+  let same = applySetupSnapshot(createSetupSyncState(), { coder_model: 'old-A', install_job: mkJob('A', 1, 'idle') }, false).nextState;
+  const sameSse = applySetupSseEvent(same, mkJob('A', 2, 'done', 'ollama_activated'));
+  assert.equal(sameSse.nextState.setup.install_job.revision, 1, 'C16-M02: No transient mixed state on same-daemon terminal SSE!');
+  assert.equal(sameSse.nextState.pendingSseJob.revision, 2);
+}
+
+// 16b. C16-M04: Case-equivalent models & equivalent endpoint spellings produce order-independent tallies!
+{
+  const mLo = { model: 'model-a:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:18080/Team', tasks: [{ task_id: 't' }] };
+  const mHi = { model: 'MODEL-A:7B', provider_kind: 'local', endpoint_base: 'HTTP://127.0.0.1:18080/Team', tasks: [] };
+  const k = arenaModelHistoryKey(mLo, null);
+  assert.equal(k, arenaModelHistoryKey(mHi, null));
+  const t1 = computeArenaBlindTally({ ollama_base: null, results: [mLo, mHi], blind_votes: { t: k } });
+  const t2 = computeArenaBlindTally({ ollama_base: null, results: [mHi, mLo], blind_votes: { t: k } });
+  assert.equal(t1.totalVotes, 1);
+  assert.equal(t2.totalVotes, 1, 'C16-M04: Order of case/scheme-equivalent duplicates MUST NOT drop votes!');
+}
+
+// 16c. C16-L02: Conflicting padded aliases (`{" t": winner, "t ": "tie"}`) drop deterministically in both orders!
+{
+  const m = { model: 'ca:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:11434', tasks: [{ task_id: 't' }] };
+  const k = arenaModelHistoryKey(m, null);
+  const a1 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [m], blind_votes: { ' t': k, 't ': 'tie' } });
+  const a2 = computeArenaBlindTally({ ollama_base: 'http://127.0.0.1:11434', results: [m], blind_votes: { 't ': 'tie', ' t': k } });
+  assert.equal(a1.totalVotes, 0);
+  assert.equal(a2.totalVotes, 0);
+}
+
+// 16d. C16-L03: Arena mutation ledger prunes server-acknowledged entries & bounds unacked size <= 25!
+{
+  cacheMod.clearArenaRunLedger();
+  for (let i = 0; i < 100; i++) {
+    cacheMod.recordArenaRunMutation(
+      { id: `run_${i}`, mutation_revision: 1, ollama_base: null, results: [], blind_votes: {} },
+      (ex, inc) => mergeSingleArenaRun(inc, ex)
+    );
+  }
+  assert.ok(cacheMod.getArenaRunLedgerSize() <= 25, 'C16-L03: Ledger MUST cap retained entries at <= 25!');
+  const ack = {
+    runs: Array.from({ length: 100 }, (_, i) => ({
+      id: `run_${i}`,
+      mutation_revision: 1,
+      ollama_base: null,
+      results: [],
+      blind_votes: {},
+    })),
+  };
+  cacheMod.applyArenaRunLedger(ack, mergeSingleArenaRun);
+  assert.equal(cacheMod.getArenaRunLedgerSize(), 0, 'C16-L03: Server-acknowledged entries MUST be pruned!');
+}
+
+// 16e. C16-L05: `reconcileSseInstallJob(undefined, retiredA, retiredSet)` MUST reject retired daemon!
+{
+  const r = reconcileSseInstallJob(
+    undefined,
+    { instance_id: 'A', revision: 1, state: 'idle', percent: 0, step: '', message: '' },
+    new Set(['A'])
+  );
+  assert.equal(r.accepted, false, 'C16-L05: Retired daemon MUST be rejected even with undefined prevJob!');
+}
+
+console.log('CYCLE17_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

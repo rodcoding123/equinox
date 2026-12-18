@@ -1247,8 +1247,8 @@ export function reconcileSseInstallJob(
   retiredInstanceId: string | null;
 } {
   const inInst = (incomingJob.instance_id || '').trim();
-  if (inInst && retiredInstanceIds?.has(inInst) && prevJob) {
-    return { merged: prevJob, accepted: false, retiredInstanceId: null };
+  if (inInst && retiredInstanceIds?.has(inInst)) {
+    return { merged: prevJob ?? incomingJob, accepted: false, retiredInstanceId: null };
   }
   const merged = mergeInstallJobState(prevJob, incomingJob, {
     staleSnapshot: false,
@@ -1340,15 +1340,16 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     };
   }
 
-  // C15-M02: Same-daemon stale full snapshot arriving after a terminal SSE (or behind baseline revision)
-  // MUST NOT be merged into `active_local_model: old` + `revision: 2` — reject & keep refetching!
-  // (Cross-instance adoption `setupInst !== inInst` still adopts daemon B's coherent settings!)
+  // C15-M02 + C16-M02: Apply the terminal snapshot barrier against `state.pendingSseJob`
+  // independently of `setupInst` (covering cold-start, cross-daemon A -> B, and same-daemon A -> A!),
+  // while preserving non-terminal cross-daemon B adoption (Cycle 9).
   const setupInst = (state.setup?.install_job?.instance_id || '').trim();
-  if (setupInst && baseInst && inInst && setupInst === inInst && baseInst === inInst) {
+  if (baseInst && inInst && baseInst === inInst) {
     const baseHasRev = typeof baselineJob?.revision === 'number' && Number.isFinite(baselineJob.revision);
     const inHasRev = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
     const behindRev = baseHasRev && inHasRev && (incoming.install_job.revision as number) < (baselineJob!.revision as number);
-    if (behindRev || (staleSnapshot && state.pendingSseJob !== null)) {
+    const pendingTerminal = state.pendingSseJob !== null && isTerminalInstallState(state.pendingSseJob.state);
+    if ((pendingTerminal && (behindRev || staleSnapshot)) || (setupInst && setupInst === inInst && behindRev)) {
       return {
         nextState: {
           ...state,
@@ -1517,12 +1518,13 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
     };
   }
 
-  // C15-M02: On a same-daemon terminal SSE event, buffer `pendingSseJob` so any stale same-daemon
-  // HTTP snapshot arriving afterwards is rejected & retried until a matching revision commits!
+  // C15-M02 + C16-M02: On a same-daemon terminal SSE event, buffer `pendingSseJob` without mutating
+  // `curSetup` into a transient mixed state (old settings + rev 2 terminal job), and keep refetching
+  // until a coherent full snapshot at `revision >= rec.merged.revision` arrives!
   const isTerminal = Boolean(tKey);
   return {
     nextState: {
-      setup: { ...curSetup, install_job: rec.merged },
+      setup: isTerminal ? curSetup : { ...curSetup, install_job: rec.merged },
       pendingSseJob: isTerminal ? rec.merged : null,
       inFlightRefreshInstanceId: isTerminal ? (nextInst || setupInst || null) : null,
       retiredInstanceIds: retired,
@@ -1839,6 +1841,19 @@ export function isArenaLocalModelActive(
  * `arena_model_result_key` byte-for-byte — separates same-name models across endpoints, separates
  * local Ollama models from cloud targets, and preserves `local:legacy-unknown:...` for inferred legacy reuse!
  */
+function canonicalizeArenaEndpointForKey(ep: string): string {
+  const trimmed = ep.trim();
+  if (!trimmed || trimmed === 'legacy-unknown') return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const portPart = u.port ? `:${u.port}` : '';
+    const pathClean = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}${portPart}${pathClean}`;
+  } catch {
+    return trimmed;
+  }
+}
+
 export function arenaModelHistoryKey(
   mr: {
     model: string;
@@ -1848,13 +1863,14 @@ export function arenaModelHistoryKey(
   },
   runOllamaBase?: string | null
 ): string {
+  const canonModel = mr.model.trim().toLowerCase();
   if (isArenaResultCloud(mr)) {
-    return `cloud:${(mr.provider_kind || 'cloud').toLowerCase()}:${mr.model}`;
+    return `cloud:${(mr.provider_kind || 'cloud').trim().toLowerCase()}:${canonModel}`;
   }
   const ep =
     resolveArenaModelEndpoint(mr.endpoint_base, runOllamaBase, mr.origin_inferred_legacy) ??
     'legacy-unknown';
-  return `local:${ep}:${mr.model}`;
+  return `local:${canonicalizeArenaEndpointForKey(ep)}:${canonModel}`;
 }
 
 /**
@@ -2279,22 +2295,33 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
       taskIdsByTarget.set(k, tset);
     }
   }
-  // C13-M07 + C15-M04: Record exact trimmed-key precedence BEFORE filtering empty winners so
-  // `{"t": "", " t ": "validWinner"}` does NOT promote the whitespace-padded alias!
-  const canonicalVotes = new Map<string, string>();
-  const exactTaskKeys = new Set<string>();
+  // C13-M07 + C15-M04 + C16-L02: Deterministic trimmed-key resolution:
+  // 1) Exact trimmed key (`rawTid === tid`) always wins (even if `""` or `"tie"`).
+  // 2) Otherwise, if multiple non-exact padded aliases exist for `tid` and disagree, DROP `tid`
+  //    deterministically instead of letting object key order pick a winner!
+  const exactVotes = new Map<string, string>();
+  const aliasVotes = new Map<string, Set<string>>();
   for (const [rawTid, rawWinner] of Object.entries(votes)) {
     const tid = rawTid.trim();
     if (!tid) continue;
-    const isExact = rawTid === tid;
-    if (isExact || !exactTaskKeys.has(tid)) {
-      if (isExact) exactTaskKeys.add(tid);
-      canonicalVotes.set(tid, typeof rawWinner === 'string' ? rawWinner.trim() : '');
+    const winner = typeof rawWinner === 'string' ? rawWinner.trim() : '';
+    if (rawTid === tid) {
+      exactVotes.set(tid, winner);
+    } else {
+      const set = aliasVotes.get(tid) ?? new Set<string>();
+      set.add(winner);
+      aliasVotes.set(tid, set);
     }
   }
   const normalizedVotes = new Map<string, string>();
-  for (const [tid, winner] of canonicalVotes.entries()) {
+  for (const [tid, winner] of exactVotes.entries()) {
     if (winner) normalizedVotes.set(tid, winner);
+  }
+  for (const [tid, winners] of aliasVotes.entries()) {
+    if (!exactVotes.has(tid) && winners.size === 1) {
+      const [only] = winners;
+      if (only) normalizedVotes.set(tid, only);
+    }
   }
   const counts: Record<string, number> = {};
   let ties = 0;

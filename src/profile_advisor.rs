@@ -115,13 +115,6 @@ fn evidence_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-fn norm_key(raw: &str) -> String {
-    raw.to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
-}
-
 pub fn role_label_pt(role: &str) -> &'static str {
     match role {
         "fullstack" => "Full-Stack",
@@ -281,22 +274,30 @@ pub fn collect_arena_evidence_for_origin(
         for r in &run.results {
             *model_name_counts.entry(evidence_key(&r.model)).or_insert(0) += 1;
         }
-        // C13-M07 + C14-M04 + C15-M04: Record exact trimmed-key precedence BEFORE filtering empty
-        // winners or `"tie"`, so `{"t": "", " t ": "validWinner"}` does NOT promote the alias!
-        let mut canonical_votes: HashMap<String, String> = HashMap::new();
-        let mut exact_task_keys: HashSet<String> = HashSet::new();
+        // C13-M07 + C14-M04 + C15-M04 + C16-L02: Deterministic trimmed-key resolution:
+        // 1) Exact trimmed key (`raw_tid == tid`) always wins (even if `""` or `"tie"`).
+        // 2) Otherwise, if multiple non-exact padded aliases exist for `tid` and disagree, DROP `tid`
+        //    deterministically instead of letting HashMap iteration order pick a winner!
+        let mut exact_votes: HashMap<String, String> = HashMap::new();
+        let mut alias_votes: HashMap<String, HashSet<String>> = HashMap::new();
         for (raw_tid, raw_winner) in &run.blind_votes {
             let tid = raw_tid.trim();
             if tid.is_empty() {
                 continue;
             }
-            let winner = raw_winner.trim();
-            let is_exact = raw_tid == tid;
-            if is_exact || !exact_task_keys.contains(tid) {
-                if is_exact {
-                    exact_task_keys.insert(tid.to_string());
+            let winner = raw_winner.trim().to_string();
+            if raw_tid == tid {
+                exact_votes.insert(tid.to_string(), winner);
+            } else {
+                alias_votes.entry(tid.to_string()).or_default().insert(winner);
+            }
+        }
+        let mut canonical_votes: HashMap<String, String> = exact_votes;
+        for (tid, winners) in alias_votes {
+            if !canonical_votes.contains_key(&tid) && winners.len() == 1 {
+                if let Some(only) = winners.into_iter().next() {
+                    canonical_votes.insert(tid, only);
                 }
-                canonical_votes.insert(tid.to_string(), winner.to_string());
             }
         }
         let normalized_votes: HashMap<String, String> = canonical_votes
@@ -441,8 +442,8 @@ fn find_arena_evidence(
     map: &HashMap<String, ArenaModelEvidence>,
     candidates: &[String],
 ) -> Option<ArenaModelEvidence> {
-    // C15-M07: Exact lossless key match first (including `:latest` for bare names); fall back
-    // to fuzzy `norm_key` ONLY when no exact match exists AND there is a single unambiguous match!
+    // C15-M07 + C16-M05: Strictly exact lossless canonical identity + explicit `:latest` equivalence!
+    // NO punctuation-stripping fuzzy fallback (prevents `qwen3:14b` from inheriting `qwen314b` evidence!).
     for c in candidates {
         let ek = evidence_key(c);
         if ek.is_empty() {
@@ -455,23 +456,10 @@ fn find_arena_evidence(
             if let Some(ev) = map.get(&format!("{ek}:latest")) {
                 return Some(ev.clone());
             }
-        }
-    }
-    for c in candidates {
-        let k = norm_key(c);
-        if k.len() < 4 {
-            continue;
-        }
-        let fuzzy: Vec<&ArenaModelEvidence> = map
-            .iter()
-            .filter(|(mk, _)| {
-                let nmk = norm_key(mk);
-                nmk == k || nmk.contains(&k) || (nmk.len() >= 6 && k.contains(nmk.as_str()))
-            })
-            .map(|(_, ev)| ev)
-            .collect();
-        if fuzzy.len() == 1 {
-            return Some(fuzzy[0].clone());
+        } else if let Some(bare) = ek.strip_suffix(":latest") {
+            if let Some(ev) = map.get(bare) {
+                return Some(ev.clone());
+            }
         }
     }
     None
@@ -2397,6 +2385,68 @@ mod tests {
         assert_eq!(ev_ll.get(&evidence_key("modela:7b")).unwrap().best_score, 72.0);
         assert_eq!(ev_ll.get(&evidence_key("model-a:7b")).unwrap().runs_count, 1);
         assert_eq!(ev_ll.get(&evidence_key("modela:7b")).unwrap().runs_count, 1);
+
+        // C16-M05: `qwen3:14b` MUST NOT inherit evidence from distinct model `qwen314b`!
+        let mut fuzzy_map = HashMap::new();
+        fuzzy_map.insert(
+            evidence_key("qwen314b"),
+            ArenaModelEvidence {
+                model: "qwen314b".into(),
+                best_score: 99.0,
+                avg_tps: 80.0,
+                blind_wins: 3,
+                judge_score: Some(95.0),
+                runs_count: 2,
+                latest_suite: "Code".into(),
+            },
+        );
+        assert!(
+            find_arena_evidence(&fuzzy_map, &["qwen3:14b".into()]).is_none(),
+            "C16-M05: Punctuation-stripped fuzzy match MUST NOT transfer `qwen314b` evidence to `qwen3:14b`!"
+        );
+        assert!(find_arena_evidence(&fuzzy_map, &["qwen314b:latest".into()]).is_some());
+
+        // C16-L02: Conflicting padded aliases `{" t": winner, "t ": "tie"}` MUST be dropped deterministically!
+        let conflict_alias_json = serde_json::json!({
+            "id": "arn_c17_conflict_alias",
+            "suite": "codigo_tools",
+            "suite_label_pt": "Código",
+            "suite_label_en": "Code",
+            "models_tested": ["ca:7b"],
+            "tasks_count": 1,
+            "winner_model": "ca:7b",
+            "summary_pt": "ok",
+            "summary_en": "ok",
+            "duration_secs": 1.0,
+            "cancelled": false,
+            "results": [{
+                "model": "ca:7b",
+                "rank": 1,
+                "overall_score": 80.0,
+                "quality_avg": 80.0,
+                "speed_avg_tps": 50.0,
+                "avg_latency_secs": 1.0,
+                "checks_passed": 1,
+                "checks_total": 1,
+                "pass_rate_pct": 100.0,
+                "provider_kind": "local",
+                "endpoint_base": "http://127.0.0.1:18080/ConflictAlias"
+            }],
+            "blind_votes": { " t": "ca:7b", "t ": "tie" },
+            "ollama_base": "http://127.0.0.1:18080/ConflictAlias",
+            "created_at": chrono::Utc::now().to_rfc3339()
+        });
+        db.insert_arena_run(
+            "arn_c17_conflict_alias",
+            "codigo_tools",
+            Some("ca:7b"),
+            "ok",
+            &serde_json::to_string(&conflict_alias_json).unwrap(),
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let ev_ca = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/ConflictAlias");
+        assert_eq!(ev_ca.get(&evidence_key("ca:7b")).unwrap().blind_wins, 0);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1813,10 +1813,16 @@ pub async fn co_design_suite_with_ai(
     } else {
         Vec::new()
     };
-    let digest = if let Some(ref d) = dna {
-        brain::build_compact_digest(db, Some(d.repo_name.as_str()), &architect, 1400)
-            .map(|x| x.markdown)
-            .unwrap_or_default()
+    let digest = if architect == "local" {
+        // C16-H01: Keep shared digest strictly local-only until a canonical repo-isolated external
+        // digest exists (prevents cross-project inbox/lease/global-memory leaks to cloud architects!).
+        if let Some(ref d) = dna {
+            brain::build_compact_digest(db, Some(d.repo_name.as_str()), &architect, 1400)
+                .map(|x| x.markdown)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -1860,8 +1866,15 @@ pub async fn co_design_suite_with_ai(
         let short_d: String = digest.chars().take(700).collect();
         dossier.push_str(&format!("\nMEMÓRIA COMPARTILHADA:\n{short_d}\n"));
     }
-    // C15-H02: Final secret-redaction pass over the complete outbound dossier!
-    let dossier = redact_secrets(&dossier);
+    // C15-H02 + C16-H02: Final centralized secret-redaction pass over the complete outbound dossier,
+    // plus fail-closed check blocking cloud dispatch if any unresolved secret marker survives!
+    let dossier = crate::review::redact_secrets_in_diff(&dossier);
+    let dossier = redact_secrets(&dossier).replace("[REDACTED]", "[REDACTED_SECRET]");
+    if architect != "local" && crate::review::has_unresolved_secret_marker(&dossier) {
+        return Err(anyhow!(
+            "Co-Design cloud bloqueado por segurança: credencial não redigida detectada no dossiê. Use o arquiteto `local` ou remova o segredo."
+        ));
+    }
 
     let lang_instr = if req.language.eq_ignore_ascii_case("en") {
         "Write titles and prompts in English."
@@ -1897,7 +1910,9 @@ USER CONTEXT:
             .await?
             .content
     } else {
-        providers::run_subscription_cli(cfg, &architect, &co_design_prompt, chosen_repo.as_deref()).await?
+        // C16-M01: Execute external cloud Co-Design inside an empty ephemeral sandbox directory with
+        // read-only, tool-disabled, no-MCP flags (never inheriting daemon cwd or workspace-write!).
+        providers::run_readonly_review_cli(cfg, &architect, &co_design_prompt, None, 180).await?
     };
 
     let parsed_tasks: Vec<UpsertArenaTaskReq> = extract_json_payload(&raw_reply)
@@ -2038,6 +2053,7 @@ pub async fn judge_arena_run(
         let mut latest_run: ArenaRunResult = deserialize_arena_run(latest_raw)?;
         latest_run.judge_verdict = Some(verdict.clone());
         latest_run.mutation_revision = latest_run.mutation_revision.saturating_add(1);
+        normalize_arena_run_for_read(&mut latest_run);
         let updated_json = serde_json::to_string(&latest_run)?;
         Ok((updated_json, latest_run))
     })
@@ -2126,6 +2142,7 @@ pub fn record_blind_vote(
         };
         run.blind_votes.insert(tid.to_string(), stored_winner);
         run.mutation_revision = run.mutation_revision.saturating_add(1);
+        normalize_arena_run_for_read(&mut run);
         let updated_json = serde_json::to_string(&run)?;
         Ok((updated_json, run))
     })
@@ -2651,6 +2668,21 @@ pub fn find_reusable_model_results(
         .collect()
 }
 
+/// C16-L01: Canonical read-side normalizer shared across `get_arena_overview`, `judge_arena_run`,
+/// and `record_blind_vote` so cancelled runs NEVER regain a stale winner or winner summary!
+pub fn normalize_arena_run_for_read(run: &mut ArenaRunResult) {
+    if run.suite_label_en.is_empty() {
+        run.suite_label_en = suite_label_en(&run.suite).to_string();
+    }
+    if run.cancelled {
+        run.winner_model = None;
+        run.summary_pt = "Execução cancelada — resultados parciais mantidos apenas para diagnóstico (sem vencedor).".to_string();
+        run.summary_en = build_run_summary_en(&run.results, run.fresh_models_count, run.reused_models_count, true);
+    } else if run.summary_en.is_empty() {
+        run.summary_en = build_run_summary_en(&run.results, run.fresh_models_count, run.reused_models_count, false);
+    }
+}
+
 pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let _ = ensure_builtin_tasks(db);
     let tasks = db.list_arena_tasks().unwrap_or_default();
@@ -2661,13 +2693,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let installed_models = setup::detect_ollama_models_at(&ollama_base).await;
     let detected_repos = discover_active_repos(db);
 
-    // Detect which frontier subscription CLIs are available for Co-Design & Cross-Judge
-    let provs = providers::detect_providers(cfg).await;
-    let mut available_architects: Vec<String> = provs
-        .into_iter()
-        .filter(|p| p.installed && matches!(p.id.as_str(), "claude" | "codex" | "gemini"))
-        .map(|p| p.id)
-        .collect();
+    // C16-M01: Offer only verified isolated read-only cloud architects (`claude`/`codex`) plus `local`!
+    let mut available_architects = providers::available_review_peers(cfg, None);
     available_architects.push("local".to_string());
 
     // Smart Day-0 Rival suggestions (best 100% GPU rivals not yet installed on THIS PC!)
@@ -2756,17 +2783,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     // Backfill EN fields on legacy saved runs so historical runs render cleanly in English too!
     let mut runs = runs;
     for r in runs.iter_mut() {
-        if r.suite_label_en.is_empty() {
-            r.suite_label_en = suite_label_en(&r.suite).to_string();
-        }
-        // C15-L03: Historical cancelled runs MUST clear winner & override stale winner summaries!
-        if r.cancelled {
-            r.winner_model = None;
-            r.summary_pt = "Execução cancelada — resultados parciais mantidos apenas para diagnóstico (sem vencedor).".to_string();
-            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, true);
-        } else if r.summary_en.is_empty() {
-            r.summary_en = build_run_summary_en(&r.results, r.fresh_models_count, r.reused_models_count, false);
-        }
+        normalize_arena_run_for_read(r);
         if let Some(ctx) = r.system_context.as_mut() {
             if ctx.label_en.is_empty() {
                 ctx.label_en = build_sys_ctx_label_en(ctx);
@@ -5222,6 +5239,25 @@ mod tests {
                 assert!(loaded_cancel.winner_model.is_none());
                 assert!(loaded_cancel.summary_pt.contains("cancelada"));
                 assert!(loaded_cancel.summary_en.contains("cancelled"));
+
+                // C16-H02: Inline unquoted credentials after ordinary prose MUST be redacted!
+                let inline_redacted = redact_secrets("Database connection failed password=examplePrivateValue42");
+                assert!(
+                    !inline_redacted.contains("examplePrivateValue42"),
+                    "C16-H02: Inline unquoted password MUST be redacted! got: {inline_redacted}"
+                );
+                assert!(
+                    !crate::review::has_unresolved_secret_marker(&crate::review::redact_secrets_in_diff(
+                        "Database connection failed password=examplePrivateValue42"
+                    )),
+                    "C16-H02: Redacted inline credential MUST pass unresolved-secret check!"
+                );
+
+                // C16-L01: `record_blind_vote` on a cancelled run returns normalized summary & no winner!
+                let voted_cancel = record_blind_vote(&db, "arn_c16_hist_cancel", "t1", "tie").unwrap();
+                assert!(voted_cancel.winner_model.is_none());
+                assert!(voted_cancel.summary_pt.contains("cancelada"));
+                assert!(voted_cancel.summary_en.contains("cancelled"));
             }
 
             drop(db);

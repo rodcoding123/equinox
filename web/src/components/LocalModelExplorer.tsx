@@ -195,6 +195,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   activeUseCaseRef.current = useCase;
 
   async function loadCatalog(uc: UseCaseTab, forceRefresh = false) {
+    // C16-M03: Reject obsolete tab requests BEFORE bumping sequence or toggling loading/refreshing state!
+    if (uc !== activeUseCaseRef.current) return;
     const reqSeq = ++catalogLoadSeqRef.current;
     const apiUc = uc === 'hf_radar' ? 'for_you' : uc;
     const key = `models:${apiUc}`;
@@ -281,9 +283,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     const onSetupDone = () => {
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
-      // C15-M05: Do NOT invalidate `arena` here — App.tsx already invalidates BEFORE dispatching
-      // `equinox:setup-done` so ArenaPanel's replacement fetch is never killed by a sibling listener!
-      loadCatalog(useCase, true);
+      // C15-M05 + C16-M03: Use live `activeUseCaseRef.current` instead of stale closure `useCase`!
+      loadCatalog(activeUseCaseRef.current, true);
       void refreshActiveHfSearch();
     };
     window.addEventListener('equinox:setup-done', onSetupDone);
@@ -331,7 +332,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('profile:');
       invalidateCachedPrefix('agora');
-      await loadCatalog(useCase, true);
+      await loadCatalog(activeUseCaseRef.current, true);
       onRefresh();
       onToast(
         t(
@@ -369,7 +370,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       // F-M03: Suppress toast when a superseded activation returns empty feedback!
       if (feedback) onToast(feedback);
       onRefresh();
-      await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
+      await Promise.all([loadCatalog(activeUseCaseRef.current, true), refreshActiveHfSearch()]);
     } catch (err) {
       onToast(
         err instanceof Error
@@ -407,7 +408,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       onToast(r.message);
       setConfirmDelete(null);
       onRefresh();
-      await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
+      await Promise.all([loadCatalog(activeUseCaseRef.current, true), refreshActiveHfSearch()]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao remover modelo.', 'Failed to remove model.'));
     } finally {
@@ -431,7 +432,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               'Shootout completed — no model passed the minimum threshold.'
             )
       );
-      await loadCatalog(useCase, false);
+      await loadCatalog(activeUseCaseRef.current, false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro no torneio local.', 'Local tournament failed.'));
     } finally {
@@ -451,7 +452,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       );
       setAaKeyInput('');
       setAaOpen(false);
-      await loadCatalog(useCase, true);
+      await loadCatalog(activeUseCaseRef.current, true);
     } catch (err) {
       onToast(
         err instanceof Error

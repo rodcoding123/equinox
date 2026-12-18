@@ -1269,8 +1269,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       {pickEn(r.suite_label_pt, r.suite_label_en)} · {fmtTime(r.created_at)}
                       {r.system_context
                         ? ` · ${pickEn(r.system_context.label_pt, r.system_context.label_en).split(' · ')[0]}`
-                        : ''}{' '}
-                      ({r.winner_model || '—'})
+                        : ''}
+                      {blindMode && !blindReveal ? '' : ` (${r.winner_model || '—'})`}
                     </option>
                   ))}
                 </select>
@@ -1496,121 +1496,133 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 </div>
               )}
 
-              {activeRun.results[0].tasks.map((tRef, idx) => {
+              {(() => {
                 const m0 = activeRun.results[0];
                 const m1 = activeRun.results[1];
-                const flipped = isFlippedPair(activeRun.id, tRef.task_id);
-                const leftModel = flipped ? m1 : m0;
-                const rightModel = flipped ? m0 : m1;
-                const leftKey = arenaModelHistoryKey(leftModel, activeRun.ollama_base);
-                const rightKey = arenaModelHistoryKey(rightModel, activeRun.ollama_base);
-                const leftTask = leftModel.tasks[idx];
-                const rightTask = rightModel.tasks[idx];
-                const currentVote = activeRun.blind_votes?.[tRef.task_id];
-                const leftVoted = resolveArenaBlindVoteMatchesTarget(currentVote, leftModel, activeRun);
-                const rightVoted = resolveArenaBlindVoteMatchesTarget(currentVote, rightModel, activeRun);
-                const leftRevealLabel = `${leftModel.model} (${isArenaResultCloud(leftModel) ? cloudProviderBadge(leftModel.provider_kind, isEn).label : 'Local'})`;
-                const rightRevealLabel = `${rightModel.model} (${isArenaResultCloud(rightModel) ? cloudProviderBadge(rightModel.provider_kind, isEn).label : 'Local'})`;
+                // C16-M06: Join Blind A/B Duel pairs strictly by `task_id` (NEVER by array index!).
+                const duelTasks: ArenaTaskOutcome[] = [];
+                const seenTaskIds = new Set<string>();
+                for (const t of [...(m0?.tasks ?? []), ...(m1?.tasks ?? [])]) {
+                  if (t.task_id && !seenTaskIds.has(t.task_id)) {
+                    seenTaskIds.add(t.task_id);
+                    duelTasks.push(t);
+                  }
+                }
+                return duelTasks.map((tRef) => {
+                  const flipped = isFlippedPair(activeRun.id, tRef.task_id);
+                  const leftModel = flipped ? m1 : m0;
+                  const rightModel = flipped ? m0 : m1;
+                  const leftKey = arenaModelHistoryKey(leftModel, activeRun.ollama_base);
+                  const rightKey = arenaModelHistoryKey(rightModel, activeRun.ollama_base);
+                  const leftTask = leftModel.tasks.find((t) => t.task_id === tRef.task_id);
+                  const rightTask = rightModel.tasks.find((t) => t.task_id === tRef.task_id);
+                  const pairIncomplete = !leftTask || !rightTask;
+                  const currentVote = activeRun.blind_votes?.[tRef.task_id];
+                  const leftVoted = resolveArenaBlindVoteMatchesTarget(currentVote, leftModel, activeRun);
+                  const rightVoted = resolveArenaBlindVoteMatchesTarget(currentVote, rightModel, activeRun);
+                  const leftRevealLabel = `${leftModel.model} (${isArenaResultCloud(leftModel) ? cloudProviderBadge(leftModel.provider_kind, isEn).label : 'Local'})`;
+                  const rightRevealLabel = `${rightModel.model} (${isArenaResultCloud(rightModel) ? cloudProviderBadge(rightModel.provider_kind, isEn).label : 'Local'})`;
 
-                return (
-                  <div
-                    key={tRef.task_id}
-                    style={{
-                      border: '1px solid var(--eq-line)',
-                      borderRadius: 10,
-                      overflow: 'hidden',
-                      background: 'var(--eq-canvas)',
-                    }}
-                  >
+                  return (
                     <div
+                      key={tRef.task_id}
                       style={{
-                        padding: '8px 12px',
-                        borderBottom: '1px solid var(--eq-line)',
-                        background: 'var(--eq-surface)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 8,
+                        border: '1px solid var(--eq-line)',
+                        borderRadius: 10,
+                        overflow: 'hidden',
+                        background: 'var(--eq-canvas)',
                       }}
                     >
-                      <div>
-                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tRef.task_title}</span>
-                        <span className="eq-pill gray" style={{ marginLeft: 7, fontSize: 10 }}>
-                          {tRef.category}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 5 }}>
-                        <button
-                          type="button"
-                          disabled={busy === `vote_${tRef.task_id}`}
-                          className={`eq-btn sm ${leftVoted ? 'primary' : 'soft'}`}
-                          onClick={() => handleBlindVote(tRef.task_id, leftKey)}
-                        >
-                          {blindReveal ? leftRevealLabel : tr('Modelo A', 'Model A')} {tr('melhor', 'better')}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy === `vote_${tRef.task_id}`}
-                          className={`eq-btn sm ${currentVote === 'tie' ? 'primary' : 'soft'}`}
-                          onClick={() => handleBlindVote(tRef.task_id, 'tie')}
-                        >
-                          {tr('Empate', 'Tie')}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy === `vote_${tRef.task_id}`}
-                          className={`eq-btn sm ${rightVoted ? 'primary' : 'soft'}`}
-                          onClick={() => handleBlindVote(tRef.task_id, rightKey)}
-                        >
-                          {blindReveal ? rightRevealLabel : tr('Modelo B', 'Model B')} {tr('melhor', 'better')}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                        gap: 10,
-                        padding: 10,
-                      }}
-                    >
-                      {[
-                        { label: tr('Modelo A', 'Model A'), reveal: leftRevealLabel, mr: leftModel, outcome: leftTask },
-                        { label: tr('Modelo B', 'Model B'), reveal: rightRevealLabel, mr: rightModel, outcome: rightTask },
-                      ].map((side) => {
-                        const isVoted = resolveArenaBlindVoteMatchesTarget(currentVote, side.mr, activeRun);
-                        return (
-                          <div
-                            key={side.label}
-                            style={{
-                              padding: 10,
-                              borderRadius: 8,
-                              background: 'var(--eq-surface)',
-                              border: isVoted ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
-                            }}
+                      <div
+                        style={{
+                          padding: '8px 12px',
+                          borderBottom: '1px solid var(--eq-line)',
+                          background: 'var(--eq-surface)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                        }}
+                      >
+                        <div>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tRef.task_title}</span>
+                          <span className="eq-pill gray" style={{ marginLeft: 7, fontSize: 10 }}>
+                            {tRef.category}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 5 }}>
+                          <button
+                            type="button"
+                            disabled={pairIncomplete || busy === `vote_${tRef.task_id}`}
+                            className={`eq-btn sm ${leftVoted ? 'primary' : 'soft'}`}
+                            onClick={() => handleBlindVote(tRef.task_id, leftKey)}
                           >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                              <span style={{ fontSize: 12, fontWeight: 600 }} className={blindReveal ? 'mono' : ''}>
-                                {blindReveal ? `${side.label} → ${side.reveal}` : side.label}
-                              </span>
-                              {side.outcome && (
-                                <span style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
-                                  {(side.outcome.duration_ms / 1000).toFixed(1)}s · {side.outcome.tokens_per_sec.toFixed(0)} t/s
+                            {blindReveal ? leftRevealLabel : tr('Modelo A', 'Model A')} {tr('melhor', 'better')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pairIncomplete || busy === `vote_${tRef.task_id}`}
+                            className={`eq-btn sm ${currentVote === 'tie' ? 'primary' : 'soft'}`}
+                            onClick={() => handleBlindVote(tRef.task_id, 'tie')}
+                          >
+                            {tr('Empate', 'Tie')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pairIncomplete || busy === `vote_${tRef.task_id}`}
+                            className={`eq-btn sm ${rightVoted ? 'primary' : 'soft'}`}
+                            onClick={() => handleBlindVote(tRef.task_id, rightKey)}
+                          >
+                            {blindReveal ? rightRevealLabel : tr('Modelo B', 'Model B')} {tr('melhor', 'better')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                          gap: 10,
+                          padding: 10,
+                        }}
+                      >
+                        {[
+                          { label: tr('Modelo A', 'Model A'), reveal: leftRevealLabel, mr: leftModel, outcome: leftTask },
+                          { label: tr('Modelo B', 'Model B'), reveal: rightRevealLabel, mr: rightModel, outcome: rightTask },
+                        ].map((side) => {
+                          const isVoted = resolveArenaBlindVoteMatchesTarget(currentVote, side.mr, activeRun);
+                          return (
+                            <div
+                              key={side.label}
+                              style={{
+                                padding: 10,
+                                borderRadius: 8,
+                                background: 'var(--eq-surface)',
+                                border: isVoted ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                                <span style={{ fontSize: 12, fontWeight: 600 }} className={blindReveal ? 'mono' : ''}>
+                                  {blindReveal ? `${side.label} → ${side.reveal}` : side.label}
                                 </span>
-                              )}
+                                {side.outcome && (
+                                  <span style={{ fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                                    {(side.outcome.duration_ms / 1000).toFixed(1)}s · {side.outcome.tokens_per_sec.toFixed(0)} t/s
+                                  </span>
+                                )}
+                              </div>
+                              <pre className="eq-code-box" style={{ maxHeight: 165, overflow: 'auto', margin: 0, fontSize: 11.5 }}>
+                                {side.outcome?.error || side.outcome?.output_preview || tr('(vazio)', '(empty)')}
+                              </pre>
                             </div>
-                            <pre className="eq-code-box" style={{ maxHeight: 165, overflow: 'auto', margin: 0, fontSize: 11.5 }}>
-                              {side.outcome?.error || side.outcome?.output_preview || tr('(vazio)', '(empty)')}
-                            </pre>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                });
+              })()}
             </div>
           ) : (
             <>
@@ -1891,19 +1903,31 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       </tr>
                     </thead>
                     <tbody>
-                      {activeRun.results[0].tasks.map((tRef, idx) => (
-                        <tr key={tRef.task_id} style={{ borderBottom: '1px solid var(--eq-line)' }}>
-                          <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink-1)' }}>
-                            <div style={{ fontWeight: 500 }}>{tRef.task_title}</div>
-                            <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
-                          </td>
-                          {activeRun.results.map((mr) => {
-                            const colKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
-                            const colLabel = isArenaResultCloud(mr)
-                              ? cloudProviderBadge(mr.provider_kind, isEn).label
-                              : 'Local';
-                            const cell = mr.tasks[idx];
-                            if (!cell) return <td key={colKey} style={{ padding: '7px 8px' }}>—</td>;
+                      {(() => {
+                        // C16-M06: Join comparison matrix rows strictly by `task_id` across all competitors!
+                        const matrixTasks: ArenaTaskOutcome[] = [];
+                        const seenIds = new Set<string>();
+                        for (const mr of activeRun.results) {
+                          for (const t of mr.tasks || []) {
+                            if (t.task_id && !seenIds.has(t.task_id)) {
+                              seenIds.add(t.task_id);
+                              matrixTasks.push(t);
+                            }
+                          }
+                        }
+                        return matrixTasks.map((tRef) => (
+                          <tr key={tRef.task_id} style={{ borderBottom: '1px solid var(--eq-line)' }}>
+                            <td style={{ padding: '7px 8px 7px 0', color: 'var(--eq-ink-1)' }}>
+                              <div style={{ fontWeight: 500 }}>{tRef.task_title}</div>
+                              <div style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>{tRef.category}</div>
+                            </td>
+                            {activeRun.results.map((mr) => {
+                              const colKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                              const colLabel = isArenaResultCloud(mr)
+                                ? cloudProviderBadge(mr.provider_kind, isEn).label
+                                : 'Local';
+                              const cell = mr.tasks.find((t) => t.task_id === tRef.task_id);
+                              if (!cell) return <td key={colKey} style={{ padding: '7px 8px' }}>—</td>;
                             const selected =
                               inspectedCell?.targetKey === colKey &&
                               inspectedCell?.outcome.task_id === cell.task_id;
@@ -1933,8 +1957,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                               </td>
                             );
                           })}
-                        </tr>
-                      ))}
+                          </tr>
+                        ));
+                      })()}
                     </tbody>
                   </table>
 

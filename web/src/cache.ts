@@ -20,9 +20,9 @@ const store = new Map<string, Entry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
 const inflightForced = new Map<string, Promise<unknown>>();
 const epochs = new Map<string, number>();
-// C15-M01: Durable per-run Arena mutation ledger that survives `invalidateCachedPrefix('arena')`
-// so a delayed rev-0 overview resolving after cache invalidation + rev-1/2 mutations ALWAYS merges
-// to the latest accepted revision across panel, cache, and remount!
+// C15-M01 + C16-L03: Bounded LRU per-run Arena mutation ledger surviving `invalidateCachedPrefix('arena')`
+// while pruning server-acknowledged revisions (`incoming.mutation_revision >= ledger.mutation_revision`)!
+const MAX_ARENA_LEDGER_ENTRIES = 25;
 const arenaRunMutations = new Map<string, { id: string; mutation_revision?: number }>();
 
 export function recordArenaRunMutation<R extends { id: string; mutation_revision?: number }>(
@@ -30,7 +30,13 @@ export function recordArenaRunMutation<R extends { id: string; mutation_revision
   merger: (existing: R | null, incoming: R) => R
 ): void {
   const existing = (arenaRunMutations.get(run.id) as R | undefined) ?? null;
+  arenaRunMutations.delete(run.id);
   arenaRunMutations.set(run.id, merger(existing, run));
+  while (arenaRunMutations.size > MAX_ARENA_LEDGER_ENTRIES) {
+    const oldestKey = arenaRunMutations.keys().next().value;
+    if (oldestKey === undefined) break;
+    arenaRunMutations.delete(oldestKey);
+  }
 }
 
 export function applyArenaRunLedger<
@@ -42,11 +48,21 @@ export function applyArenaRunLedger<
   const mergedRuns = overview.runs.map((inRun) => {
     const ledgerEntry = arenaRunMutations.get(inRun.id) as R | undefined;
     if (!ledgerEntry) return inRun;
+    const inRev = inRun.mutation_revision ?? 0;
+    const ledRev = ledgerEntry.mutation_revision ?? 0;
     const next = merger(inRun, ledgerEntry);
+    // C16-L03: Server overview has acknowledged this mutation revision -> prune from ledger!
+    if (inRev >= ledRev) {
+      arenaRunMutations.delete(inRun.id);
+    }
     if (next !== inRun) changed = true;
     return next;
   });
   return changed ? { ...overview, runs: mergedRuns } : overview;
+}
+
+export function getArenaRunLedgerSize(): number {
+  return arenaRunMutations.size;
 }
 
 export function clearArenaRunLedger(): void {
