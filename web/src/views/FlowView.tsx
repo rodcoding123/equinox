@@ -225,9 +225,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [lProvider, setLProvider] = useState('claude');
   const [lPreviewPaths, setLPreviewPaths] = useState<string[]>([]);
   const [lSelectedFiles, setLSelectedFiles] = useState<string[]>([]);
+  const [lUnsupportedPaths, setLUnsupportedPaths] = useState<string[]>([]);
 
-  // L14-01 + L15-01 + M16-07 + M17-04: Keep structured `string[]` selections so comma-containing
-  // filenames (e.g. `src/a,b.ts`) are NEVER split into multiple lease requests!
+  // L14-01 + L15-01 + M16-07 + M17-04 + L18-03: Keep structured `string[]` selections verbatim
+  // (never split on commas, never trim leading/trailing spaces, never silently drop long paths!).
+  // Any unsupported preview entry (empty, control newline/NUL, or > 512 chars) is reported explicitly.
   useEffect(() => {
     if (!coordIntent) return;
     setSub('map');
@@ -235,17 +237,28 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     if (coordIntent.provider && ['claude', 'codex', 'gemini'].includes(coordIntent.provider)) {
       setLProvider(coordIntent.provider);
     }
-    const previewTokens = Array.isArray(coordIntent.filesPreview)
-      ? Array.from(
-          new Set(
-            coordIntent.filesPreview
-              .map((s) => s.trim())
-              .filter((s) => s.length > 0 && s.length <= 200)
-          )
-        )
-      : [];
-    setLPreviewPaths(previewTokens);
-    setLSelectedFiles(previewTokens);
+    const valid: string[] = [];
+    const unsupported: string[] = [];
+    const seenValid = new Set<string>();
+    const seenUnsupported = new Set<string>();
+    if (Array.isArray(coordIntent.filesPreview)) {
+      for (const raw of coordIntent.filesPreview) {
+        if (typeof raw !== 'string') continue;
+        const isUnsupported = raw.length === 0 || raw.length > 512 || /[\r\n\0]/.test(raw);
+        if (isUnsupported) {
+          if (!seenUnsupported.has(raw)) {
+            seenUnsupported.add(raw);
+            unsupported.push(raw);
+          }
+        } else if (!seenValid.has(raw)) {
+          seenValid.add(raw);
+          valid.push(raw);
+        }
+      }
+    }
+    setLPreviewPaths(valid);
+    setLSelectedFiles(valid);
+    setLUnsupportedPaths(unsupported);
     setLFiles('');
     setLeaseModal(true);
     onClearCoordIntent?.();
@@ -559,6 +572,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       setLFiles('');
       setLSelectedFiles([]);
       setLPreviewPaths([]);
+      setLUnsupportedPaths([]);
       onToast(
         r.conflicts.length > 0
           ? t(
@@ -2686,10 +2700,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               placeholder={t('Pasta do repo', 'Repo path')}
               value={lRepo}
               onChange={(e) => {
-                // M17-04: Changing repositories clears ALL repo-derived previews AND selected/manual filenames!
+                // M17-04 + L18-03: Changing repositories clears ALL repo-derived previews, warnings, and filenames!
                 setLRepo(e.target.value);
                 setLPreviewPaths([]);
                 setLSelectedFiles([]);
+                setLUnsupportedPaths([]);
                 setLFiles('');
               }}
               required
@@ -2730,6 +2745,24 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   </button>
                 );
               })}
+            </div>
+          )}
+          {lUnsupportedPaths.length > 0 && (
+            <div
+              role="status"
+              style={{
+                fontSize: 11.5,
+                color: 'var(--eq-amber)',
+                background: 'color-mix(in srgb, var(--eq-amber) 10%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--eq-amber) 28%, transparent)',
+                borderRadius: 8,
+                padding: '6px 10px',
+              }}
+            >
+              {t(
+                `${tn(lUnsupportedPaths.length, ['caminho não suportado ignorado', 'caminhos não suportados ignorados'], ['unsupported path skipped', 'unsupported paths skipped'])} (vazio, quebra de linha ou > 512 caracteres): ${lUnsupportedPaths[0].slice(0, 64)}${lUnsupportedPaths[0].length > 64 ? '…' : ''}`,
+                `${tn(lUnsupportedPaths.length, ['caminho não suportado ignorado', 'caminhos não suportados ignorados'], ['unsupported path skipped', 'unsupported paths skipped'])} (empty, newline/NUL, or > 512 chars): ${lUnsupportedPaths[0].slice(0, 64)}${lUnsupportedPaths[0].length > 64 ? '…' : ''}`
+              )}
             </div>
           )}
           <textarea

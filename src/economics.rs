@@ -33,28 +33,33 @@ pub fn invalidate_economics_cache() {
     }
 }
 
-/// Cached entrypoint for HTTP dashboard requests (60s TTL) so SSE ticks and tab switches
-/// respond in <1ms without repeating full JSONL session scans.
-pub fn compute_economics_report_cached(
+/// H18-04: Epoch-guarded cached economics computation (60s TTL) so stale scans can NEVER
+/// repopulate the inner `economics_cache` after a quota/price invalidation!
+pub fn compute_economics_report_cached_with_epoch(
     db: &Db,
     cfg: &EquinoxConfig,
     window_days: u32,
+    start_epoch: u64,
 ) -> EconomicsReport {
     let days = window_days.clamp(1, 90);
-    if let Ok(g) = economics_cache().lock() {
-        if let Some((ts, rep)) = g.get(&days) {
-            if ts.elapsed() < StdDuration::from_secs(60)
-                && rep.currency == cfg.economics.currency
-                && (rep.usd_to_brl - cfg.economics.usd_to_brl).abs() < 0.001
-            {
-                return rep.clone();
+    if EquinoxConfig::quota_cache_epoch() == start_epoch {
+        if let Ok(g) = economics_cache().lock() {
+            if let Some((ts, rep)) = g.get(&days) {
+                if ts.elapsed() < StdDuration::from_secs(60)
+                    && rep.currency == cfg.economics.currency
+                    && (rep.usd_to_brl - cfg.economics.usd_to_brl).abs() < 0.001
+                {
+                    return rep.clone();
+                }
             }
         }
     }
     let fresh = compute_economics_report(db, cfg, days);
-    if let Ok(mut g) = economics_cache().lock() {
-        g.insert(days, (Instant::now(), fresh.clone()));
-    }
+    EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
+        if let Ok(mut g) = economics_cache().lock() {
+            g.insert(days, (Instant::now(), fresh.clone()));
+        }
+    });
     fresh
 }
 

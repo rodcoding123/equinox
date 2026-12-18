@@ -2306,6 +2306,7 @@ impl Db {
         let changed = conn.execute(
             "UPDATE work_orders
              SET status = 'failed',
+                 failure_category = COALESCE(failure_category, 'infrastructure'),
                  error = COALESCE(error, 'Equinox daemon foi reiniciado enquanto este Work Order aguardava — reenvie ou continue direto.'),
                  finished_at = ?1
              WHERE status IN ('running', 'queued')",

@@ -145,27 +145,34 @@ pub fn get_status(cfg: &EquinoxConfig) -> ActiveEconomyStatus {
     }
 }
 
-pub fn update_config(cfg: &mut EquinoxConfig, req: UpdateActiveEconomyReq) -> ActiveEconomyConfig {
-    if let Some(en) = req.enabled {
-        cfg.active_economy.enabled = en;
-    }
-    if let Some(sh) = req.shadow_copilot_enabled {
-        cfg.active_economy.shadow_copilot_enabled = sh;
-    }
-    if let Some(idle) = req.idle_trigger_mins {
-        cfg.active_economy.idle_trigger_mins = idle.clamp(1, 30);
-    }
-    if let Some(cd) = req.solicitation_cooldown_mins {
-        cfg.active_economy.solicitation_cooldown_mins = cd.clamp(2, 60);
-    }
-    if let Some(scd) = req.shadow_cooldown_mins {
-        cfg.active_economy.shadow_cooldown_mins = scd.clamp(3, 60);
-    }
-    let _ = cfg.save();
-    if !cfg.active_economy.enabled {
+pub fn update_config(
+    cfg: &mut EquinoxConfig,
+    req: UpdateActiveEconomyReq,
+) -> Result<ActiveEconomyConfig, String> {
+    let updated = cfg
+        .mutate_locked(|c| {
+            if let Some(en) = req.enabled {
+                c.active_economy.enabled = en;
+            }
+            if let Some(sh) = req.shadow_copilot_enabled {
+                c.active_economy.shadow_copilot_enabled = sh;
+            }
+            if let Some(idle) = req.idle_trigger_mins {
+                c.active_economy.idle_trigger_mins = idle.clamp(1, 30);
+            }
+            if let Some(cd) = req.solicitation_cooldown_mins {
+                c.active_economy.solicitation_cooldown_mins = cd.clamp(2, 60);
+            }
+            if let Some(scd) = req.shadow_cooldown_mins {
+                c.active_economy.shadow_cooldown_mins = scd.clamp(3, 60);
+            }
+            Ok(c.active_economy.clone())
+        })
+        .map_err(|e| format!("Failed saving active economy config: {e}"))?;
+    if !updated.enabled {
         clear_offers_disk_file();
     }
-    cfg.active_economy.clone()
+    Ok(updated)
 }
 
 fn offers_disk_path() -> std::path::PathBuf {

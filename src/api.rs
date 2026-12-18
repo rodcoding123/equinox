@@ -701,13 +701,15 @@ async fn update_queue_config(
 ) -> impl IntoResponse {
     {
         let mut cfg = state.cfg.write().await;
-        if let Some(mc) = body.max_concurrent_local_jobs {
-            cfg.routing.max_concurrent_local_jobs = mc.clamp(1, 3);
-        }
-        if let Some(mr) = body.min_free_ram_mb {
-            cfg.routing.min_free_ram_mb = mr.clamp(1024, 16384);
-        }
-        if let Err(e) = cfg.save() {
+        if let Err(e) = cfg.mutate_locked(|c| {
+            if let Some(mc) = body.max_concurrent_local_jobs {
+                c.routing.max_concurrent_local_jobs = mc.clamp(1, 3);
+            }
+            if let Some(mr) = body.min_free_ram_mb {
+                c.routing.min_free_ram_mb = mr.clamp(1024, 16384);
+            }
+            Ok(())
+        }) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     }
@@ -1201,11 +1203,13 @@ async fn update_model_intel_config(
             .artificial_analysis_api_key
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        cfg.model_intel.artificial_analysis_api_key = clean.clone();
-        if let Err(e) = cfg.save() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        match cfg.mutate_locked(|c| {
+            c.model_intel.artificial_analysis_api_key = clean.clone();
+            Ok(clean.is_some())
+        }) {
+            Ok(v) => v,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        clean.is_some()
     };
     crate::model_intel::invalidate_intel_cache();
     warm_cache::evict_prefix("models:");
@@ -1335,13 +1339,13 @@ async fn update_local_engine_config(
     new_le.endpoint = EquinoxConfig::normalize_local_endpoint(&new_le.endpoint, &new_le.mode);
     let saved_le = {
         let mut cfg = state.cfg.write().await;
-        let mut candidate = cfg.clone();
-        candidate.local_engine = new_le;
-        if let Err(e) = candidate.save() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        match cfg.mutate_locked(|c| {
+            c.local_engine = new_le;
+            Ok(c.local_engine.clone())
+        }) {
+            Ok(le) => le,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        *cfg = candidate;
-        cfg.local_engine.clone()
     };
     let st = state.engine.status(&saved_le).await;
     (StatusCode::OK, Json(json!({"local_engine": saved_le, "status": st}))).into_response()
@@ -1560,16 +1564,18 @@ async fn update_insights_config(
     Json(body): Json<InsightsConfigBody>,
 ) -> impl IntoResponse {
     let mut cfg = state.cfg.write().await;
-    if let Some(en) = body.idle_insights_enabled {
-        cfg.routing.idle_insights_enabled = en;
-    }
-    if let Some(m) = body.idle_insights_min_idle_mins {
-        cfg.routing.idle_insights_min_idle_mins = m.clamp(5, 120);
-    }
-    if let Some(h) = body.idle_insights_cooldown_hours {
-        cfg.routing.idle_insights_cooldown_hours = h.clamp(1, 72);
-    }
-    if let Err(e) = cfg.save() {
+    if let Err(e) = cfg.mutate_locked(|c| {
+        if let Some(en) = body.idle_insights_enabled {
+            c.routing.idle_insights_enabled = en;
+        }
+        if let Some(m) = body.idle_insights_min_idle_mins {
+            c.routing.idle_insights_min_idle_mins = m.clamp(5, 120);
+        }
+        if let Some(h) = body.idle_insights_cooldown_hours {
+            c.routing.idle_insights_cooldown_hours = h.clamp(1, 72);
+        }
+        Ok(())
+    }) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     (
@@ -1802,8 +1808,10 @@ async fn update_filter_config(
     Json(body): Json<ToggleBoolBody>,
 ) -> impl IntoResponse {
     let mut cfg = state.cfg.write().await;
-    cfg.routing.cli_filter_enabled = body.enabled;
-    if let Err(e) = cfg.save() {
+    if let Err(e) = cfg.mutate_locked(|c| {
+        c.routing.cli_filter_enabled = body.enabled;
+        Ok(())
+    }) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     (
@@ -2045,7 +2053,9 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
                     let g = cfg_lock.read().await;
                     (g.clone(), EquinoxConfig::quota_cache_epoch())
                 };
-                let snap = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
+                let snap =
+                    orchestrator::build_live_topology_snapshot_with_epoch(&db, &cfg, &engine, start_epoch)
+                        .await;
                 if let Ok(v) = serde_json::to_value(&snap) {
                     if EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
                         warm_cache::put("topology", v, 15);
@@ -2063,7 +2073,13 @@ async fn get_orchestrator_topology(State(state): State<AppState>) -> impl IntoRe
         let g = state.cfg.read().await;
         (g.clone(), EquinoxConfig::quota_cache_epoch())
     };
-    let snap = orchestrator::build_live_topology_snapshot(&state.db, &cfg, &state.engine).await;
+    let snap = orchestrator::build_live_topology_snapshot_with_epoch(
+        &state.db,
+        &cfg,
+        &state.engine,
+        start_epoch,
+    )
+    .await;
     if let Ok(v) = serde_json::to_value(&snap) {
         let vc = v.clone();
         EquinoxConfig::publish_if_quota_epoch(start_epoch, || {
@@ -2360,32 +2376,42 @@ async fn update_remote_config(
     State(state): State<AppState>,
     Json(body): Json<RemoteConfigBody>,
 ) -> impl IntoResponse {
-    let mut cfg = state.cfg.write().await;
-    if let Some(en) = body.enabled {
-        cfg.remote.enabled = en;
-        if en && cfg.server.host == "127.0.0.1" {
-            cfg.server.host = "0.0.0.0".to_string();
-        } else if !en && cfg.server.host == "0.0.0.0" {
-            cfg.server.host = "127.0.0.1".to_string();
+    let status = {
+        let mut cfg = state.cfg.write().await;
+        match cfg.mutate_locked(|c| {
+            if let Some(en) = body.enabled {
+                c.remote.enabled = en;
+                if en && c.server.host == "127.0.0.1" {
+                    c.server.host = "0.0.0.0".to_string();
+                } else if !en && c.server.host == "0.0.0.0" {
+                    c.server.host = "127.0.0.1".to_string();
+                }
+            }
+            if let Some(notif) = body.ombro_notifications {
+                c.remote.ombro_notifications = notif;
+            }
+            Ok(remote::build_remote_status(c))
+        }) {
+            Ok(st) => st,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-    }
-    if let Some(notif) = body.ombro_notifications {
-        cfg.remote.ombro_notifications = notif;
-    }
-    let _ = cfg.save();
-    let status = remote::build_remote_status(&cfg);
-    drop(cfg);
+    };
     (StatusCode::OK, Json(status)).into_response()
 }
 
 async fn rotate_remote_credentials(State(state): State<AppState>) -> impl IntoResponse {
-    let mut cfg = state.cfg.write().await;
-    let (pin, token) = remote::generate_fresh_pin_and_token();
-    cfg.remote.pin = pin;
-    cfg.remote.token = token;
-    let _ = cfg.save();
-    let status = remote::build_remote_status(&cfg);
-    drop(cfg);
+    let status = {
+        let mut cfg = state.cfg.write().await;
+        match cfg.mutate_locked(|c| {
+            let (pin, token) = remote::generate_fresh_pin_and_token();
+            c.remote.pin = pin;
+            c.remote.token = token;
+            Ok(remote::build_remote_status(c))
+        }) {
+            Ok(st) => st,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    };
     (StatusCode::OK, Json(status)).into_response()
 }
 
@@ -2698,7 +2724,7 @@ async fn get_economics_report(
                     (g.clone(), EquinoxConfig::quota_cache_epoch())
                 };
                 if let Ok(rep) = tokio::task::spawn_blocking(move || {
-                    economics::compute_economics_report_cached(&db, &cfg, days)
+                    economics::compute_economics_report_cached_with_epoch(&db, &cfg, days, start_epoch)
                 })
                 .await
                 {
@@ -2721,7 +2747,9 @@ async fn get_economics_report(
         let g = state.cfg.read().await;
         (g.clone(), EquinoxConfig::quota_cache_epoch())
     };
-    match tokio::task::spawn_blocking(move || economics::compute_economics_report_cached(&db, &cfg, days))
+    match tokio::task::spawn_blocking(move || {
+        economics::compute_economics_report_cached_with_epoch(&db, &cfg, days, start_epoch)
+    })
         .await
     {
         Ok(report) => {
@@ -2754,16 +2782,10 @@ async fn update_economics_config(
     Json(req): Json<UpdateEconomicsConfigReq>,
 ) -> impl IntoResponse {
     let updated = {
-        // M17-06: Reload latest persisted config under interprocess file lock so concurrent
-        // standalone MCP fallback writes are never clobbered by an economics update!
+        // M17-06 + H18-03: Centralized interprocess reload->modify->save transaction; propagates
+        // disk reload errors instead of silently overwriting with stale memory!
         let mut cfg = state.cfg.write().await;
-        let saved_econ = crate::config::with_config_file_lock(|| {
-            let mut candidate = if !cfg!(test) && EquinoxConfig::config_path().exists() {
-                EquinoxConfig::load_from(&EquinoxConfig::config_path())
-                    .unwrap_or_else(|_| cfg.clone())
-            } else {
-                cfg.clone()
-            };
+        let saved_econ = cfg.mutate_locked(|candidate| {
             if let Some(ref cur) = req.currency {
                 let norm = cur.trim().to_ascii_uppercase();
                 if norm == "USD" || norm == "BRL" {
@@ -2812,14 +2834,14 @@ async fn update_economics_config(
                     candidate.economics.electricity_kwh_usd = v;
                 }
             }
-            candidate.save()?;
-            *cfg = candidate;
-            // M17-01: Invalidate caches BEFORE dropping locks so readers can never pair old config with new epoch!
-            EquinoxConfig::invalidate_quota_caches();
-            Ok(cfg.economics.clone())
+            Ok(candidate.economics.clone())
         });
         match saved_econ {
-            Ok(econ) => econ,
+            Ok(econ) => {
+                // M17-01: Invalidate caches BEFORE dropping write lock so readers never pair old config with new epoch!
+                EquinoxConfig::invalidate_quota_caches();
+                econ
+            }
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
@@ -2884,12 +2906,17 @@ async fn update_adaptive_budget_api(
     State(state): State<AppState>,
     Json(req): Json<crate::adaptive::UpdateBudgetReq>,
 ) -> impl IntoResponse {
-    let budget = {
+    let res = {
         let mut cfg = state.cfg.write().await;
         crate::adaptive::update_budget_config(&mut cfg, req)
     };
-    let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
-    (StatusCode::OK, Json(budget)).into_response()
+    match res {
+        Ok(budget) => {
+            let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
+            (StatusCode::OK, Json(budget)).into_response()
+        }
+        Err(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
 }
 
 async fn update_adaptive_profile_api(
@@ -3033,12 +3060,17 @@ async fn update_active_economy_config_api(
     State(state): State<AppState>,
     Json(req): Json<crate::active_economy::UpdateActiveEconomyReq>,
 ) -> impl IntoResponse {
-    let updated = {
+    let res = {
         let mut cfg = state.cfg.write().await;
         crate::active_economy::update_config(&mut cfg, req)
     };
-    let _ = state.tx.send(json!({"type": "active_economy_updated"}).to_string());
-    (StatusCode::OK, Json(updated)).into_response()
+    match res {
+        Ok(updated) => {
+            let _ = state.tx.send(json!({"type": "active_economy_updated"}).to_string());
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
 }
 
 async fn trigger_active_economy_api(
@@ -3326,51 +3358,53 @@ async fn update_user_profile_api(
 ) -> impl IntoResponse {
     let updated_cfg = {
         let mut cfg = state.cfg.write().await;
-        if let Some(r) = req.role {
-            let norm = r.trim().to_ascii_lowercase();
-            if matches!(
-                norm.as_str(),
-                "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
-            ) {
-                cfg.user_profile.role = norm;
+        match cfg.mutate_locked(|c| {
+            if let Some(r) = req.role {
+                let norm = r.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "auto" | "fullstack" | "backend" | "gamedev" | "data_ai" | "mobile" | "product_writing"
+                ) {
+                    c.user_profile.role = norm;
+                }
             }
-        }
-        if let Some(p) = req.priority {
-            let norm = p.trim().to_ascii_lowercase();
-            if matches!(
-                norm.as_str(),
-                "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
-            ) {
-                cfg.user_profile.priority = norm;
+            if let Some(p) = req.priority {
+                let norm = p.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "balanced" | "speed_multitask" | "max_quality" | "long_context" | "privacy_offline"
+                ) {
+                    c.user_profile.priority = norm;
+                }
             }
-        }
-        if let Some(l) = req.language {
-            let norm = l.trim().to_ascii_lowercase();
-            if matches!(norm.as_str(), "pt" | "en" | "bilingual") {
-                cfg.user_profile.language = norm;
+            if let Some(l) = req.language {
+                let norm = l.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "pt" | "en" | "bilingual") {
+                    c.user_profile.language = norm;
+                }
             }
-        }
-        if let Some(m) = req.multitask_load {
-            let norm = m.trim().to_ascii_lowercase();
-            if matches!(norm.as_str(), "auto" | "light" | "heavy") {
-                cfg.user_profile.multitask_load = norm;
+            if let Some(m) = req.multitask_load {
+                let norm = m.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "auto" | "light" | "heavy") {
+                    c.user_profile.multitask_load = norm;
+                }
             }
+            if let Some(stacks) = req.stacks {
+                c.user_profile.stacks = stacks
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .collect();
+            }
+            if let Some(note) = req.focus_note {
+                c.user_profile.focus_note = note.trim().chars().take(240).collect();
+            }
+            Ok(c.clone())
+        }) {
+            Ok(saved) => saved,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        if let Some(stacks) = req.stacks {
-            cfg.user_profile.stacks = stacks
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .take(8)
-                .collect();
-        }
-        if let Some(note) = req.focus_note {
-            cfg.user_profile.focus_note = note.trim().chars().take(240).collect();
-        }
-        if let Err(e) = cfg.save() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        cfg.clone()
     };
 
     warm_cache::evict_prefix("models:");

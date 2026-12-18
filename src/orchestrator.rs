@@ -1379,10 +1379,14 @@ fn extract_project_from_event_title(title: &str) -> Option<String> {
 
 /// Builds a live, low-latency (<10ms) snapshot of what every node on the Fluxo topology map is
 /// ACTUALLY working on right now, including the exact in-memory FIFO queue for the Local GPU.
-pub async fn build_live_topology_snapshot(
+/// H18-04: Threads the caller's original `start_epoch` (captured under the same config read lock
+/// as `cfg`) through every nested economics and weekly-coordinator computation so an in-flight
+/// topology build can NEVER republish stale quota data under a newer epoch.
+pub async fn build_live_topology_snapshot_with_epoch(
     db: &Db,
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
+    start_epoch: u64,
 ) -> LiveTopologySnapshot {
     let (queue, eng_st) = tokio::join!(
         worker::queue_status(cfg, engine),
@@ -1390,8 +1394,10 @@ pub async fn build_live_topology_snapshot(
     );
     let arena_prog = crate::arena::get_progress();
 
-    // Reuse cached Agora snapshot (<1ms) whenever available; fallback to fast blocking build
-    let agora_snap: crate::agora::AgoraSnapshot = if let Some(hit) = crate::warm_cache::get("agora") {
+    // Reuse fresh cached Agora snapshot (<1ms) whenever available; fallback to fast blocking build
+    let agora_snap: crate::agora::AgoraSnapshot = if let Some(hit) =
+        crate::warm_cache::get("agora").filter(|h| !h.stale)
+    {
         serde_json::from_value(hit.value).unwrap_or_else(|_| crate::agora::build_agora_snapshot(db, cfg))
     } else {
         let db_c = db.clone();
@@ -1623,12 +1629,22 @@ pub async fn build_live_topology_snapshot(
     let mut providers = Vec::new();
     let mut active_ais = 0usize;
 
-    // Warm 30d economics + weekly staggered quota coordinator (0ms on warm cache)
+    // H18-04: Only reuse fresh (`!hit.stale`) warm economics cache and ALWAYS thread `start_epoch`
+    // into nested economics + weekly coordinator computations so stale config snapshots can never
+    // republish under a newer invalidation epoch.
     let econ_30d: Option<crate::economics::EconomicsReport> =
         crate::warm_cache::get("economics:30")
+            .filter(|hit| !hit.stale)
             .and_then(|hit| serde_json::from_value(hit.value).ok())
-            .or_else(|| Some(crate::economics::compute_economics_report_cached(db, cfg, 30)));
-    let weekly_coord = crate::adaptive::compute_weekly_coordinator(db, cfg);
+            .or_else(|| {
+                Some(crate::economics::compute_economics_report_cached_with_epoch(
+                    db,
+                    cfg,
+                    30,
+                    start_epoch,
+                ))
+            });
+    let weekly_coord = crate::adaptive::compute_weekly_coordinator_with_epoch(db, cfg, start_epoch);
 
     for (pkey, label, idle_fallback) in [
         ("claude", "Claude", "Livre · pronto p/ arquitetura & revisão"),

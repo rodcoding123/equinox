@@ -246,8 +246,14 @@ pub fn spawn_background_prewarmer(
                     }
                 }
 
-                // 3b. Warm Live Flow Topology snapshot so /api/orchestrator/topology responds in <2ms!
-                let topo = orchestrator::build_live_topology_snapshot(&db, &cfg, &engine).await;
+                // 3b. Warm Live Flow Topology snapshot with captured epoch (H18-04)!
+                let topo = orchestrator::build_live_topology_snapshot_with_epoch(
+                    &db,
+                    &cfg,
+                    &engine,
+                    quota_epoch,
+                )
+                .await;
                 if let Ok(v) = serde_json::to_value(&topo) {
                     EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
                         put("topology", v, 15);
@@ -263,7 +269,12 @@ pub fn spawn_background_prewarmer(
                         if let Ok(v) = serde_json::to_value(&b) {
                             put(&format!("benchmarks:{days}:all"), v, 55);
                         }
-                        let e = economics::compute_economics_report_cached(&db_h, &cfg_h, days);
+                        let e = economics::compute_economics_report_cached_with_epoch(
+                            &db_h,
+                            &cfg_h,
+                            days,
+                            quota_epoch,
+                        );
                         if let Ok(v) = serde_json::to_value(&e) {
                             EquinoxConfig::publish_if_quota_epoch(quota_epoch, || {
                                 put(&format!("economics:{days}"), v, 60);

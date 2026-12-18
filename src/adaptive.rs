@@ -1421,6 +1421,7 @@ fn format_countdown_pt(hours_left: i64) -> String {
 
 /// Evaluates staggered weekly quotas across Claude, Codex, and Antigravity/Gemini from real
 /// billable tokens since each provider's own weekly reset day.
+#[cfg(test)]
 pub fn compute_weekly_coordinator(db: &Db, cfg: &EquinoxConfig) -> WeeklyCoordinatorSummary {
     let start_epoch = EquinoxConfig::quota_cache_epoch();
     compute_weekly_coordinator_inner(db, cfg, !cfg!(test), start_epoch)
@@ -2006,30 +2007,14 @@ pub fn update_weekly_quota_config(
         candidate
     };
 
-    if cfg!(test) {
-        let candidate = apply(cfg);
-        candidate
-            .save()
-            .map_err(|e| format!("Failed saving config: {e}"))?;
-        *cfg = candidate;
+    cfg.mutate_locked(|c| {
+        let updated = apply(c);
+        *c = updated;
+        Ok(c.weekly_quota.clone())
+    })
+    .map(|wq| {
         EquinoxConfig::invalidate_quota_caches();
-        return Ok(cfg.weekly_quota.clone());
-    }
-
-    crate::config::with_config_file_lock(|| {
-        let base = {
-            let p = EquinoxConfig::config_path();
-            if p.exists() {
-                EquinoxConfig::load_from(&p).unwrap_or_else(|_| cfg.clone())
-            } else {
-                cfg.clone()
-            }
-        };
-        let candidate = apply(&base);
-        candidate.save()?;
-        *cfg = candidate;
-        EquinoxConfig::invalidate_quota_caches();
-        Ok(cfg.weekly_quota.clone())
+        wq
     })
     .map_err(|e| format!("Failed saving config: {e}"))
 }
@@ -2109,45 +2094,51 @@ pub fn build_provider_directive(db: &Db, cfg: &EquinoxConfig, provider_raw: &str
     )
 }
 
-/// Updates user's Resource Budget Envelope config safely and persists to `config.toml`.
-pub fn update_budget_config(cfg: &mut EquinoxConfig, req: UpdateBudgetReq) -> ResourceBudgetConfig {
-    if let Some(ref p) = req.preset {
-        cfg.resource_budget.apply_preset(p);
-    }
-    let mut customized = false;
-    if let Some(en) = req.adaptive_enabled {
-        cfg.resource_budget.adaptive_enabled = en;
-    }
-    if let Some(ram) = req.min_free_ram_gb {
-        cfg.resource_budget.min_free_ram_gb = ram.clamp(1.5, 24.0);
-        customized = true;
-    }
-    if let Some(vram) = req.max_vram_pct {
-        cfg.resource_budget.max_vram_pct = vram.clamp(35, 96);
-        customized = true;
-    }
-    if let Some(cpu) = req.max_cpu_pct {
-        cfg.resource_budget.max_cpu_pct = cpu.clamp(30, 95);
-        customized = true;
-    }
-    if let Some(gpu) = req.max_gpu_util_pct {
-        cfg.resource_budget.max_gpu_util_pct = gpu.clamp(25, 95);
-        customized = true;
-    }
-    if let Some(cap) = req.max_level_cap {
-        cfg.resource_budget.max_level_cap = cap.min(4);
-        customized = true;
-    }
-    if let Some(probe) = req.allow_probe_when_idle {
-        cfg.resource_budget.allow_probe_when_idle = probe;
-    }
-    if customized && req.preset.is_none() {
-        cfg.resource_budget.preset = "custom".to_string();
-    }
-    // Keep legacy min_free_ram_mb floor consistent (at least 1024MB, never higher than user's free RAM budget)
-    let _ = cfg.save();
+/// Updates user's Resource Budget Envelope config safely via centralized interprocess transaction (H18-03).
+pub fn update_budget_config(
+    cfg: &mut EquinoxConfig,
+    req: UpdateBudgetReq,
+) -> Result<ResourceBudgetConfig, String> {
+    let updated = cfg
+        .mutate_locked(|c| {
+            if let Some(ref p) = req.preset {
+                c.resource_budget.apply_preset(p);
+            }
+            let mut customized = false;
+            if let Some(en) = req.adaptive_enabled {
+                c.resource_budget.adaptive_enabled = en;
+            }
+            if let Some(ram) = req.min_free_ram_gb {
+                c.resource_budget.min_free_ram_gb = ram.clamp(1.5, 24.0);
+                customized = true;
+            }
+            if let Some(vram) = req.max_vram_pct {
+                c.resource_budget.max_vram_pct = vram.clamp(35, 96);
+                customized = true;
+            }
+            if let Some(cpu) = req.max_cpu_pct {
+                c.resource_budget.max_cpu_pct = cpu.clamp(30, 95);
+                customized = true;
+            }
+            if let Some(gpu) = req.max_gpu_util_pct {
+                c.resource_budget.max_gpu_util_pct = gpu.clamp(25, 95);
+                customized = true;
+            }
+            if let Some(cap) = req.max_level_cap {
+                c.resource_budget.max_level_cap = cap.min(4);
+                customized = true;
+            }
+            if let Some(probe) = req.allow_probe_when_idle {
+                c.resource_budget.allow_probe_when_idle = probe;
+            }
+            if customized && req.preset.is_none() {
+                c.resource_budget.preset = "custom".to_string();
+            }
+            Ok(c.resource_budget.clone())
+        })
+        .map_err(|e| format!("Failed saving budget config: {e}"))?;
     crate::warm_cache::evict_prefix("adaptive");
-    cfg.resource_budget.clone()
+    Ok(updated)
 }
 
 /// Manual user action on a `(provider, local_model)` adaptive profile:

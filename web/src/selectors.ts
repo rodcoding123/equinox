@@ -70,6 +70,8 @@ export interface NextAiRecommendation {
  */
 export interface ResolvedProviderQuota {
   provider: 'claude' | 'codex' | 'gemini';
+  /** M18-03: Which snapshot supplied the finite percentage (`adaptive`, `topology`, or `none`). */
+  origin: 'adaptive' | 'topology' | 'none';
   /** Finite integer percentage in 0..=100, or `null` when unavailable/non-finite (NEVER coerced to 0!). */
   usedPct: number | null;
   remainingPct: number | null;
@@ -108,6 +110,7 @@ export function resolveProviderQuotaSnapshot(
   const coordPct = finitePct(coordProv?.weekly_used_pct);
   const topoPct = finitePct(topoNode?.weekly_used_pct);
 
+  let origin: 'adaptive' | 'topology' | 'none' = 'none';
   let usedPct: number | null = null;
   let rawSrc: string | undefined;
   let status: string | null = null;
@@ -116,6 +119,7 @@ export function resolveProviderQuotaSnapshot(
   let resetExactPt: string | null = null;
 
   if (coordProv && coordPct !== null) {
+    origin = 'adaptive';
     usedPct = coordPct;
     rawSrc = coordProv.data_source;
     status = coordProv.status ?? null;
@@ -123,6 +127,7 @@ export function resolveProviderQuotaSnapshot(
     resetDayPt = coordProv.reset_day_label_pt || null;
     resetExactPt = coordProv.reset_exact_label_pt || null;
   } else if (topoNode && topoPct !== null) {
+    origin = 'topology';
     usedPct = topoPct;
     rawSrc = topoNode.weekly_data_source;
     status = topoNode.weekly_status ?? null;
@@ -144,6 +149,7 @@ export function resolveProviderQuotaSnapshot(
 
   return {
     provider,
+    origin,
     usedPct,
     remainingPct: usedPct !== null ? Math.max(0, 100 - usedPct) : null,
     status,
@@ -194,17 +200,29 @@ export function nextAi(
     .filter((snap): snap is ResolvedProviderQuota & { usedPct: number; remainingPct: number } => snap.usedPct !== null);
 
   if (validSnaps.length > 0) {
+    // M18-03: Honor backend `priority_provider` ONLY when its originating adaptive percentage is
+    // finite (`origin === 'adaptive'`) AND the provider still has remaining headroom (`usedPct < 100`).
+    // Otherwise rank all valid snapshots and strongly deprioritize exhausted (`>= 100%`) providers!
     const backendPrio = adaptive?.weekly_coordinator?.priority_provider;
+    const prioSnap =
+      typeof backendPrio === 'string'
+        ? validSnaps.find(
+            (s) => s.provider === backendPrio && s.origin === 'adaptive' && s.usedPct < 100
+          )
+        : undefined;
     const scoreOf = (s: ResolvedProviderQuota & { usedPct: number; remainingPct: number }) => {
+      if (s.usedPct >= 100) {
+        return -1000 + (s.isEstimate ? 0 : 10);
+      }
       const urgency = s.status === 'use_or_lose' && !s.isEstimate ? 200 : 0;
       return s.remainingPct + urgency + (s.isEstimate ? 0 : 35);
     };
     const chosen =
-      validSnaps.find((s) => s.provider === backendPrio) ??
-      validSnaps.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
+      prioSnap ?? validSnaps.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
     const name = providerName(chosen.provider);
     const resetTxt = chosen.resetCountdown || chosen.resetDayPt || null;
-    const isUseOrLose = chosen.status === 'use_or_lose' && !chosen.isEstimate && resetTxt;
+    const isUseOrLose =
+      chosen.status === 'use_or_lose' && !chosen.isEstimate && chosen.usedPct < 100 && resetTxt;
     return {
       provider: chosen.provider,
       name,

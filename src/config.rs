@@ -791,12 +791,57 @@ impl EquinoxConfig {
 
         let path = Self::config_path();
         if path.exists() {
-            Self::load_from(&path)
-        } else {
-            let cfg = Self::default();
-            cfg.save()?;
-            Ok(cfg)
+            return Self::load_from(&path);
         }
+        with_config_file_lock(|| {
+            if path.exists() {
+                Self::load_from(&path)
+            } else {
+                let cfg = Self::default();
+                cfg.save()?;
+                Ok(cfg)
+            }
+        })
+    }
+
+    /// H18-03: Centralized interprocess reload -> modify -> atomic save transaction.
+    /// Acquires the OS exclusive file lock (`LockFileEx` / `flock`), reloads the latest persisted
+    /// config from disk (propagating reload errors instead of silently overwriting with stale
+    /// memory!), executes `mutate(&mut candidate)`, atomically saves to disk, and commits `*self = candidate`.
+    pub fn mutate_locked<T, F>(&mut self, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut EquinoxConfig) -> Result<T>,
+    {
+        if cfg!(test) {
+            let mut candidate = self.clone();
+            let val = mutate(&mut candidate)?;
+            candidate.save()?;
+            *self = candidate;
+            return Ok(val);
+        }
+        let path = Self::config_path();
+        Self::mutate_locked_at(self, &path, mutate)
+    }
+
+    /// Explicit-path transactional helper (used by both production `mutate_locked` and competing-writer tests).
+    pub fn mutate_locked_at<T, F>(in_mem: &mut EquinoxConfig, path: &Path, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut EquinoxConfig) -> Result<T>,
+    {
+        let lock_path = path.with_extension("toml.lock");
+        with_file_lock(&lock_path, || {
+            let mut candidate = if path.exists() {
+                Self::load_from(path).with_context(|| {
+                    format!("Failed reloading persisted config {}", path.display())
+                })?
+            } else {
+                in_mem.clone()
+            };
+            let val = mutate(&mut candidate)?;
+            candidate.save_to(path)?;
+            *in_mem = candidate;
+            Ok(val)
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -1172,16 +1217,17 @@ pub fn canonical_repo_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// H17-02 + H17-05 + C17-CL-L02: Parses `git status --porcelain=v1 -z -uall` NUL-delimited output
-/// faithfully without ever splitting on `" -> "` or mangling quoted/spaced/unicode filenames.
-/// Properly consumes the trailing source-path token on rename (`R`) and copy (`C`) records.
-pub fn parse_git_porcelain_z(stdout: &[u8]) -> Vec<String> {
+/// H17-02 + H17-05 + H18-02 + C17-CL-L02: Strictly parses `git status --porcelain=v1 -z -uall`
+/// NUL-delimited output preserving EXACT Git path identity (fails closed on non-UTF-8 paths instead
+/// of lossy replacement, NEVER trims leading/trailing whitespace, NEVER rewrites literal backslashes,
+/// and properly consumes the trailing source-path token on rename `R` and copy `C` records).
+pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut i = 0usize;
     while i < stdout.len() {
         let Some(rel_nul) = stdout[i..].iter().position(|&b| b == 0) else {
-            break;
+            anyhow::bail!("Truncated NUL-delimited record in git status -z output");
         };
         let entry = &stdout[i..i + rel_nul];
         i += rel_nul + 1;
@@ -1190,7 +1236,9 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Vec<String> {
         }
         let x = entry[0];
         let y = entry[1];
-        let path_str = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        let path_str = std::str::from_utf8(&entry[3..])
+            .context("Non-UTF-8 path encountered in git status -z output (cannot safely represent path identity)")?
+            .to_string();
         if !path_str.is_empty() && seen.insert(path_str.clone()) {
             out.push(path_str);
         }
@@ -1201,11 +1249,11 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Vec<String> {
             if let Some(orig_nul) = stdout[i..].iter().position(|&b| b == 0) {
                 i += orig_nul + 1;
             } else {
-                break;
+                anyhow::bail!("Truncated rename/copy source record in git status -z output");
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// H17-05: Runs `git status --porcelain=v1 -z -uall` and returns all observed dirty/untracked
@@ -1221,7 +1269,7 @@ pub fn collect_git_dirty_paths_z_all(dir: &Path) -> Result<Vec<String>> {
         let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("git status --porcelain=v1 -z -uall failed: {}", stderr.trim());
     }
-    Ok(parse_git_porcelain_z(&out.stdout))
+    parse_git_porcelain_z(&out.stdout)
 }
 
 /// H17-02 + H17-05: Runs `git status --porcelain=v1 -z -uall` and fails closed when Git fails
@@ -1466,16 +1514,22 @@ mod tests {
 
     #[test]
     fn cycle18_porcelain_z_and_git_toplevel_checkout_grouping() {
-        // H17-05 + C17-CL-L02: NUL-delimited porcelain parser handles renames, spaces, and literal ` -> ` in filenames!
-        let sample = b"R  src/new -> name.ts\0src/old.ts\0?? nested/dir/file with spaces.rs\0M  plain -> arrow.md\0";
-        let parsed = parse_git_porcelain_z(sample);
+        // H17-05 + H18-02 + C17-CL-L02: Strict NUL-delimited porcelain parser preserves leading spaces,
+        // literal ` -> `, literal backslashes, and rejects invalid UTF-8 cleanly!
+        let sample = b"R  src/new -> name.ts\0src/old.ts\0??  leading_space.ts\0M  plain -> arrow.md\0";
+        let parsed = parse_git_porcelain_z(sample).unwrap();
         assert_eq!(
             parsed,
             vec![
                 "src/new -> name.ts".to_string(),
-                "nested/dir/file with spaces.rs".to_string(),
+                " leading_space.ts".to_string(),
                 "plain -> arrow.md".to_string(),
             ]
+        );
+        let invalid_utf8 = b"M  bad_\xFF_file.rs\0";
+        assert!(
+            parse_git_porcelain_z(invalid_utf8).is_err(),
+            "Non-UTF-8 Git path MUST fail closed instead of lossy replacement!"
         );
 
         // H17-05: Two sibling subdirectories of one Git checkout share the exact same canonical_repo_key!
@@ -1492,11 +1546,108 @@ mod tests {
         assert_eq!(k_root, k_a);
         assert_eq!(k_root, k_b);
 
-        // M17-06: Interprocess file lock helper works cleanly on temp path
-        let lock_p = base.join("test.toml.lock");
-        let locked_val = with_file_lock(&lock_p, || Ok(42usize)).unwrap();
-        assert_eq!(locked_val, 42);
+        // H18-03 + L18-02: Real 2-OS-process competing lock contention + thread Barrier contention
+        // + concurrent `mutate_locked_at` revision preservation!
+        let cfg_p = base.join("config.toml");
+        let lock_p = cfg_p.with_extension("toml.lock");
+        let init_cfg = EquinoxConfig::default();
+        init_cfg.save_to(&cfg_p).unwrap();
+
+        // 1) Real cross-process OS lock test (`LockFileEx` / `flock`) spawning a competing test process
+        let ready_p = base.join("proc_ready.flag");
+        let done_p = base.join("proc_done.flag");
+        if let Ok(exe) = std::env::current_exe() {
+            let mut child = Command::new(exe)
+                .args([
+                    "--exact",
+                    "config::tests::cycle19_cross_process_file_lock_helper",
+                    "--nocapture",
+                ])
+                .env("EQUINOX_TEST_LOCK_PATH", &lock_p)
+                .env("EQUINOX_TEST_LOCK_READY", &ready_p)
+                .env("EQUINOX_TEST_LOCK_DONE", &done_p)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn competing lock process");
+            let wait_start = std::time::Instant::now();
+            while !ready_p.exists() && wait_start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(ready_p.exists(), "Competing OS process must signal lock acquisition");
+            with_file_lock(&lock_p, || {
+                assert!(
+                    done_p.exists(),
+                    "Parent OS process MUST block until competing child process releases OS file lock!"
+                );
+                Ok(())
+            })
+            .unwrap();
+            let st = child.wait().unwrap();
+            assert!(st.success(), "Competing lock helper process must exit cleanly");
+        }
+
+        // 2) Same-process 2-thread Barrier lock test
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b2 = barrier.clone();
+        let r2 = first_released.clone();
+        let lp2 = lock_p.clone();
+        let t1 = std::thread::spawn(move || {
+            with_file_lock(&lp2, || {
+                b2.wait();
+                std::thread::sleep(Duration::from_millis(120));
+                r2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        });
+        barrier.wait();
+        with_file_lock(&lock_p, || {
+            assert!(
+                first_released.load(std::sync::atomic::Ordering::SeqCst),
+                "Second contender MUST block until first lock holder releases!"
+            );
+            Ok(())
+        })
+        .unwrap();
+        t1.join().unwrap();
+
+        // H18-03: Concurrent writer updating `user_profile` via `mutate_locked_at` preserves quota revision written on disk!
+        let mut stale_writer = EquinoxConfig::load_from(&cfg_p).unwrap();
+        let mut quota_writer = EquinoxConfig::load_from(&cfg_p).unwrap();
+        EquinoxConfig::mutate_locked_at(&mut quota_writer, &cfg_p, |c| {
+            c.weekly_quota.bump_provider_revision("claude");
+            c.economics.claude_monthly_usd = 125.0;
+            Ok(())
+        })
+        .unwrap();
+        EquinoxConfig::mutate_locked_at(&mut stale_writer, &cfg_p, |c| {
+            c.user_profile.focus_note = "Rust perf".into();
+            Ok(())
+        })
+        .unwrap();
+        let final_disk = EquinoxConfig::load_from(&cfg_p).unwrap();
+        assert_eq!(final_disk.weekly_quota.provider_revision("claude"), 1);
+        assert_eq!(usd_cents(final_disk.economics.claude_monthly_usd), 12500);
+        assert_eq!(final_disk.user_profile.focus_note, "Rust perf");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cycle19_cross_process_file_lock_helper() {
+        let Ok(lock_path) = std::env::var("EQUINOX_TEST_LOCK_PATH") else {
+            return;
+        };
+        let ready_path = std::env::var("EQUINOX_TEST_LOCK_READY").unwrap();
+        let done_path = std::env::var("EQUINOX_TEST_LOCK_DONE").unwrap();
+        with_file_lock(Path::new(&lock_path), || {
+            std::fs::write(&ready_path, "locked")?;
+            std::thread::sleep(Duration::from_millis(180));
+            std::fs::write(&done_path, "done")?;
+            Ok(())
+        })
+        .unwrap();
     }
 }

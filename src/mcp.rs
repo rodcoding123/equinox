@@ -998,8 +998,13 @@ async fn dispatch_tool_call(
             }
             if changed {
                 let mut w = cfg_lock.write().await;
-                w.user_profile = active_cfg.user_profile.clone();
-                let _ = w.save();
+                let new_profile = active_cfg.user_profile.clone();
+                if let Err(e) = w.mutate_locked(|c| {
+                    c.user_profile = new_profile;
+                    Ok(())
+                }) {
+                    return Err((-32000, format!("Failed saving user profile config: {e}")));
+                }
                 crate::warm_cache::evict_prefix("models:");
                 crate::warm_cache::evict_prefix("profile:");
                 crate::warm_cache::evict_prefix("agora");
@@ -1784,13 +1789,15 @@ pub async fn run_stdio_bridge(cfg: EquinoxConfig) -> Result<()> {
         let response = match forwarded {
             Some(resp) => resp,
             None => {
-                // M17-06: Before executing standalone fallback RPCs, sync our process-local config
-                // snapshot with the latest persisted config on disk (paired with the interprocess
-                // lock inside `apply_validated_quota_report` so concurrent fallback processes never
-                // overwrite newer persisted state!).
+                // M17-06 + L18-01: In standalone fallback, reload latest persisted config before
+                // config/quota-reading or mutating calls (lightweight TOML read; interprocess lock
+                // inside `mutate_locked` / `apply_validated_quota_report` prevents clobbers).
                 if !cfg!(test) {
-                    if let Ok(fresh_cfg) = EquinoxConfig::load_or_init() {
-                        *cfg_lock.write().await = fresh_cfg;
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "tools/call" {
+                        if let Ok(fresh_cfg) = EquinoxConfig::load_or_init() {
+                            *cfg_lock.write().await = fresh_cfg;
+                        }
                     }
                 }
                 handle_rpc(req, &db, &cfg_lock, &engine, &tx).await

@@ -289,10 +289,12 @@ pub async fn activate_ollama_quick(
 
     {
         let mut cfg = cfg_lock.write().await;
-        cfg.local_engine.mode = "auto".to_string();
-        cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-        cfg.local_engine.model = chosen_model.clone();
-        cfg.save()?;
+        cfg.mutate_locked(|c| {
+            c.local_engine.mode = "auto".to_string();
+            c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+            c.local_engine.model = chosen_model.clone();
+            Ok(())
+        })?;
     }
 
     let cfg_now = cfg_lock.read().await.clone();
@@ -444,10 +446,12 @@ pub async fn install_or_activate_model(
             let _ = engine.unload_managed().await;
             {
                 let mut cfg = cfg_lock.write().await;
-                cfg.local_engine.mode = "auto".to_string();
-                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-                cfg.local_engine.model = matched.clone();
-                cfg.save()?;
+                cfg.mutate_locked(|c| {
+                    c.local_engine.mode = "auto".to_string();
+                    c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                    c.local_engine.model = matched.clone();
+                    Ok(())
+                })?;
             }
             let done = InstallJobState {
                 state: "done".to_string(),
@@ -521,16 +525,19 @@ pub async fn install_or_activate_model(
                 if let Some(mpath) = model_gguf {
                     {
                         let mut cfg = cfg_lock.write().await;
-                        cfg.local_engine.mode = "managed_llama_server".to_string();
-                        cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
-                        cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
-                        cfg.local_engine.llama_server_bin = Some(llama_bin.to_string_lossy().replace('\\', "/"));
-                        cfg.local_engine.model_path = Some(mpath);
-                        cfg.local_engine.ple_path = ple_gguf;
-                        cfg.local_engine.gpu_layers = -1;
-                        cfg.local_engine.lazy_mode = "on".to_string();
-                        cfg.local_engine.extra_args = vec![];
-                        cfg.save()?;
+                        cfg.mutate_locked(|c| {
+                            c.local_engine.mode = "managed_llama_server".to_string();
+                            c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                            c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                            c.local_engine.llama_server_bin =
+                                Some(llama_bin.to_string_lossy().replace('\\', "/"));
+                            c.local_engine.model_path = Some(mpath);
+                            c.local_engine.ple_path = ple_gguf;
+                            c.local_engine.gpu_layers = -1;
+                            c.local_engine.lazy_mode = "on".to_string();
+                            c.local_engine.extra_args = vec![];
+                            Ok(())
+                        })?;
                     }
                     let done = InstallJobState {
                         state: "done".to_string(),
@@ -562,10 +569,12 @@ pub async fn install_or_activate_model(
     }) {
         {
             let mut cfg = cfg_lock.write().await;
-            cfg.local_engine.mode = "auto".to_string();
-            cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-            cfg.local_engine.model = matched.clone();
-            cfg.save()?;
+            cfg.mutate_locked(|c| {
+                c.local_engine.mode = "auto".to_string();
+                c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                c.local_engine.model = matched.clone();
+                Ok(())
+            })?;
         }
         let done = InstallJobState {
             state: "done".to_string(),
@@ -661,10 +670,14 @@ pub async fn install_or_activate_model(
         // Activate freshly pulled model!
         {
             let mut cfg = cfg_lock.write().await;
-            cfg.local_engine.mode = "auto".to_string();
-            cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-            cfg.local_engine.model = spec.source_ref.clone();
-            let _ = cfg.save();
+            if let Err(e) = cfg.mutate_locked(|c| {
+                c.local_engine.mode = "auto".to_string();
+                c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                c.local_engine.model = spec.source_ref.clone();
+                Ok(())
+            }) {
+                tracing::warn!("Failed persisting activated Ollama model: {e}");
+            }
         }
         let cfg_now = cfg_lock.read().await.clone();
         let _ = engine.status(&cfg_now.local_engine).await;
@@ -726,21 +739,23 @@ pub async fn uninstall_model(
         }
         {
             let mut cfg = cfg_lock.write().await;
-            let was_active = cfg
-                .local_engine
-                .model_path
-                .as_deref()
-                .map(|p| p.to_ascii_lowercase().contains("qwen4-fable5"))
-                .unwrap_or(false)
-                || cfg.local_engine.model.to_ascii_lowercase().contains("fable-5");
-            cfg.local_engine.model_path = None;
-            cfg.local_engine.ple_path = None;
-            if was_active {
-                cfg.local_engine.mode = "auto".to_string();
-                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-                cfg.local_engine.model.clear();
-            }
-            cfg.save()?;
+            cfg.mutate_locked(|c| {
+                let was_active = c
+                    .local_engine
+                    .model_path
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().contains("qwen4-fable5"))
+                    .unwrap_or(false)
+                    || c.local_engine.model.to_ascii_lowercase().contains("fable-5");
+                c.local_engine.model_path = None;
+                c.local_engine.ple_path = None;
+                if was_active {
+                    c.local_engine.mode = "auto".to_string();
+                    c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                    c.local_engine.model.clear();
+                }
+                Ok(())
+            })?;
         }
         (
             "Qwen4 35B Coding (Fable-5)".to_string(),
@@ -801,13 +816,15 @@ pub async fn uninstall_model(
 
         {
             let mut cfg = cfg_lock.write().await;
-            let was_active = cfg.local_engine.model.eq_ignore_ascii_case(&exact_tag)
-                || cfg.local_engine.model.eq_ignore_ascii_case(trimmed)
-                || cfg.local_engine.model.eq_ignore_ascii_case(target_ref);
-            if was_active {
-                cfg.local_engine.model.clear();
-            }
-            cfg.save()?;
+            cfg.mutate_locked(|c| {
+                let was_active = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
+                    || c.local_engine.model.eq_ignore_ascii_case(trimmed)
+                    || c.local_engine.model.eq_ignore_ascii_case(target_ref);
+                if was_active {
+                    c.local_engine.model.clear();
+                }
+                Ok(())
+            })?;
         }
         (friendly, (est_gb * 10.0).round() / 10.0)
     };
@@ -821,16 +838,22 @@ pub async fn uninstall_model(
     let next_active = {
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
-            if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
-                cfg.local_engine.mode = "auto".to_string();
-                cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
-                cfg.local_engine.model = best;
-            } else if has_qwen4_fable_files() {
-                cfg.local_engine.mode = "managed_llama_server".to_string();
-                cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
-                cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+            if let Err(e) = cfg.mutate_locked(|c| {
+                if c.local_engine.model.trim().is_empty() {
+                    if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
+                        c.local_engine.mode = "auto".to_string();
+                        c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                        c.local_engine.model = best;
+                    } else if has_qwen4_fable_files() {
+                        c.local_engine.mode = "managed_llama_server".to_string();
+                        c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                        c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                    }
+                }
+                Ok(())
+            }) {
+                tracing::warn!("Failed persisting fallback local model after uninstall: {e}");
             }
-            let _ = cfg.save();
         }
         cfg.local_engine.model.clone()
     };
@@ -1075,17 +1098,21 @@ pub async fn start_qwen4_install(
         if let Some(mpath) = model_gguf {
             {
                 let mut cfg = cfg_lock.write().await;
-                cfg.local_engine.mode = "managed_llama_server".to_string();
-                cfg.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
-                cfg.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
-                cfg.local_engine.llama_server_bin =
-                    llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
-                cfg.local_engine.model_path = Some(mpath);
-                cfg.local_engine.ple_path = ple_gguf;
-                cfg.local_engine.gpu_layers = -1; // smart --fit on (prevents OOM on 8/12/16GB GPUs)
-                cfg.local_engine.lazy_mode = "on".to_string();
-                cfg.local_engine.extra_args = vec![];
-                let _ = cfg.save();
+                if let Err(e) = cfg.mutate_locked(|c| {
+                    c.local_engine.mode = "managed_llama_server".to_string();
+                    c.local_engine.endpoint = "http://127.0.0.1:8080/v1".to_string();
+                    c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                    c.local_engine.llama_server_bin =
+                        llama_bin.map(|p| p.to_string_lossy().replace('\\', "/"));
+                    c.local_engine.model_path = Some(mpath);
+                    c.local_engine.ple_path = ple_gguf;
+                    c.local_engine.gpu_layers = -1; // smart --fit on (prevents OOM on 8/12/16GB GPUs)
+                    c.local_engine.lazy_mode = "on".to_string();
+                    c.local_engine.extra_args = vec![];
+                    Ok(())
+                }) {
+                    tracing::warn!("Failed persisting Qwen4 Fable-5 config: {e}");
+                }
             }
 
             set_job_progress(
@@ -1474,8 +1501,10 @@ pub async fn set_terse_mode(
     };
     {
         let mut cfg = cfg_lock.write().await;
-        cfg.routing.terse_mode = normalized.to_string();
-        cfg.save()?;
+        cfg.mutate_locked(|c| {
+            c.routing.terse_mode = normalized.to_string();
+            Ok(())
+        })?;
     }
 
     let maybe_block = terse_mode_block(normalized);
@@ -1716,8 +1745,10 @@ pub async fn set_offload_mode(
     };
     {
         let mut cfg = cfg_lock.write().await;
-        cfg.routing.offload_mode = normalized.to_string();
-        cfg.save()?;
+        cfg.mutate_locked(|c| {
+            c.routing.offload_mode = normalized.to_string();
+            Ok(())
+        })?;
     }
     let sync_msg = set_provider_protocols(true, normalized, db, tx)?;
     let friendly = if normalized == "maximum" {
@@ -2614,8 +2645,10 @@ pub async fn set_hooks_enforcement(
 
     {
         let mut cfg = cfg_lock.write().await;
-        cfg.routing.enforce_hooks = enabled;
-        cfg.save()?;
+        cfg.mutate_locked(|c| {
+            c.routing.enforce_hooks = enabled;
+            Ok(())
+        })?;
     }
 
     let mut synced: Vec<&str> = Vec::new();

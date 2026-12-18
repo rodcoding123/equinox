@@ -95,6 +95,18 @@ pub fn is_tracked_in_queue(wo_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// M18-01: Centralized terminal failure setter so every originating failure site assigns an
+/// explicit `WorkOrderFailureCategory` instead of falling through to ambiguous defaults.
+fn mark_work_order_failed(
+    wo: &mut WorkOrder,
+    category: WorkOrderFailureCategory,
+    error: impl Into<String>,
+) {
+    wo.status = "failed".to_string();
+    wo.failure_category = Some(category);
+    wo.error = Some(error.into());
+}
+
 /// Hard local SLA: if a Work Order is still `queued` or `running` in SQLite but is NOT tracked
 /// by the active in-memory queue (or exceeded 210s wall-clock), fail it immediately so no
 /// frontier agent ever wastes minutes polling a dead/stalled worker.
@@ -108,14 +120,14 @@ pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
         .unwrap_or(0);
     let tracked = is_tracked_in_queue(&wo.id);
     if (!tracked && age_secs >= 90) || age_secs >= 210 {
-        wo.status = "failed".to_string();
-        wo.error = Some(if !tracked {
+        let msg = if !tracked {
             "Worker local órfão/interrompido (não está mais na fila ativa) — não espere; conclua esta fatia direto no frontier.".to_string()
         } else {
             format!(
                 "SLA local excedido ({age_secs}s > 210s) — interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
             )
-        });
+        };
+        mark_work_order_failed(wo, WorkOrderFailureCategory::Infrastructure, msg);
         wo.finished_at = Some(Utc::now().to_rfc3339());
         let _ = db.update_work_order(wo);
         return true;
@@ -1087,11 +1099,11 @@ Rules:
                 ));
                 break;
             }
-            wo.error = Some(format!(
+            let sla_msg = format!(
                 "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
                 wo.steps_taken
-            ));
-            wo.status = "failed".to_string();
+            );
+            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::ModelQuality, sla_msg);
             let _ = db.add_work_order_step(
                 &wo.id,
                 step,
@@ -1683,10 +1695,12 @@ Rules:
             if last_verify_passed.is_none() || edited_since_verify {
                 let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
                 if rem_lock.is_zero() {
+                    let msg = "SLA local atingido antes da verificação final.".to_string();
                     last_verify_passed = Some(false);
-                    last_verify_output = Some("SLA local atingido antes da verificação final.".to_string());
+                    last_verify_output = Some(msg.clone());
                     last_verified_patch_sha = None;
                     in_place_verify_digest = None;
+                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
                 } else if let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await {
                     let pre_sha = wo
                         .worktree_path
@@ -1703,11 +1717,19 @@ Rules:
                     let rr_f = effective_repo_root.clone();
                     let vcmd_owned = vcmd.to_string();
                     let dl_f = hard_deadline;
-                    let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
-                        run_shell_in_dir_with_deadline(&ws_f, Some(&rr_f), &vcmd_owned, dl_f)
+                    let shell_res = tokio::task::spawn_blocking(move || {
+                        run_shell_in_dir_with_deadline_typed(&ws_f, Some(&rr_f), &vcmd_owned, dl_f)
                     })
                     .await
-                    .unwrap_or_else(|e| (false, format!("final verify join error: {e}")));
+                    .unwrap_or_else(|e| ShellRunOutcome {
+                        ok: false,
+                        output: format!("final verify join error: {e}"),
+                        timed_out: false,
+                        infra_error: true,
+                    });
+                    let mut ok = shell_res.ok;
+                    let mut out = shell_res.output;
+                    let mut verify_infra_fail = shell_res.timed_out || shell_res.infra_error;
                     let mut certified_sha: Option<String> = None;
                     let mut certified_in_place: Option<String> = None;
                     if ok {
@@ -1717,6 +1739,7 @@ Rules:
                                     let post_sha = sha256_bytes(&post_bytes);
                                     if pre_sha.as_deref() != Some(post_sha.as_str()) {
                                         ok = false;
+                                        verify_infra_fail = true;
                                         out = format!(
                                             "TOCTOU rejeitado: a worktree mudou durante a verificação final (pre != post).\n{out}"
                                         );
@@ -1726,6 +1749,7 @@ Rules:
                                 }
                                 Err(e) => {
                                     ok = false;
+                                    verify_infra_fail = true;
                                     out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{out}");
                                 }
                             }
@@ -1733,6 +1757,7 @@ Rules:
                             let post_in_place = compute_touched_files_digest(&workspace_dir, &touched_files);
                             if pre_in_place.is_none() || post_in_place != pre_in_place {
                                 ok = false;
+                                verify_infra_fail = true;
                                 out = format!(
                                     "TOCTOU rejeitado: os arquivos in-place mudaram durante a verificação final (pre != post).\n{out}"
                                 );
@@ -1740,6 +1765,9 @@ Rules:
                                 certified_in_place = post_in_place;
                             }
                         }
+                    }
+                    if !ok && verify_infra_fail {
+                        wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
                     }
                     last_verify_passed = Some(ok);
                     last_verify_output = Some(out.clone());
@@ -1760,9 +1788,7 @@ Rules:
                     last_verify_output = Some(msg.clone());
                     last_verified_patch_sha = None;
                     in_place_verify_digest = None;
-                    wo.error = Some(msg);
-                    wo.status = "failed".to_string();
-                    wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
+                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
                 }
             }
         }
@@ -2060,8 +2086,8 @@ async fn execute_peer_work_order(
 
     let repo = PathBuf::from(&wo.repo_path);
     if !repo.exists() {
-        wo.status = "failed".to_string();
-        wo.error = Some(format!("Repository path does not exist: {}", wo.repo_path));
+        let missing_msg = format!("Repository path does not exist: {}", wo.repo_path);
+        mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, missing_msg);
         wo.finished_at = Some(Utc::now().to_rfc3339());
         db.update_work_order(&wo)?;
         return Ok(wo);
@@ -2079,12 +2105,15 @@ async fn execute_peer_work_order(
         .unwrap_or_default();
     let workspace_dir = if wo.use_worktree {
         let Some(ref root) = git_root else {
-            wo.status = "failed".to_string();
             wo.verify_passed = Some(false);
-            wo.error = Some(format!(
-                "Peer Work Order solicitou isolamento em worktree, mas `{}` não é um repositório Git válido.",
-                repo.display()
-            ));
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                format!(
+                    "Peer Work Order solicitou isolamento em worktree, mas `{}` não é um repositório Git válido.",
+                    repo.display()
+                ),
+            );
             wo.finished_at = Some(Utc::now().to_rfc3339());
             db.update_work_order(&wo)?;
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
@@ -2103,11 +2132,14 @@ async fn execute_peer_work_order(
                 match validate_isolated_workspace(&wt_path, &candidate) {
                     Ok(canon_ws) => canon_ws,
                     Err(e) => {
-                        wo.status = "failed".to_string();
                         wo.verify_passed = Some(false);
-                        wo.error = Some(format!(
-                            "Subdiretório isolado indisponível na worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
-                        ));
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!(
+                                "Subdiretório isolado indisponível na worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
+                            ),
+                        );
                         wo.finished_at = Some(Utc::now().to_rfc3339());
                         db.update_work_order(&wo)?;
                         emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
@@ -2116,11 +2148,14 @@ async fn execute_peer_work_order(
                 }
             }
             Err(e) => {
-                wo.status = "failed".to_string();
                 wo.verify_passed = Some(false);
-                wo.error = Some(format!(
-                    "Falha ao isolar worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
-                ));
+                mark_work_order_failed(
+                    &mut wo,
+                    WorkOrderFailureCategory::Infrastructure,
+                    format!(
+                        "Falha ao isolar worktree do Peer Work Order (abortado para proteger o repositório principal): {e}"
+                    ),
+                );
                 wo.finished_at = Some(Utc::now().to_rfc3339());
                 db.update_work_order(&wo)?;
                 emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
@@ -2186,129 +2221,166 @@ async fn execute_peer_work_order(
                     }
                 })
                 .collect();
-            let peer_initial_snap = if wo.worktree_path.is_none() {
-                capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git)
-            } else {
-                Ok(PeerInPlaceCertSnapshot {
-                    scope: Vec::new(),
-                    digest: String::new(),
-                })
-            };
-            if let Some(vcmd) = wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let _vguard = verify_gate().lock().await;
-                let pre_sha = if let Some(ref wt_str) = wo.worktree_path {
-                    match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
-                        Ok(b) => Some(Ok(sha256_bytes(&b))),
-                        Err(e) => Some(Err(e.to_string())),
-                    }
-                } else {
-                    None
-                };
-                let pre_in_place = if wo.worktree_path.is_none() {
-                    Some(capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git))
-                } else {
-                    None
-                };
-                let ws = workspace_dir.clone();
-                let rr = effective_repo_root.clone();
-                let vc = vcmd.to_string();
-                let vt0 = Instant::now();
-                let peer_dl = Instant::now() + Duration::from_secs(90);
-                let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
-                    run_shell_in_dir_with_deadline(&ws, Some(&rr), &vc, peer_dl)
-                })
-                .await
-                .unwrap_or_else(|e| (false, format!("verify thread error: {e}")));
-                if ok {
-                    if let Some(ref wt_str) = wo.worktree_path {
-                        match (pre_sha, capture_full_worktree_diff_bytes(Path::new(wt_str))) {
-                            (Some(Err(e)), _) => {
-                                ok = false;
-                                out = format!("Falha ao capturar snapshot pré-verificação da worktree do peer: {e}\n{out}");
-                            }
-                            (_, Err(e)) => {
-                                ok = false;
-                                out = format!("Falha ao capturar snapshot pós-verificação da worktree do peer: {e}\n{out}");
-                            }
-                            (Some(Ok(pre)), Ok(post_bytes)) => {
-                                let post_sha = sha256_bytes(&post_bytes);
-                                if pre != post_sha {
-                                    ok = false;
-                                    out = format!("TOCTOU rejeitado: a worktree do peer mudou durante a verificação final (pre != post).\n{out}");
-                                } else if post_bytes.is_empty() {
-                                    ok = false;
-                                    out = format!("Certificado rejeitado: nenhum patch verificável produzido na worktree do peer.\n{out}");
-                                } else {
-                                    peer_verified_patch_sha = Some(post_sha);
-                                }
-                            }
-                            (None, Ok(_)) => {
-                                ok = false;
-                                out = format!("Certificado ausente para worktree do peer.\n{out}");
-                            }
-                        }
-                    } else {
-                        // H16-02 + H17-02: Re-discover BOTH scope AND binary-safe digest after verify,
-                        // failing closed on discovery error, empty scope, or any newly dirty / mutated file!
-                        let post_in_place =
-                            capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git);
-                        match (pre_in_place, post_in_place) {
-                            (Some(Ok(pre)), Ok(post)) if pre == post => {
-                                peer_in_place_cert = Some(post);
-                            }
-                            (Some(Err(e)), _) => {
-                                ok = false;
-                                out = format!("Falha ao certificar escopo in-place pré-verificação do peer: {e}\n{out}");
-                            }
-                            (_, Err(e)) => {
-                                ok = false;
-                                out = format!("Falha ao certificar escopo in-place pós-verificação do peer: {e}\n{out}");
-                            }
-                            _ => {
-                                ok = false;
-                                out = format!(
-                                    "TOCTOU/escopo rejeitado: escopo ou conteúdo in-place do peer mudou durante a verificação final (pre != post).\n{out}"
-                                );
-                            }
-                        }
+            // H18-01: NEVER swallow initial peer snapshot errors via `.ok().unwrap_or_default()`!
+            // Any Git discovery failure, >4096-file cap overflow, or containment/digest failure
+            // immediately fails closed as an Infrastructure error BEFORE verification or diff capture.
+            let peer_initial_snap: Option<PeerInPlaceCertSnapshot> = if wo.worktree_path.is_none() {
+                match capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git) {
+                    Ok(snap) => Some(snap),
+                    Err(e) => {
+                        wo.verify_passed = Some(false);
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Falha ao descobrir/certificar escopo in-place do peer: {e}"),
+                        );
+                        None
                     }
                 }
-                wo.verify_passed = Some(ok);
-                wo.verify_output = Some(out.clone());
-                let _ = db.add_work_order_step(
-                    &wo.id,
-                    2,
-                    "verifier",
-                    Some("final_verify"),
-                    vcmd,
-                    &truncate(&out, 800),
-                    vt0.elapsed().as_millis() as i64,
-                );
+            } else {
+                None
+            };
+            if wo.error.is_none() {
+                if let Some(vcmd) = wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let _vguard = verify_gate().lock().await;
+                    let pre_sha = if let Some(ref wt_str) = wo.worktree_path {
+                        match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                            Ok(b) => Some(Ok(sha256_bytes(&b))),
+                            Err(e) => Some(Err(e.to_string())),
+                        }
+                    } else {
+                        None
+                    };
+                    let pre_in_place = if wo.worktree_path.is_none() {
+                        Some(capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git))
+                    } else {
+                        None
+                    };
+                    let ws = workspace_dir.clone();
+                    let rr = effective_repo_root.clone();
+                    let vc = vcmd.to_string();
+                    let vt0 = Instant::now();
+                    let peer_dl = Instant::now() + Duration::from_secs(90);
+                    let shell_res = tokio::task::spawn_blocking(move || {
+                        run_shell_in_dir_with_deadline_typed(&ws, Some(&rr), &vc, peer_dl)
+                    })
+                    .await
+                    .unwrap_or_else(|e| ShellRunOutcome {
+                        ok: false,
+                        output: format!("verify thread error: {e}"),
+                        timed_out: false,
+                        infra_error: true,
+                    });
+                    let mut ok = shell_res.ok;
+                    let mut out = shell_res.output;
+                    let mut verify_infra_fail = shell_res.timed_out || shell_res.infra_error;
+                    if ok {
+                        if let Some(ref wt_str) = wo.worktree_path {
+                            match (pre_sha, capture_full_worktree_diff_bytes(Path::new(wt_str))) {
+                                (Some(Err(e)), _) => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!("Falha ao capturar snapshot pré-verificação da worktree do peer: {e}\n{out}");
+                                }
+                                (_, Err(e)) => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!("Falha ao capturar snapshot pós-verificação da worktree do peer: {e}\n{out}");
+                                }
+                                (Some(Ok(pre)), Ok(post_bytes)) => {
+                                    let post_sha = sha256_bytes(&post_bytes);
+                                    if pre != post_sha {
+                                        ok = false;
+                                        verify_infra_fail = true;
+                                        out = format!("TOCTOU rejeitado: a worktree do peer mudou durante a verificação final (pre != post).\n{out}");
+                                    } else if post_bytes.is_empty() {
+                                        ok = false;
+                                        out = format!("Certificado rejeitado: nenhum patch verificável produzido na worktree do peer.\n{out}");
+                                    } else {
+                                        peer_verified_patch_sha = Some(post_sha);
+                                    }
+                                }
+                                (None, Ok(_)) => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!("Certificado ausente para worktree do peer.\n{out}");
+                                }
+                            }
+                        } else {
+                            // H16-02 + H17-02: Re-discover BOTH scope AND binary-safe digest after verify,
+                            // failing closed on discovery error, empty scope, or any newly dirty / mutated file!
+                            let post_in_place =
+                                capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git);
+                            match (pre_in_place, post_in_place) {
+                                (Some(Ok(pre)), Ok(post)) if pre == post => {
+                                    peer_in_place_cert = Some(post);
+                                }
+                                (Some(Err(e)), _) => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!("Falha ao certificar escopo in-place pré-verificação do peer: {e}\n{out}");
+                                }
+                                (_, Err(e)) => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!("Falha ao certificar escopo in-place pós-verificação do peer: {e}\n{out}");
+                                }
+                                _ => {
+                                    ok = false;
+                                    verify_infra_fail = true;
+                                    out = format!(
+                                        "TOCTOU/escopo rejeitado: escopo ou conteúdo in-place do peer mudou durante a verificação final (pre != post).\n{out}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        wo.failure_category = Some(if verify_infra_fail {
+                            WorkOrderFailureCategory::Infrastructure
+                        } else {
+                            WorkOrderFailureCategory::ModelQuality
+                        });
+                    }
+                    wo.verify_passed = Some(ok);
+                    wo.verify_output = Some(out.clone());
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        2,
+                        "verifier",
+                        Some("final_verify"),
+                        vcmd,
+                        &truncate(&out, 800),
+                        vt0.elapsed().as_millis() as i64,
+                    );
+                }
             }
-            if is_git {
-                // H17-03: In-place mode MUST NEVER fall back to `capture_git_diff` (which runs `git add -N .`
-                // on the user's live checkout)! Always use the strictly index-preserving contained diff capture.
+            if is_git && wo.error.is_none() {
+                // H17-03 + H18-01: In-place mode NEVER falls back to `git add -N .` AND NEVER falls back
+                // to an empty scope when snapshot discovery failed!
                 let cap_res = if let Some(ref wt_str) = wo.worktree_path {
                     capture_git_diff(Path::new(wt_str))
                 } else {
-                    let scope_set: HashSet<String> = peer_in_place_cert
-                        .as_ref()
-                        .map(|s| s.scope.iter().cloned().collect())
-                        .or_else(|| {
-                            peer_initial_snap
-                                .as_ref()
-                                .ok()
-                                .map(|s| s.scope.iter().cloned().collect())
-                        })
-                        .unwrap_or_default();
-                    capture_scoped_in_place_diff(peer_cert_root, &scope_set)
+                    match peer_in_place_cert.as_ref().or(peer_initial_snap.as_ref()) {
+                        Some(snap) => {
+                            let scope_set: HashSet<String> = snap.scope.iter().cloned().collect();
+                            capture_scoped_in_place_diff(peer_cert_root, &scope_set)
+                        }
+                        None => Err(anyhow!(
+                            "Escopo in-place do peer indisponível para captura de diff."
+                        )),
+                    }
                 };
                 match cap_res {
                     Ok(d) => wo.git_diff = Some(d),
                     Err(e) => {
                         wo.git_diff = None;
-                        wo.error = Some(format!("Falha ao capturar git diff do peer: {e}"));
                         wo.verify_passed = Some(false);
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Falha ao capturar git diff do peer: {e}"),
+                        );
                     }
                 }
             }
@@ -2329,19 +2401,31 @@ async fn execute_peer_work_order(
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some("TOCTOU bloqueado: o diff na worktree do peer mudou após a verificação.".to_string());
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                "TOCTOU bloqueado: o diff na worktree do peer mudou após a verificação.",
+                            );
                         }
                         (_, Err(e)) => {
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some(format!("Falha ao certificar snapshot final da worktree do peer: {e}"));
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                format!("Falha ao certificar snapshot final da worktree do peer: {e}"),
+                            );
                         }
                         (None, Ok(_)) => {
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some("Peer Work Order sem certificado SHA-256 de verificação — re-verifique antes de aplicar.".to_string());
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                "Peer Work Order sem certificado SHA-256 de verificação — re-verifique antes de aplicar.",
+                            );
                         }
                     }
                 } else if wo.verify_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
@@ -2355,24 +2439,42 @@ async fn execute_peer_work_order(
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some("TOCTOU bloqueado: escopo ou arquivos in-place do peer mudaram após a verificação.".to_string());
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                "TOCTOU bloqueado: escopo ou arquivos in-place do peer mudaram após a verificação.",
+                            );
                         }
                         (Some(_), Err(e)) => {
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some(format!("Falha ao certificar snapshot final in-place do peer: {e}"));
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                format!("Falha ao certificar snapshot final in-place do peer: {e}"),
+                            );
                         }
                         (None, _) => {
                             passed = false;
                             wo.verify_passed = Some(false);
                             wo.verified_patch_sha256 = None;
-                            wo.error = Some("Peer Work Order in-place sem certificado de verificação — re-verifique antes de concluir.".to_string());
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                "Peer Work Order in-place sem certificado de verificação — re-verifique antes de concluir.",
+                            );
                         }
                     }
                 }
             }
-            wo.status = if passed { "succeeded".into() } else { "failed".into() };
+            if passed {
+                wo.status = "succeeded".into();
+            } else {
+                wo.status = "failed".into();
+                wo.failure_category
+                    .get_or_insert(WorkOrderFailureCategory::ModelQuality);
+            }
             wo.quality_score = compute_work_order_quality_score(
                 &wo.status,
                 wo.verify_passed,
@@ -2384,8 +2486,11 @@ async fn execute_peer_work_order(
             );
         }
         Err(e) => {
-            wo.status = "failed".to_string();
-            wo.error = Some(e.to_string());
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                e.to_string(),
+            );
             wo.duration_ms = t0.elapsed().as_millis() as i64;
             let _ = db.add_work_order_step(
                 &wo.id,
@@ -2649,11 +2754,14 @@ pub async fn escalate_work_order(
             Ok(wo)
         }
         Err(e) => {
-            // H12-06 / M13-02: Persist terminal `failed` state on escalation error BEFORE broadcasting SSE,
-            // logging explicitly if DB storage itself fails (never silently swallowing persistence errors!).
+            // H12-06 / M13-02 / M18-01: Persist terminal `failed` state with explicit Infrastructure
+            // category on escalation error BEFORE broadcasting SSE, logging explicitly if DB fails.
             let err_msg = format!("Escalation to {target_provider} failed: {e}");
-            wo.status = "failed".to_string();
-            wo.error = Some(truncate(&err_msg, 1200));
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                truncate(&err_msg, 1200),
+            );
             wo.finished_at = Some(Utc::now().to_rfc3339());
             wo.verified_patch_sha256 = None;
             wo.verify_passed = None;
@@ -3593,6 +3701,16 @@ pub fn run_shell_in_dir_with_repo(
     )
 }
 
+/// M18-01: Typed verification shell outcome so callers distinguish timeouts/spawn/wait infra
+/// failures from normal non-zero exit codes (test/lint quality failures).
+#[derive(Debug, Clone)]
+pub struct ShellRunOutcome {
+    pub ok: bool,
+    pub output: String,
+    pub timed_out: bool,
+    pub infra_error: bool,
+}
+
 /// H16-01: Executes a verification shell command strictly bounded by an absolute `deadline: Instant`
 /// (recomputed before EVERY wait, pipe drain, and process-tree cleanup — never restarting the clock!).
 pub fn run_shell_in_dir_with_deadline(
@@ -3601,10 +3719,25 @@ pub fn run_shell_in_dir_with_deadline(
     command: &str,
     deadline: Instant,
 ) -> (bool, String) {
+    let res = run_shell_in_dir_with_deadline_typed(dir, repo_root, command, deadline);
+    (res.ok, res.output)
+}
+
+pub fn run_shell_in_dir_with_deadline_typed(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    command: &str,
+    deadline: Instant,
+) -> ShellRunOutcome {
     let now = Instant::now();
     let effective_deadline = deadline.min(now + Duration::from_secs(90));
     if now >= effective_deadline {
-        return (false, "SLA local atingido antes da execução da verificação.".to_string());
+        return ShellRunOutcome {
+            ok: false,
+            output: "SLA local atingido antes da execução da verificação.".to_string(),
+            timed_out: true,
+            infra_error: true,
+        };
     }
     let mut cmd = if cfg!(windows) {
         if let Some(pwsh) = crate::config::which_binary("pwsh") {
@@ -3656,7 +3789,14 @@ pub fn run_shell_in_dir_with_deadline(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (false, format!("Command execution error: {e}")),
+        Err(e) => {
+            return ShellRunOutcome {
+                ok: false,
+                output: format!("Command execution error: {e}"),
+                timed_out: false,
+                infra_error: true,
+            };
+        }
     };
     let pid = child.id();
 
@@ -3706,7 +3846,12 @@ pub fn run_shell_in_dir_with_deadline(
     };
 
     if timed_out {
-        return (false, exit_status.unwrap_err());
+        return ShellRunOutcome {
+            ok: false,
+            output: exit_status.unwrap_err(),
+            timed_out: true,
+            infra_error: true,
+        };
     }
     // H16-01 + H17-01: Recompute exact remaining deadline budget BEFORE EACH pipe drain (zero overshoot!)
     let rem_out = effective_deadline.saturating_duration_since(Instant::now());
@@ -3736,9 +3881,19 @@ pub fn run_shell_in_dir_with_deadline(
                     format!("\n--- STDERR ---\n{stderr}")
                 }
             );
-            (status.success(), truncate(&combined, 12000))
+            ShellRunOutcome {
+                ok: status.success(),
+                output: truncate(&combined, 12000),
+                timed_out: false,
+                infra_error: false,
+            }
         }
-        Err(msg) => (false, msg),
+        Err(msg) => ShellRunOutcome {
+            ok: false,
+            output: msg,
+            timed_out: false,
+            infra_error: true,
+        },
     }
 }
 
@@ -3808,18 +3963,22 @@ fn capture_peer_in_place_snapshot(
     files_hint: &[String],
     is_git: bool,
 ) -> Result<PeerInPlaceCertSnapshot> {
+    // H18-02: Separate user/LLM hint normalization from Git-discovered path handling!
+    // Hints may normalize separators/whitespace, whereas discovered Git `-z` paths MUST retain
+    // their exact verbatim bytes (including leading/trailing spaces and backslashes) so a dirty
+    // file like ` a.ts` can NEVER collide with or be certified against `a.ts`.
     let mut scope_set: HashSet<String> = files_hint
         .iter()
         .map(|s| s.trim().replace('\\', "/").trim_start_matches("./").to_string())
         .filter(|s| !s.is_empty())
         .collect();
     if is_git {
-        // Always reconcile hints with the full observed dirty set (fail-closed if Git fails or exceeds 4096 files!)
+        // Always reconcile hints with the full observed dirty set (fail-closed on Git error,
+        // non-UTF8 path, or >4,096 files!)
         let dirty = crate::config::collect_git_dirty_paths_z(workspace, 4096)?;
         for d in dirty {
-            let norm = d.trim().replace('\\', "/").trim_start_matches("./").to_string();
-            if !norm.is_empty() {
-                scope_set.insert(norm);
+            if !d.is_empty() {
+                scope_set.insert(d);
             }
         }
     }
@@ -3832,6 +3991,24 @@ fn capture_peer_in_place_snapshot(
     let mut scope: Vec<String> = scope_set.into_iter().collect();
     scope.sort();
     Ok(PeerInPlaceCertSnapshot { scope, digest })
+}
+
+/// H18-02: Resolves a verbatim relative path strictly inside `workspace` WITHOUT trimming whitespace
+/// or rewriting backslashes, preserving exact filesystem identity for Git-discovered paths like `" a.ts"`.
+fn resolve_safe_path_verbatim(workspace: &Path, rel: &str, allow_new: bool) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(workspace)
+        .with_context(|| format!("Workspace not readable: {}", workspace.display()))?;
+    if rel.is_empty() {
+        return Err(anyhow!("Empty relative path is forbidden inside worker sandbox"));
+    }
+    if rel == "." {
+        return Ok(canon_root);
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(anyhow!("Absolute paths are forbidden inside worker sandbox"));
+    }
+    walk_safe_relative_components(&canon_root, rel_path, allow_new)
 }
 
 /// Resolves a file path strictly inside `workspace`. If the local LLM passes an absolute path
@@ -3856,6 +4033,14 @@ fn resolve_safe_path_with_repo(
     if rel_path.is_absolute() {
         return Err(anyhow!("Absolute paths are forbidden inside worker sandbox"));
     }
+    walk_safe_relative_components(&canon_root, rel_path, allow_new)
+}
+
+fn walk_safe_relative_components(
+    canon_root: &Path,
+    rel_path: &Path,
+    allow_new: bool,
+) -> Result<PathBuf> {
     for comp in rel_path.components() {
         if matches!(comp, std::path::Component::ParentDir) {
             return Err(anyhow!("Parent traversal (..) forbidden inside worker sandbox"));
@@ -3864,7 +4049,7 @@ fn resolve_safe_path_with_repo(
     // H11-01 / H12-04: Walk EVERY path component from `canon_root` forward using `symlink_metadata()`
     // so symlinks, Windows NTFS junctions/reparse points, AND dangling links (where `.exists()` is false!)
     // are strictly rejected BEFORE any file read or write!
-    let mut cur = canon_root.clone();
+    let mut cur = canon_root.to_path_buf();
     for comp in rel_path.components() {
         match comp {
             std::path::Component::CurDir => continue,
@@ -3885,7 +4070,7 @@ fn resolve_safe_path_with_repo(
                             ));
                         }
                         let canon = std::fs::canonicalize(&cur)?;
-                        if !canon.starts_with(&canon_root) {
+                        if !canon.starts_with(canon_root) {
                             return Err(anyhow!("Resolved path escapes workspace sandbox"));
                         }
                     }
@@ -3906,7 +4091,7 @@ fn resolve_safe_path_with_repo(
     }
     if cur.exists() {
         let canon = std::fs::canonicalize(&cur)?;
-        if !canon.starts_with(&canon_root) {
+        if !canon.starts_with(canon_root) {
             return Err(anyhow!("Resolved path escapes workspace sandbox"));
         }
         return Ok(canon);
@@ -4175,18 +4360,21 @@ mod win_handle {
     }
 }
 
-/// H14-02 + H15-04 + C17-CL-H01 + H17-03: Containment-safe, single-handle bounded raw-byte reader.
-/// Validates path + opened handle identity (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW`
-/// on Windows, `dev/ino` + `O_NOFOLLOW` on Unix), rejects symlinks/reparse points and hard links,
-/// and reads at most `max_bytes + 1` bytes. Supports BOTH text AND binary files safely!
-fn read_bytes_contained_bounded(
+/// H14-02 + H15-04 + C17-CL-H01 + H17-03 + H18-02 + H18-05: Containment-safe, single-handle
+/// file opener shared by bounded reads and streaming SHA-256 hashing. Validates path containment,
+/// opened-handle identity (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW` on Windows,
+/// `dev/ino` + `O_NOFOLLOW` on Unix), and rejects symlinks/reparse points and hard links.
+fn open_contained_file(
     workspace: &Path,
     repo_root: Option<&Path>,
     raw_path: &str,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    let path = resolve_safe_path_with_repo(workspace, repo_root, raw_path, false)?;
+    verbatim: bool,
+) -> Result<Option<std::fs::File>> {
+    let path = if verbatim {
+        resolve_safe_path_verbatim(workspace, raw_path, false)?
+    } else {
+        resolve_safe_path_with_repo(workspace, repo_root, raw_path, false)?
+    };
     let canon_root = std::fs::canonicalize(workspace)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -4240,6 +4428,37 @@ fn read_bytes_contained_bounded(
             return Ok(None);
         }
     }
+    Ok(Some(file))
+}
+
+fn read_bytes_contained_bounded(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    read_bytes_contained_bounded_mode(workspace, repo_root, raw_path, max_bytes, false)
+}
+
+fn read_bytes_contained_bounded_verbatim(
+    workspace: &Path,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    read_bytes_contained_bounded_mode(workspace, None, raw_path, max_bytes, true)
+}
+
+fn read_bytes_contained_bounded_mode(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+    verbatim: bool,
+) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(file) = open_contained_file(workspace, repo_root, raw_path, verbatim)? else {
+        return Ok(None);
+    };
     let mut buf = Vec::with_capacity((max_bytes + 1).min(16_384));
     file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -4267,36 +4486,80 @@ fn read_file_contained_bounded(
     }
 }
 
-/// M14-02 + H16-06 + C17-CL-H01: Containment-safe, binary-safe digest of touched/dirty files
-/// for verifying in-place edits did not drift (hashes raw bytes of binary files AND marks cleanly
-/// deleted tracked files instead of failing falsely on `.png`/`.wasm` assets!).
+const MAX_DIGEST_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIGEST_AGGREGATE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// M14-02 + H16-06 + C17-CL-H01 + H18-02 + H18-05: Streaming, containment-safe, binary-safe
+/// SHA-256 digest of touched/dirty files using a fixed 64 KiB buffer (ZERO multi-GiB Vec
+/// accumulation!) and strict per-file (16 MiB) + aggregate (64 MiB) byte budgets.
 fn compute_touched_files_digest(workspace: &Path, touched: &HashSet<String>) -> Option<String> {
+    compute_touched_files_digest_with_limits(
+        workspace,
+        touched,
+        MAX_DIGEST_SINGLE_FILE_BYTES,
+        MAX_DIGEST_AGGREGATE_BYTES,
+    )
+}
+
+fn compute_touched_files_digest_with_limits(
+    workspace: &Path,
+    touched: &HashSet<String>,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
     if touched.is_empty() {
         return None;
     }
     let mut sorted: Vec<&String> = touched.iter().collect();
     sorted.sort();
-    let mut acc = Vec::new();
+    let mut outer = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+
     for rel in sorted {
-        let resolved = resolve_safe_path_with_repo(workspace, None, rel, true).ok()?;
+        let resolved = resolve_safe_path_verbatim(workspace, rel, true).ok()?;
         let exists = match std::fs::symlink_metadata(&resolved) {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return None,
         };
-        acc.extend_from_slice(&(rel.len() as u64).to_le_bytes());
-        acc.extend_from_slice(rel.as_bytes());
+        outer.update(&(rel.len() as u64).to_le_bytes());
+        outer.update(rel.as_bytes());
         if !exists {
-            acc.push(0x01); // deleted tracked file marker
+            outer.update([0x01]); // deleted tracked file marker
         } else {
-            let bytes =
-                read_bytes_contained_bounded(workspace, None, rel, 16 * 1024 * 1024).ok()??;
-            acc.push(0x02); // present file marker
-            acc.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            acc.extend_from_slice(&bytes);
+            let mut file = open_contained_file(workspace, None, rel, true).ok()??;
+            let mut file_hasher = Sha256::new();
+            let mut file_len: u64 = 0;
+            loop {
+                let n = file.read(&mut chunk).ok()?;
+                if n == 0 {
+                    break;
+                }
+                let n64 = n as u64;
+                file_len = file_len.saturating_add(n64);
+                total_bytes = total_bytes.saturating_add(n64);
+                if file_len > max_file_bytes || total_bytes > max_total_bytes {
+                    return None;
+                }
+                file_hasher.update(&chunk[..n]);
+            }
+            let file_digest = file_hasher.finalize();
+            outer.update([0x02]); // present file marker
+            outer.update(&file_len.to_le_bytes());
+            outer.update(file_digest.as_slice());
         }
     }
-    Some(sha256_bytes(&acc))
+    Some(
+        outer
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -4907,8 +5170,8 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !tracked {
-            // H17-03: Read untracked files ONLY through the opened-handle contained reader (never raw `fs::read`!)
-            let resolved = resolve_safe_path_with_repo(dir, None, p, true)?;
+            // H17-03 + H18-02: Read untracked files ONLY through the verbatim opened-handle contained reader
+            let resolved = resolve_safe_path_verbatim(dir, p, true)?;
             let exists = match std::fs::symlink_metadata(&resolved) {
                 Ok(m) if is_symlink_or_reparse(&m) => {
                     return Err(anyhow!(
@@ -4927,7 +5190,7 @@ fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result
                 if !diff.is_empty() && !diff.ends_with('\n') {
                     diff.push('\n');
                 }
-                let bytes = read_bytes_contained_bounded(dir, None, p, 4 * 1024 * 1024)?
+                let bytes = read_bytes_contained_bounded_verbatim(dir, p, 4 * 1024 * 1024)?
                     .ok_or_else(|| {
                         anyhow!(
                             "Contenção rejeitada ao ler arquivo não rastreado `{p}` (symlink/hardlink/tamanho excedido)."
@@ -5547,21 +5810,158 @@ mod cycle7_verify_tests {
             "In-place diff MUST NOT mutate git index via `git add -N`! got:\n{status_txt}"
         );
 
-        // H17-01: Deadline-bounded shell returns promptly when deadline is short (never hangs)
-        let dl = Instant::now() + Duration::from_millis(600);
-        let cmd = if cfg!(windows) {
-            "Start-Sleep -Seconds 5"
-        } else {
-            "sleep 5"
-        };
-        let t0 = Instant::now();
-        let (ok, msg) = run_shell_in_dir_with_deadline(&dir, None, cmd, dl);
-        assert!(!ok, "Timed-out command must fail: {msg}");
+        // H18-02: Verbatim Git path preservation — `" a.ts"` MUST NOT collapse into `"a.ts"`!
+        std::fs::write(dir.join("a.ts"), "export const plain = 1;\n").unwrap();
+        std::fs::write(dir.join(" a.ts"), "export const spaced = 1;\n").unwrap();
+        let snap_space1 = capture_peer_in_place_snapshot(&dir, &[], true).unwrap();
         assert!(
-            t0.elapsed() < Duration::from_secs(3),
-            "Timeout + process-tree cleanup must finish well within bounded window (took {:?})",
+            snap_space1.scope.contains(&" a.ts".to_string()),
+            "Leading-space filename MUST be preserved verbatim in peer scope: {:?}",
+            snap_space1.scope
+        );
+        assert!(snap_space1.scope.contains(&"a.ts".to_string()));
+        std::fs::write(dir.join(" a.ts"), "export const spaced = 2;\n").unwrap();
+        let snap_space2 = capture_peer_in_place_snapshot(&dir, &[], true).unwrap();
+        assert_ne!(
+            snap_space1.digest, snap_space2.digest,
+            "Mutating ` a.ts` MUST change digest independently of `a.ts`!"
+        );
+
+        // H18-05: Streaming aggregate byte budget fails closed even when every single file is tiny
+        let mut agg_scope = HashSet::new();
+        agg_scope.insert("a.ts".to_string());
+        agg_scope.insert(" a.ts".to_string());
+        agg_scope.insert("app.ts".to_string());
+        assert!(
+            compute_touched_files_digest_with_limits(&dir, &agg_scope, 1024, 1024).is_some(),
+            "Aggregate digest within total byte budget must succeed"
+        );
+        assert!(
+            compute_touched_files_digest_with_limits(&dir, &agg_scope, 1024, 30).is_none(),
+            "Aggregate digest exceeding total byte budget MUST fail closed (None)!"
+        );
+
+        // H18-01: Non-git directory with `is_git=true` fails closed (`Err`) instead of silently emptying scope
+        let non_git_dir = std::env::temp_dir().join(format!(
+            "eqx_nongit_c19_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+        assert!(
+            capture_peer_in_place_snapshot(&non_git_dir, &[], true).is_err(),
+            "Git discovery failure MUST return Err so peer runs fail closed!"
+        );
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+
+        // H17-01 + L18-01: Deadline-bounded shell returns promptly with timeout diagnostic AND kills descendants!
+        let pid_file = dir.join("descendant.pid");
+        let cmd = if crate::arena_verifier::node_available() {
+            "node -e \"const fs=require('fs'),cp=require('child_process');const c=cp.spawn(process.execPath,['-e','setTimeout(()=>{},20000)']);fs.writeFileSync('descendant.pid',String(c.pid));setTimeout(()=>{},20000);\""
+        } else if cfg!(windows) {
+            "ping -n 10 127.0.0.1"
+        } else {
+            "sleep 10"
+        };
+        let dl = Instant::now() + Duration::from_millis(850);
+        let t0 = Instant::now();
+        let outcome = run_shell_in_dir_with_deadline_typed(&dir, None, cmd, dl);
+        assert!(!outcome.ok, "Timed-out command must fail: {}", outcome.output);
+        assert!(outcome.timed_out && outcome.infra_error, "Timeout must set timed_out + infra_error");
+        assert!(
+            outcome.output.contains("timed out"),
+            "Timeout diagnostic must mention 'timed out', got: {}",
+            outcome.output
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(1600),
+            "Timeout + process-tree cleanup must finish within tight tolerance (took {:?})",
             t0.elapsed()
         );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(dpid) = raw_pid.trim().parse::<u32>() {
+                std::thread::sleep(Duration::from_millis(120));
+                #[cfg(windows)]
+                {
+                    if let Ok(out) = Command::new("tasklist")
+                        .args(["/FI", &format!("PID eq {dpid}"), "/FO", "CSV", "/NH"])
+                        .output()
+                    {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        assert!(
+                            !txt.contains(&format!("\"{dpid}\"")),
+                            "Descendant PID {dpid} must be terminated on timeout! tasklist={txt}"
+                        );
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    let alive = unsafe { libc::kill(dpid as libc::pid_t, 0) } == 0;
+                    assert!(!alive, "Descendant PID {dpid} must be terminated on timeout!");
+                }
+            }
+        }
+
+        // M18-01: Orphan reaper (`reap_orphaned_work_orders`) AND `fail_if_stale_orphan` MUST
+        // persist explicit `WorkOrderFailureCategory::Infrastructure` so AIMD never penalizes models!
+        let db_path = dir.join("c19_orphan.db");
+        let db = Db::open(&db_path).unwrap();
+        let old_ts = (Utc::now() - chrono::Duration::seconds(180)).to_rfc3339();
+        let mut stale_wo = WorkOrder {
+            id: "wo_c19_stale_orphan".into(),
+            requested_by: "claude".into(),
+            assigned_engine: "local".into(),
+            repo_path: dir.to_string_lossy().to_string(),
+            title: "Stale orphan test".into(),
+            spec: "noop".into(),
+            files_hint: vec![],
+            verify_cmd: None,
+            use_worktree: false,
+            status: "running".into(),
+            worktree_path: None,
+            branch_name: None,
+            steps_taken: 0,
+            max_steps: 4,
+            summary: None,
+            git_diff: None,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            verify_passed: None,
+            verify_output: None,
+            local_tokens_in: 0,
+            local_tokens_out: 0,
+            frontier_tokens_saved: 0,
+            duration_ms: 0,
+            error: None,
+            created_at: old_ts.clone(),
+            started_at: Some(old_ts.clone()),
+            finished_at: None,
+            quality_score: 0,
+            local_model: "rnj-1:latest".into(),
+            task_category: "tests".into(),
+            verified_patch_sha256: None,
+            failure_category: None,
+            audit_report: None,
+            escalate_to: None,
+            tool_errors: 0,
+        };
+        db.insert_work_order(&stale_wo).unwrap();
+        assert!(fail_if_stale_orphan(&db, &mut stale_wo));
+        assert_eq!(stale_wo.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+        let reloaded_stale = db.get_work_order("wo_c19_stale_orphan").unwrap().unwrap();
+        assert_eq!(reloaded_stale.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+
+        let mut sql_orphan = stale_wo.clone();
+        sql_orphan.id = "wo_c19_sql_orphan".into();
+        sql_orphan.status = "running".into();
+        sql_orphan.failure_category = None;
+        sql_orphan.finished_at = None;
+        sql_orphan.error = None;
+        db.insert_work_order(&sql_orphan).unwrap();
+        assert_eq!(db.reap_orphaned_work_orders().unwrap(), 1);
+        let reaped = db.get_work_order("wo_c19_sql_orphan").unwrap().unwrap();
+        assert_eq!(reaped.status, "failed");
+        assert_eq!(reaped.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+        drop(db);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

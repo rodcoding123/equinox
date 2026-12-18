@@ -698,16 +698,19 @@ pub fn apply_validated_quota_report_inner(
             "Concurrent config/quota update detected for `{prov}` while scanning usage — retry sync."
         )));
     }
-    // M17-06: Reload latest persisted config under the interprocess lock so concurrent standalone
-    // MCP processes cannot silently overwrite newer persisted provider state!
+    // M17-06 + M18-02: Reload latest persisted config under the interprocess lock so concurrent
+    // standalone MCP processes cannot overwrite newer persisted state; on disk conflict, refresh
+    // in-memory `cfg` + invalidate caches BEFORE returning Conflict so the next retry succeeds!
     let mut candidate = if let Some(path) = persisted_path {
         if path.exists() {
             let disk_cfg = EquinoxConfig::load_from(path)
                 .map_err(|e| QuotaReportError::Persist(format!("Failed reloading config: {e}")))?;
             let disk_rev = capture_provider_quota_revision(&disk_cfg, prov);
             if &disk_rev != expected_rev {
+                *cfg = disk_cfg;
+                EquinoxConfig::invalidate_quota_caches();
                 return Err(QuotaReportError::Conflict(format!(
-                    "Concurrent cross-process update detected on disk for `{prov}` — retry sync."
+                    "Concurrent cross-process update detected on disk for `{prov}` — in-memory state refreshed; retry sync."
                 )));
             }
             disk_cfg
@@ -953,12 +956,16 @@ pub fn compute_plan_portfolio_optimizer(
     let codex_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "codex").collect();
     let gemini_tiers: Vec<&PlanTierSpec> = tiers.iter().filter(|t| t.provider == "gemini").collect();
 
-    // Real 30d demand per provider (from warm economics cache or fast computation; zero disk scan in unit tests)
+    // Real 30d demand per provider (from fresh warm economics cache or epoch-guarded computation; zero disk scan in unit tests)
     let mut demand_by_prov: HashMap<&str, (f64, u64)> = HashMap::new();
     if allow_disk_scan {
+        let start_epoch = EquinoxConfig::quota_cache_epoch();
         let econ_30 = crate::warm_cache::get("economics:30")
+            .filter(|h| !h.stale)
             .and_then(|h| serde_json::from_value::<crate::economics::EconomicsReport>(h.value).ok())
-            .unwrap_or_else(|| crate::economics::compute_economics_report_cached(db, cfg, 30));
+            .unwrap_or_else(|| {
+                crate::economics::compute_economics_report_cached_with_epoch(db, cfg, 30, start_epoch)
+            });
         for p in &econ_30.providers {
             let key = crate::adaptive::normalize_provider(&p.provider);
             demand_by_prov.insert(key, (p.projected_30d_api_usd.max(0.0), p.tasks_count));
@@ -1432,7 +1439,8 @@ mod tests {
             .expect_err("Concurrent price edit without reported_at change MUST trigger Conflict!");
         assert!(matches!(err, QuotaReportError::Conflict(_)));
 
-        // M17-06: Cross-process disk reload conflict (Process A stale vs Process B persisted update)
+        // M17-06 + M18-02 + L18-02: Real locked competing disk writers + conflict refreshes in-memory state so retry succeeds!
+        let lock_path = cfg_path.with_extension("toml.lock");
         let mut proc_a = EquinoxConfig::load_from(&cfg_path).unwrap();
         let mut proc_b = EquinoxConfig::load_from(&cfg_path).unwrap();
         let rev_a = capture_provider_quota_revision(&proc_a, "codex");
@@ -1450,8 +1458,11 @@ mod tests {
             note: None,
         })
         .unwrap();
-        apply_validated_quota_report_inner(&mut proc_b, Some(&cfg_path), val_b, 20.0, &rev_b)
-            .expect("Process B first save succeeds");
+        crate::config::with_file_lock(&lock_path, || {
+            apply_validated_quota_report_inner(&mut proc_b, Some(&cfg_path), val_b, 20.0, &rev_b)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))
+        })
+        .expect("Process B locked save succeeds");
         let val_a = validate_quota_report(&ReportQuotaReq {
             provider: "codex".into(),
             weekly_used_pct: Some(40.0),
@@ -1465,10 +1476,32 @@ mod tests {
             note: None,
         })
         .unwrap();
-        let cross_err =
-            apply_validated_quota_report_inner(&mut proc_a, Some(&cfg_path), val_a, 20.0, &rev_a)
-                .expect_err("Stale Process A MUST hit disk Conflict instead of clobbering Process B!");
+        let cross_err = crate::config::with_file_lock(&lock_path, || {
+            Ok(apply_validated_quota_report_inner(
+                &mut proc_a,
+                Some(&cfg_path),
+                val_a.clone(),
+                20.0,
+                &rev_a,
+            ))
+        })
+        .unwrap()
+        .expect_err("Stale Process A MUST hit disk Conflict instead of clobbering Process B!");
         assert!(matches!(cross_err, QuotaReportError::Conflict(_)));
+        // M18-02: After Conflict, `proc_a` MUST have refreshed to Process B's disk revision so retry succeeds!
+        let refreshed_rev_a = capture_provider_quota_revision(&proc_a, "codex");
+        assert_eq!(refreshed_rev_a, capture_provider_quota_revision(&proc_b, "codex"));
+        crate::config::with_file_lock(&lock_path, || {
+            apply_validated_quota_report_inner(
+                &mut proc_a,
+                Some(&cfg_path),
+                val_a,
+                20.0,
+                &refreshed_rev_a,
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
+        })
+        .expect("Retry after Conflict refresh MUST succeed!");
 
         // M17-01: Serialized epoch publish guard blocks stale publication after invalidation
         let ep0 = EquinoxConfig::quota_cache_epoch();
