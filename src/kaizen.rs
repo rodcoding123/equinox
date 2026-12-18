@@ -83,6 +83,10 @@ pub struct BrainHygieneResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoResearchModelScore {
     pub model: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub placement: crate::config::ModelPlacement,
     pub overall_score: f64,
     pub accuracy_pct: f64,
     pub zero_refusal_pct: f64,
@@ -92,6 +96,42 @@ pub struct AutoResearchModelScore {
     pub tasks_passed: usize,
     pub tasks_total: usize,
     pub notes: String,
+}
+
+/// P3 Placement-Aware Shootout Scoring:
+/// Replaces the old raw `+15 pts` VRAM-only penalty with verified accuracy (60%), zero-refusal
+/// reliability (20%), continuous throughput (15%), and modest placement headroom (5%) so an
+/// accurate Magnitude MoE is judged fairly on real output quality instead of being blindly penalized!
+pub fn compute_shootout_score(
+    passed: usize,
+    refusals: usize,
+    total: usize,
+    total_ms: u64,
+    total_out_tok: i64,
+    placement: crate::config::ModelPlacement,
+) -> (f64, f64, f64, f64) {
+    let n = total.max(1);
+    let acc = (passed as f64 / n as f64) * 100.0;
+    let zero_ref = ((n.saturating_sub(refusals)) as f64 / n as f64) * 100.0;
+    let tok_s = if total_ms > 0 {
+        ((total_out_tok as f64 / (total_ms as f64 / 1000.0)) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let speed_pts = (tok_s.min(60.0) / 60.0) * 15.0;
+    let placement_pts = match placement {
+        crate::config::ModelPlacement::VramOnly => 5.0,
+        crate::config::ModelPlacement::VramRam => 3.0,
+        crate::config::ModelPlacement::VramRamNvme => 1.5,
+        crate::config::ModelPlacement::Unknown => 2.0,
+    };
+    let overall = ((acc * 0.60) + (zero_ref * 0.20) + speed_pts + placement_pts).clamp(0.0, 100.0);
+    (
+        (overall * 10.0).round() / 10.0,
+        (acc * 10.0).round() / 10.0,
+        (zero_ref * 10.0).round() / 10.0,
+        tok_s,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,44 +747,62 @@ pub async fn run_autoresearch_shootout(
     }
     let _guard = ResetFlag;
 
-    // Discover installed Ollama models
+    // P3 Multi-Backend Discovery: probe ALL online local backends (Ollama, Magnitude, llama-server,
+    // LM Studio, configured/coder endpoints) — NEVER hardcode `:11434`!
     let backends = engine.probe_backends(&cfg.local_engine).await;
-    let ollama_models: Vec<String> = backends
-        .into_iter()
-        .find(|b| b.online && b.endpoint.contains(":11434"))
-        .map(|b| b.models)
-        .unwrap_or_default();
+    let mut raw_candidates: Vec<(String, String, String)> = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for b in backends.into_iter().filter(|b| b.online) {
+        let b_kind = crate::config::LocalEngineConfig::backend_kind_for_endpoint(&b.endpoint, &cfg.local_engine.mode).to_string();
+        for m in b.models {
+            let key = (b.endpoint.to_ascii_lowercase(), m.to_ascii_lowercase());
+            if seen_pairs.insert(key) {
+                raw_candidates.push((b_kind.clone(), b.endpoint.clone(), m));
+            }
+        }
+    }
 
-    let mut candidates: Vec<String> = ollama_models
+    let mut candidates: Vec<(String, String, String)> = raw_candidates
         .iter()
-        .filter(|m| {
+        .filter(|(_, _, m)| {
             let l = m.to_ascii_lowercase();
-            // Skip tiny <3B models if larger coding models exist
+            // Skip tiny <3B models or embedding models when larger coding models exist
             !l.contains("1.5b") && !l.contains("0.5b") && !l.contains("embed")
         })
         .cloned()
         .collect();
     if candidates.is_empty() {
-        candidates = ollama_models;
+        candidates = raw_candidates;
     }
     if candidates.is_empty() {
         return Err(anyhow!(
-            "Nenhum modelo Ollama online encontrado em 127.0.0.1:11434. Abra o app do Ollama e tente novamente."
+            "Nenhum modelo local online encontrado (Ollama :11434, Magnitude :10100, llama-server :8080 ou LM Studio :1234). Inicie uma engine local e tente novamente."
         ));
     }
-    candidates.truncate(4);
+    candidates.truncate(6);
 
     let suite = benchmark_suite();
     let mut scores = Vec::new();
     let ps_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
+        .no_proxy()
         .build()
         .ok();
+    let hw = crate::config::detect_hardware();
+    let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
 
-    for model_name in &candidates {
+    for (backend_kind, endpoint, model_name) in &candidates {
         let mut model_cfg = cfg.local_engine.clone();
-        model_cfg.endpoint = "http://127.0.0.1:11434/v1".into();
+        model_cfg.endpoint = endpoint.clone();
         model_cfg.model = model_name.clone();
+        model_cfg.coder_model = None;
+        model_cfg.coder_endpoint = None;
+        model_cfg.coder_backend = None;
+        if backend_kind == "magnitude" || backend_kind == "lm-studio" {
+            model_cfg.mode = "external".into();
+        } else if backend_kind == "ollama" {
+            model_cfg.mode = "auto".into();
+        }
 
         let mut passed = 0usize;
         let mut refusals = 0usize;
@@ -777,47 +835,52 @@ pub async fn run_autoresearch_shootout(
             }
         }
 
-        // Check Ollama /api/ps for 100% VRAM fit (no CPU spill!)
-        if let Some(ref c) = ps_client {
-            if let Ok(r) = c.get("http://127.0.0.1:11434/api/ps").send().await {
-                if let Ok(v) = r.json::<Value>().await {
-                    if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
-                        for m in arr {
-                            let sz = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let vram = m.get("size_vram").and_then(|x| x.as_u64()).unwrap_or(0);
-                            if sz > 0 && vram + 512_000_000 < sz {
-                                vram_clean = false;
+        // Determine truthful ModelPlacement: query Ollama `/api/ps` ONLY for Ollama candidates,
+        // and use `estimated_model_placement` for Magnitude / llama-server / LM Studio!
+        let mut cand_full_cfg = cfg.clone();
+        cand_full_cfg.local_engine = model_cfg.clone();
+        let mut placement = cand_full_cfg.estimated_model_placement(vram_total_mb);
+        if backend_kind == "ollama" {
+            if let Some(ref c) = ps_client {
+                if let Ok(r) = c.get("http://127.0.0.1:11434/api/ps").send().await {
+                    if let Ok(v) = r.json::<Value>().await {
+                        if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                            for m in arr {
+                                let sz = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                                let vram = m.get("size_vram").and_then(|x| x.as_u64()).unwrap_or(0);
+                                if sz > 0 && vram + 512_000_000 < sz {
+                                    vram_clean = false;
+                                    placement = crate::config::ModelPlacement::VramRam;
+                                } else if sz > 0 {
+                                    placement = crate::config::ModelPlacement::VramOnly;
+                                }
                             }
                         }
                     }
                 }
             }
+        } else {
+            vram_clean = placement == crate::config::ModelPlacement::VramOnly;
         }
 
         let n = suite.len().max(1);
-        let acc = (passed as f64 / n as f64) * 100.0;
-        let zero_ref = ((n.saturating_sub(refusals)) as f64 / n as f64) * 100.0;
         let avg_ms = total_ms / n as u64;
-        let tok_s = if total_ms > 0 {
-            ((total_out_tok as f64 / (total_ms as f64 / 1000.0)) * 10.0).round() / 10.0
-        } else {
-            0.0
-        };
-        let speed_pts = (tok_s.min(80.0) / 80.0) * 15.0;
-        let vram_pts = if vram_clean { 15.0 } else { 0.0 };
-        let overall = ((acc * 0.50) + (zero_ref * 0.20) + speed_pts + vram_pts).clamp(0.0, 100.0);
+        let (overall, acc, zero_ref, tok_s) =
+            compute_shootout_score(passed, refusals, n, total_ms, total_out_tok, placement);
 
         let notes = format!(
-            "{passed}/{n} tarefas corretas · {} · {:.1} tok/s",
-            if vram_clean { "100% VRAM" } else { "Spill p/ CPU!" },
+            "{passed}/{n} corretas · {backend_kind} ({}) · {:.1} tok/s",
+            placement.label_pt(),
             tok_s
         );
 
         scores.push(AutoResearchModelScore {
             model: model_name.clone(),
-            overall_score: (overall * 10.0).round() / 10.0,
-            accuracy_pct: (acc * 10.0).round() / 10.0,
-            zero_refusal_pct: (zero_ref * 10.0).round() / 10.0,
+            backend: backend_kind.clone(),
+            placement,
+            overall_score: overall,
+            accuracy_pct: acc,
+            zero_refusal_pct: zero_ref,
             avg_latency_ms: avg_ms,
             est_tok_per_sec: tok_s,
             vram_clean,
@@ -836,19 +899,23 @@ pub async fn run_autoresearch_shootout(
     let winner = scores
         .first()
         .map(|s| s.model.clone())
-        .unwrap_or_else(|| cfg.local_engine.model.clone());
+        .unwrap_or_else(|| cfg.local_engine.coder_model_name().to_string());
     let winner_score = scores.first().map(|s| s.overall_score).unwrap_or(0.0);
     let summary_pt = format!(
-        "Vencedor empírico na sua GPU: `{winner}` (nota {winner_score:.0}/100 em {} tarefas práticas de código e auditoria JSON).",
+        "Vencedor empírico multi-backend: `{winner}` (nota {winner_score:.0}/100 em {} tarefas práticas de código e auditoria JSON).",
         suite.len()
     );
 
+    let tested_labels: Vec<String> = candidates
+        .iter()
+        .map(|(b, _, m)| format!("{b}:{m}"))
+        .collect();
     let id = format!("ar_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let now = Utc::now().to_rfc3339();
     let row = AutoResearchRunRow {
         id: id.clone(),
         trigger_source: trigger_source.to_string(),
-        models_tested_json: serde_json::to_string(&candidates)?,
+        models_tested_json: serde_json::to_string(&tested_labels)?,
         tasks_count: suite.len() as i64,
         winner_model: winner.clone(),
         results_json: serde_json::to_string(&scores)?,
@@ -972,6 +1039,30 @@ mod tests {
         }
         let hyg = run_brain_hygiene(&db).unwrap();
         assert_eq!(hyg.duplicates_removed, 1);
+
+        // P3: Placement-aware shootout scoring MUST reward real verified accuracy over raw VRAM bias!
+        let (moe_score, moe_acc, _, _) = compute_shootout_score(
+            4,
+            0,
+            4,
+            20_000,
+            400, // 20 tok/s Magnitude MoE
+            crate::config::ModelPlacement::VramRam,
+        );
+        let (small_vram_score, small_acc, _, _) = compute_shootout_score(
+            2,
+            0,
+            4,
+            5_000,
+            400, // 80 tok/s pure VRAM but 50% accuracy
+            crate::config::ModelPlacement::VramOnly,
+        );
+        assert_eq!(moe_acc, 100.0);
+        assert_eq!(small_acc, 50.0);
+        assert!(
+            moe_score > small_vram_score + 15.0,
+            "P3: 100% accurate Magnitude MoE ({moe_score}) MUST beat 50% accurate pure-VRAM model ({small_vram_score})!"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

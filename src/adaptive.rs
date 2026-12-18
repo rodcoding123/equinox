@@ -71,6 +71,10 @@ pub struct BudgetEnvelopeStatus {
     pub local_queue_busy: bool,
     pub load_level: String,
     pub summary_pt: String,
+    #[serde(default)]
+    pub model_placement: config::ModelPlacement,
+    #[serde(default)]
+    pub estimated_ram_spill_gb: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,12 +455,16 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
     let local_queue_busy = !crate::worker::queue_is_empty();
     let b = &cfg.resource_budget;
 
-    // VRAM-Aware Isolation: models that run 100% inside dedicated GPU VRAM (0 RAM spill,
-    // e.g. granite4:tiny-h / qwen3.5:9b / rnj-1 / cogito:14b on a 16 GB GPU) do NOT consume
-    // system RAM or CPU inference cycles, so parallel IDE/test CPU spikes must not starve the GPU!
+    // P2 Placement-Aware VRAM Isolation: ONLY drop RAM floor to 0.7 GB when the active coder model
+    // is verified `ModelPlacement::VramOnly` with 0 MiB estimated RAM spill! External Magnitude MoE
+    // (`VramRam` / `VramRamNvme` / `Unknown`) NEVER enters the pure-VRAM exemption!
     let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
+    let model_placement = cfg.estimated_model_placement(vram_total_mb);
+    let estimated_spill_mb = cfg.estimated_ram_spill_mb(vram_total_mb);
+    let estimated_ram_spill_gb = ((estimated_spill_mb as f32 / 1024.0) * 10.0).round() / 10.0;
     let pure_vram_model = hw.gpu.is_some()
-        && cfg.estimated_ram_spill_mb(vram_total_mb) == 0
+        && model_placement == config::ModelPlacement::VramOnly
+        && estimated_spill_mb == 0
         && vram_free_gb.unwrap_or(0.0) >= 2.2;
 
     let mut blocking_reasons: Vec<String> = Vec::new();
@@ -604,6 +612,8 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
         local_queue_busy,
         load_level,
         summary_pt,
+        model_placement,
+        estimated_ram_spill_gb,
     }
 }
 
@@ -815,7 +825,7 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
 
     let provider = normalize_provider(&wo.requested_by);
     let model = if wo.local_model.trim().is_empty() {
-        cfg.local_engine.model.as_str()
+        cfg.local_engine.coder_model_name()
     } else {
         wo.local_model.as_str()
     };
@@ -1304,7 +1314,9 @@ pub fn ensure_bootstrapped(db: &Db, cfg: &EquinoxConfig) {
 pub fn effective_allowance_for(db: &Db, cfg: &EquinoxConfig, provider_raw: &str) -> EffectiveAllowance {
     ensure_bootstrapped(db, cfg);
     let provider = normalize_provider(provider_raw);
-    let model = cfg.local_engine.model.trim();
+    // P1 Fix: Always evaluate AIMD allowance against the model that actually executes coding Work
+    // Orders (`coder_model` when configured, else `model`), eliminating dual-lane misattribution!
+    let model = cfg.local_engine.coder_model_name();
     let model_key = if model.is_empty() { "local" } else { model };
     let env = sample_envelope(cfg, false);
     let profile = db
@@ -2154,7 +2166,7 @@ pub fn update_profile_action(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.local_engine.model.as_str());
+        .unwrap_or_else(|| cfg.local_engine.coder_model_name());
     let model = if model.is_empty() { "local" } else { model };
 
     let mut row = db
@@ -2258,10 +2270,11 @@ pub fn build_adaptive_dashboard_with_epoch(
 ) -> AdaptiveDashboard {
     ensure_bootstrapped(db, cfg);
     let envelope = sample_envelope(cfg, true);
-    let active_model = if cfg.local_engine.model.trim().is_empty() {
+    let coder_name = cfg.local_engine.coder_model_name();
+    let active_model = if coder_name.is_empty() {
         "local".to_string()
     } else {
-        cfg.local_engine.model.clone()
+        coder_name.to_string()
     };
 
     let mut all_traj = db.list_all_adaptive_trajectory().unwrap_or_default();
@@ -2834,6 +2847,40 @@ mod tests {
         wo_scope.failure_category = Some(WorkOrderFailureCategory::ScopeGate);
         record_work_order_outcome(&db, &cfg, &wo_scope);
         assert!(db.list_all_adaptive_trajectory().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magnitude_p1_effective_allowance_uses_coder_model_consistently() {
+        let dir = std::env::temp_dir().join(format!("eq_mag_p1_aimd_{}", Uuid::new_v4().simple()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.model = "granite4:tiny-h".into();
+        cfg.local_engine.coder_model = Some("qwen3-coder-30b-a3b".into());
+        cfg.local_engine.coder_backend = Some("magnitude".into());
+
+        // Lock coder model to L2 while fast model stays at default L1
+        let updated = update_profile_action(
+            &db,
+            &cfg,
+            UpdateProfileReq {
+                provider: "codex".into(),
+                local_model: None, // MUST default to coder_model!
+                action: "set_level".into(),
+                level: Some(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.local_model, "qwen3-coder-30b-a3b");
+        assert_eq!(updated.current_level, 2);
+
+        let allow = effective_allowance_for(&db, &cfg, "codex");
+        assert_eq!(
+            allow.local_model, "qwen3-coder-30b-a3b",
+            "P1: effective_allowance_for MUST track coder_model, not fast model!"
+        );
+        assert_eq!(allow.effective_level, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

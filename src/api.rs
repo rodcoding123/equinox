@@ -238,6 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/autostart", post(toggle_autostart))
         .route("/api/setup/shortcut", post(create_shortcut))
         .route("/api/setup/activate-ollama", post(activate_ollama_oneclick))
+        .route("/api/setup/dual-lane", post(configure_dual_lane_api))
         .route("/api/setup/install-qwen4", post(install_qwen4_oneclick))
         .route("/api/setup/install-model", post(install_model_oneclick))
         .route("/api/setup/uninstall-model", post(uninstall_model_oneclick))
@@ -1338,6 +1339,14 @@ async fn update_local_engine_config(
     Json(mut new_le): Json<LocalEngineConfig>,
 ) -> impl IntoResponse {
     new_le.endpoint = EquinoxConfig::normalize_local_endpoint(&new_le.endpoint, &new_le.mode);
+    if let Some(ref cep) = new_le.coder_endpoint {
+        let t = cep.trim();
+        new_le.coder_endpoint = if t.is_empty() {
+            None
+        } else {
+            Some(EquinoxConfig::normalize_local_endpoint(t, "external"))
+        };
+    }
     let saved_le = {
         let mut cfg = state.cfg.write().await;
         match cfg.mutate_locked(|c| {
@@ -1348,8 +1357,33 @@ async fn update_local_engine_config(
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
+    warm_cache::evict_prefix("setup");
+    warm_cache::evict_prefix("topology");
+    warm_cache::evict_prefix("adaptive");
     let st = state.engine.status(&saved_le).await;
     (StatusCode::OK, Json(json!({"local_engine": saved_le, "status": st}))).into_response()
+}
+
+async fn configure_dual_lane_api(
+    State(state): State<AppState>,
+    Json(req): Json<setup::DualLaneConfigReq>,
+) -> impl IntoResponse {
+    match setup::configure_dual_lane(&state.cfg, &state.engine, &state.tx, req).await {
+        Ok(saved_le) => {
+            let st = state.engine.status(&saved_le).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "local_engine": saved_le,
+                    "status": st,
+                    "dual_lane_active": saved_le.is_dual_lane_active()
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 async fn serve_embedded_ui(uri: Uri) -> Response {

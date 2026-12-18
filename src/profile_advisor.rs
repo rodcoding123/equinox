@@ -63,12 +63,23 @@ pub struct LocalDuoPick {
     pub why_pt: String,
     pub already_installed: bool,
     pub active: bool,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub placement: crate::config::ModelPlacement,
+    #[serde(default)]
+    pub verified_score: Option<u8>,
+    #[serde(default)]
+    pub source_ref: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalDuoRecommendation {
     pub daily_driver: LocalDuoPick,
     pub heavy_hitter: Option<LocalDuoPick>,
+    /// P3 3-Pick upgrade: `🧠 Capacidade Máxima` (highest-capacity MoE / Magnitude tiered pick)
+    #[serde(default)]
+    pub max_capacity: Option<LocalDuoPick>,
     pub rationale_pt: String,
 }
 
@@ -915,16 +926,29 @@ pub fn apply_profile_to_hf_gems(gems: &mut [HfDiscoveredGem], profile: &Resolved
     });
 }
 
-/// Picks the user's ideal 2-model local GPU combo:
-/// 1) Fast 0-spill daily driver for 90% of micro-slices & compression
-/// 2) High-intelligence specialist that still fits VRAM for tougher local tasks
+/// P3 3-Pick Local Recommendation:
+/// 1) `⚡ Rápido` — Fast 100% VRAM 0-spill daily driver for compression, Ombro & L0/L1
+/// 2) `⚖️ Equilibrado` — High-intelligence VRAM coding/agents specialist for daily Work Orders
+/// 3) `🧠 Capacidade Máxima` — Highest-capacity MoE / Magnitude tiered specialist (VRAM -> RAM -> NVMe)
 pub fn build_local_duo(
     models: &[ModelRecommendation],
     profile: &ResolvedUserProfile,
 ) -> Option<LocalDuoRecommendation> {
+    let verified_of = |m: &ModelRecommendation| -> Option<u8> {
+        m.arena_perf
+            .as_ref()
+            .map(|a| a.best_score.round().clamp(0.0, 100.0) as u8)
+            .or_else(|| {
+                m.local_perf
+                    .as_ref()
+                    .filter(|p| p.tasks_run >= 2)
+                    .map(|p| p.avg_quality.round().clamp(0.0, 100.0) as u8)
+            })
+    };
+
     let daily = models
         .iter()
-        .filter(|m| m.fit == "ideal" && m.size_gb <= 10.5)
+        .filter(|m| m.fit == "ideal" && m.size_gb <= 10.5 && m.install_method != "magnitude")
         .max_by_key(|m| (m.profile_match as i32) * 10 + (m.scores.efficiency as i32))
         .or_else(|| models.iter().find(|m| m.fit == "ideal" || m.fit == "good"))?;
 
@@ -932,6 +956,7 @@ pub fn build_local_duo(
         .iter()
         .filter(|m| {
             m.id != daily.id
+                && m.install_method != "magnitude"
                 && (m.fit == "ideal" || m.fit == "good")
                 && (m.scores.code.max(m.scores.agents).max(m.scores.reasoning)
                     >= daily.scores.code.max(daily.scores.agents)
@@ -946,10 +971,27 @@ pub fn build_local_duo(
             cap * 10 + m.profile_match as i32
         });
 
+    let heavy_id = heavy.map(|h| h.id.as_str());
+    let max_cap = models
+        .iter()
+        .filter(|m| {
+            m.id != daily.id
+                && Some(m.id.as_str()) != heavy_id
+                && m.fit != "too_heavy"
+                && (m.install_method == "magnitude"
+                    || m.placement != crate::config::ModelPlacement::VramOnly
+                    || m.scores.code.max(m.scores.reasoning) >= 88)
+        })
+        .max_by_key(|m| {
+            let mag_boost = if m.install_method == "magnitude" { 120 } else { 0 };
+            let cap = (m.scores.code as i32 + m.scores.agents as i32 + m.scores.reasoning as i32) / 3;
+            mag_boost + cap * 10 + m.profile_match as i32
+        });
+
     let daily_pick = LocalDuoPick {
         id: daily.id.clone(),
         name: daily.name.clone(),
-        role_label_pt: "Dia a dia (rápido · 0 spill)".into(),
+        role_label_pt: "⚡ Rápido · 100% VRAM".into(),
         size_gb: daily.size_gb,
         fit_label: daily.fit_label.clone(),
         profile_match: daily.profile_match,
@@ -959,15 +1001,19 @@ pub fn build_local_duo(
         ),
         already_installed: daily.already_installed,
         active: daily.active,
+        backend: daily.recommended_backend.clone(),
+        placement: daily.placement,
+        verified_score: verified_of(daily),
+        source_ref: daily.source_ref.clone(),
     };
 
     let heavy_pick = heavy.map(|h| LocalDuoPick {
         id: h.id.clone(),
         name: h.name.clone(),
         role_label_pt: if profile.effective_role == "data_ai" || profile.effective_role == "product_writing" {
-            "Especialista em raciocínio".into()
+            "⚖️ Equilibrado · Raciocínio".into()
         } else {
-            "Especialista pesado (código/agentes)".into()
+            "⚖️ Equilibrado · Código/Agentes".into()
         },
         size_gb: h.size_gb,
         fit_label: h.fit_label.clone(),
@@ -975,17 +1021,49 @@ pub fn build_local_duo(
         why_pt: h.tagline.clone(),
         already_installed: h.already_installed,
         active: h.active,
+        backend: h.recommended_backend.clone(),
+        placement: h.placement,
+        verified_score: verified_of(h),
+        source_ref: h.source_ref.clone(),
     });
 
-    let rationale_pt = match &heavy_pick {
-        Some(hp) => format!(
+    let max_capacity_pick = max_cap.map(|mc| LocalDuoPick {
+        id: mc.id.clone(),
+        name: mc.name.clone(),
+        role_label_pt: if mc.install_method == "magnitude" {
+            "🧠 Capacidade Máxima · Magnitude".into()
+        } else {
+            "🧠 Capacidade Máxima".into()
+        },
+        size_gb: mc.size_gb,
+        fit_label: mc.fit_label.clone(),
+        profile_match: mc.profile_match,
+        why_pt: mc.tagline.clone(),
+        already_installed: mc.already_installed,
+        active: mc.active,
+        backend: mc.recommended_backend.clone(),
+        placement: mc.placement,
+        verified_score: verified_of(mc),
+        source_ref: mc.source_ref.clone(),
+    });
+
+    let rationale_pt = match (&heavy_pick, &max_capacity_pick) {
+        (Some(hp), Some(mc)) => format!(
+            "3 faixas p/ {}: {} na faixa rápida (0 spill), {} no equilíbrio VRAM e {} via {} para máxima capacidade local.",
+            profile.effective_role_label_pt,
+            daily_pick.name,
+            hp.name,
+            mc.name,
+            if mc.backend == "magnitude" { "Magnitude (VRAM+RAM/NVMe)" } else { "GPU local" }
+        ),
+        (Some(hp), None) => format!(
             "Para seu perfil {} ({}), deixe {} ativo no piloto automático e acione {} quando quiser máxima precisão local.",
             profile.effective_role_label_pt,
             profile.effective_multitask_label_pt,
             daily_pick.name,
             hp.name
         ),
-        None => format!(
+        _ => format!(
             "Na sua GPU atual, {} já entrega o melhor equilíbrio para seu perfil {}.",
             daily_pick.name, profile.effective_role_label_pt
         ),
@@ -994,6 +1072,7 @@ pub fn build_local_duo(
     Some(LocalDuoRecommendation {
         daily_driver: daily_pick,
         heavy_hitter: heavy_pick,
+        max_capacity: max_capacity_pick,
         rationale_pt,
     })
 }
@@ -1530,7 +1609,11 @@ mod tests {
         assert!(qwen.why_for_you_pt.contains("Arena"));
 
         let report = build_profile_advisor_report(profile, &cat.models, cat.usable_vram_gb);
-        assert!(report.local_duo.is_some());
+        let duo = report.local_duo.as_ref().expect("local_duo must exist");
+        assert!(duo.heavy_hitter.is_some(), "P3: balanced pick must exist");
+        let max_cap = duo.max_capacity.as_ref().expect("P3: 3-pick max_capacity must exist on 16GB/64GB desktop");
+        assert_eq!(max_cap.backend, "magnitude", "P3: max_capacity should recommend Magnitude MoE tiering!");
+        assert_ne!(max_cap.placement, crate::config::ModelPlacement::VramOnly);
         assert_eq!(report.squad.len(), 5);
         assert!(report.squad.iter().any(|s| s.is_local_free));
 

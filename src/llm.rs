@@ -138,6 +138,14 @@ impl LocalEngineManager {
         if !loopback_only || Self::is_loopback_endpoint(&configured) {
             candidates.push(("configured".to_string(), configured));
         }
+        // P1 Dual-Lane: also probe dedicated `coder_endpoint` if configured and distinct!
+        if let Some(ref cep) = cfg.coder_endpoint {
+            let norm_cep = crate::config::EquinoxConfig::normalize_local_endpoint(cep, "external");
+            if !norm_cep.is_empty() && (!loopback_only || Self::is_loopback_endpoint(&norm_cep)) {
+                candidates.push(("coder-lane".to_string(), norm_cep));
+            }
+        }
+        candidates.push(("magnitude".to_string(), "http://127.0.0.1:10100/inference/v1".to_string()));
         candidates.push(("llama-server".to_string(), "http://127.0.0.1:8080/v1".to_string()));
         candidates.push(("lm-studio".to_string(), "http://127.0.0.1:1234/v1".to_string()));
         candidates.push(("ollama".to_string(), "http://127.0.0.1:11434/v1".to_string()));
@@ -163,22 +171,31 @@ impl LocalEngineManager {
                 let url = format!("{}/models", ep.trim_end_matches('/'));
                 match c.get(&url).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        let body: Value = resp.json().await.unwrap_or(Value::Null);
-                        let models = body
-                            .get("data")
-                            .and_then(|d| d.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        DiscoveredBackend {
-                            name,
-                            endpoint: ep,
-                            online: true,
-                            models,
-                            latency_ms: t0.elapsed().as_millis() as u64,
+                        // P0 Strict `/models` JSON schema validation: reject HTML, non-JSON,
+                        // oversized payloads (> 2 MiB), or objects lacking a valid OpenAI `data` array
+                        // so unrelated services on :10100/:8080/:1234 can NEVER spoof an online engine!
+                        let valid_models = match resp.bytes().await {
+                            Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => {
+                                parse_openai_models_response(&bytes)
+                            }
+                            _ => None,
+                        };
+                        if let Some(models) = valid_models {
+                            DiscoveredBackend {
+                                name,
+                                endpoint: ep,
+                                online: true,
+                                models,
+                                latency_ms: t0.elapsed().as_millis() as u64,
+                            }
+                        } else {
+                            DiscoveredBackend {
+                                name,
+                                endpoint: ep,
+                                online: false,
+                                models: vec![],
+                                latency_ms: t0.elapsed().as_millis() as u64,
+                            }
                         }
                     }
                     _ => DiscoveredBackend {
@@ -516,6 +533,77 @@ impl LocalEngineManager {
         self.ensure_ready_scoped(cfg, false).await
     }
 
+    /// P1 WDDM Mutual VRAM Exclusion: before dispatching to Magnitude (`:10100/inference/v1`) on
+    /// GPUs with <= 16 GB VRAM (or unknown VRAM), stop Equinox's managed `llama-server` AND evict
+    /// resident Ollama models via `POST /api/generate { model, keep_alive: 0 }` so Windows WDDM
+    /// never triggers PCIe thrashing (`45 t/s -> 2 t/s`)!
+    async fn evict_ollama_models_at(&self, ollama_base: &str) -> usize {
+        let base = ollama_base.trim_end_matches('/');
+        let client = Client::builder()
+            .timeout(Duration::from_millis(1200))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| self.loopback_client.clone());
+        let Ok(resp) = client.get(format!("{base}/api/ps")).send().await else {
+            return 0;
+        };
+        if !resp.status().is_success() {
+            return 0;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let loaded: Vec<String> = body
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("name")
+                            .or_else(|| item.get("model"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut evicted = 0usize;
+        for model_name in loaded {
+            let res = client
+                .post(format!("{base}/api/generate"))
+                .json(&json!({ "model": model_name, "keep_alive": 0 }))
+                .send()
+                .await;
+            if res.map(|r| r.status().is_success()).unwrap_or(false) {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    async fn enforce_wddm_vram_exclusion_for_magnitude(&self) {
+        let vram_mb = crate::config::detect_hardware()
+            .gpu
+            .map(|g| g.vram_total_mb);
+        // Apply mutual exclusion on <= 16 GB GPUs (16,384 MiB + small driver rounding) or unknown VRAM.
+        if vram_mb.map(|v| v > 17_408).unwrap_or(false) {
+            return;
+        }
+        let stopped_llama = self.unload_managed().await.unwrap_or(false);
+        let evicted_ollama = self.evict_ollama_models_at("http://127.0.0.1:11434").await;
+        if stopped_llama || evicted_ollama > 0 {
+            tracing::info!(
+                stopped_llama,
+                evicted_ollama,
+                vram_mb = ?vram_mb,
+                "WDDM Mutual VRAM Exclusion: freed resident local GPU weights before dispatching to Magnitude"
+            );
+        }
+    }
+
     async fn ensure_ready_scoped(
         &self,
         cfg: &LocalEngineConfig,
@@ -530,26 +618,37 @@ impl LocalEngineManager {
         let backends = self.probe_backends_filtered(cfg, require_loopback).await;
         let norm_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
         let wants_ollama = norm_ep.contains(":11434") && cfg.mode != "managed_llama_server";
+        let wants_magnitude = LocalEngineConfig::is_magnitude_endpoint(&norm_ep);
 
-        // Prefer configured endpoint if online (or discovered Ollama :11434/v1 when wants_ollama)
+        // Prefer configured endpoint if online (or discovered Ollama/Magnitude when explicitly targeted)
         if let Some(b) = backends
             .iter()
             .find(|b| b.name == "configured" && b.online)
             .or_else(|| {
                 if wants_ollama {
                     backends.iter().find(|b| b.name == "ollama" && b.online)
+                } else if wants_magnitude {
+                    backends.iter().find(|b| b.name == "magnitude" && b.online)
                 } else {
                     None
                 }
             })
         {
-            let model = pick_preferred_model(&b.models, &cfg.model);
+            let model = pick_preferred_model_for_endpoint(&b.models, &cfg.model, &b.endpoint);
             let mut st = self.inner.write().await;
             st.last_used = Some(Instant::now());
             st.status = "ready".to_string();
             st.active_endpoint = b.endpoint.clone();
             st.active_model = model.clone();
             return Ok((b.endpoint.clone(), model));
+        }
+
+        // If user explicitly targeted Magnitude (:10100/inference/v1) and it is offline, fail cleanly
+        // without silently hijacking `:10100` with managed llama-server!
+        if wants_magnitude {
+            return Err(anyhow!(
+                "Magnitude ({norm_ep}) está offline. Inicie o daemon do Magnitude (`magnitude serve`) ou conclua esta fatia na faixa rápida / frontier."
+            ));
         }
 
         // If user selected Ollama (:11434), auto-start Ollama on demand instead of hijacking :11434 with llama-server!
@@ -561,7 +660,7 @@ impl LocalEngineManager {
                     .find(|b| b.name == "configured" && b.online)
                     .or_else(|| re_probed.iter().find(|b| b.name == "ollama" && b.online))
                 {
-                    let model = pick_preferred_model(&b.models, &cfg.model);
+                    let model = pick_preferred_model_for_endpoint(&b.models, &cfg.model, &b.endpoint);
                     let mut st = self.inner.write().await;
                     st.last_used = Some(Instant::now());
                     st.status = "ready".to_string();
@@ -576,7 +675,7 @@ impl LocalEngineManager {
             ));
         }
 
-        // If managed model_path is configured (and endpoint is not Ollama :11434), start llama-server on demand
+        // If managed model_path is configured (and endpoint is not Ollama/Magnitude), start llama-server on demand
         if (cfg.mode == "managed_llama_server" || cfg.mode == "auto")
             && cfg
                 .model_path
@@ -590,10 +689,10 @@ impl LocalEngineManager {
             }
         }
 
-        // Fallback to any discovered local OpenAI-compatible engine (LM Studio, llama-server, Ollama)
+        // Fallback to any discovered local OpenAI-compatible engine (Magnitude, LM Studio, llama-server, Ollama)
         if cfg.mode == "auto" {
             if let Some(b) = backends.into_iter().find(|b| b.online) {
-                let model = pick_preferred_model(&b.models, &cfg.model);
+                let model = pick_preferred_model_for_endpoint(&b.models, &cfg.model, &b.endpoint);
                 let mut st = self.inner.write().await;
                 st.last_used = Some(Instant::now());
                 st.status = "ready".to_string();
@@ -604,7 +703,7 @@ impl LocalEngineManager {
         }
 
         Err(anyhow!(
-            "No local LLM engine reachable (probed {}, :8080, :1234, :11434). Start Ollama / llama-server / LM Studio or finish this slice directly in frontier.",
+            "No local LLM engine reachable (probed {}, :10100/inference/v1 Magnitude, :8080, :1234, :11434). Start Ollama / Magnitude / llama-server / LM Studio or finish this slice directly in frontier.",
             cfg.endpoint
         ))
     }
@@ -653,7 +752,11 @@ impl LocalEngineManager {
             ));
         }
         let managed_llama_active = self.inner.read().await.managed.is_some();
-        let is_ollama = endpoint.contains(":11434") && !managed_llama_active;
+        let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&endpoint);
+        if is_magnitude {
+            self.enforce_wddm_vram_exclusion_for_magnitude().await;
+        }
+        let is_ollama = endpoint.contains(":11434") && !managed_llama_active && !is_magnitude;
 
         let primary = self
             .chat_once(
@@ -998,6 +1101,43 @@ fn pick_fast_vram_fallback(available: &[String], failed_model: &str) -> Option<S
     None
 }
 
+/// P0 Strict OpenAI `/models` JSON schema validator:
+/// Requires a JSON object with a `"data"` array where EVERY entry is an object containing a
+/// non-empty string `"id"`. Rejects HTML pages, plain text, empty `{}` objects, or non-OpenAI
+/// payloads so unrelated local servers on `:10100` / `:8080` / `:1234` cannot spoof discovery!
+pub fn parse_openai_models_response(bytes: &[u8]) -> Option<Vec<String>> {
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    let arr = body.as_object()?.get("data")?.as_array()?;
+    let mut models = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .as_object()?
+            .get("id")?
+            .as_str()?
+            .trim();
+        if id.is_empty() {
+            return None;
+        }
+        models.push(id.to_string());
+    }
+    Some(models)
+}
+
+fn pick_preferred_model_for_endpoint(available: &[String], configured: &str, endpoint: &str) -> String {
+    let want = configured.trim();
+    if LocalEngineConfig::is_magnitude_endpoint(endpoint) && !want.is_empty() {
+        // Magnitude requires exact model `id` and lazy-loads on first inference request; if listed,
+        // match exact id (case-insensitive), otherwise preserve `configured` verbatim when empty list.
+        if let Some(exact) = available.iter().find(|m| m.eq_ignore_ascii_case(want)) {
+            return exact.clone();
+        }
+        if available.is_empty() {
+            return want.to_string();
+        }
+    }
+    pick_preferred_model(available, configured)
+}
+
 fn pick_preferred_model(available: &[String], configured: &str) -> String {
     let want = configured.trim();
     if !want.is_empty() {
@@ -1162,5 +1302,140 @@ mod tests {
             "Expected redirect block error, got: {err}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn strict_openai_models_schema_rejects_html_and_malformed_payloads() {
+        assert_eq!(
+            parse_openai_models_response(br#"{"object":"list","data":[{"id":"qwen3-coder-30b-a3b"}]}"#),
+            Some(vec!["qwen3-coder-30b-a3b".to_string()])
+        );
+        assert_eq!(
+            parse_openai_models_response(br#"{"object":"list","data":[]}"#),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_openai_models_response(b"<!doctype html><html><body>Not OpenAI</body></html>"),
+            None
+        );
+        assert_eq!(parse_openai_models_response(b"{}"), None);
+        assert_eq!(parse_openai_models_response(br#"{"data":["not-an-object"]}"#), None);
+        assert_eq!(parse_openai_models_response(br#"{"data":[{"id":"   "}]}"#), None);
+    }
+
+    #[tokio::test]
+    async fn magnitude_p0_p1_contract_discovery_chat_and_wddm_eviction() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Mock invalid non-OpenAI HTML 200 OK server MUST fail strict `/models` discovery!
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let bad_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let html = "<html><body>Random web app on port</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut bad_cfg = crate::config::EquinoxConfig::default().local_engine;
+        bad_cfg.endpoint = format!("http://{}/inference/v1", bad_addr);
+        bad_cfg.mode = "external".into();
+        let bad_mgr = LocalEngineManager::new(&bad_cfg);
+        let bad_backends = bad_mgr.probe_backends(&bad_cfg).await;
+        let bad_hit = bad_backends.iter().find(|b| b.name == "configured").unwrap();
+        assert!(!bad_hit.online, "P0: 200 OK HTML MUST be rejected as offline by strict `/models` schema!");
+        bad_srv.abort();
+
+        // 2) Mock Magnitude `/inference/v1` server + Mock Ollama `/api/ps` & `/api/generate` (`keep_alive: 0`)!
+        let mag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mag_addr = mag_listener.local_addr().unwrap();
+        let mag_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mag_paths_c = mag_paths.clone();
+        let mag_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = mag_listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    mag_paths_c.lock().unwrap().push(first_line.clone());
+                    let body = if first_line.starts_with("GET /inference/v1/models") {
+                        r#"{"object":"list","data":[{"id":"qwen3-coder-30b-a3b"}]}"#
+                    } else {
+                        r#"{"id":"cmpl_mag_1","model":"qwen3-coder-30b-a3b","choices":[{"message":{"role":"assistant","content":"Magnitude OK"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        let ollama_evictions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ollama_evictions_c = ollama_evictions.clone();
+        let ollama_srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut sock, _)) = ollama_listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let body = if first_line.starts_with("GET /api/ps") {
+                        r#"{"models":[{"name":"granite4:tiny-h","size":4000000000,"size_vram":4000000000}]}"#
+                    } else {
+                        ollama_evictions_c.lock().unwrap().push(req.clone());
+                        r#"{"done":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        // Verify WDDM Ollama eviction sends `keep_alive: 0` for resident model!
+        let mut mag_cfg = crate::config::EquinoxConfig::default().local_engine;
+        mag_cfg.endpoint = format!("http://{}/inference/v1", mag_addr);
+        mag_cfg.model = "qwen3-coder-30b-a3b".into();
+        mag_cfg.mode = "external".into();
+        let mag_mgr = LocalEngineManager::new(&mag_cfg);
+        let evicted = mag_mgr
+            .evict_ollama_models_at(&format!("http://{}", ollama_addr))
+            .await;
+        assert_eq!(evicted, 1, "P1 WDDM: Must evict resident Ollama model before Magnitude dispatch!");
+        {
+            let evs = ollama_evictions.lock().unwrap();
+            assert_eq!(evs.len(), 1);
+            assert!(evs[0].contains("granite4:tiny-h") && evs[0].contains("\"keep_alive\":0"));
+        }
+
+        // Verify Magnitude `/inference/v1/models` discovery + `/inference/v1/chat/completions`!
+        let msgs = vec![json!({"role": "user", "content": "ping"})];
+        let completion = mag_mgr.chat_loopback_only(&mag_cfg, &msgs, None, 0.1, 32).await.unwrap();
+        assert_eq!(completion.content, "Magnitude OK");
+        assert_eq!(completion.model, "qwen3-coder-30b-a3b");
+        {
+            let paths = mag_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p.starts_with("GET /inference/v1/models")));
+            assert!(paths.iter().any(|p| p.starts_with("POST /inference/v1/chat/completions")));
+        }
+
+        mag_srv.abort();
+        ollama_srv.abort();
     }
 }

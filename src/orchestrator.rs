@@ -1167,11 +1167,51 @@ fn parse_json(raw: &str) -> Option<Value> {
 
 /// Used by `brain::build_compact_digest` so any AI calling `equinox_get_context`
 /// immediately sees active unread Agent Inbox notes and File Leases!
+#[allow(dead_code)]
 pub fn build_orchestrator_context_snippet(db: &Db, caller_provider: &str) -> String {
-    let unread = db
-        .list_agent_messages(Some(caller_provider), true, 4)
+    build_orchestrator_context_snippet_for_repo(db, caller_provider, None)
+}
+
+fn repo_matches_filter(candidate: &str, filter_raw: &str) -> bool {
+    let f_norm = crate::config::normalize_raw_dir_identity(filter_raw);
+    let c_norm = crate::config::normalize_raw_dir_identity(candidate);
+    if !f_norm.is_empty() && !c_norm.is_empty() && f_norm == c_norm {
+        return true;
+    }
+    let f_base = std::path::Path::new(filter_raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filter_raw)
+        .trim()
+        .to_ascii_lowercase();
+    let c_clean = candidate.trim().to_ascii_lowercase();
+    !f_base.is_empty() && (c_clean == f_base || c_clean.ends_with(&format!("/{f_base}")) || c_clean.ends_with(&format!("\\{f_base}")))
+}
+
+/// Repo-scoped orchestrator context snippet: when `repo_filter` is `Some(path)`, ONLY includes
+/// File Leases for that repository (and for `local` workers, only unread messages matching that
+/// project or `"global"`), keeping the local worker's compact system prompt noise-free!
+pub fn build_orchestrator_context_snippet_for_repo(
+    db: &Db,
+    caller_provider: &str,
+    repo_filter: Option<&str>,
+) -> String {
+    let filter_trimmed = repo_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut unread = db
+        .list_agent_messages(Some(caller_provider), true, 8)
         .unwrap_or_default();
-    let leases = db.list_active_leases(None).unwrap_or_default();
+    if let Some(rf) = filter_trimmed {
+        if caller_provider.eq_ignore_ascii_case("local") {
+            unread.retain(|m| {
+                m.project.eq_ignore_ascii_case("global") || repo_matches_filter(&m.project, rf)
+            });
+        }
+    }
+    unread.truncate(4);
+    let mut leases = db.list_active_leases(None).unwrap_or_default();
+    if let Some(rf) = filter_trimmed {
+        leases.retain(|l| repo_matches_filter(&l.repo_path, rf));
+    }
     if unread.is_empty() && leases.is_empty() {
         return String::new();
     }
@@ -1248,6 +1288,25 @@ mod tests {
             },
         )
         .unwrap();
+
+        // Repo-scoped context snippet MUST exclude leases from unrelated repositories!
+        let _ = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: "D:/Dev/games/Hearthbar".into(),
+                files: vec!["scenes/city.gd".into()],
+                literal_files: vec![],
+                holder_provider: "codex".into(),
+                holder_session: Some("hb1".into()),
+                reason: Some("Godot map".into()),
+                ttl_mins: Some(15),
+            },
+        )
+        .unwrap();
+        let eq_snip = build_orchestrator_context_snippet_for_repo(&db, "local", Some("D:/Projects/Equinox"));
+        assert!(eq_snip.contains("src/api.rs"), "Matching repo lease MUST be included!");
+        assert!(!eq_snip.contains("scenes/city.gd"), "Unrelated Hearthbar lease MUST be filtered out!");
         assert_eq!(r2.conflicts.len(), 1);
         assert_eq!(r2.conflicts[0].held_by_provider, "claude");
         assert_eq!(r2.acquired.len(), 1);
@@ -1426,8 +1485,28 @@ pub struct RecentLocalJob {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MagnitudeTopologyStatus {
+    pub installed: bool,
+    pub online: bool,
+    pub endpoint: String,
+    pub dashboard_url: String,
+    pub models_count: usize,
+    pub models: Vec<String>,
+    pub coder_lane_active: bool,
+    pub tier_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalGpuTopologyNode {
     pub model: String,
+    #[serde(default)]
+    pub coder_model: Option<String>,
+    #[serde(default)]
+    pub dual_lane_active: bool,
+    #[serde(default)]
+    pub model_placement: crate::config::ModelPlacement,
+    #[serde(default)]
+    pub magnitude: Option<MagnitudeTopologyStatus>,
     pub engine_status: String,
     pub busy: bool,
     pub arena_running: bool,
@@ -1973,6 +2052,37 @@ pub async fn build_live_topology_snapshot_with_epoch(
         "GPU Local".into()
     };
 
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let coder_model_opt = if cfg.local_engine.is_dual_lane_active() {
+        Some(coder_cfg.model.clone())
+    } else {
+        None
+    };
+    let model_placement = cfg.estimated_model_placement(queue.vram_total_mb);
+    let mag_backend = eng_st.discovered_backends.iter().find(|b| {
+        b.name == "magnitude" || crate::config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
+    });
+    let mag_online = mag_backend.map(|b| b.online).unwrap_or(false);
+    let mag_installed = crate::setup::is_magnitude_binary_installed();
+    let mag_coder_active = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
+    let mag_hw = if mag_installed || mag_online {
+        crate::config::probe_magnitude_hardware_cached()
+    } else {
+        None
+    };
+    let magnitude_status = Some(MagnitudeTopologyStatus {
+        installed: mag_installed,
+        online: mag_online,
+        endpoint: mag_backend
+            .map(|b| b.endpoint.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string()),
+        dashboard_url: "http://127.0.0.1:10100".to_string(),
+        models_count: mag_backend.map(|b| b.models.len()).unwrap_or(0),
+        models: mag_backend.map(|b| b.models.clone()).unwrap_or_default(),
+        coder_lane_active: mag_coder_active,
+        tier_summary: mag_hw.map(|h| h.tier_summary),
+    });
+
     let active_economy = crate::active_economy::get_status(cfg);
     let running_count = running_jobs.len().max(queue.running_count);
     let queued_count = queued_jobs.len().max(queue.queued_count);
@@ -1992,6 +2102,10 @@ pub async fn build_live_topology_snapshot_with_epoch(
         },
         local_gpu: LocalGpuTopologyNode {
             model: model_name,
+            coder_model: coder_model_opt,
+            dual_lane_active: cfg.local_engine.is_dual_lane_active(),
+            model_placement,
+            magnitude: magnitude_status,
             engine_status: eng_st.status,
             busy,
             arena_running: arena_prog.running,

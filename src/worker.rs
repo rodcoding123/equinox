@@ -343,8 +343,9 @@ async fn acquire_local_queue_slot(
             if deficit_mb > 2048 || waited_checks >= 6 {
                 let advice = if spill_mb > 0 {
                     format!(
-                        "O modelo atual `{}` é híbrido (usa ~{:.1} GB de RAM além da GPU). Troque em Minhas IAs para um modelo 100% VRAM (Qwen 3.5 9B ou GPT-OSS 20B) para rodar sem consumir RAM, ou conclua esta fatia direto.",
-                        cfg.local_engine.model,
+                        "O modelo atual `{}` é híbrido ({} · usa ~{:.1} GB de RAM além da GPU). Troque em Minhas IAs para um modelo 100% VRAM (Qwen 3.5 9B ou GPT-OSS 20B) ou feche processos pesados, ou conclua esta fatia direto.",
+                        cfg.local_engine.coder_model_name(),
+                        cfg.estimated_model_placement(vram_total).label_pt(),
                         spill_mb as f64 / 1024.0
                     )
                 } else {
@@ -796,7 +797,7 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         summary: None,
         error: None,
         local_model: if target_engine == "local" {
-            cfg.local_engine.model.clone()
+            cfg.local_engine.coder_model_name().to_string()
         } else {
             format!("peer:{target_engine}")
         },
@@ -1031,9 +1032,16 @@ pub async fn execute_work_order(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("global");
-    let digest = brain::build_compact_digest(&db, Some(scope), "local", 2400)
-        .map(|d| d.markdown)
-        .unwrap_or_default();
+    let repo_filter_str = effective_repo_root.to_string_lossy().to_string();
+    let digest = brain::build_compact_digest_for_repo(
+        &db,
+        Some(scope),
+        Some(&repo_filter_str),
+        "local",
+        2400,
+    )
+    .map(|d| d.markdown)
+    .unwrap_or_default();
 
     let system_prompt = format!(
         r#"You are the Equinox Local Execution Harness (Harness² Worker).
@@ -1263,8 +1271,8 @@ Rules:
             let trimmed = resp.content.trim();
             let lower = trimmed.to_ascii_lowercase();
             let is_repeat_loop = is_degenerate_repetition(trimmed);
-            let verify_currently_failing =
-                last_verify_passed == Some(false) || last_optional_verify_passed == Some(false);
+            let verify_currently_failing = !edited_since_verify
+                && (last_verify_passed == Some(false) || last_optional_verify_passed == Some(false));
             let looks_mid_task = !trimmed.is_empty()
                 && trimmed.len() < 260
                 && (trimmed.ends_with(':')
@@ -1279,7 +1287,7 @@ Rules:
             // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop (own budget — L16-01!) OR prose-only turn while verification is failing!
             let can_nudge_repeat = is_repeat_loop && nudged_repeat_loop_count < 2;
             let can_nudge_other = !is_repeat_loop
-                && (touched_files.is_empty() || verify_currently_failing)
+                && (touched_files.is_empty() || verify_currently_failing || unverified_edits)
                 && nudged_empty_turn_count < 2;
             if (can_nudge_repeat || can_nudge_other)
                 && step < wo.max_steps
@@ -1291,15 +1299,25 @@ Rules:
                     nudged_empty_turn_count += 1;
                 }
                 let nudge_msg = if is_repeat_loop {
-                    let err_tail = last_verify_output
-                        .as_deref()
-                        .map(|o| truncate(o.trim(), 450))
-                        .unwrap_or_default();
+                    let err_tail = if edited_since_verify {
+                        String::new()
+                    } else {
+                        last_verify_output
+                            .as_deref()
+                            .map(|o| truncate(o.trim(), 450))
+                            .unwrap_or_default()
+                    };
                     format!(
-                        "Your previous reply got stuck repeating thoughts without emitting a tool call. STOP writing THOUGHT prose. Call `read_file` or `write_file`/`patch_file` RIGHT NOW to fix {}, then call `run_verify`.{}",
-                        files_hint_str,
+                        "Your previous reply got stuck repeating thoughts without emitting a tool call. STOP writing THOUGHT prose. {} {}",
+                        if unverified_edits {
+                            "You have unverified edits — call `run_verify` NOW to confirm your latest changes.".to_string()
+                        } else {
+                            format!("Call `read_file` or `write_file`/`patch_file` RIGHT NOW to fix {files_hint_str}, then call `run_verify`.")
+                        },
                         if err_tail.is_empty() { String::new() } else { format!("\nLast verify output:\n{err_tail}") }
                     )
+                } else if unverified_edits {
+                    "You have unverified edits — call `run_verify` NOW to confirm your latest changes before concluding.".to_string()
                 } else if verify_currently_failing {
                     let err_tail = last_verify_output
                         .as_deref()
@@ -1565,6 +1583,7 @@ Rules:
             }
             if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
                 edited_since_verify = true;
+                last_verify_output = None;
                 last_verify_failure_category = None;
                 last_verified_patch_sha = None;
                 in_place_verify_digest = None;
@@ -1661,9 +1680,39 @@ Rules:
                     }));
                     continue;
                 }
+                // Unverified Edits Gate: if the worker edited files after the last verify run,
+                // ask it to run `run_verify` NOW instead of feeding stale pre-edit failure output!
+                if edited_since_verify
+                    && wo.verify_cmd.is_some()
+                    && nudged_verify_repair_count < 2
+                    && step < wo.max_steps
+                    && rem_secs >= 20
+                {
+                    nudged_verify_repair_count += 1;
+                    let warn = format!(
+                        "FINISH REJECTED (Unverified Edits — attempt {}/2, {} steps left): You have unverified edits — call `run_verify` NOW to confirm your latest changes before calling `finish`.",
+                        nudged_verify_repair_count,
+                        wo.max_steps.saturating_sub(step)
+                    );
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        step,
+                        "guard",
+                        Some("unverified_edits_gate"),
+                        "Required run_verify after latest edits",
+                        &warn,
+                        0,
+                    );
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": warn
+                    }));
+                    continue;
+                }
                 // Cycle 15 Self-Repair Gate: Reject premature finish while verification is failing (official or optional)
-                let verify_failed =
-                    last_verify_passed == Some(false) || last_optional_verify_passed == Some(false);
+                let verify_failed = !edited_since_verify
+                    && (last_verify_passed == Some(false) || last_optional_verify_passed == Some(false));
                 if verify_failed
                     && nudged_verify_repair_count < 2
                     && step < wo.max_steps

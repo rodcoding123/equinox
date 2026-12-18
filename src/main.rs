@@ -237,6 +237,9 @@ enum Commands {
         /// Apply MCP connections (default without --apply is a safe dry-run preview)
         #[arg(long)]
         apply: bool,
+        /// Optional local engine preset (`auto` | `ollama` | `magnitude`) — never auto-runs remote shell installers
+        #[arg(long)]
+        local_engine: Option<String>,
     },
     /// Cleanly remove Equinox MCP entries and optionally restore pre-Equinox config backups
     Uninstall {
@@ -290,8 +293,12 @@ async fn main() -> Result<()> {
         let code = filter::run_filter_cli(&provider, &cmd);
         std::process::exit(code);
     }
-    if let Some(Commands::Onboard { apply: false }) = cli.command {
-        let report = setup::run_onboard_dry_run_cli()?;
+    if let Some(Commands::Onboard {
+        apply: false,
+        ref local_engine,
+    }) = cli.command
+    {
+        let report = setup::run_onboard_dry_run_cli(local_engine.as_deref())?;
         println!("{report}");
         return Ok(());
     }
@@ -916,10 +923,14 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Onboard { apply } => {
+        Commands::Onboard {
+            apply,
+            local_engine,
+        } => {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let (tx, _) = broadcast::channel::<String>(8);
-            let report = setup::run_onboard_cli(&db, &cfg, &tx, apply).await?;
+            let report =
+                setup::run_onboard_cli(&db, &mut cfg, &tx, apply, local_engine.as_deref()).await?;
             println!("{report}");
         }
         Commands::Uninstall { restore } => {

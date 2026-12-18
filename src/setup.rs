@@ -52,10 +52,150 @@ pub struct SetupStatus {
     pub ollama_models: Vec<String>,
     pub lmstudio_installed: bool,
     pub llama_server_installed: bool,
+    #[serde(default)]
+    pub magnitude_installed: bool,
+    #[serde(default)]
+    pub magnitude_online: bool,
+    #[serde(default)]
+    pub magnitude_endpoint: String,
+    #[serde(default)]
+    pub magnitude_models: Vec<String>,
+    #[serde(default)]
+    pub magnitude_hardware: Option<config::MagnitudeHardwareSnapshot>,
+    #[serde(default)]
+    pub coder_model: Option<String>,
+    #[serde(default)]
+    pub coder_endpoint: Option<String>,
+    #[serde(default)]
+    pub coder_backend: Option<String>,
+    #[serde(default)]
+    pub dual_lane_active: bool,
+    #[serde(default)]
+    pub model_placement: config::ModelPlacement,
+    #[serde(default)]
+    pub privacy_note_magnitude_pt: String,
+    #[serde(default)]
+    pub privacy_note_magnitude_en: String,
     pub local_ready: bool,
     pub active_local_model: String,
     pub active_local_endpoint: String,
     pub install_job: InstallJobState,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DualLaneConfigReq {
+    #[serde(default)]
+    pub primary_endpoint: Option<String>,
+    #[serde(default)]
+    pub primary_model: Option<String>,
+    #[serde(default)]
+    pub coder_model: Option<String>,
+    #[serde(default)]
+    pub coder_endpoint: Option<String>,
+    #[serde(default)]
+    pub coder_backend: Option<String>,
+    #[serde(default)]
+    pub clear_coder_lane: bool,
+}
+
+pub const MAGNITUDE_PRIVACY_NOTE_PT: &str =
+    "Transparência: o Magnitude executa um check horário com install ID e perfil de hardware. Para operação 100% offline sem telemetria, mantenha Ollama ou llama-server.";
+pub const MAGNITUDE_PRIVACY_NOTE_EN: &str =
+    "Transparency: Magnitude sends an hourly install-ID & hardware check. For 100% offline zero-telemetry inference, keep Ollama or llama-server.";
+
+fn validate_local_http_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(anyhow!(
+            "Endpoint inválido `{trimmed}` — use uma URL `http://` ou `https://`."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(anyhow!("Endpoint inválido `{trimmed}` — contém espaços ou caracteres de controle."));
+    }
+    Ok(EquinoxConfig::normalize_local_endpoint(trimmed, "external"))
+}
+
+pub async fn configure_dual_lane(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    req: DualLaneConfigReq,
+) -> Result<config::LocalEngineConfig> {
+    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep)?),
+        None => None,
+    };
+    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => Some(validate_local_http_endpoint(ep)?),
+        None => None,
+    };
+    let norm_coder_backend = req
+        .coder_backend
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref b) = norm_coder_backend {
+        if !matches!(b.as_str(), "ollama" | "magnitude" | "llama-server" | "lm-studio" | "custom") {
+            return Err(anyhow!(
+                "Backend coder inválido `{b}` — use `ollama`, `magnitude`, `llama-server`, `lm-studio` ou `custom`."
+            ));
+        }
+    }
+
+    let saved = {
+        let mut cfg = cfg_lock.write().await;
+        cfg.mutate_locked(|c| {
+            if let Some(ref ep) = norm_primary_ep {
+                c.local_engine.endpoint = ep.clone();
+                if config::LocalEngineConfig::is_magnitude_endpoint(ep) {
+                    c.local_engine.mode = "external".to_string();
+                } else if ep.contains(":11434") && c.local_engine.mode == "managed_llama_server" {
+                    c.local_engine.mode = "auto".to_string();
+                }
+            }
+            if let Some(ref pm) = req.primary_model {
+                let t = pm.trim();
+                if !t.is_empty() {
+                    c.local_engine.model = t.to_string();
+                }
+            }
+            if req.clear_coder_lane {
+                c.local_engine.coder_model = None;
+                c.local_engine.coder_endpoint = None;
+                c.local_engine.coder_backend = None;
+            } else {
+                if let Some(ref cm) = req.coder_model {
+                    let t = cm.trim();
+                    c.local_engine.coder_model = if t.is_empty() { None } else { Some(t.to_string()) };
+                }
+                if let Some(ref cep) = norm_coder_ep {
+                    c.local_engine.coder_endpoint = Some(cep.clone());
+                } else if norm_coder_backend.as_deref() == Some("magnitude") {
+                    c.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".to_string());
+                } else if norm_coder_backend.as_deref() == Some("ollama") {
+                    c.local_engine.coder_endpoint = Some("http://127.0.0.1:11434/v1".to_string());
+                }
+                if norm_coder_backend.is_some() {
+                    c.local_engine.coder_backend = norm_coder_backend.clone();
+                } else if let Some(ref cep) = c.local_engine.coder_endpoint {
+                    c.local_engine.coder_backend = Some(
+                        config::LocalEngineConfig::backend_kind_for_endpoint(cep, "external").to_string(),
+                    );
+                }
+            }
+            Ok(c.local_engine.clone())
+        })?
+    };
+
+    let _ = engine.status(&saved).await;
+    crate::warm_cache::evict_prefix("setup");
+    crate::warm_cache::evict_prefix("topology");
+    crate::warm_cache::evict_prefix("adaptive");
+    crate::warm_cache::evict_prefix("models");
+    let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
+    Ok(saved)
 }
 
 pub async fn get_setup_status(
@@ -102,6 +242,23 @@ pub async fn get_setup_status(
         .unwrap_or(false);
 
     let (hooks_installed, hooks_providers) = check_hooks_status();
+    let magnitude_installed = which_binary("magnitude").is_some();
+    let mag_backend = eng_status.discovered_backends.iter().find(|b| {
+        b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
+    });
+    let magnitude_online = mag_backend.map(|b| b.online).unwrap_or(false);
+    let magnitude_endpoint = mag_backend
+        .map(|b| b.endpoint.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
+    let magnitude_models = mag_backend.map(|b| b.models.clone()).unwrap_or_default();
+    let magnitude_hardware = if magnitude_installed || magnitude_online {
+        config::probe_magnitude_hardware_cached()
+    } else {
+        None
+    };
+    let hw_now = config::detect_hardware();
+    let vram_total_mb = hw_now.gpu.as_ref().map(|g| g.vram_total_mb);
+    let model_placement = cfg.estimated_model_placement(vram_total_mb);
 
     SetupStatus {
         claude_installed: which_binary(&cfg.providers.claude_bin).is_some(),
@@ -122,6 +279,18 @@ pub async fn get_setup_status(
         ollama_models,
         lmstudio_installed: which_binary("lms").is_some(),
         llama_server_installed: find_llama_server_bin(cfg).is_some(),
+        magnitude_installed,
+        magnitude_online,
+        magnitude_endpoint,
+        magnitude_models,
+        magnitude_hardware,
+        coder_model: cfg.local_engine.coder_model.clone(),
+        coder_endpoint: cfg.local_engine.coder_endpoint.clone(),
+        coder_backend: cfg.local_engine.coder_backend.clone(),
+        dual_lane_active: cfg.local_engine.is_dual_lane_active(),
+        model_placement,
+        privacy_note_magnitude_pt: MAGNITUDE_PRIVACY_NOTE_PT.to_string(),
+        privacy_note_magnitude_en: MAGNITUDE_PRIVACY_NOTE_EN.to_string(),
         local_ready: eng_status.status == "ready",
         active_local_model: eng_status.active_model,
         active_local_endpoint: eng_status.active_endpoint,
@@ -348,6 +517,10 @@ pub fn has_qwen4_fable_files() -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_magnitude_binary_installed() -> bool {
+    which_binary("magnitude").is_some()
+}
+
 pub async fn recommend_catalog(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -357,24 +530,38 @@ pub async fn recommend_catalog(
 ) -> catalog::CatalogResponse {
     let hw = config::detect_hardware();
     let eng_st = engine.status(&cfg.local_engine).await;
-    let ollama_models = if which_binary("ollama").is_some() {
+    let mut installed_models = if which_binary("ollama").is_some() {
         detect_ollama_models().await
     } else {
         vec![]
     };
+    if let Some(mag) = eng_st.discovered_backends.iter().find(|b| {
+        b.online && (b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
+    }) {
+        for m in &mag.models {
+            if !installed_models.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                installed_models.push(m.clone());
+            }
+        }
+    }
+    let active_display = if !cfg.local_engine.coder_model_name().is_empty() {
+        cfg.local_engine.coder_model_name().to_string()
+    } else {
+        eng_st.active_model.clone()
+    };
     let base = catalog::recommend_for_hardware(
         &hw,
         use_case,
-        &ollama_models,
-        &eng_st.active_model,
+        &installed_models,
+        &active_display,
         has_qwen4_fable_files(),
     );
     crate::model_intel::enrich_catalog_response(
         db,
         cfg,
         base,
-        &ollama_models,
-        &eng_st.active_model,
+        &installed_models,
+        &active_display,
         force_refresh,
     )
     .await
@@ -502,6 +689,61 @@ pub async fn install_or_activate_model(
             benchmarks: vec![],
         }
     };
+
+    // P1/P3: Magnitude catalog models wire cleanly into the Dual-Lane Coder route (`:10100/inference/v1`)
+    // preserving the fast VRAM primary model, and NEVER execute `ollama pull` or remote shell pipes!
+    if spec.install_method == "magnitude" {
+        let saved = configure_dual_lane(
+            &cfg_lock,
+            &engine,
+            &tx,
+            DualLaneConfigReq {
+                primary_endpoint: None,
+                primary_model: None,
+                coder_model: Some(spec.source_ref.clone()),
+                coder_endpoint: Some("http://127.0.0.1:10100/inference/v1".to_string()),
+                coder_backend: Some("magnitude".to_string()),
+                clear_coder_lane: false,
+            },
+        )
+        .await?;
+        let eng_st = engine.status(&saved).await;
+        let mag_online = eng_st.discovered_backends.iter().any(|b| {
+            b.online && (b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
+        });
+        let msg = if mag_online {
+            format!(
+                "{} configurado na faixa Coder via Magnitude (:10100/inference/v1) com exclusão mútua de VRAM.",
+                spec.name
+            )
+        } else {
+            format!(
+                "{} configurado na faixa Coder via Magnitude (:10100/inference/v1). Inicie o daemon com `magnitude serve` (e baixe o modelo com `magnitude pull {}`).",
+                spec.name, spec.source_ref
+            )
+        };
+        let done = InstallJobState {
+            state: "done".to_string(),
+            percent: 100,
+            step: if mag_online {
+                "Faixa Coder Magnitude ativa!".to_string()
+            } else {
+                "Configurado (aguardando Magnitude)".to_string()
+            },
+            message: msg,
+        };
+        *job.write().await = done.clone();
+        let _ = db.log_event(
+            "engine",
+            "local",
+            &format!("Faixa Coder Magnitude: {}", spec.source_ref),
+            "Magnitude :10100/inference/v1",
+            0,
+            0,
+        );
+        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+        return Ok(done);
+    }
 
     if spec.install_method == "llama_server_qwen4" {
         // If Qwen4 Fable-5 files + llama-server are ALREADY installed on disk, just switch active config immediately!
@@ -3030,9 +3272,10 @@ foreach ($lnkPath in @($startMenu, $desktop)) {{
     }
 }
 
-/// 100% READ-ONLY Dry-Run Preview (`equinox onboard`):
+/// 100% READ-ONLY Dry-Run Preview (`equinox onboard [--local-engine auto|ollama|magnitude]`):
 /// Runs BEFORE initializing ~/.equinox/config.toml or SQLite, listing exact target files and surgical edits.
-pub fn run_onboard_dry_run_cli() -> Result<String> {
+/// Security: NEVER auto-executes remote shell installers (`irm | iex` / `curl | sh`).
+pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
     let hw = config::detect_hardware();
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
     let claude_ok = which_binary("claude").is_some()
@@ -3041,6 +3284,12 @@ pub fn run_onboard_dry_run_cli() -> Result<String> {
     let codex_ok = which_binary("codex").is_some() || home.join(".codex").exists();
     let agy_ok = which_binary("agy").is_some() || home.join(".gemini").join("antigravity").exists();
     let gemini_cli_ok = which_binary("gemini").is_some() || home.join(".gemini").join("settings.json").exists();
+    let ollama_ok = which_binary("ollama").is_some();
+    let mag_ok = which_binary("magnitude").is_some();
+    let engine_pref = local_engine
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
 
     let mut lines = vec![
         "=== EQUINOX ZERO-FRICTION ONBOARD (DRY-RUN READ-ONLY) ===".to_string(),
@@ -3050,15 +3299,27 @@ pub fn run_onboard_dry_run_cli() -> Result<String> {
             hw.ram_total_mb
         ),
         format!(
-            "Detected : Claude={} | Codex={} | Antigravity={} | GeminiCLI={}",
+            "Detected : Claude={} | Codex={} | Antigravity={} | GeminiCLI={} | Ollama={} | Magnitude={}",
             if claude_ok { "yes" } else { "no" },
             if codex_ok { "yes" } else { "no" },
             if agy_ok { "yes" } else { "no" },
-            if gemini_cli_ok { "yes" } else { "no" }
+            if gemini_cli_ok { "yes" } else { "no" },
+            if ollama_ok { "yes" } else { "no" },
+            if mag_ok { "yes" } else { "no" }
         ),
+        format!("Engine   : --local-engine {engine_pref}"),
         "Mode     : DRY-RUN PREVIEW (ZERO files created or modified — not even ~/.equinox/)".to_string(),
         "Planned surgical edits on `equinox onboard --apply`:".to_string(),
     ];
+    if engine_pref == "magnitude" {
+        lines.push("  • Local Engine   : configure coder lane -> Magnitude (`http://127.0.0.1:10100/inference/v1`, WDDM VRAM mutual exclusion enabled)".to_string());
+        lines.push(format!("  • Privacy Note   : {}", MAGNITUDE_PRIVACY_NOTE_EN));
+        if !mag_ok {
+            lines.push("  • Note           : `magnitude` CLI not on PATH — install manually from https://magnitude.dev (Equinox never auto-runs remote shell pipes).".to_string());
+        }
+    } else if engine_pref == "ollama" {
+        lines.push("  • Local Engine   : configure primary local engine -> Ollama (`http://127.0.0.1:11434/v1`, 100% offline zero-telemetry)".to_string());
+    }
     if claude_ok {
         lines.push(format!(
             "  • Claude Code    : add MCP `equinox` in {} (immutable backup -> *.equinox.orig.bak)",
@@ -3093,16 +3354,17 @@ pub fn run_onboard_dry_run_cli() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// Zero-Friction Safe Onboarding (`equinox onboard --apply`):
-/// Connects detected AI clients with write-once `.equinox.orig.bak` backups and exact rollback instructions.
+/// Zero-Friction Safe Onboarding (`equinox onboard --apply [--local-engine auto|ollama|magnitude]`):
+/// Connects detected AI clients with write-once `.equinox.orig.bak` backups and optional local engine wiring.
 pub async fn run_onboard_cli(
     db: &Db,
-    cfg: &EquinoxConfig,
+    cfg: &mut EquinoxConfig,
     tx: &broadcast::Sender<String>,
     apply: bool,
+    local_engine: Option<&str>,
 ) -> Result<String> {
     if !apply {
-        return run_onboard_dry_run_cli();
+        return run_onboard_dry_run_cli(local_engine);
     }
     let hw = config::detect_hardware();
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
@@ -3123,6 +3385,32 @@ pub async fn run_onboard_cli(
             hw.ram_total_mb
         ),
     ];
+
+    if let Some(pref_raw) = local_engine.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        match pref_raw.as_str() {
+            "magnitude" => {
+                cfg.mutate_locked(|c| {
+                    c.local_engine.coder_backend = Some("magnitude".to_string());
+                    c.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".to_string());
+                    Ok(())
+                })?;
+                lines.push("  ✓ local-engine: Dual-Lane coder routed to Magnitude (`http://127.0.0.1:10100/inference/v1`)".to_string());
+                lines.push(format!("  ℹ privacy: {}", MAGNITUDE_PRIVACY_NOTE_EN));
+            }
+            "ollama" => {
+                cfg.mutate_locked(|c| {
+                    c.local_engine.mode = "auto".to_string();
+                    c.local_engine.endpoint = "http://127.0.0.1:11434/v1".to_string();
+                    Ok(())
+                })?;
+                lines.push("  ✓ local-engine: primary engine set to Ollama (`http://127.0.0.1:11434/v1`, 100% offline)".to_string());
+            }
+            "auto" => {}
+            other => {
+                lines.push(format!("  ! local-engine: unrecognized `{other}` (expected auto | ollama | magnitude); keeping existing config"));
+            }
+        }
+    }
 
     let mut connected = Vec::new();
     for (name, present) in [("claude", claude_ok), ("codex", codex_ok), ("gemini", gemini_ok)] {

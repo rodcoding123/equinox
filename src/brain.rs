@@ -43,6 +43,19 @@ pub fn build_compact_digest(
     caller_provider: &str,
     max_chars: usize,
 ) -> Result<ContextDigest> {
+    build_compact_digest_for_repo(db, scope, None, caller_provider, max_chars)
+}
+
+/// Repo-scoped compact digest: when `repo_filter` is provided (e.g. by the local worker harness),
+/// active File Leases and local-worker unread inbox items are strictly filtered to the target repo
+/// so unrelated projects (like Hearthbar `.gd` leases) never pollute another repo's prompt budget!
+pub fn build_compact_digest_for_repo(
+    db: &Db,
+    scope: Option<&str>,
+    repo_filter: Option<&str>,
+    caller_provider: &str,
+    max_chars: usize,
+) -> Result<ContextDigest> {
     let effective_scope = scope
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -59,7 +72,11 @@ pub fn build_compact_digest(
 
     // Put live Unread Inbox + Active File Leases FIRST so max_chars truncation NEVER drops
     // cross-provider directives, Overwatch alerts, or active file locks!
-    let orch_snippet = crate::orchestrator::build_orchestrator_context_snippet(db, caller_provider);
+    let orch_snippet = crate::orchestrator::build_orchestrator_context_snippet_for_repo(
+        db,
+        caller_provider,
+        repo_filter,
+    );
     if !orch_snippet.is_empty() {
         md.push_str(orch_snippet.trim_start_matches('\n'));
         md.push('\n');

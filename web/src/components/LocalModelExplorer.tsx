@@ -621,14 +621,18 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
             )}
           </div>
 
-          {/* 2B. FOR YOU EXCLUSIVE: Ideal Local Duo + "Qual IA usar para quê" Squad Guide */}
+          {/* 2B. FOR YOU EXCLUSIVE: P3 3-Pick Local Recommendation (`Rápido` · `Equilibrado` · `Capacidade Máxima`) */}
           {useCase === 'for_you' && duo && (
             <div className="st-panel">
               <div className="st-row" style={{ background: 'var(--eq-canvas)', paddingTop: 10, paddingBottom: 10 }}>
                 <div>
                   <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
                     <Layers size={13} />
-                    <span>Dupla Local Recomendada para o seu Perfil</span>
+                    <span>
+                      {duo.max_capacity
+                        ? t('3 Faixas Recomendadas para o seu Hardware', '3 Recommended Tiers for Your Hardware')
+                        : t('Dupla Local Recomendada para o seu Perfil', 'Recommended Local Duo for Your Profile')}
+                    </span>
                   </div>
                   <div className="st-row-sub" style={{ marginTop: 1 }}>{duo.rationale_pt}</div>
                 </div>
@@ -636,60 +640,107 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: duo.heavy_hitter ? 'repeat(auto-fit, minmax(250px, 1fr))' : '1fr',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
                   gap: 10,
                   padding: 12,
                 }}
               >
-                {[duo.daily_driver, ...(duo.heavy_hitter ? [duo.heavy_hitter] : [])].map((pick, i) => (
-                  <div
-                    key={pick.id}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 10,
-                      border: pick.active ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
-                      background: 'var(--eq-surface)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                    }}
-                  >
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <span style={{ fontSize: 10.5, fontWeight: 600, color: i === 0 ? 'var(--eq-green)' : '#0066ff', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                          {pick.role_label_pt}
-                        </span>
-                        <span className={`eq-pill ${matchTone(pick.profile_match)}`} style={{ fontSize: 10.5 }}>
-                          Match {pick.profile_match}%
-                        </span>
+                {[
+                  duo.daily_driver,
+                  ...(duo.heavy_hitter ? [duo.heavy_hitter] : []),
+                  ...(duo.max_capacity ? [duo.max_capacity] : []),
+                ].map((pick, i) => {
+                  const isMag = pick.backend === 'magnitude';
+                  const placementTxt =
+                    pick.placement === 'vram_only'
+                      ? '100% VRAM'
+                      : pick.placement === 'vram_ram'
+                        ? 'VRAM + RAM'
+                        : pick.placement === 'vram_ram_nvme'
+                          ? 'VRAM + RAM + NVMe'
+                          : null;
+                  return (
+                    <div
+                      key={pick.id}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 10,
+                        border: pick.active ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
+                        background: 'var(--eq-surface)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: i === 0 ? 'var(--eq-green)' : i === 1 ? 'var(--eq-blue)' : '#7c3aed',
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.03em',
+                            }}
+                          >
+                            {pick.role_label_pt}
+                          </span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            {pick.verified_score != null && (
+                              <span className="eq-pill green" style={{ fontSize: 10 }}>
+                                {t('Verif.', 'Verif.')} {pick.verified_score}%
+                              </span>
+                            )}
+                            <span className={`eq-pill ${matchTone(pick.profile_match)}`} style={{ fontSize: 10.5 }}>
+                              Match {pick.profile_match}%
+                            </span>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 4 }}>
+                          {pick.name}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+                          {pick.backend && (
+                            <span className={`eq-pill ${isMag ? 'blue' : 'gray'}`} style={{ fontSize: 10, padding: '1px 6px' }}>
+                              {isMag ? 'Magnitude' : pick.backend === 'ollama' ? 'Ollama' : pick.backend}
+                            </span>
+                          )}
+                          {placementTxt && (
+                            <span className={`eq-pill ${pick.placement === 'vram_only' ? 'green' : 'gray'}`} style={{ fontSize: 10, padding: '1px 6px' }}>
+                              {placementTxt}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 5, lineHeight: 1.4 }}>
+                          {pick.why_pt}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 3 }}>
-                        {pick.name}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', marginTop: 2, lineHeight: 1.4 }}>
-                        {pick.why_pt}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                          {pick.size_gb.toFixed(1)} GB · {pick.fit_label}
+                        </span>
+                        {pick.active ? (
+                          <span className="eq-pill green">{t('Ativo agora', 'Active now')}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
+                            disabled={busy === `inst_${pick.id}` || job?.state === 'running'}
+                            onClick={() => handleInstall(pick.id, pick.name)}
+                          >
+                            <Download size={11} />{' '}
+                            {isMag
+                              ? t('Usar na Faixa Coder', 'Use in Coder Lane')
+                              : pick.already_installed
+                                ? t('Ativar', 'Activate')
+                                : t('Baixar', 'Download')}
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                        {pick.size_gb.toFixed(1)} GB · {pick.fit_label}
-                      </span>
-                      {pick.active ? (
-                        <span className="eq-pill green">Ativo agora</span>
-                      ) : (
-                        <button
-                          type="button"
-                          className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
-                          disabled={busy === `inst_${pick.id}` || job?.state === 'running'}
-                          onClick={() => handleInstall(pick.id, pick.name)}
-                        >
-                          <Download size={11} /> {pick.already_installed ? 'Ativar' : 'Baixar'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -819,6 +870,11 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               <span className={`eq-pill ${fitTone(m.fit)}`} style={{ fontSize: 10.5, padding: '1px 7px' }}>
                                 {m.fit_label}
                               </span>
+                              {m.recommended_backend === 'magnitude' && (
+                                <span className="eq-pill blue" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                                  Magnitude
+                                </span>
+                              )}
                               <span>{m.size_gb.toFixed(1)} GB</span>
                               <span>· {m.context_k}K ctx</span>
                               <span>· {m.speed_hint}</span>

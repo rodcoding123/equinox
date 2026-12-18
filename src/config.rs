@@ -542,6 +542,40 @@ pub struct ServerConfig {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPlacement {
+    VramOnly,
+    VramRam,
+    VramRamNvme,
+    #[default]
+    Unknown,
+}
+
+impl ModelPlacement {
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            ModelPlacement::VramOnly => "100% VRAM",
+            ModelPlacement::VramRam => "VRAM + RAM",
+            ModelPlacement::VramRamNvme => "VRAM + RAM + NVMe",
+            ModelPlacement::Unknown => "Misto / Desconhecido",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MagnitudeHardwareSnapshot {
+    pub detected: bool,
+    pub source: String,
+    pub gpu_name: Option<String>,
+    pub vram_total_mb: Option<u64>,
+    pub ram_total_mb: Option<u64>,
+    pub ram_budget_mb: Option<u64>,
+    pub nvme_read_mb_s: Option<u64>,
+    pub tier_summary: String,
+    pub probed_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalEngineConfig {
     /// "auto" | "external" | "managed_llama_server"
@@ -552,6 +586,13 @@ pub struct LocalEngineConfig {
     /// while `model` stays fast & resident for context compression, Shadow Copilot, and triage.
     #[serde(default)]
     pub coder_model: Option<String>,
+    /// P1 Dual-Lane: Optional dedicated endpoint for the coder lane (e.g. `http://127.0.0.1:10100/inference/v1`
+    /// for Magnitude MoE while `endpoint` stays on fast VRAM Ollama `:11434/v1`).
+    #[serde(default)]
+    pub coder_endpoint: Option<String>,
+    /// P1 Dual-Lane: Optional backend hint for coder lane (`"ollama" | "magnitude" | "llama-server" | "lm-studio"`).
+    #[serde(default)]
+    pub coder_backend: Option<String>,
     pub api_key: Option<String>,
     pub idle_unload_secs: u64,
     pub llama_server_bin: Option<String>,
@@ -566,8 +607,69 @@ pub struct LocalEngineConfig {
 }
 
 impl LocalEngineConfig {
-    /// Returns a cloned config targeting `coder_model` when configured (for Work Order code editing),
-    /// otherwise falls back cleanly to `self.model`.
+    /// Canonical model name actually executing local coding Work Orders (`coder_model` when set,
+    /// otherwise `self.model`), preventing AIMD/hook/economics misattribution between fast and coder lanes!
+    pub fn coder_model_name(&self) -> &str {
+        if let Some(ref cm) = self.coder_model {
+            let trimmed = cm.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        self.model.trim()
+    }
+
+    /// Returns `true` when `endpoint` targets a Magnitude local inference server (`:10100` or `/inference/v1`).
+    pub fn is_magnitude_endpoint(endpoint: &str) -> bool {
+        let lower = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+        if lower.ends_with("/inference/v1") || lower.contains("/inference/v1/") {
+            return true;
+        }
+        let after_scheme = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .unwrap_or(&lower);
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let port = if let Some(after_bracket) = authority.strip_prefix('[') {
+            after_bracket
+                .split_once("]:")
+                .map(|(_, p)| p)
+                .unwrap_or("")
+        } else {
+            authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
+        };
+        port == "10100"
+    }
+
+    /// Classifies an endpoint + mode into a canonical backend identifier.
+    pub fn backend_kind_for_endpoint(endpoint: &str, mode: &str) -> &'static str {
+        if Self::is_magnitude_endpoint(endpoint) {
+            "magnitude"
+        } else if mode == "managed_llama_server" || endpoint.contains(":8080") {
+            "llama-server"
+        } else if endpoint.contains(":11434") {
+            "ollama"
+        } else if endpoint.contains(":1234") {
+            "lm-studio"
+        } else {
+            "custom"
+        }
+    }
+
+    /// Returns `true` when Dual-Lane routing is active (coder lane uses a distinct model, endpoint, or backend).
+    pub fn is_dual_lane_active(&self) -> bool {
+        let fast_model = self.model.trim();
+        let coder_model = self.coder_model_name();
+        let fast_ep = EquinoxConfig::normalize_local_endpoint(&self.endpoint, &self.mode);
+        let coder = self.for_coder_role();
+        let coder_ep = EquinoxConfig::normalize_local_endpoint(&coder.endpoint, &coder.mode);
+        (!coder_model.is_empty() && !coder_model.eq_ignore_ascii_case(fast_model))
+            || !coder_ep.eq_ignore_ascii_case(&fast_ep)
+    }
+
+    /// P1 Dual-Lane: Returns a cloned config targeting `coder_model`, `coder_endpoint`, and
+    /// `coder_backend` when configured (for Work Order code editing), otherwise falls back cleanly
+    /// to the primary local engine config.
     pub fn for_coder_role(&self) -> Self {
         let mut c = self.clone();
         if let Some(ref cm) = self.coder_model {
@@ -575,6 +677,36 @@ impl LocalEngineConfig {
             if !trimmed.is_empty() {
                 c.model = trimmed.to_string();
             }
+        }
+        let backend_l = self
+            .coder_backend
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref cep) = self.coder_endpoint {
+            let trimmed = cep.trim();
+            if !trimmed.is_empty() {
+                c.endpoint = EquinoxConfig::normalize_local_endpoint(trimmed, "external");
+                if c.mode == "managed_llama_server" && !c.endpoint.contains(":8080") {
+                    c.mode = "external".to_string();
+                }
+            }
+        } else if backend_l.as_deref() == Some("magnitude") {
+            c.endpoint = "http://127.0.0.1:10100/inference/v1".to_string();
+            c.mode = "external".to_string();
+        } else if backend_l.as_deref() == Some("ollama") {
+            c.endpoint = "http://127.0.0.1:11434/v1".to_string();
+            if c.mode == "managed_llama_server" {
+                c.mode = "auto".to_string();
+            }
+        } else if backend_l.as_deref() == Some("lm-studio") {
+            c.endpoint = "http://127.0.0.1:1234/v1".to_string();
+            if c.mode == "managed_llama_server" {
+                c.mode = "external".to_string();
+            }
+        }
+        if Self::is_magnitude_endpoint(&c.endpoint) && c.mode == "managed_llama_server" {
+            c.mode = "external".to_string();
         }
         c
     }
@@ -703,6 +835,8 @@ impl Default for EquinoxConfig {
                 endpoint: "http://127.0.0.1:8080/v1".to_string(),
                 model: "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string(),
                 coder_model: None,
+                coder_endpoint: None,
+                coder_backend: None,
                 api_key: None,
                 idle_unload_secs: 600,
                 llama_server_bin: Some("llama-server".to_string()),
@@ -874,16 +1008,29 @@ impl EquinoxConfig {
         self.save_to(&path)
     }
 
-    /// Normalizes local engine endpoints so standard Ollama base URLs like
-    /// `http://127.0.0.1:11434` automatically resolve to their OpenAI-compatible `/v1` base.
+    /// Normalizes local engine endpoints so standard Ollama (`:11434`) and Magnitude (`:10100`)
+    /// base URLs automatically resolve to their OpenAI-compatible API prefixes (`/v1` and `/inference/v1`).
     pub fn normalize_local_endpoint(endpoint: &str, mode: &str) -> String {
         let trimmed = endpoint.trim().trim_end_matches('/');
-        if mode != "managed_llama_server"
-            && (trimmed.eq_ignore_ascii_case("http://127.0.0.1:11434")
+        if mode != "managed_llama_server" {
+            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:11434")
                 || trimmed.eq_ignore_ascii_case("http://localhost:11434")
-                || trimmed.eq_ignore_ascii_case("http://[::1]:11434"))
-        {
-            return format!("{trimmed}/v1");
+                || trimmed.eq_ignore_ascii_case("http://[::1]:11434")
+            {
+                return format!("{trimmed}/v1");
+            }
+            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:10100")
+                || trimmed.eq_ignore_ascii_case("http://localhost:10100")
+                || trimmed.eq_ignore_ascii_case("http://[::1]:10100")
+            {
+                return format!("{trimmed}/inference/v1");
+            }
+            if trimmed.eq_ignore_ascii_case("http://127.0.0.1:10100/inference")
+                || trimmed.eq_ignore_ascii_case("http://localhost:10100/inference")
+                || trimmed.eq_ignore_ascii_case("http://[::1]:10100/inference")
+            {
+                return format!("{trimmed}/v1");
+            }
         }
         trimmed.to_string()
     }
@@ -934,29 +1081,161 @@ impl EquinoxConfig {
         format!("http://{}:{}", self.server.host, self.server.port)
     }
 
-    /// Estimates how many MiB of system RAM this local model will spill outside GPU VRAM.
-    /// 100%-VRAM models (e.g. 6–13 GB on a 16 GB GPU) return 0 MiB spill, while hybrid
-    /// CPU+GPU models (e.g. Qwen4-35B GGUF + PLE table = ~29 GB on 16 GB VRAM) return
-    /// the real overflow so the RAM guard protects Windows from hitting 100% RAM / swap freeze.
+    /// P2: Heuristic parameter-count weight footprint (in MiB, Q4/IQ4 + KV overhead) for external
+    /// models (Ollama / Magnitude / LM Studio) where local GGUF file metadata is not directly owned.
+    pub fn estimate_external_model_footprint_mb(model_name: &str) -> Option<u64> {
+        let lower = model_name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        // Extract largest `<num>b` token (e.g. `30b`, `32b`, `70b`, `120b`, `235b`, `8b`, `14b`, `20b`, `3.8b`).
+        let bytes = lower.as_bytes();
+        let mut best_b: Option<f64> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'b' {
+                    let prev_ok = start == 0
+                        || matches!(bytes[start - 1], b'-' | b'_' | b':' | b'/' | b' ' | b'.');
+                    let next_ok = i + 1 >= bytes.len()
+                        || !bytes[i + 1].is_ascii_alphanumeric();
+                    // Ignore active-param tags like `a3b` / `a10b` so `qwen3-coder-30b-a3b` reads 30B!
+                    let is_active_tag = start > 0 && bytes[start - 1] == b'a';
+                    if prev_ok && next_ok && !is_active_tag {
+                        if let Ok(val) = lower[start..i].parse::<f64>() {
+                            if (0.5..=1000.0).contains(&val) {
+                                best_b = Some(best_b.map_or(val, |cur| cur.max(val)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(params_b) = best_b {
+            // ~0.62 GiB per billion params at Q4/Q4_K_M + 1.0 GiB KV/runtime overhead
+            let gb = (params_b * 0.62) + 1.0;
+            return Some((gb * 1024.0).round() as u64);
+        }
+        if lower.contains("tiny") || lower.contains("mini") || lower.contains("nano") {
+            return Some(5120);
+        }
+        if lower.contains("rnj-1") {
+            return Some(5800);
+        }
+        None
+    }
+
+    /// P2: Classifies where the active local coding model lives (`VramOnly | VramRam | VramRamNvme | Unknown`),
+    /// honoring BOTH managed GGUF files AND external Magnitude/Ollama/LM Studio models (for_coder_role)!
+    pub fn estimated_model_placement(&self, vram_total_mb: Option<u64>) -> ModelPlacement {
+        let le = self.local_engine.for_coder_role();
+        let usable_vram_mb = vram_total_mb.unwrap_or(0).saturating_sub(1536);
+        let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
+
+        if le.mode == "managed_llama_server" {
+            let mut weights_bytes = 0u64;
+            if let Some(p) = le.model_path.as_deref() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    weights_bytes = weights_bytes.saturating_add(meta.len());
+                }
+            }
+            if let Some(p) = le.ple_path.as_deref() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    weights_bytes = weights_bytes.saturating_add(meta.len());
+                }
+            }
+            if weights_bytes == 0 {
+                return ModelPlacement::Unknown;
+            }
+            let weights_mb = weights_bytes / (1024 * 1024);
+            if usable_vram_mb > 0 && weights_mb <= usable_vram_mb {
+                return ModelPlacement::VramOnly;
+            }
+            return ModelPlacement::VramRam;
+        }
+
+        let Some(est_mb) = Self::estimate_external_model_footprint_mb(&le.model) else {
+            return if is_magnitude {
+                // Conservative fail-safe: unknown Magnitude model may tier across RAM/NVMe!
+                ModelPlacement::Unknown
+            } else if usable_vram_mb >= 6144 {
+                ModelPlacement::VramOnly
+            } else {
+                ModelPlacement::Unknown
+            };
+        };
+
+        if usable_vram_mb > 0 && est_mb <= usable_vram_mb {
+            return ModelPlacement::VramOnly;
+        }
+        let overflow_mb = est_mb.saturating_sub(usable_vram_mb);
+        if is_magnitude {
+            let ram_budget_mb = probe_magnitude_hardware_cached()
+                .and_then(|h| h.ram_budget_mb.or_else(|| h.ram_total_mb.map(|r| r / 2)))
+                .unwrap_or(16_384);
+            if overflow_mb > ram_budget_mb {
+                return ModelPlacement::VramRamNvme;
+            }
+            return ModelPlacement::VramRam;
+        }
+        ModelPlacement::VramRam
+    }
+
+    /// P2: Estimates how many MiB of system RAM the active coder local model will spill outside GPU VRAM.
+    /// NEVER returns `0` blindly for external Magnitude or large MoE/dense models that exceed VRAM —
+    /// preventing the RAM admission guard from dropping to the `0.7 GB` pure-VRAM floor on MoE!
     pub fn estimated_ram_spill_mb(&self, vram_total_mb: Option<u64>) -> u64 {
-        let mut weights_bytes = 0u64;
-        if let Some(p) = self.local_engine.model_path.as_deref() {
-            if let Ok(meta) = std::fs::metadata(p) {
-                weights_bytes = weights_bytes.saturating_add(meta.len());
-            }
-        }
-        if let Some(p) = self.local_engine.ple_path.as_deref() {
-            if let Ok(meta) = std::fs::metadata(p) {
-                weights_bytes = weights_bytes.saturating_add(meta.len());
-            }
-        }
-        if weights_bytes == 0 || self.local_engine.mode != "managed_llama_server" {
-            return 0;
-        }
-        let weights_mb = weights_bytes / (1024 * 1024);
+        let le = self.local_engine.for_coder_role();
         // Reserve ~1.5 GiB of VRAM for KV cache + Windows desktop compositor
         let usable_vram_mb = vram_total_mb.unwrap_or(0).saturating_sub(1536);
-        weights_mb.saturating_sub(usable_vram_mb)
+
+        if le.mode == "managed_llama_server" {
+            let mut weights_bytes = 0u64;
+            if let Some(p) = le.model_path.as_deref() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    weights_bytes = weights_bytes.saturating_add(meta.len());
+                }
+            }
+            if let Some(p) = le.ple_path.as_deref() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    weights_bytes = weights_bytes.saturating_add(meta.len());
+                }
+            }
+            if weights_bytes == 0 {
+                return 0;
+            }
+            let weights_mb = weights_bytes / (1024 * 1024);
+            return weights_mb.saturating_sub(usable_vram_mb);
+        }
+
+        let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&le.endpoint);
+        match Self::estimate_external_model_footprint_mb(&le.model) {
+            Some(est_mb) => {
+                let overflow = est_mb.saturating_sub(usable_vram_mb);
+                if is_magnitude {
+                    // Cap RAM spill at the Magnitude RAM budget when spilling further to NVMe,
+                    // while still keeping a safe minimum spill when exceeding VRAM!
+                    let ram_cap = probe_magnitude_hardware_cached()
+                        .and_then(|h| h.ram_budget_mb.or_else(|| h.ram_total_mb.map(|r| r / 2)))
+                        .unwrap_or(16_384);
+                    overflow.min(ram_cap)
+                } else {
+                    overflow
+                }
+            }
+            None if is_magnitude => {
+                // Conservative fail-safe floor (4 GiB spill) for unrecognized Magnitude models so
+                // RAM guard NEVER treats an unknown MoE as pure-VRAM!
+                4096
+            }
+            None => 0,
+        }
     }
 
     /// Effective minimum free system RAM (MiB) required to safely cold-start the configured local model.
@@ -964,12 +1243,185 @@ impl EquinoxConfig {
         let base = self.routing.min_free_ram_mb.max(1024);
         let spill = self.estimated_ram_spill_mb(vram_total_mb);
         if spill > 0 {
-            // Hybrid GPU+RAM model needs the spill size + 2 GiB OS breathing room
+            // Hybrid GPU+RAM / Magnitude MoE model needs the spill size + 2 GiB OS breathing room
             base.max(spill.saturating_add(2048))
         } else {
             base
         }
     }
+}
+
+static MAGNITUDE_HW_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, MagnitudeHardwareSnapshot)>>,
+> = std::sync::OnceLock::new();
+
+fn run_readonly_cli_json_bounded(bin: &str, args: &[&str], timeout_ms: u64) -> Option<serde_json::Value> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                return serde_json::from_str::<serde_json::Value>(text.trim()).ok();
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+fn json_u64_mb(v: &serde_json::Value, keys_mb: &[&str], keys_gb: &[&str], keys_bytes: &[&str]) -> Option<u64> {
+    for k in keys_mb {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_f64()).filter(|n| *n > 0.0) {
+            return Some(n.round() as u64);
+        }
+    }
+    for k in keys_gb {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_f64()).filter(|n| *n > 0.0) {
+            return Some((n * 1024.0).round() as u64);
+        }
+    }
+    for k in keys_bytes {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_u64()).filter(|n| *n > 0) {
+            return Some(n / (1024 * 1024));
+        }
+    }
+    None
+}
+
+/// P2: Pure parser for `magnitude hardware --json` + `magnitude memory show --json` payloads.
+pub fn parse_magnitude_cli_json(
+    hw_json: Option<&serde_json::Value>,
+    mem_json: Option<&serde_json::Value>,
+) -> Option<MagnitudeHardwareSnapshot> {
+    if hw_json.is_none() && mem_json.is_none() {
+        return None;
+    }
+    let gpu_obj = hw_json
+        .and_then(|h| {
+            h.get("gpu")
+                .or_else(|| h.get("gpus").and_then(|a| a.as_array()).and_then(|a| a.first()))
+        });
+    let mem_obj = mem_json
+        .or_else(|| hw_json.and_then(|h| h.get("memory")))
+        .or(hw_json);
+    let storage_obj = hw_json.and_then(|h| h.get("storage").or_else(|| h.get("nvme")).or_else(|| h.get("disk")));
+
+    let gpu_name = gpu_obj
+        .and_then(|g| g.get("name").or_else(|| g.get("model")).and_then(|s| s.as_str()))
+        .or_else(|| hw_json.and_then(|h| h.get("gpu_name").and_then(|s| s.as_str())))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let vram_total_mb = gpu_obj
+        .and_then(|g| json_u64_mb(g, &["vram_mb", "memory_mb", "total_mb"], &["vram_gb", "memory_gb"], &["vram_bytes", "memory_bytes", "total_bytes"]))
+        .or_else(|| hw_json.and_then(|h| json_u64_mb(h, &["vram_mb", "vram_total_mb"], &["vram_gb", "vram_total_gb"], &["vram_bytes"])))
+        .or_else(|| mem_obj.and_then(|m| json_u64_mb(m, &["vram_mb", "vram_limit_mb"], &["vram_gb", "vram_limit_gb"], &["vram_bytes", "vram_limit_bytes"])));
+
+    let ram_total_mb = mem_obj
+        .and_then(|m| json_u64_mb(m, &["ram_total_mb", "total_ram_mb", "ram_mb"], &["ram_total_gb", "total_ram_gb", "ram_gb"], &["ram_total_bytes", "ram_bytes"]))
+        .or_else(|| hw_json.and_then(|h| json_u64_mb(h, &["ram_total_mb", "ram_mb"], &["ram_total_gb", "ram_gb"], &["ram_bytes"])));
+
+    let ram_budget_mb = mem_obj.and_then(|m| {
+        json_u64_mb(
+            m,
+            &["ram_budget_mb", "ram_limit_mb", "max_ram_mb", "cpu_ram_mb"],
+            &["ram_budget_gb", "ram_limit_gb", "max_ram_gb", "cpu_ram_gb"],
+            &["ram_budget_bytes", "ram_limit_bytes", "max_ram_bytes"],
+        )
+    });
+
+    let nvme_read_mb_s = storage_obj
+        .and_then(|s| s.get("read_mb_s").or_else(|| s.get("seq_read_mb_s")).or_else(|| s.get("bandwidth_mb_s")).and_then(|v| v.as_f64()))
+        .or_else(|| hw_json.and_then(|h| h.get("nvme_read_mb_s").or_else(|| h.get("disk_read_mb_s")).and_then(|v| v.as_f64())))
+        .filter(|v| *v > 0.0)
+        .map(|v| v.round() as u64);
+
+    let mut parts = Vec::new();
+    if let Some(v) = vram_total_mb {
+        parts.push(format!("{:.0} GB VRAM", v as f64 / 1024.0));
+    }
+    if let Some(rb) = ram_budget_mb.or(ram_total_mb) {
+        parts.push(format!("{:.0} GB RAM", rb as f64 / 1024.0));
+    }
+    if let Some(nv) = nvme_read_mb_s {
+        parts.push(format!("NVMe {nv} MB/s"));
+    }
+    let tier_summary = if parts.is_empty() {
+        "Tiering VRAM → RAM → NVMe disponível".to_string()
+    } else {
+        parts.join(" → ")
+    };
+
+    Some(MagnitudeHardwareSnapshot {
+        detected: true,
+        source: "magnitude_cli".to_string(),
+        gpu_name,
+        vram_total_mb,
+        ram_total_mb,
+        ram_budget_mb,
+        nvme_read_mb_s,
+        tier_summary,
+        probed_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// P2: Cached, strictly read-only probe of `magnitude hardware --json` and `magnitude memory show --json`
+/// (TTL 180s, <= 2s timeout per command, ZERO disk write benchmarks!).
+pub fn probe_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
+    if cfg!(test) {
+        return None;
+    }
+    let cache = MAGNITUDE_HW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref snap)) = *g {
+            if ts.elapsed() < std::time::Duration::from_secs(180) {
+                return if snap.detected { Some(snap.clone()) } else { None };
+            }
+        }
+    }
+    let hw_json = run_readonly_cli_json_bounded("magnitude", &["hardware", "--json"], 2000);
+    let mem_json = if hw_json.is_some() {
+        run_readonly_cli_json_bounded("magnitude", &["memory", "show", "--json"], 1500)
+    } else {
+        None
+    };
+    let parsed = parse_magnitude_cli_json(hw_json.as_ref(), mem_json.as_ref());
+    let to_store = parsed.clone().unwrap_or_else(|| MagnitudeHardwareSnapshot {
+        detected: false,
+        source: "unavailable".to_string(),
+        probed_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    });
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((std::time::Instant::now(), to_store));
+    }
+    parsed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3388,5 +3840,82 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn magnitude_p0_p1_p2_normalization_dual_lane_placement_and_cli_parser() {
+        // P0: Endpoint normalization for Ollama and Magnitude (:10100 -> /inference/v1)
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://127.0.0.1:10100", "external"),
+            "http://127.0.0.1:10100/inference/v1"
+        );
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://localhost:10100/", "auto"),
+            "http://localhost:10100/inference/v1"
+        );
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://[::1]:10100/inference", "external"),
+            "http://[::1]:10100/inference/v1"
+        );
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://127.0.0.1:10100/inference/v1", "external"),
+            "http://127.0.0.1:10100/inference/v1"
+        );
+        assert!(LocalEngineConfig::is_magnitude_endpoint("http://127.0.0.1:10100/inference/v1"));
+        assert!(LocalEngineConfig::is_magnitude_endpoint("http://localhost:10100"));
+        assert!(!LocalEngineConfig::is_magnitude_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(!LocalEngineConfig::is_magnitude_endpoint("http://127.0.0.1:101000/v1"));
+
+        // P1: Dual-Lane `for_coder_role` + unified `coder_model_name`
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "auto".into();
+        cfg.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        cfg.local_engine.model = "granite4:tiny-h".into();
+        cfg.local_engine.coder_model = Some("qwen3-coder-30b-a3b".into());
+        cfg.local_engine.coder_backend = Some("magnitude".into());
+        assert_eq!(cfg.local_engine.coder_model_name(), "qwen3-coder-30b-a3b");
+        assert!(cfg.local_engine.is_dual_lane_active());
+        let coder = cfg.local_engine.for_coder_role();
+        assert_eq!(coder.model, "qwen3-coder-30b-a3b");
+        assert_eq!(coder.endpoint, "http://127.0.0.1:10100/inference/v1");
+        assert_eq!(coder.mode, "external");
+
+        // P2: Placement & RAM spill guard MUST NOT drop to 0 MiB on external Magnitude MoE!
+        assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::VramRam);
+        assert!(
+            cfg.estimated_ram_spill_mb(Some(16_384)) >= 4096,
+            "30B MoE on 16GB VRAM MUST report realistic RAM spill!"
+        );
+        cfg.local_engine.coder_model = Some("qwen3-next-80b-a3b".into());
+        assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::VramRamNvme);
+        // Unrecognized Magnitude model MUST stay conservative (Unknown + 4 GiB spill floor)!
+        cfg.local_engine.coder_model = Some("mystery-frontier-moe".into());
+        assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::Unknown);
+        assert_eq!(cfg.estimated_ram_spill_mb(Some(16_384)), 4096);
+        assert!(cfg.effective_min_free_ram_mb(Some(16_384)) >= 6144);
+
+        // Compact 8B model on 16 GB VRAM -> VramOnly & 0 spill!
+        cfg.local_engine.coder_model = Some("rnj-1:latest".into());
+        cfg.local_engine.coder_backend = Some("ollama".into());
+        cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:11434/v1".into());
+        assert_eq!(cfg.estimated_model_placement(Some(16_384)), ModelPlacement::VramOnly);
+        assert_eq!(cfg.estimated_ram_spill_mb(Some(16_384)), 0);
+
+        // P2: Pure parser for `magnitude hardware --json` + `magnitude memory show --json`
+        let hw_j = serde_json::json!({
+            "gpu": { "name": "NVIDIA RTX 4070 Ti SUPER", "vram_gb": 16.0 },
+            "ram_total_gb": 64.0,
+            "storage": { "read_mb_s": 6850.0 }
+        });
+        let mem_j = serde_json::json!({
+            "ram_budget_gb": 32.0
+        });
+        let snap = parse_magnitude_cli_json(Some(&hw_j), Some(&mem_j)).unwrap();
+        assert!(snap.detected);
+        assert_eq!(snap.gpu_name.as_deref(), Some("NVIDIA RTX 4070 Ti SUPER"));
+        assert_eq!(snap.vram_total_mb, Some(16_384));
+        assert_eq!(snap.ram_budget_mb, Some(32_768));
+        assert_eq!(snap.nvme_read_mb_s, Some(6850));
+        assert!(snap.tier_summary.contains("NVMe 6850 MB/s"));
     }
 }

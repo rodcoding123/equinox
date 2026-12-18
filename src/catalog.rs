@@ -156,6 +156,10 @@ pub struct ModelRecommendation {
     pub fit_label: String,
     pub fit_detail_pt: String,
     pub why_for_you_pt: String,
+    #[serde(default)]
+    pub placement: crate::config::ModelPlacement,
+    #[serde(default)]
+    pub recommended_backend: String,
     pub recommended: bool,
     pub already_installed: bool,
     pub active: bool,
@@ -896,6 +900,77 @@ pub fn all_models() -> Vec<ModelSpec> {
                 bm("Raciocínio", "GPQA Diamond", 86.9, "86.9%"),
             ],
         },
+        // ========================
+        // MAGNITUDE TIERED MoE SPECIALISTS (VRAM -> RAM -> NVMe)
+        // ========================
+        ModelSpec {
+            id: "qwen3-coder-30b-a3b-magnitude".into(),
+            name: "Qwen3-Coder 30B-A3B (MoE · Magnitude)".into(),
+            family: "Qwen".into(),
+            architecture: "Sparse MoE (3B ativos / 30B total)".into(),
+            params_label: "30B (3B ativos)".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "MoE cirúrgico de código via Magnitude (VRAM + RAM) — 3B ativos com inteligência de 30B.".into(),
+            reason: "Com apenas 3B de parâmetros ativos por token, o tiering VRAM → RAM do Magnitude entrega velocidade usável em GPUs de 8–16 GB VRAM com saltos fortes em código multi-arquivo.".into(),
+            tradeoff: "Requer Magnitude (:10100) + exclusão mútua de VRAM em GPUs ≤16 GB (descarrega Ollama durante a execução).".into(),
+            install_method: "magnitude".into(),
+            source_ref: "qwen3-coder-30b-a3b".into(),
+            hf_repo: Some("Qwen/Qwen3-Coder-30B-A3B-Instruct".into()),
+            size_gb: 18.6,
+            kv_cache_gb: 1.4,
+            min_vram_gb: 8.0,
+            ideal_vram_gb: 16.0,
+            min_ram_gb: 24.0,
+            best_for: vec!["coding".into(), "balanced".into(), "reasoning".into()],
+            speed_hint: "~20–45 tok/s via Magnitude".into(),
+            highlights: vec!["3B ativos / 30B total".into(), "Tiering VRAM + RAM".into(), "Faixa Coder Dual-Lane".into()],
+            code_score: 91,
+            agent_score: 90,
+            reasoning_score: 88,
+            tool_score: 91,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 64.5, "64.5%"),
+                bm("Código", "LiveCodeBench", 72.0, "72.0%"),
+                bm("Ferramentas", "BFCL", 82.0, "82.0%"),
+                bm("Raciocínio", "Aider Polyglot", 69.0, "69.0%"),
+            ],
+        },
+        ModelSpec {
+            id: "qwen3-next-80b-a3b-magnitude".into(),
+            name: "Qwen3-Next 80B-A3B (MoE · Magnitude NVMe)".into(),
+            family: "Qwen".into(),
+            architecture: "Sparse MoE Tiered (VRAM + RAM + NVMe)".into(),
+            params_label: "80B (3B ativos)".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "Capacidade máxima local: 80B MoE com prefetch preditivo de experts via VRAM → RAM → NVMe.".into(),
+            reason: "Expande a fronteira local para tarefas L2/L3 complexas quando você prefere máxima inteligência local em vez de gastar cota paga.".into(),
+            tradeoff: "Requer Magnitude (:10100), 32 GB+ RAM e SSD NVMe rápido; mais lento que modelos 100% VRAM.".into(),
+            install_method: "magnitude".into(),
+            source_ref: "qwen3-next-80b-a3b".into(),
+            hf_repo: Some("Qwen/Qwen3-Next-80B-A3B-Instruct".into()),
+            size_gb: 46.0,
+            kv_cache_gb: 2.0,
+            min_vram_gb: 12.0,
+            ideal_vram_gb: 16.0,
+            min_ram_gb: 32.0,
+            best_for: vec!["reasoning".into(), "coding".into(), "balanced".into()],
+            speed_hint: "~10–25 tok/s via Magnitude NVMe".into(),
+            highlights: vec!["80B MoE local".into(), "VRAM → RAM → NVMe".into(), "Máxima capacidade".into()],
+            code_score: 94,
+            agent_score: 93,
+            reasoning_score: 95,
+            tool_score: 93,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 71.0, "71.0%"),
+                bm("Código", "LiveCodeBench", 78.5, "78.5%"),
+                bm("Ferramentas", "BFCL", 85.0, "85.0%"),
+                bm("Raciocínio", "GPQA Diamond", 84.0, "84.0%"),
+            ],
+        },
     ]
 }
 
@@ -1092,15 +1167,92 @@ pub fn recommend_for_hardware(
     let mut scored: Vec<(i32, ModelRecommendation)> = all_models()
         .into_iter()
         .map(|m| {
-            let (fit, fit_label, fit_detail_pt, total_needed, spill, headroom, fit_score) =
-                compute_vram_fit(
-                    effective_vram_gb,
-                    usable_vram_gb,
-                    ram_gb,
-                    m.size_gb,
-                    m.kv_cache_gb,
-                    m.min_vram_gb,
-                );
+            let is_magnitude_spec = m.install_method == "magnitude";
+            let (fit, fit_label, fit_detail_pt, total_needed, spill, headroom, fit_score, placement) =
+                if is_magnitude_spec {
+                    let total_needed = round1(m.size_gb + m.kv_cache_gb);
+                    let headroom = round1((usable_vram_gb - total_needed).max(0.0));
+                    let spill = round1((total_needed - usable_vram_gb).max(0.0));
+                    if spill <= 0.0 {
+                        (
+                            "ideal".to_string(),
+                            "100% VRAM (Magnitude)".to_string(),
+                            format!("{:.1} GB + {:.1} GB ctx cabem inteiros na GPU ({:.1} GB livres)", m.size_gb, m.kv_cache_gb, headroom),
+                            total_needed,
+                            0.0,
+                            headroom,
+                            40,
+                            crate::config::ModelPlacement::VramOnly,
+                        )
+                    } else if effective_vram_gb >= m.min_vram_gb && ram_gb >= m.min_ram_gb {
+                        let uses_nvme = spill > (ram_gb * 0.55);
+                        if uses_nvme {
+                            (
+                                "tight".to_string(),
+                                "VRAM + RAM + NVMe".to_string(),
+                                format!(
+                                    "Magnitude faz tiering de {:.1} GB entre GPU ({:.0} GB), RAM ({:.0} GB) e SSD NVMe",
+                                    total_needed, effective_vram_gb, ram_gb
+                                ),
+                                total_needed,
+                                round1(spill.min(ram_gb * 0.5)),
+                                0.0,
+                                18,
+                                crate::config::ModelPlacement::VramRamNvme,
+                            )
+                        } else {
+                            (
+                                "good".to_string(),
+                                "VRAM + RAM (Magnitude)".to_string(),
+                                format!(
+                                    "Magnitude distribui {:.1} GB ativos na GPU + ~{:.1} GB de experts MoE em RAM",
+                                    usable_vram_gb, spill
+                                ),
+                                total_needed,
+                                spill,
+                                0.0,
+                                26,
+                                crate::config::ModelPlacement::VramRam,
+                            )
+                        }
+                    } else {
+                        (
+                            "too_heavy".to_string(),
+                            "Exige mais VRAM/RAM".to_string(),
+                            format!(
+                                "Requer >= {:.0} GB VRAM e >= {:.0} GB RAM para tiering Magnitude",
+                                m.min_vram_gb, m.min_ram_gb
+                            ),
+                            total_needed,
+                            spill,
+                            0.0,
+                            -45,
+                            crate::config::ModelPlacement::VramRamNvme,
+                        )
+                    }
+                } else {
+                    let (f, fl, fd, tn, sp, hr, fs) = compute_vram_fit(
+                        effective_vram_gb,
+                        usable_vram_gb,
+                        ram_gb,
+                        m.size_gb,
+                        m.kv_cache_gb,
+                        m.min_vram_gb,
+                    );
+                    let pl = if sp <= 0.0 && effective_vram_gb >= 1.0 {
+                        crate::config::ModelPlacement::VramOnly
+                    } else {
+                        crate::config::ModelPlacement::VramRam
+                    };
+                    (f, fl, fd, tn, sp, hr, fs, pl)
+                };
+            let recommended_backend = if is_magnitude_spec {
+                "magnitude".to_string()
+            } else if m.install_method == "ollama" {
+                "ollama".to_string()
+            } else {
+                "llama-server".to_string()
+            };
 
             let use_score = if let Some(pos) = m.best_for.iter().position(|u| u == normalized_use) {
                 if pos == 0 { 44 } else { 28 }
@@ -1129,9 +1281,10 @@ pub fn recommend_for_hardware(
 
             let friction_bonus = if m.install_method == "ollama" { 8 } else { 0 };
 
-            let installed = if m.install_method == "ollama" {
+            let installed = if m.install_method == "ollama" || m.install_method == "magnitude" {
                 installed_ollama.iter().any(|im| {
-                    im == &m.source_ref || im.starts_with(&format!("{}:", m.source_ref))
+                    im.eq_ignore_ascii_case(&m.source_ref)
+                        || im.to_ascii_lowercase().starts_with(&format!("{}:", m.source_ref.to_ascii_lowercase()))
                 })
             } else {
                 qwen4_fable_present
@@ -1241,6 +1394,8 @@ pub fn recommend_for_hardware(
                     fit_label,
                     fit_detail_pt,
                     why_for_you_pt,
+                    placement,
+                    recommended_backend,
                     recommended: false,
                     already_installed: installed,
                     active,

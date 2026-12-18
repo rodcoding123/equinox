@@ -347,8 +347,8 @@ pub fn build_session_start_message(cfg: &EquinoxConfig, ready_handoffs: usize) -
             .to_string()
     };
     format!(
-        "[Equinox Hub Ativo] {mode_desc}. Modelo local configurado: `{}`.{handoff_note}",
-        cfg.local_engine.model
+        "[Equinox Hub Ativo] {mode_desc}. Modelo coder local configurado: `{}`.{handoff_note}",
+        cfg.local_engine.coder_model_name()
     )
 }
 
@@ -735,7 +735,7 @@ pub fn evaluate_pre_tool(
         inspection.changed_lines,
         provider.label(),
         env.adaptive_level_code,
-        cfg.local_engine.model
+        cfg.local_engine.coder_model_name()
     );
 
     PreToolDecision::Deny {
@@ -1040,7 +1040,7 @@ pub fn build_smart_tool_whisper(
         .trim()
         .to_ascii_lowercase();
     let args = payload.get("tool_input").unwrap_or(&Value::Null);
-    let model = &cfg.local_engine.model;
+    let model = cfg.local_engine.coder_model_name();
 
     match tname.as_str() {
         "read" => {

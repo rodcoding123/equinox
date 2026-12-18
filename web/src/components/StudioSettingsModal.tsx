@@ -5,14 +5,17 @@ import {
   Check,
   Copy,
   Cpu,
+  ExternalLink,
+  Layers,
   Plug,
   RefreshCw,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import { api, MemoryItem, RemoteStatus, SetupStatus, SsotRule } from '../api';
+import { api, MemoryItem, ModelPlacement, RemoteStatus, SetupStatus, SsotRule } from '../api';
 import type { ShowToastFn } from '../App';
 import { useLocale } from '../i18n';
 import { qrSvgToDataUri } from '../selectors';
@@ -55,9 +58,84 @@ export function StudioSettingsModal({
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const memSeqRef = useRef(0);
 
+  // P0/P1 Magnitude & Dual-Lane inline settings state
+  const [dualOpen, setDualOpen] = useState(false);
+  const [coderBackend, setCoderBackend] = useState<'same' | 'ollama' | 'magnitude'>('same');
+  const [coderModelInput, setCoderModelInput] = useState('');
+
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (!setup) return;
+    if (setup.coder_backend === 'magnitude' || setup.coder_endpoint?.includes(':10100')) {
+      setCoderBackend('magnitude');
+    } else if (setup.coder_model) {
+      setCoderBackend('ollama');
+    } else {
+      setCoderBackend('same');
+    }
+    setCoderModelInput(setup.coder_model ?? '');
+  }, [setup?.coder_backend, setup?.coder_endpoint, setup?.coder_model]);
+
+  function placementBadgeLabel(p?: ModelPlacement): string {
+    switch (p) {
+      case 'vram_only':
+        return '100% VRAM';
+      case 'vram_ram':
+        return 'VRAM + RAM';
+      case 'vram_ram_nvme':
+        return 'VRAM + RAM + NVMe';
+      default:
+        return t('Misto', 'Mixed');
+    }
+  }
+
+  async function handleSaveDualLane() {
+    setBusy('dual_lane');
+    try {
+      if (coderBackend === 'same') {
+        await api.setupDualLane({ clear_coder_lane: true });
+        onToast(t('Faixa única restaurada (mesmo modelo para tudo).', 'Single-lane restored (same model for all roles).'));
+      } else if (coderBackend === 'magnitude') {
+        const chosenModel =
+          coderModelInput.trim() ||
+          setup?.magnitude_models?.[0] ||
+          'qwen3-coder-30b-a3b';
+        await api.setupDualLane({
+          coder_backend: 'magnitude',
+          coder_endpoint: 'http://127.0.0.1:10100/inference/v1',
+          coder_model: chosenModel,
+        });
+        onToast(
+          t(
+            `Faixa Coder conectada ao Magnitude (${chosenModel}) com exclusão mútua de VRAM.`,
+            `Coder lane routed to Magnitude (${chosenModel}) with WDDM VRAM exclusion.`
+          )
+        );
+      } else {
+        const chosenModel = coderModelInput.trim() || setup?.ollama_models?.[0] || '';
+        await api.setupDualLane({
+          coder_backend: 'ollama',
+          coder_endpoint: 'http://127.0.0.1:11434/v1',
+          coder_model: chosenModel,
+        });
+        onToast(
+          t(
+            `Faixa Coder configurada no Ollama (${chosenModel || 'padrão'}).`,
+            `Coder lane configured on Ollama (${chosenModel || 'default'}).`
+          )
+        );
+      }
+      setDualOpen(false);
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao salvar Dual-Lane.', 'Failed to save Dual-Lane.'));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   useEffect(() => {
     if (tab === 'memory') {
@@ -334,18 +412,261 @@ equinox filter -- git status`
             </div>
           )}
 
-          {/* TAB 2: LOCAL GPU */}
+          {/* TAB 2: LOCAL GPU (P0 Magnitude Discovery + P1 Dual-Lane + P3 3-Pick Explorer) */}
           {tab === 'local' && (
-            <Suspense
-              fallback={
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 8 }}>
-                  <div className="eq-skeleton" style={{ height: 48, borderRadius: 12 }} />
-                  <div className="eq-skeleton" style={{ height: 180, borderRadius: 12 }} />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* P0/P1 Engine Discovery & Dual-Lane Card */}
+              <div className="st-panel">
+                <div className="st-row" style={{ background: 'var(--eq-canvas)', paddingTop: 10, paddingBottom: 10 }}>
+                  <div>
+                    <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+                      <Layers size={13} />
+                      <span>{t('Engines locais & Roteamento Dual-Lane', 'Local engines & Dual-Lane routing')}</span>
+                    </div>
+                    <div className="st-row-sub">
+                      {t(
+                        'Ollama e llama-server rodam 100% offline; Magnitude (:10100) adiciona tiering VRAM → RAM → NVMe para MoEs maiores.',
+                        'Ollama & llama-server run 100% offline; Magnitude (:10100) adds VRAM → RAM → NVMe tiering for larger MoEs.'
+                      )}
+                    </div>
+                  </div>
+                  <span className={`eq-pill ${setup?.model_placement === 'vram_only' ? 'green' : 'blue'}`} style={{ fontSize: 11 }}>
+                    {placementBadgeLabel(setup?.model_placement)}
+                  </span>
                 </div>
-              }
-            >
-              <LocalModelExplorer setup={setup} onRefresh={onRefresh} onToast={onToast} />
-            </Suspense>
+
+                {/* Engine status strip */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderBottom: '1px solid var(--eq-line)',
+                  }}
+                >
+                  <div style={{ padding: '8px 10px', borderRadius: 10, border: '1px solid var(--eq-line)', background: 'var(--eq-surface)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12 }}>
+                        <span className={`eq-dot ${setup?.ollama_installed ? 'green' : 'gray'}`} />
+                        Ollama
+                      </span>
+                      <span className="eq-pill gray" style={{ fontSize: 10 }}>100% offline</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+                      {setup?.ollama_installed
+                        ? t(`${setup.ollama_models.length} modelo(s) · :11434`, `${setup.ollama_models.length} model(s) · :11434`)
+                        : t('Não detectado', 'Not detected')}
+                    </div>
+                  </div>
+
+                  <div style={{ padding: '8px 10px', borderRadius: 10, border: '1px solid var(--eq-line)', background: 'var(--eq-surface)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12 }}>
+                        <span className={`eq-dot ${setup?.llama_server_installed ? 'green' : 'gray'}`} />
+                        llama-server
+                      </span>
+                      <span className="eq-pill gray" style={{ fontSize: 10 }}>100% offline</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+                      {setup?.llama_server_installed
+                        ? t('Binário pronto · :8080', 'Binary ready · :8080')
+                        : t('Opcional (GGUF)', 'Optional (GGUF)')}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 10,
+                      border: setup?.magnitude_online ? '1px solid var(--eq-green)' : '1px solid var(--eq-line)',
+                      background: 'var(--eq-surface)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12 }}>
+                        <span className={`eq-dot ${setup?.magnitude_online ? 'green' : setup?.magnitude_installed ? 'amber' : 'gray'}`} />
+                        Magnitude
+                      </span>
+                      {setup?.magnitude_online ? (
+                        <a
+                          href="http://127.0.0.1:10100"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 3, color: 'var(--eq-blue)', textDecoration: 'none' }}
+                        >
+                          :10100 <ExternalLink size={10} />
+                        </a>
+                      ) : (
+                        <span className="eq-pill gray" style={{ fontSize: 10 }}>:10100</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
+                      {setup?.magnitude_online
+                        ? t(
+                            `Online · ${setup.magnitude_models?.length ?? 0} modelo(s)`,
+                            `Online · ${setup.magnitude_models?.length ?? 0} model(s)`
+                          )
+                        : setup?.magnitude_installed
+                          ? t('Instalado (offline — rode magnitude serve)', 'Installed (offline — run magnitude serve)')
+                          : t('Opcional · MoE VRAM+RAM+NVMe', 'Optional · MoE VRAM+RAM+NVMe')}
+                    </div>
+                    {setup?.magnitude_hardware?.detected && (
+                      <div style={{ fontSize: 10.5, color: 'var(--eq-ink-2)', marginTop: 3 }}>
+                        {setup.magnitude_hardware.tier_summary}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Dual-Lane Coder Row */}
+                <div className="st-row">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span>{t('Faixa Coder dedicada (Dual-Lane)', 'Dedicated Coder Lane (Dual-Lane)')}</span>
+                      {setup?.dual_lane_active && (
+                        <span className="eq-pill blue" style={{ fontSize: 10.5 }}>
+                          {setup.coder_backend || 'dual'} · {setup.coder_model || setup.active_local_model}
+                        </span>
+                      )}
+                    </div>
+                    <div className="st-row-sub">
+                      {setup?.dual_lane_active
+                        ? t(
+                            `Faixa rápida: ${setup.active_local_model || 'padrão'} · Faixa código: ${setup.coder_model || setup.active_local_model} (${setup.coder_endpoint || setup.active_local_endpoint}).`,
+                            `Fast lane: ${setup.active_local_model || 'default'} · Coder lane: ${setup.coder_model || setup.active_local_model} (${setup.coder_endpoint || setup.active_local_endpoint}).`
+                          )
+                        : t(
+                            'Mantenha um modelo leve na VRAM para resumos/Ombro e envie tarefas de código para um modelo mais forte (Ollama ou Magnitude).',
+                            'Keep a lightweight VRAM model for compression/Ombro and route coding tasks to a stronger model (Ollama or Magnitude).'
+                          )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    onClick={() => setDualOpen((v) => !v)}
+                  >
+                    {dualOpen ? t('Fechar', 'Close') : t('Configurar', 'Configure')}
+                  </button>
+                </div>
+
+                {dualOpen && (
+                  <div style={{ padding: '10px 12px 12px', borderTop: '1px solid var(--eq-line)', display: 'flex', flexDirection: 'column', gap: 10, background: 'var(--eq-canvas)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        {t('Engine da faixa Coder', 'Coder lane engine')}
+                      </span>
+                      <div className="eq-seg">
+                        {(
+                          [
+                            ['same', t('Mesma engine', 'Same engine')],
+                            ['ollama', 'Ollama'],
+                            ['magnitude', 'Magnitude (:10100)'],
+                          ] as const
+                        ).map(([id, lbl]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`eq-seg-btn ${coderBackend === id ? 'active' : ''}`}
+                            onClick={() => {
+                              setCoderBackend(id);
+                              if (id === 'magnitude' && !coderModelInput.trim()) {
+                                setCoderModelInput(setup?.magnitude_models?.[0] || 'qwen3-coder-30b-a3b');
+                              }
+                            }}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {coderBackend !== 'same' && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <input
+                          className="eq-input"
+                          style={{ flex: 1, minWidth: 200 }}
+                          list="equinox-coder-models"
+                          placeholder={
+                            coderBackend === 'magnitude'
+                              ? 'qwen3-coder-30b-a3b'
+                              : t('Ex.: rnj-1:latest ou qwen3.5:9b', 'e.g. rnj-1:latest or qwen3.5:9b')
+                          }
+                          value={coderModelInput}
+                          onChange={(e) => setCoderModelInput(e.target.value)}
+                        />
+                        <datalist id="equinox-coder-models">
+                          {(coderBackend === 'magnitude'
+                            ? [...(setup?.magnitude_models ?? []), 'qwen3-coder-30b-a3b', 'qwen3-next-80b-a3b']
+                            : setup?.ollama_models ?? []
+                          )
+                            .filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
+                            .map((m) => (
+                              <option key={m} value={m} />
+                            ))}
+                        </datalist>
+                      </div>
+                    )}
+
+                    {coderBackend === 'magnitude' && (
+                      <div style={{ fontSize: 11, color: 'var(--eq-ink-2)', lineHeight: 1.45 }}>
+                        {t(
+                          'Proteção WDDM ativa: em GPUs ≤ 16 GB VRAM, o Equinox descarrega modelos residentes do Ollama/llama-server antes de despachar para o Magnitude.',
+                          'WDDM protection active: on ≤ 16 GB VRAM GPUs, Equinox evicts resident Ollama/llama-server weights before dispatching to Magnitude.'
+                        )}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="eq-btn primary sm"
+                        disabled={busy === 'dual_lane'}
+                        onClick={handleSaveDualLane}
+                      >
+                        {busy === 'dual_lane' ? t('Salvando…', 'Saving…') : t('Salvar faixa Coder', 'Save Coder lane')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Transparent Privacy Notice (Council P0) */}
+                <div
+                  style={{
+                    padding: '8px 12px',
+                    borderTop: '1px solid var(--eq-line)',
+                    fontSize: 11,
+                    color: 'var(--eq-ink-3)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    lineHeight: 1.4,
+                  }}
+                >
+                  <ShieldCheck size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    {t(
+                      setup?.privacy_note_magnitude_pt ||
+                        'Transparência: o Magnitude executa um check horário com install ID e perfil de hardware. Para operação 100% offline sem telemetria, mantenha Ollama ou llama-server.',
+                      setup?.privacy_note_magnitude_en ||
+                        'Transparency: Magnitude sends an hourly install-ID & hardware check. For 100% offline zero-telemetry inference, keep Ollama or llama-server.'
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <Suspense
+                fallback={
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 8 }}>
+                    <div className="eq-skeleton" style={{ height: 48, borderRadius: 12 }} />
+                    <div className="eq-skeleton" style={{ height: 180, borderRadius: 12 }} />
+                  </div>
+                }
+              >
+                <LocalModelExplorer setup={setup} onRefresh={onRefresh} onToast={onToast} />
+              </Suspense>
+            </div>
           )}
 
           {/* TAB 3: SHARED MEMORY */}

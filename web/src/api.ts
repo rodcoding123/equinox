@@ -852,8 +852,37 @@ export interface ActiveEconomyStatus {
   last_solicitation_pt: string | null;
 }
 
+export type ModelPlacement = 'vram_only' | 'vram_ram' | 'vram_ram_nvme' | 'unknown';
+
+export interface MagnitudeHardwareSnapshot {
+  detected: boolean;
+  source: string;
+  gpu_name: string | null;
+  vram_total_mb: number | null;
+  ram_total_mb: number | null;
+  ram_budget_mb: number | null;
+  nvme_read_mb_s: number | null;
+  tier_summary: string;
+  probed_at: string;
+}
+
+export interface MagnitudeTopologyStatus {
+  installed: boolean;
+  online: boolean;
+  endpoint: string;
+  dashboard_url: string;
+  models_count: number;
+  models: string[];
+  coder_lane_active: boolean;
+  tier_summary: string | null;
+}
+
 export interface LocalGpuTopologyNode {
   model: string;
+  coder_model?: string | null;
+  dual_lane_active?: boolean;
+  model_placement?: ModelPlacement;
+  magnitude?: MagnitudeTopologyStatus | null;
   engine_status: string;
   busy: boolean;
   arena_running: boolean;
@@ -1063,6 +1092,18 @@ export interface SetupStatus {
   ollama_models: string[];
   lmstudio_installed: boolean;
   llama_server_installed: boolean;
+  magnitude_installed?: boolean;
+  magnitude_online?: boolean;
+  magnitude_endpoint?: string;
+  magnitude_models?: string[];
+  magnitude_hardware?: MagnitudeHardwareSnapshot | null;
+  coder_model?: string | null;
+  coder_endpoint?: string | null;
+  coder_backend?: string | null;
+  dual_lane_active?: boolean;
+  model_placement?: ModelPlacement;
+  privacy_note_magnitude_pt?: string;
+  privacy_note_magnitude_en?: string;
   local_ready: boolean;
   active_local_model: string;
   active_local_endpoint: string;
@@ -1181,11 +1222,16 @@ export interface LocalDuoPick {
   why_pt: string;
   already_installed: boolean;
   active: boolean;
+  backend?: string;
+  placement?: ModelPlacement;
+  verified_score?: number | null;
+  source_ref?: string;
 }
 
 export interface LocalDuoRecommendation {
   daily_driver: LocalDuoPick;
   heavy_hitter: LocalDuoPick | null;
+  max_capacity?: LocalDuoPick | null;
   rationale_pt: string;
 }
 
@@ -1242,6 +1288,8 @@ export interface ModelRecommendation {
   fit_label: string;
   fit_detail_pt: string;
   why_for_you_pt: string;
+  placement?: ModelPlacement;
+  recommended_backend?: string;
   recommended: boolean;
   already_installed: boolean;
   active: boolean;
@@ -1771,6 +1819,8 @@ export interface BudgetEnvelopeStatus {
   local_queue_busy: boolean;
   load_level: 'calm' | 'moderate' | 'heavy' | string;
   summary_pt: string;
+  model_placement?: ModelPlacement;
+  estimated_ram_spill_gb?: number;
 }
 
 export interface AdaptiveProfileView {
@@ -2405,6 +2455,18 @@ export const api = {
       '/api/setup/activate-ollama',
       { method: 'POST', body: '{}' }
     ),
+  setupDualLane: (body: {
+    primary_endpoint?: string;
+    primary_model?: string;
+    coder_model?: string;
+    coder_endpoint?: string;
+    coder_backend?: string;
+    clear_coder_lane?: boolean;
+  }) =>
+    req<{ ok: boolean; dual_lane_active: boolean }>('/api/setup/dual-lane', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   setupInstallQwen4: () =>
     req<InstallJobState>('/api/setup/install-qwen4', { method: 'POST', body: '{}' }),
   setupInstallModel: (model_id: string) =>

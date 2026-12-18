@@ -402,7 +402,10 @@ pub async fn run_patrol_once(
         return get_status(cfg);
     }
 
-    let model_name = if !eng_st.active_model.trim().is_empty() {
+    let coder_name = cfg.local_engine.coder_model_name();
+    let model_name = if !coder_name.is_empty() {
+        coder_name.to_string()
+    } else if !eng_st.active_model.trim().is_empty() {
         eng_st.active_model.clone()
     } else {
         cfg.local_engine.model.clone()

@@ -1719,6 +1719,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                               className={`eq-dot ${gpuBusy ? 'green' : gpu?.engine_status === 'offline' ? 'gray' : 'green'}`}
                             />
                             {t('GPU Local', 'Local GPU')}
+                            {gpu?.dual_lane_active && (
+                              <span className="eq-pill blue" style={{ fontSize: 10, padding: '0px 5px' }}>
+                                Dual
+                              </span>
+                            )}
                           </span>
                           <span className={`eq-pill ${gpuPillTone}`} style={{ fontSize: 11, padding: '1px 7px' }}>
                             {gpuPillLabel}
@@ -3362,7 +3367,12 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   {t('GPU Local — Execução e fila', 'Local GPU — Runs & queue')}
                 </h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  <span className="mono">{topology.local_gpu.model}</span> · {topology.local_gpu.pressure_summary_pt}
+                  <span className="mono">{topology.local_gpu.coder_model || topology.local_gpu.model}</span>
+                  {topology.local_gpu.dual_lane_active && topology.local_gpu.coder_model && (
+                    <> · {t('Rápido:', 'Fast:')} <span className="mono">{topology.local_gpu.model}</span></>
+                  )}
+                  {' · '}
+                  {topology.local_gpu.pressure_summary_pt}
                 </div>
               </div>
               <button
@@ -3384,12 +3394,65 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       `max ${topology.local_gpu.max_concurrent} concurrent · ${topology.local_gpu.running_count} running · ${topology.local_gpu.queued_count} queued`
                     )}
                   </div>
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                    {topology.local_gpu.vram_free_mb != null
-                      ? `${(topology.local_gpu.vram_free_mb / 1024).toFixed(1)}/${((topology.local_gpu.vram_total_mb ?? 0) / 1024).toFixed(0)} GB VRAM`
-                      : `${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB ${t('RAM livre', 'free RAM')}`}
-                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {topology.local_gpu.model_placement && (
+                      <span
+                        className={`eq-pill ${topology.local_gpu.model_placement === 'vram_only' ? 'green' : 'blue'}`}
+                        style={{ fontSize: 10.5 }}
+                      >
+                        {topology.local_gpu.model_placement === 'vram_only'
+                          ? '100% VRAM'
+                          : topology.local_gpu.model_placement === 'vram_ram'
+                            ? 'VRAM + RAM'
+                            : topology.local_gpu.model_placement === 'vram_ram_nvme'
+                              ? 'VRAM + RAM + NVMe'
+                              : t('Misto', 'Mixed')}
+                      </span>
+                    )}
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                      {topology.local_gpu.vram_free_mb != null
+                        ? `${(topology.local_gpu.vram_free_mb / 1024).toFixed(1)}/${((topology.local_gpu.vram_total_mb ?? 0) / 1024).toFixed(0)} GB VRAM`
+                        : `${(topology.local_gpu.ram_free_mb / 1024).toFixed(1)} GB ${t('RAM livre', 'free RAM')}`}
+                    </span>
+                  </div>
                 </div>
+                {topology.local_gpu.magnitude && (topology.local_gpu.magnitude.online || topology.local_gpu.magnitude.installed || topology.local_gpu.magnitude.coder_lane_active) && (
+                  <div className="st-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                        <span className={`eq-dot ${topology.local_gpu.magnitude.online ? 'green' : 'amber'}`} />
+                        <span>Magnitude (:10100)</span>
+                        {topology.local_gpu.magnitude.coder_lane_active && (
+                          <span className="eq-pill blue" style={{ fontSize: 10 }}>
+                            {t('Faixa Coder ativa', 'Coder lane active')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="st-row-sub">
+                        {topology.local_gpu.magnitude.online
+                          ? t(
+                              `${topology.local_gpu.magnitude.models_count} modelo(s) · ${topology.local_gpu.magnitude.tier_summary || 'Tiering VRAM → RAM → NVMe'}`,
+                              `${topology.local_gpu.magnitude.models_count} model(s) · ${topology.local_gpu.magnitude.tier_summary || 'VRAM → RAM → NVMe tiering'}`
+                            )
+                          : t(
+                              'Instalado mas offline — inicie com `magnitude serve` para ativar MoE tiered.',
+                              'Installed but offline — start with `magnitude serve` for tiered MoE.'
+                            )}
+                      </div>
+                    </div>
+                    {topology.local_gpu.magnitude.online && (
+                      <a
+                        href="http://127.0.0.1:10100"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="eq-btn soft sm"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        {t('Abrir ↗', 'Open ↗')}
+                      </a>
+                    )}
+                  </div>
+                )}
               </div>
 
               {topology.local_gpu.active_economy &&
