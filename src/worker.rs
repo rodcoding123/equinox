@@ -7747,4 +7747,59 @@ mod cycle7_verify_tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn f_h01_audit_work_order_diff_local_blocks_remote_https_primary() {
+        let dir = std::env::temp_dir().join(format!("equinox_fh01_audit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("audit.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-audit-model".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+
+        let mut wo = create_work_order(
+            &db,
+            &cfg,
+            DispatchWorkOrderReq {
+                title: "Clean business logic diff".into(),
+                spec: "Update pricing formula".into(),
+                repo_path: dir.to_string_lossy().to_string(),
+                files_hint: vec!["src/pricing.rs".into()],
+                verify_cmd: None,
+                use_worktree: Some(false),
+                requested_by: "claude".into(),
+                target_engine: Some("local".into()),
+                escalate_to: None,
+                max_steps: Some(4),
+            },
+        )
+        .unwrap();
+        wo.status = "succeeded".into();
+        wo.git_diff = Some(
+            "diff --git a/src/pricing.rs b/src/pricing.rs\n--- a/src/pricing.rs\n+++ b/src/pricing.rs\n@@ -1,1 +1,1 @@\n-fn rate() -> u32 { 10 }\n+fn rate() -> u32 { 12 }\n"
+                .into(),
+        );
+        db.update_work_order(&wo).unwrap();
+
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let err = audit_work_order_diff(&db, &cfg, &engine, &tx, &wo.id, "local")
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.to_ascii_lowercase().contains("loopback")
+                || msg.contains("--local-only")
+                || msg.contains("remoto"),
+            "F-H01: Local work-order audit MUST fail closed against remote HTTPS primary! got: {msg}"
+        );
+        assert_eq!(
+            engine.outbound_request_count(),
+            0,
+            "F-H01: Local work-order audit MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

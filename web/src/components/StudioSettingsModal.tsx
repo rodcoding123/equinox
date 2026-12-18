@@ -22,6 +22,7 @@ import { useLocale } from '../i18n';
 import {
   classifyEndpointToBackend,
   endpointsEqualCaseSensitivePath,
+  evaluateDualLaneModalOutcome,
   formatInstallJobFeedback,
   isLoopbackEndpointUrl,
   qrSvgToDataUri,
@@ -78,6 +79,7 @@ export function StudioSettingsModal({
 
   const installRunning = setup?.install_job?.state === 'running';
   const dualMutating = busy === 'dual_lane' || installRunning;
+  const lastDualGenRef = useRef<number>(0);
 
   useEffect(() => {
     setTab(initialTab);
@@ -236,7 +238,11 @@ export function StudioSettingsModal({
         endpointsEqualCaseSensitivePath(chosenEp, configuredPrimaryEp);
       if (coderBackend === 'same') {
         const res = await api.setupDualLane({ clear_coder_lane: true });
-        if (!res.superseded) {
+        const outcome = evaluateDualLaneModalOutcome(res, 'same', lastDualGenRef.current);
+        if (typeof res.activation_generation === 'number') {
+          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        }
+        if (outcome !== 'superseded') {
           onToast(t('Faixa única restaurada (mesmo modelo para tudo).', 'Single-lane restored (same model for all roles).'));
         }
       } else if (keptInheritedRouting) {
@@ -246,7 +252,11 @@ export function StudioSettingsModal({
         const res = await api.setupDualLane({
           coder_model: chosenModel,
         });
-        if (!res.superseded) {
+        const outcome = evaluateDualLaneModalOutcome(res, coderBackend, lastDualGenRef.current);
+        if (typeof res.activation_generation === 'number') {
+          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        }
+        if (outcome !== 'superseded') {
           onToast(
             t(
               `Modelo da faixa Coder salvo (${chosenModel || 'padrão'}, herdando o endpoint principal).`,
@@ -259,22 +269,19 @@ export function StudioSettingsModal({
           coderModelInput.trim() ||
           setup?.magnitude_models?.[0] ||
           'qwen3-coder-30b-a3b';
-        // C2-M09 + L-04 + F-M03: Preserve loaded/edited endpoint, suppress toast if superseded, & distinguish ready / missing model / offline!
+        // C2-M09 + L-04 + F-M03 + C10-M02 + C10-M03: Preserve loaded/edited endpoint, reconcile
+        // monotonic `activation_generation`, and evaluate readiness strictly from server-computed
+        // credential-scoped fields (`coder_online` / `coder_model_present`)!
         const res = await api.setupDualLane({
           coder_backend: 'magnitude',
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        if (!res.superseded) {
-          const savedEp = res.local_engine.coder_endpoint || chosenEp;
-          const matchedMag = (res.status?.discovered_backends ?? []).find(
-            (b) => b.online && endpointsEqualCaseSensitivePath(b.endpoint, savedEp)
-          );
-          const magOutcome = matchedMag
-            ? matchedMag.models.some((m) => m.toLowerCase() === chosenModel.toLowerCase())
-              ? 'magnitude_ready'
-              : 'magnitude_model_missing'
-            : 'magnitude_offline';
+        const magOutcome = evaluateDualLaneModalOutcome(res, 'magnitude', lastDualGenRef.current);
+        if (typeof res.activation_generation === 'number') {
+          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        }
+        if (magOutcome !== 'superseded') {
           onToast(
             formatInstallJobFeedback(
               {
@@ -297,7 +304,11 @@ export function StudioSettingsModal({
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        if (!res.superseded) {
+        const outcome = evaluateDualLaneModalOutcome(res, 'ollama', lastDualGenRef.current);
+        if (typeof res.activation_generation === 'number') {
+          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        }
+        if (outcome !== 'superseded') {
           onToast(
             t(
               `Configuração da faixa Coder salva (Ollama · ${chosenModel || 'padrão'}).`,
@@ -313,7 +324,11 @@ export function StudioSettingsModal({
           coder_model: chosenModel,
           allow_remote_endpoint: coderBackend === 'custom' && isRemoteEp && allowRemoteEndpoint,
         });
-        if (!res.superseded) {
+        const outcome = evaluateDualLaneModalOutcome(res, coderBackend, lastDualGenRef.current);
+        if (typeof res.activation_generation === 'number') {
+          lastDualGenRef.current = Math.max(lastDualGenRef.current, res.activation_generation);
+        }
+        if (outcome !== 'superseded') {
           onToast(
             t(
               `Configuração da faixa Coder salva (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`,

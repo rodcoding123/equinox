@@ -1445,9 +1445,11 @@ async fn update_local_engine_config(
         new_le.coder_endpoint = None;
     }
 
-    let saved_le = {
+    let (saved_le, act_gen) = {
         let mut cfg = state.cfg.write().await;
-        match cfg.mutate_locked(|c| {
+        // C10-M01: Route full local_engine replacement through shared `commit_local_engine_mutation`
+        // so `ACTIVATION_GENERATION` ALWAYS advances under `cfg_lock.write()`, superseding any in-flight download!
+        match setup::commit_local_engine_mutation(&mut cfg, |c| {
             // Preserve existing secret keys ONLY when omitted by redacted UI AND canonical endpoint
             // identity (origin + case-sensitive path!) did not change (`H-01` + `H1`).
             let old_primary_id = LocalEngineConfig::canonical_endpoint_identity(&c.local_engine.endpoint);
@@ -1466,15 +1468,21 @@ async fn update_local_engine_config(
             c.local_engine = new_le;
             Ok(c.local_engine.clone())
         }) {
-            Ok(le) => le,
+            Ok(pair) => pair,
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
     warm_cache::evict_local_engine_caches();
     let st = state.engine.status(&saved_le).await;
+    let superseded = setup::current_activation_generation() != act_gen;
     (
         StatusCode::OK,
-        Json(json!({"local_engine": saved_le.redacted_for_api(), "status": st})),
+        Json(json!({
+            "local_engine": saved_le.redacted_for_api(),
+            "status": st,
+            "activation_generation": act_gen,
+            "superseded": superseded
+        })),
     )
         .into_response()
 }
@@ -1483,15 +1491,17 @@ async fn configure_dual_lane_api(
     State(state): State<AppState>,
     Json(req): Json<setup::DualLaneConfigReq>,
 ) -> impl IntoResponse {
+    // C10-M02: Single-probed dual-lane configuration whose `superseded` flag is evaluated AFTER
+    // the sole async status probe completes — ZERO duplicate probes and ZERO stale `superseded: false`!
     match setup::configure_dual_lane_with_status(&state.cfg, &state.engine, &state.tx, req).await {
-        Ok((saved_le, superseded)) => {
+        Ok((saved_le, st, act_gen, superseded)) => {
             warm_cache::evict_local_engine_caches();
-            let st = state.engine.status(&saved_le).await;
             (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
                     "superseded": superseded,
+                    "activation_generation": act_gen,
                     "local_engine": saved_le.redacted_for_api(),
                     "status": st,
                     "dual_lane_active": saved_le.is_dual_lane_active()

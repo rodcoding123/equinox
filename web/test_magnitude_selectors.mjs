@@ -57,6 +57,11 @@ const {
   createSetupSyncState,
   applySetupSnapshot,
   applySetupSseEvent,
+  markSetupRefreshFailed,
+  evaluateDualLaneModalOutcome,
+  isArenaResultCloud,
+  isArenaLocalModelActive,
+  arenaModelHistoryKey,
   resolveArenaModelEndpoint,
   formatInstallJobFeedback,
   createHfSearchState,
@@ -83,6 +88,9 @@ for (const [url, expected] of [
   ['http://127.0.0.1:11434/v1?', false],
   ['http://127.0.0.1:11434/v1#', false],
   ['http://localhost:11434/has space', false],
+  ['http://127.0.0.1:11434/a\u0001b', false],
+  ['http://127.0.0.1:11434/a\u007Fb', false],
+  ['http://127.0.0.1:11434/a\u0085b', false],
   ['ftp://127.0.0.1:11434/v1', false],
   ['https://gateway.example/Team/v1', false],
   ['', false],
@@ -105,6 +113,9 @@ for (const [url, expected] of [
   ['http://127.0.0.1:11434/v1?', 'custom'],
   ['http://127.0.0.1:11434/v1#', 'custom'],
   ['http://localhost:11434/has space', 'custom'],
+  ['http://127.0.0.1:11434/a\u0001b', 'custom'],
+  ['http://127.0.0.1:11434/a\u007Fb', 'custom'],
+  ['http://127.0.0.1:11434/a\u0085b', 'custom'],
   ['http://127.0.0.1:8080/v1', 'llama-server'],
   ['http://127.0.0.1:1234/v1', 'lm-studio'],
   ['https://gateway.example/Team/v1', 'custom'],
@@ -209,6 +220,86 @@ assert.deepEqual(mergeInstallJobState(jobADone, jobBIdle, { staleSnapshot: false
   assert.equal(t2.emitTerminalEffects, false);
 }
 
+// Executable C10-M08 Counterexample: Five rapid daemon B progress SSE events while B's HTTP snapshot
+// is still in flight MUST coalesce to ONE replacement request (NEVER starving adoption with 5 aborted fetches!)
+{
+  let sync = createSetupSyncState();
+  sync = applySetupSnapshot(sync, { coder_model: 'A-model', install_job: jobAIdle }, false).nextState;
+
+  const refetches = [];
+  for (let rev = 1; rev <= 5; rev++) {
+    const ev = applySetupSseEvent(sync, {
+      state: 'running',
+      percent: rev * 15,
+      step: 'dl',
+      message: `B-${rev}`,
+      instance_id: 'B',
+      revision: rev,
+    });
+    assert.equal(ev.accepted, true);
+    refetches.push(ev.shouldRefetch);
+    sync = ev.nextState;
+    assert.equal(sync.setup.coder_model, 'A-model');
+    assert.equal(sync.setup.install_job.instance_id, 'A');
+  }
+  assert.deepEqual(
+    refetches,
+    [true, false, false, false, false],
+    'C10-M08: Five rapid foreign-daemon progress events MUST issue ONLY ONE coalesced replacement fetch!'
+  );
+  const snapB = applySetupSnapshot(sync, { coder_model: 'B-model', install_job: jobBIdle }, false);
+  assert.equal(snapB.accepted, true);
+  assert.equal(snapB.nextState.setup.coder_model, 'B-model');
+  assert.equal(snapB.nextState.setup.install_job.instance_id, 'B');
+  assert.equal(snapB.nextState.setup.install_job.revision, 5);
+  assert.equal(snapB.nextState.inFlightRefreshInstanceId, null);
+
+  // Failed coalesced fetch unlocks retry on the next SSE event:
+  let syncFail = createSetupSyncState();
+  syncFail = applySetupSnapshot(syncFail, { coder_model: 'A-model', install_job: jobAIdle }, false).nextState;
+  const firstB = applySetupSseEvent(syncFail, jobBRun);
+  assert.equal(firstB.shouldRefetch, true);
+  syncFail = markSetupRefreshFailed(firstB.nextState);
+  const retryB = applySetupSseEvent(syncFail, { ...jobBRun, revision: 2, percent: 60 });
+  assert.equal(retryB.shouldRefetch, true, 'C10-M08: Failed refresh MUST release inFlightRefreshInstanceId for retry!');
+}
+
+// Executable C10-M03 + C10-M02 Counterexample: Shared endpoint valid primary + unauthorized coder lane
+// -> MUST NEVER report `magnitude_ready` even when discovered_backends includes online `configured`!
+{
+  const modalRes = {
+    superseded: false,
+    activation_generation: 10,
+    status: {
+      coder_ready: false,
+      coder_online: false,
+      coder_model_present: false,
+      discovered_backends: [
+        { name: 'configured', endpoint: 'http://127.0.0.1:10100/inference/v1', online: true, models: ['M'] },
+        { name: 'coder-lane', endpoint: 'http://127.0.0.1:10100/inference/v1', online: false, models: [] },
+      ],
+    },
+  };
+  assert.equal(
+    evaluateDualLaneModalOutcome(modalRes, 'magnitude', 9),
+    'magnitude_offline',
+    'C10-M03: Unauthorized coder lane MUST report magnitude_offline, NEVER magnitude_ready!'
+  );
+  assert.equal(
+    evaluateDualLaneModalOutcome({ ...modalRes, status: { coder_ready: false, coder_online: true, coder_model_present: false } }, 'magnitude', 9),
+    'magnitude_model_missing'
+  );
+  assert.equal(
+    evaluateDualLaneModalOutcome({ ...modalRes, status: { coder_ready: true, coder_online: true, coder_model_present: true } }, 'magnitude', 9),
+    'magnitude_ready'
+  );
+  assert.equal(
+    evaluateDualLaneModalOutcome({ ...modalRes, activation_generation: 8 }, 'magnitude', 10),
+    'superseded',
+    'C10-M02: Out-of-order lower activation_generation MUST be suppressed as superseded!'
+  );
+}
+
 // Legacy reconcileSetupSnapshot / reconcileSseInstallJob direct assertions:
 {
   const prevB = { coder_model: 'B-model', install_job: jobBRun };
@@ -224,19 +315,43 @@ assert.deepEqual(mergeInstallJobState(jobADone, jobBIdle, { staleSnapshot: false
   assert.equal(r1.accepted, false);
 }
 
-// 4. F-H02 + F-M03 + L-04 + N-L01: Arena endpoint resolution & superseded toast suppression
+// 4. F-H02 + C10-H03 + C10-M06 + F-M03 + L-04: Arena endpoint resolution, active check, cloud provenance & toast suppression
 assert.equal(
-  resolveArenaModelEndpoint('http://127.0.0.1:18080/Team', 'http://127.0.0.1:11434', 'http://127.0.0.1:11434/v1'),
+  resolveArenaModelEndpoint('http://127.0.0.1:18080/Team', 'http://127.0.0.1:11434'),
   'http://127.0.0.1:18080/Team/v1',
   'F-H02: Arena winner activation MUST prefer exact model endpoint_base!'
 );
 assert.equal(
-  resolveArenaModelEndpoint(null, 'http://127.0.0.1:18080/Team/', 'http://127.0.0.1:11434/v1'),
+  resolveArenaModelEndpoint(null, 'http://127.0.0.1:18080/Team/'),
   'http://127.0.0.1:18080/Team/v1'
 );
 assert.equal(
-  resolveArenaModelEndpoint(null, null, 'http://127.0.0.1:18080/Team/v1'),
-  'http://127.0.0.1:18080/Team/v1'
+  resolveArenaModelEndpoint(null, null),
+  undefined,
+  'C10-M06: Legacy winner without recorded origin MUST return undefined (NEVER silently resolve to current custom gateway!)'
+);
+assert.equal(
+  isArenaLocalModelActive('shared-model:7b', 'http://127.0.0.1:18080/Team/v1', 'shared-model:7b', 'http://127.0.0.1:18080/Other/v1'),
+  false,
+  'C10-M06: Same-name historical winner on /Team/v1 MUST NOT be marked active when active is /Other/v1!'
+);
+assert.equal(
+  isArenaLocalModelActive('shared-model:7b', 'http://127.0.0.1:18080/Team/v1', 'shared-model:7b', 'http://127.0.0.1:18080/Team/v1'),
+  true
+);
+assert.equal(
+  isArenaResultCloud({ provider_kind: 'local', model: 'codex/gpt-5:high' }),
+  false,
+  'C10-H03: Local Ollama result named codex/gpt-5:high MUST NOT be classified as cloud!'
+);
+assert.equal(
+  isArenaResultCloud({ provider_kind: 'codex', model: 'codex/gpt-5:high' }),
+  true
+);
+assert.notEqual(
+  arenaModelHistoryKey({ model: 'm:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:18080/Team' }),
+  arenaModelHistoryKey({ model: 'm:7b', provider_kind: 'local', endpoint_base: 'http://127.0.0.1:18080/Other' }),
+  'C10-M06: History keys MUST separate same-name local models across different endpoints!'
 );
 
 assert.equal(
@@ -297,7 +412,7 @@ assert.ok(magMissEn.includes('magnitude pull'));
     await api.setupUninstallModel('shared-coder:7b', 'ollama');
     const arenaRes = await api.setupInstallModel('team:model', {
       backend: 'ollama',
-      endpoint: resolveArenaModelEndpoint('http://127.0.0.1:18080/Team', null, null),
+      endpoint: resolveArenaModelEndpoint('http://127.0.0.1:18080/Team', null),
     });
     assert.equal(formatInstallJobFeedback(arenaRes, 'en', 'team:model', 'ollama'), '');
   } finally {
@@ -359,6 +474,26 @@ assert.ok(magMissEn.includes('magnitude pull'));
   assert.equal(hf.query, '');
   assert.equal(hf.results, null, 'F-L01: Cleared HF results MUST NEVER reappear after delayed refresh!');
   assert.equal(hf.searching, false);
+
+  // Counterexample C (C10-L02): Existing ['alpha'] -> manual 'beta' starts -> overlapping auto 'beta' starts ->
+  // manual 'beta' succeeds with ['beta'] -> auto 'beta' fails (null) -> MUST keep ['beta'] and searching=false!
+  let hf2 = createHfSearchState();
+  const sAlpha = startManualHfSearch(hf2, 'alpha');
+  hf2 = settleManualHfSearch(sAlpha.next, sAlpha.query, sAlpha.resultSeq, sAlpha.manualSeq, ['alpha']);
+  const sBetaManual = startManualHfSearch(hf2, 'beta');
+  hf2 = sBetaManual.next;
+  const sBetaAuto = startAutoHfRefresh(hf2);
+  assert.ok(sBetaAuto !== null);
+  hf2 = sBetaAuto.next;
+  hf2 = settleManualHfSearch(hf2, sBetaManual.query, sBetaManual.resultSeq, sBetaManual.manualSeq, ['beta']);
+  hf2 = settleAutoHfRefresh(hf2, sBetaAuto.query, sBetaAuto.resultSeq, null);
+  assert.equal(hf2.query, 'beta');
+  assert.deepEqual(
+    hf2.results,
+    ['beta'],
+    'C10-L02: Failed automatic HF refresh MUST NOT discard successful manual search results!'
+  );
+  assert.equal(hf2.searching, false);
 }
 
-console.log('CYCLE10_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+console.log('CYCLE11_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

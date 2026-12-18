@@ -35,6 +35,8 @@ export interface EngineRuntimeStatus {
   active_endpoint: string;
   active_model: string;
   coder_ready?: boolean;
+  coder_online?: boolean;
+  coder_model_present?: boolean;
   managed_pid: number | null;
   idle_seconds: number | null;
   idle_unload_secs: number;
@@ -2265,6 +2267,14 @@ export interface ArenaOverview {
   rubric_version?: string;
   connected_cloud_models?: CloudBenchmarkTarget[];
   ollama_endpoint?: string;
+  active_model_endpoint?: string;
+  tested_targets_by_suite?: Record<string, string[]>;
+}
+
+export interface ArenaTargetSpec {
+  kind: 'local' | 'cloud';
+  model: string;
+  endpoint?: string;
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
@@ -2502,6 +2512,7 @@ export const api = {
     req<{
       ok: boolean;
       superseded?: boolean;
+      activation_generation?: number;
       local_engine: LocalEngineConfig;
       status: EngineRuntimeStatus;
       dual_lane_active: boolean;
@@ -3074,6 +3085,8 @@ export const api = {
   arenaRun: (body: {
     suite?: string;
     models?: string[];
+    targets?: ArenaTargetSpec[];
+    ollama_endpoint?: string;
     task_ids?: string[];
     skip_tested?: boolean;
   }) =>

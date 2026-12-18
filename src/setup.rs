@@ -27,10 +27,25 @@ pub(crate) fn next_install_revision() -> u64 {
     NEXT_INSTALL_REVISION.fetch_add(1, Ordering::SeqCst)
 }
 
-/// M4: Monotonic generation assigned INSIDE `cfg_lock.write()` at activation config commit time so
-/// slow/out-of-order backend discovery from an earlier activation A can NEVER overwrite activation B!
+/// M4 + C10-M01: Monotonic generation assigned INSIDE `cfg_lock.write()` at activation config commit time so
+/// slow/out-of-order backend discovery or delayed downloads from an earlier activation A can NEVER overwrite B!
 pub(crate) fn next_activation_generation() -> u64 {
     ACTIVATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// C10-M01: Centralized write-locked `local_engine` commit helper shared by `PUT /api/config/local-engine`
+/// and setup activation handlers so EVERY effective local-engine mutation atomically persists config.toml
+/// AND advances `ACTIVATION_GENERATION` while holding `cfg_lock.write()`!
+pub(crate) fn commit_local_engine_mutation<T, F>(
+    cfg: &mut EquinoxConfig,
+    mutate: F,
+) -> Result<(T, u64)>
+where
+    F: FnOnce(&mut EquinoxConfig) -> Result<T>,
+{
+    let val = cfg.mutate_locked(mutate)?;
+    let act_gen = next_activation_generation();
+    Ok((val, act_gen))
 }
 
 pub(crate) fn current_activation_generation() -> u64 {
@@ -253,17 +268,18 @@ pub async fn configure_dual_lane(
     Ok(saved)
 }
 
-/// F-M03: Dual-lane configuration entrypoint returning `(saved_config, superseded)` so HTTP callers
-/// (`POST /api/setup/dual-lane`) can suppress stale success toasts when a newer activation won!
+/// F-M03 + C10-M02: Dual-lane configuration entrypoint returning `(saved_config, status, act_gen, superseded)`
+/// with a SINGLE status probe and final generation check performed AFTER the last async operation so
+/// `POST /api/setup/dual-lane` NEVER probes twice or returns stale `superseded: false`!
 pub async fn configure_dual_lane_with_status(
     cfg_lock: &Arc<RwLock<EquinoxConfig>>,
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
     req: DualLaneConfigReq,
-) -> Result<(config::LocalEngineConfig, bool)> {
-    let (saved, act_gen) = configure_dual_lane_with_gen(cfg_lock, engine, tx, req).await?;
+) -> Result<(config::LocalEngineConfig, crate::llm::EngineRuntimeStatus, u64, bool)> {
+    let (saved, status, act_gen) = configure_dual_lane_with_gen(cfg_lock, engine, tx, req).await?;
     let superseded = current_activation_generation() != act_gen;
-    Ok((saved, superseded))
+    Ok((saved, status, act_gen, superseded))
 }
 
 async fn configure_dual_lane_inner(
@@ -274,7 +290,7 @@ async fn configure_dual_lane_inner(
     norm_coder_ep: Option<String>,
 ) -> Result<(config::LocalEngineConfig, u64)> {
     let mut cfg = cfg_lock.write().await;
-    let saved = cfg.mutate_locked(|c| {
+    let (saved, act_gen) = commit_local_engine_mutation(&mut cfg, |c| {
         let prev_eff_coder_id = c.local_engine.effective_coder_identity();
 
         if let Some(ref ep) = norm_primary_ep {
@@ -352,7 +368,6 @@ async fn configure_dual_lane_inner(
         }
         Ok(c.local_engine.clone())
     })?;
-    let act_gen = next_activation_generation();
     Ok((saved, act_gen))
 }
 
@@ -361,7 +376,7 @@ async fn configure_dual_lane_with_gen(
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
     req: DualLaneConfigReq,
-) -> Result<(config::LocalEngineConfig, u64)> {
+) -> Result<(config::LocalEngineConfig, crate::llm::EngineRuntimeStatus, u64)> {
     let norm_coder_backend = match req.coder_backend.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let b = raw.to_ascii_lowercase();
@@ -387,7 +402,7 @@ async fn configure_dual_lane_with_gen(
         validate_backend_endpoint_consistency(b, ep)?;
     }
     let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, req, norm_coder_backend, norm_primary_ep, norm_coder_ep).await?;
-    let _ = engine.status(&saved).await;
+    let status = engine.status(&saved).await;
     EquinoxConfig::invalidate_quota_caches();
     crate::warm_cache::evict_prefix("setup");
     crate::warm_cache::evict_prefix("topology");
@@ -396,7 +411,7 @@ async fn configure_dual_lane_with_gen(
     if current_activation_generation() == act_gen {
         let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
     }
-    Ok((saved, act_gen))
+    Ok((saved, status, act_gen))
 }
 
 pub async fn get_setup_status(
@@ -445,14 +460,63 @@ pub async fn get_setup_status(
 
     let (hooks_installed, hooks_providers) = check_hooks_status();
     let magnitude_installed = which_binary("magnitude").is_some();
-    let mag_backend = eng_status.discovered_backends.iter().find(|b| {
-        b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
-    });
-    let magnitude_online = mag_backend.map(|b| b.online).unwrap_or(false);
-    let magnitude_endpoint = mag_backend
-        .map(|b| b.endpoint.clone())
-        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
-    let magnitude_models = mag_backend.map(|b| b.models.clone()).unwrap_or_default();
+    // C10-M03: Prefer the lane-matched authenticated Magnitude probe (coder-lane / configured)
+    // over any unauthenticated fallback probe on the same endpoint!
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let coder_is_mag = config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
+    let primary_is_mag = config::LocalEngineConfig::is_magnitude_endpoint(&cfg.local_engine.endpoint);
+    let mag_backend = if coder_is_mag {
+        eng_status
+            .discovered_backends
+            .iter()
+            .find(|b| b.name == "coder-lane" && config::LocalEngineConfig::endpoints_equal(&b.endpoint, &coder_cfg.endpoint))
+            .or_else(|| {
+                if coder_cfg.effective_api_key().is_none() {
+                    eng_status.discovered_backends.iter().find(|b| {
+                        config::LocalEngineConfig::endpoints_equal(&b.endpoint, &coder_cfg.endpoint)
+                    })
+                } else {
+                    None
+                }
+            })
+    } else if primary_is_mag {
+        eng_status
+            .discovered_backends
+            .iter()
+            .find(|b| b.name == "configured" && config::LocalEngineConfig::endpoints_equal(&b.endpoint, &cfg.local_engine.endpoint))
+            .or_else(|| {
+                if cfg.local_engine.effective_api_key().is_none() {
+                    eng_status.discovered_backends.iter().find(|b| {
+                        config::LocalEngineConfig::endpoints_equal(&b.endpoint, &cfg.local_engine.endpoint)
+                    })
+                } else {
+                    None
+                }
+            })
+    } else {
+        eng_status.discovered_backends.iter().find(|b| {
+            b.name == "magnitude" || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint)
+        })
+    };
+    let magnitude_online = if coder_is_mag {
+        eng_status.coder_online
+    } else {
+        mag_backend.map(|b| b.online).unwrap_or(false)
+    };
+    let magnitude_endpoint = if coder_is_mag {
+        coder_cfg.endpoint.clone()
+    } else if primary_is_mag {
+        cfg.local_engine.endpoint.clone()
+    } else {
+        mag_backend
+            .map(|b| b.endpoint.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string())
+    };
+    let magnitude_models = if magnitude_online {
+        mag_backend.map(|b| b.models.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let magnitude_hardware = if magnitude_installed || magnitude_online {
         config::probe_magnitude_hardware_cached_async().await
     } else {
@@ -1128,7 +1192,7 @@ pub async fn install_or_activate_model_with_backend(
             .map(str::to_string)
             .or_else(|| config::LocalEngineConfig::default_endpoint_for_backend(&bh).map(str::to_string));
 
-        let (saved, act_gen) = configure_dual_lane_with_gen(
+        let (saved, eng_st, act_gen) = configure_dual_lane_with_gen(
             &cfg_lock,
             &engine,
             &tx,
@@ -1144,15 +1208,10 @@ pub async fn install_or_activate_model_with_backend(
         )
         .await?;
         let resolved_ep = saved.for_coder_role().endpoint;
-        let eng_st = engine.status(&saved).await;
-        let matched_backend = eng_st
-            .discovered_backends
-            .iter()
-            .find(|b| b.online && config::LocalEngineConfig::endpoints_equal(&b.endpoint, &resolved_ep));
-        let online = matched_backend.is_some();
-        let model_present = matched_backend
-            .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(&runtime_model)))
-            .unwrap_or(false);
+        // C10-M03: Derive activation readiness STRICTLY from server-computed credential-matched
+        // `coder_online` / `coder_model_present` (NEVER an endpoint-only scan of discovered_backends)!
+        let online = eng_st.coder_online;
+        let model_present = eng_st.coder_model_present;
         let (outcome_code, step, msg) = if bh == "magnitude" {
             if online && model_present {
                 (
@@ -6265,6 +6324,8 @@ mod tests {
                 active_endpoint: "http://127.0.0.1:1234/v1".into(),
                 active_model: "hf.co/organization/model-GGUF".into(),
                 coder_ready: true,
+                coder_online: true,
+                coder_model_present: true,
                 managed_pid: None,
                 idle_seconds: None,
                 idle_unload_secs: 600,
@@ -7153,6 +7214,107 @@ mod tests {
             let quick_res = activate_ollama_quick(&dl_lock, &dl_eng, &db, &tx).await.unwrap();
             assert_eq!(quick_res["endpoint"].as_str(), Some(pull_ep.as_str()));
             assert_eq!(quick_res["ok"].as_bool(), Some(true));
+
+            // 5) Cycle 11 C10-H02: Endpoint-less uninstall when configured with `localhost:11434/v1`
+            //    MUST ALSO be rejected (only literal canonical `127.0.0.1:11434` allows implicit IPv4)!
+            let mut lh_cfg = EquinoxConfig::default();
+            lh_cfg.local_engine.set_primary_endpoint_with_backend(
+                "http://localhost:11434/v1".into(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            lh_cfg.local_engine.model = "audit-model:7b".into();
+            let lh_lock = Arc::new(RwLock::new(lh_cfg.clone()));
+            let lh_eng = LocalEngineManager::new_for_test(&lh_cfg.local_engine, Some(16_384), None);
+            let lh_uninst_err = uninstall_model_with_backend(
+                "audit-model:7b",
+                Some("ollama"),
+                None,
+                lh_lock,
+                lh_eng,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                lh_uninst_err.to_ascii_lowercase().contains("endpoint"),
+                "C10-H02: Endpoint-less uninstall when configured with localhost:11434/v1 MUST be rejected! got: {lh_uninst_err}"
+            );
+
+            // 6) Cycle 11 C10-M01: Full `PUT /api/config/local-engine` replacement via
+            //    `commit_local_engine_mutation` mid-download MUST supersede the in-flight download!
+            pulled_a.store(false, Ordering::SeqCst);
+            let mut put_cfg = EquinoxConfig::default();
+            put_cfg.local_engine.set_primary_endpoint_with_backend(
+                pull_ep.clone(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            let put_lock = Arc::new(RwLock::new(put_cfg.clone()));
+            let put_eng = LocalEngineManager::new_for_test(&put_cfg.local_engine, Some(16_384), None);
+            let put_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let init_put_a = install_or_activate_model_with_backend(
+                "delayed-a:latest",
+                Some("ollama"),
+                Some(&pull_ep),
+                put_lock.clone(),
+                put_eng.clone(),
+                put_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(init_put_a.state, "running");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            {
+                let mut w = put_lock.write().await;
+                let (_, put_gen) = commit_local_engine_mutation(&mut w, |c| {
+                    c.local_engine.model = "explicit-put-model:latest".into();
+                    Ok(c.local_engine.clone())
+                })
+                .unwrap();
+                assert!(put_gen > 0);
+            }
+            for _ in 0..40 {
+                if put_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(
+                put_lock.read().await.local_engine.model,
+                "explicit-put-model:latest",
+                "C10-M01: Full PUT config replacement MUST advance activation generation and block stale download overwrite!"
+            );
+            assert_eq!(
+                put_job.read().await.outcome_code.as_deref(),
+                Some("activation_superseded")
+            );
+
+            // 7) Cycle 11 C10-M02: `configure_dual_lane_with_status` returns single-probed `(saved, st, act_gen, superseded)`
+            //    and detects supersession if a newer activation commits!
+            let (_saved_dl, _st_dl, gen_dl, sup_dl) = configure_dual_lane_with_status(
+                &put_lock,
+                &put_eng,
+                &tx,
+                DualLaneConfigReq {
+                    primary_endpoint: None,
+                    primary_model: Some("model-b:latest".into()),
+                    coder_model: None,
+                    coder_endpoint: None,
+                    coder_backend: None,
+                    clear_coder_lane: true,
+                    allow_remote_endpoint: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(gen_dl > 0);
+            assert!(!sup_dl);
+
             pull_srv.abort();
         }
 

@@ -244,7 +244,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       const r = await api.modelsHfSearch(started.query);
       applyHfState(settleAutoHfRefresh(hfStateRef.current, started.query, started.resultSeq, r.gems));
     } catch {
-      // If refresh fails, invalidate stale results rather than keeping outdated Active badges
+      // C10-L02: Failed background auto-refresh MUST preserve successful manual results!
       applyHfState(settleAutoHfRefresh(hfStateRef.current, started.query, started.resultSeq, null));
     }
   }

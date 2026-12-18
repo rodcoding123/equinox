@@ -1095,16 +1095,18 @@ export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
 }
 
 /**
- * F-L03: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
- * `LocalEngineConfig::parse_http_endpoint_url` + `is_loopback_url` (rejects embedded whitespace,
- * empty `?` / `#` delimiters, `https://127.example.test/v1`, userinfo, and non-HTTP schemes;
- * accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
+ * F-L03 + C10-L01: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
+ * `LocalEngineConfig::parse_http_endpoint_url` + `is_loopback_url` (rejects ALL Unicode control
+ * characters `U+0000..=U+001F` / `U+007F..=U+009F`, whitespace, empty `?` / `#` delimiters,
+ * `https://127.example.test/v1`, userinfo, and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
  */
+const INVALID_ENDPOINT_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\s]/;
+
 export function isLoopbackEndpointUrl(raw: string): boolean {
   const tRaw = raw.trim();
   if (!tRaw) return false;
-  // F-L03 Cycle 10: Reject embedded whitespace and raw `?` / `#` BEFORE WHATWG URL normalization!
-  if (/\s/.test(tRaw) || tRaw.includes('?') || tRaw.includes('#')) return false;
+  // F-L03 + C10-L01: Reject control chars, embedded whitespace, and raw `?` / `#` BEFORE WHATWG URL normalization!
+  if (INVALID_ENDPOINT_CHAR_RE.test(tRaw) || tRaw.includes('?') || tRaw.includes('#')) return false;
   try {
     const u = new URL(tRaw);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
@@ -1127,9 +1129,9 @@ export function isLoopbackEndpointUrl(raw: string): boolean {
 export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-studio' | 'custom';
 
 /**
- * F-L03: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
+ * F-L03 + C10-L01: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
  * `LocalEngineConfig::backend_kind_for_endpoint` and `is_magnitude_endpoint`:
- * - Rejects embedded whitespace and raw `?`/`#` delimiters before URL normalization (returns `custom`)
+ * - Rejects Unicode control chars, embedded whitespace, and raw `?`/`#` before URL normalization (returns `custom`)
  * - Reserved ports `:11434` (ollama), `:8080` (llama-server), `:1234` (lm-studio), `:10100` (magnitude)
  * - Exact path `/inference/v1` (NOT suffix `/Team/inference/v1`!) on non-reserved ports -> `magnitude`
  * - Everything else -> `custom`.
@@ -1137,7 +1139,7 @@ export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-
 export function classifyEndpointToBackend(epRaw?: string | null): EndpointBackendKind | null {
   const ep = epRaw?.trim() ?? '';
   if (!ep) return null;
-  if (/\s/.test(ep) || ep.includes('?') || ep.includes('#')) return 'custom';
+  if (INVALID_ENDPOINT_CHAR_RE.test(ep) || ep.includes('?') || ep.includes('#')) return 'custom';
   try {
     const u = new URL(ep);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'custom';
@@ -1243,14 +1245,17 @@ export function reconcileSseInstallJob(
 }
 
 /**
- * F-M02 Cycle 10: Atomic cross-daemon SetupStatus + SSE state machine used directly by `App.tsx`.
+ * F-M02 + C10-M08: Atomic cross-daemon SetupStatus + SSE state machine used directly by `App.tsx`.
  * - NEVER mixes daemon A settings (`coder_model`) with daemon B's `install_job` when a cross-instance
  *   SSE event arrives: buffers B's job in `pendingSseJob`, retires A, and waits for B's full snapshot!
+ * - Coalesces in-flight replacement fetches per pending daemon (`inFlightRefreshInstanceId`) so fast
+ *   progress updates from daemon B NEVER abort/starve snapshot adoption (`C10-M08`)!
  * - Deduplicates terminal SSE notifications/toasts by `(instance_id, revision, state, outcome_code)`!
  */
 export interface SetupSyncState<T extends { install_job: InstallJobState } = SetupStatus> {
   setup: T | null;
   pendingSseJob: InstallJobState | null;
+  inFlightRefreshInstanceId: string | null;
   retiredInstanceIds: ReadonlySet<string>;
   handledTerminalKeys: ReadonlySet<string>;
 }
@@ -1259,9 +1264,17 @@ export function createSetupSyncState<T extends { install_job: InstallJobState } 
   return {
     setup: null,
     pendingSseJob: null,
+    inFlightRefreshInstanceId: null,
     retiredInstanceIds: new Set<string>(),
     handledTerminalKeys: new Set<string>(),
   };
+}
+
+export function markSetupRefreshFailed<T extends { install_job: InstallJobState }>(
+  state: SetupSyncState<T>
+): SetupSyncState<T> {
+  if (state.inFlightRefreshInstanceId === null) return state;
+  return { ...state, inFlightRefreshInstanceId: null };
 }
 
 function terminalSseKey(job: InstallJobState): string | null {
@@ -1293,7 +1306,16 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
 
   if (baseInst && inInst && baseInst !== inInst) {
     if (mergedJob === baselineJob) {
-      return { nextState: state, accepted: false, shouldRefetch: true };
+      // Stale/retired snapshot returned: that HTTP fetch finished without delivering `baseInst`,
+      // so schedule ONE fresh fetch targeting `baseInst`!
+      return {
+        nextState: {
+          ...state,
+          inFlightRefreshInstanceId: baseInst,
+        },
+        accepted: false,
+        shouldRefetch: true,
+      };
     }
     const retired = new Set(state.retiredInstanceIds);
     retired.add(baseInst);
@@ -1301,6 +1323,7 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
       nextState: {
         setup: { ...incoming, install_job: mergedJob },
         pendingSseJob: null,
+        inFlightRefreshInstanceId: null,
         retiredInstanceIds: retired,
         handledTerminalKeys: state.handledTerminalKeys,
       },
@@ -1313,6 +1336,7 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
     nextState: {
       setup: { ...incoming, install_job: mergedJob },
       pendingSseJob: null,
+      inFlightRefreshInstanceId: null,
       retiredInstanceIds: state.retiredInstanceIds,
       handledTerminalKeys: state.handledTerminalKeys,
     },
@@ -1363,33 +1387,40 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
   const nextInst = (rec.merged.instance_id || '').trim();
 
   if (curSetup && setupInst && nextInst && setupInst !== nextInst) {
-    // F-M02: New daemon instance detected via SSE — retire previous daemon and buffer the new
-    // daemon's job in `pendingSseJob` WITHOUT mutating `curSetup` into a mixed-instance object!
+    // F-M02 + C10-M08: New daemon instance detected via SSE — retire previous daemon and buffer
+    // the new daemon's latest job WITHOUT mutating `curSetup` into a mixed-instance object, AND
+    // coalesce the replacement HTTP fetch (`inFlightRefreshInstanceId === nextInst`) so rapid
+    // progress SSE events NEVER abort or starve adoption of daemon B's snapshot!
     retired.add(setupInst);
+    const alreadyFetchingTarget = state.inFlightRefreshInstanceId === nextInst;
     return {
       nextState: {
         setup: curSetup,
         pendingSseJob: rec.merged,
+        inFlightRefreshInstanceId: nextInst,
         retiredInstanceIds: retired,
         handledTerminalKeys: handled,
       },
       accepted: true,
       emitTerminalEffects: Boolean(tKey),
-      shouldRefetch: true,
+      shouldRefetch: !alreadyFetchingTarget,
     };
   }
 
   if (!curSetup) {
+    const alreadyFetchingTarget = Boolean(nextInst && state.inFlightRefreshInstanceId === nextInst);
+    const triggerFetch = Boolean(tKey) && !alreadyFetchingTarget;
     return {
       nextState: {
         setup: null,
         pendingSseJob: rec.merged,
+        inFlightRefreshInstanceId: triggerFetch ? (nextInst || state.inFlightRefreshInstanceId) : state.inFlightRefreshInstanceId,
         retiredInstanceIds: retired,
         handledTerminalKeys: handled,
       },
       accepted: true,
       emitTerminalEffects: Boolean(tKey),
-      shouldRefetch: Boolean(tKey),
+      shouldRefetch: triggerFetch,
     };
   }
 
@@ -1397,6 +1428,7 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
     nextState: {
       setup: { ...curSetup, install_job: rec.merged },
       pendingSseJob: null,
+      inFlightRefreshInstanceId: null,
       retiredInstanceIds: retired,
       handledTerminalKeys: handled,
     },
@@ -1407,40 +1439,130 @@ export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
 }
 
 /**
- * F-H02: Canonical Ollama endpoint resolver for Arena winner / rival actions.
+ * C10-M03: Computes Studio Dual-Lane activation modal outcome strictly from server-computed
+ * credential-scoped readiness fields (`coder_ready`, `coder_online`, `coder_model_present`) —
+ * NEVER from an endpoint-only scan of `discovered_backends`!
+ */
+export function evaluateDualLaneModalOutcome(
+  res: {
+    superseded?: boolean;
+    activation_generation?: number;
+    status?: {
+      coder_ready?: boolean;
+      coder_online?: boolean;
+      coder_model_present?: boolean;
+    } | null;
+  },
+  backend: string,
+  lastSeenGeneration = 0
+): 'superseded' | 'magnitude_ready' | 'magnitude_model_missing' | 'magnitude_offline' | 'saved' {
+  if (
+    res.superseded ||
+    (typeof res.activation_generation === 'number' && res.activation_generation < lastSeenGeneration)
+  ) {
+    return 'superseded';
+  }
+  if (backend === 'magnitude') {
+    const st = res.status;
+    if (st?.coder_ready || (st?.coder_online && st?.coder_model_present)) {
+      return 'magnitude_ready';
+    }
+    if (st?.coder_online) {
+      return 'magnitude_model_missing';
+    }
+    return 'magnitude_offline';
+  }
+  return 'saved';
+}
+
+/**
+ * C10-H03: Determines whether an `ArenaModelResult` is a cloud target strictly from recorded
+ * `provider_kind` (preventing local Ollama models with slash names like `codex/gpt-5:high` from
+ * being misclassified as cloud!).
+ */
+export function isArenaResultCloud(mr: { provider_kind?: string | null; model?: string }): boolean {
+  const pk = (mr.provider_kind || '').trim().toLowerCase();
+  if (pk) {
+    return pk !== 'local';
+  }
+  return false;
+}
+
+/**
+ * F-H02 + C10-M06: Resolves explicit recorded Ollama endpoint provenance for an Arena model result.
+ * NEVER silently substitutes the current custom overview gateway for a legacy run that lacks both
+ * `modelEndpointBase` and `runOllamaBase` (returns `undefined` so the UI asks for explicit confirmation!).
  */
 export function resolveArenaModelEndpoint(
   modelEndpointBase?: string | null,
-  runOllamaBase?: string | null,
-  overviewOllamaEndpoint?: string | null
+  runOllamaBase?: string | null
 ): string | undefined {
   const fromBase = (b?: string | null) => {
     const t = b?.trim().replace(/\/+$/, '');
     return t ? `${t}/v1` : undefined;
   };
-  return (
-    fromBase(modelEndpointBase) ||
-    fromBase(runOllamaBase) ||
-    overviewOllamaEndpoint?.trim() ||
-    undefined
-  );
+  return fromBase(modelEndpointBase) || fromBase(runOllamaBase) || undefined;
 }
 
 /**
- * N-L01: Pure Hugging Face search & background-refresh coordinator keeping manual-search
- * loading ownership (`manualSeq`) strictly separate from result ordering (`resultSeq`) so
- * an automatic `equinox:setup-done` refresh can NEVER strand the Search button disabled!
+ * C10-M06: Endpoint-scoped active check so a historical winner `M` on `/Team/v1` is NEVER marked
+ * active when the current active model is `M` on `/Other/v1` (preserving the activation control!).
+ */
+export function isArenaLocalModelActive(
+  model: string,
+  modelEndpoint: string | undefined,
+  activeModel: string | undefined,
+  activeModelEndpoint: string | undefined
+): boolean {
+  if (!model || !activeModel || model !== activeModel) return false;
+  // If we know the active endpoint AND either the model's endpoint differs OR the model's provenance is unknown
+  // while active is on a custom endpoint, DO NOT falsely mark it active!
+  if (activeModelEndpoint) {
+    if (!modelEndpoint) return false;
+    return endpointsEqualCaseSensitivePath(modelEndpoint, activeModelEndpoint);
+  }
+  return true;
+}
+
+/**
+ * C10-M06: Collision-free historical grouping key separating same-name models across endpoints
+ * and separating local Ollama models from cloud targets.
+ */
+export function arenaModelHistoryKey(
+  mr: { model: string; provider_kind?: string | null; endpoint_base?: string | null },
+  runOllamaBase?: string | null
+): string {
+  if (isArenaResultCloud(mr)) {
+    return `cloud:${(mr.provider_kind || 'cloud').toLowerCase()}:${mr.model}`;
+  }
+  const ep = resolveArenaModelEndpoint(mr.endpoint_base, runOllamaBase) ?? 'legacy-unknown';
+  return `local:${ep}:${mr.model}`;
+}
+
+/**
+ * N-L01 + C10-L02: Pure Hugging Face search & background-refresh coordinator keeping manual-search
+ * loading ownership (`manualSeq`) strictly separate from result ordering (`resultSeq` + `lastCommittedSeq`):
+ * - Overlapping auto-refresh can NEVER strand the Search button disabled (`N-L01`), AND
+ * - A failed background auto-refresh (`gems === null`) NEVER wipes successful manual search results (`C10-L02`)!
  */
 export interface HfSearchState<G = unknown> {
   query: string;
   results: G[] | null;
   searching: boolean;
   resultSeq: number;
+  lastCommittedSeq: number;
   manualSeq: number;
 }
 
 export function createHfSearchState<G = unknown>(): HfSearchState<G> {
-  return { query: '', results: null, searching: false, resultSeq: 0, manualSeq: 0 };
+  return {
+    query: '',
+    results: null,
+    searching: false,
+    resultSeq: 0,
+    lastCommittedSeq: 0,
+    manualSeq: 0,
+  };
 }
 
 export function startManualHfSearch<G>(
@@ -1480,11 +1602,14 @@ export function settleManualHfSearch<G>(
   gems: G[] | null
 ): HfSearchState<G> {
   const acceptResults =
-    gems !== null && state.resultSeq === resultSeq && state.query.trim() === query;
+    gems !== null &&
+    resultSeq > state.lastCommittedSeq &&
+    state.query.trim() === query;
   const clearLoading = state.manualSeq === manualSeq;
   return {
     ...state,
     results: acceptResults ? gems : state.results,
+    lastCommittedSeq: acceptResults ? resultSeq : state.lastCommittedSeq,
     searching: clearLoading ? false : state.searching,
   };
 }
@@ -1495,18 +1620,26 @@ export function settleAutoHfRefresh<G>(
   resultSeq: number,
   gems: G[] | null
 ): HfSearchState<G> {
-  if (state.resultSeq !== resultSeq || state.results === null || state.query.trim() !== query) {
+  // C10-L02: A failed automatic background refresh (`gems === null`) MUST NEVER wipe successful results!
+  if (
+    gems === null ||
+    resultSeq <= state.lastCommittedSeq ||
+    state.results === null ||
+    state.query.trim() !== query
+  ) {
     return state;
   }
-  return { ...state, results: gems };
+  return { ...state, results: gems, lastCommittedSeq: resultSeq };
 }
 
 export function clearHfSearchState<G>(state: HfSearchState<G>): HfSearchState<G> {
+  const nextSeq = state.resultSeq + 1;
   return {
     query: '',
     results: null,
     searching: false,
-    resultSeq: state.resultSeq + 1,
+    resultSeq: nextSeq,
+    lastCommittedSeq: nextSeq,
     manualSeq: state.manualSeq + 1,
   };
 }

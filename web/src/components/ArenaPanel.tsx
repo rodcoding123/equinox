@@ -27,13 +27,20 @@ import {
   ArenaOverview,
   ArenaProgressState,
   ArenaRunResult,
+  ArenaTargetSpec,
   ArenaTask,
   ArenaTaskOutcome,
   CatalogResponse,
   fmtTime,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
-import { formatInstallJobFeedback, resolveArenaModelEndpoint } from '../selectors';
+import {
+  arenaModelHistoryKey,
+  formatInstallJobFeedback,
+  isArenaLocalModelActive,
+  isArenaResultCloud,
+  resolveArenaModelEndpoint,
+} from '../selectors';
 import { useLocale } from '../i18n';
 
 interface Props {
@@ -84,8 +91,8 @@ function isCloudModelId(id?: string | null): boolean {
   return l.startsWith('claude/') || l.startsWith('codex/') || l.startsWith('gemini/');
 }
 
-function cloudProviderBadge(kind?: string, modelId?: string, en = false): { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' } {
-  const k = (kind || (isCloudModelId(modelId) ? modelId!.split('/')[0] : 'local')).toLowerCase();
+function cloudProviderBadge(kind?: string, en = false): { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' } {
+  const k = (kind || 'local').toLowerCase();
   if (k === 'claude') return { label: 'Claude', tone: 'amber' };
   if (k === 'codex') return { label: 'Codex', tone: 'blue' };
   if (k === 'gemini') return { label: 'Antigravity', tone: 'blue' };
@@ -157,10 +164,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     useEn && en && en.trim().length > 0 ? en : pt || '';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
-  const [selectedModels, setSelectedModels] = useState<string[]>(() => {
+  // C10-H03: Keep local Ollama and cloud subscription selections strictly separated so a local
+  // namespaced Ollama tag (e.g. `codex/gpt-5:high`) NEVER collides with or dispatches as cloud!
+  const [selectedLocalModels, setSelectedLocalModels] = useState<string[]>(() => {
     const cached = getCached<ArenaOverview>('arena');
     return cached?.installed_models ?? [];
   });
+  const [selectedCloudModels, setSelectedCloudModels] = useState<string[]>([]);
+  const [legacyActivateConfirm, setLegacyActivateConfirm] = useState<{ model: string } | null>(null);
   const [progress, setProgress] = useState<ArenaProgressState>(
     () =>
       getCached<ArenaOverview>('arena')?.progress ?? {
@@ -236,7 +247,12 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       });
       setData(ov);
       setProgress(ov.progress);
-      setSelectedModels((prev) => (prev.length > 0 ? prev : ov.installed_models));
+      setSelectedLocalModels((prev) => {
+        if (prev.length === 0) return ov.installed_models;
+        const avail = new Set(ov.installed_models);
+        const kept = prev.filter((m) => avail.has(m));
+        return kept.length > 0 ? kept : ov.installed_models;
+      });
       if (!activeRunId && ov.runs[0]) {
         setActiveRunId(ov.runs[0].id);
       }
@@ -290,15 +306,23 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     return () => window.removeEventListener('equinox:arena', onArenaEvent);
   }, []);
 
-  function toggleModel(m: string) {
-    setSelectedModels((prev) =>
+  function toggleLocalModel(m: string) {
+    setSelectedLocalModels((prev) =>
       prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]
     );
   }
 
+  function toggleCloudModel(m: string) {
+    setSelectedCloudModels((prev) =>
+      prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]
+    );
+  }
+
+  const totalSelectedCount = selectedLocalModels.length + selectedCloudModels.length;
+
   async function handleRunArena() {
-    if (selectedModels.length === 0) {
-      onToast(tr('Selecione pelo menos 1 modelo Ollama instalado para testar.', 'Select at least 1 installed local model to benchmark.'));
+    if (totalSelectedCount === 0) {
+      onToast(tr('Selecione pelo menos 1 modelo local ou nuvem para testar.', 'Select at least 1 local or cloud model to benchmark.'));
       return;
     }
     const effectiveSkip = skipTested && untestedSelected.length > 0;
@@ -307,9 +331,23 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBlindMode(false);
     setBlindReveal(false);
     try {
+      // C10-H03 + C10-M06: Submit explicit typed targets (local vs cloud) + bound Ollama endpoint
+      // so backend NEVER misclassifies namespaced local tags OR silently redirects across gateways!
+      const targets: ArenaTargetSpec[] = [
+        ...selectedLocalModels.map((m): ArenaTargetSpec => ({
+          kind: 'local',
+          model: m,
+          ...(data?.ollama_endpoint ? { endpoint: data.ollama_endpoint } : {}),
+        })),
+        ...selectedCloudModels.map((m): ArenaTargetSpec => ({
+          kind: 'cloud',
+          model: m,
+        })),
+      ];
       const prog = await api.arenaRun({
         suite: selectedSuite,
-        models: selectedModels,
+        targets,
+        ollama_endpoint: data?.ollama_endpoint,
         skip_tested: effectiveSkip,
       });
       setProgress(prog);
@@ -320,8 +358,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               `Incremental Arena started: ${untestedSelected.length} new + ${reusedSelected.length} reused.`
             )
           : tr(
-              `Arena iniciada: ${tn(selectedModels.length, ['modelo', 'modelos'], ['model', 'models'])} sob a carga atual do PC.`,
-              `Arena started: ${tn(selectedModels.length, ['modelo', 'modelos'], ['model', 'models'])} under current system load.`
+              `Arena iniciada: ${tn(totalSelectedCount, ['modelo', 'modelos'], ['model', 'models'])} sob a carga atual do PC.`,
+              `Arena started: ${tn(totalSelectedCount, ['modelo', 'modelos'], ['model', 'models'])} under current system load.`
             )
       );
     } catch (err) {
@@ -564,19 +602,28 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleActivateWinner(model: string, endpointBase?: string | null) {
+  async function handleActivateWinner(
+    model: string,
+    endpointBase?: string | null,
+    explicitEndpointOverride?: string
+  ) {
+    // F-H02 + C10-M06: Resolve strictly from recorded run/model provenance (NEVER silently falling
+    // back to a custom current overview gateway!). When legacy provenance is unknown, require an
+    // explicit user endpoint choice via inline confirmation!
+    const endpoint =
+      explicitEndpointOverride ||
+      resolveArenaModelEndpoint(endpointBase, activeRun?.ollama_base);
+    if (!endpoint) {
+      setLegacyActivateConfirm({ model });
+      return;
+    }
+    setLegacyActivateConfirm(null);
     setBusy(`act_${model}`);
     try {
-      // F-H02 + F-M03: Propagate canonical Arena Ollama endpoint identity AND honor structured
-      // `activation_superseded` suppression instead of blindly announcing success!
-      const endpoint = resolveArenaModelEndpoint(
-        endpointBase,
-        activeRun?.ollama_base,
-        data?.ollama_endpoint
-      );
       const res = await api.setupInstallModel(model, { backend: 'ollama', endpoint });
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('arena');
       const fb = formatInstallJobFeedback(res, locale, model, 'ollama');
       if (fb) onToast(fb);
       onRefresh();
@@ -596,21 +643,38 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const activeRun: ArenaRunResult | null =
     runs.find((r) => r.id === activeRunId) ?? runs[0] ?? null;
 
-  const testedInSuiteSet = useMemo(() => {
-    const arr = data?.tested_by_suite?.[selectedSuite] ?? [];
-    return new Set(arr.map((m) => m.toLowerCase()));
+  const testedTargetSet = useMemo(() => {
+    const typed = data?.tested_targets_by_suite?.[selectedSuite];
+    if (typed && typed.length > 0) {
+      return new Set(typed.map((k) => k.toLowerCase()));
+    }
+    const legacy = data?.tested_by_suite?.[selectedSuite] ?? [];
+    const s = new Set<string>();
+    for (const m of legacy) {
+      s.add(`local:${m.toLowerCase()}`);
+      s.add(`cloud:${m.toLowerCase()}`);
+    }
+    return s;
   }, [data, selectedSuite]);
 
-  const untestedSelected = useMemo(
-    () => selectedModels.filter((m) => !testedInSuiteSet.has(m.toLowerCase())),
-    [selectedModels, testedInSuiteSet]
-  );
-  const reusedSelected = useMemo(
-    () => selectedModels.filter((m) => testedInSuiteSet.has(m.toLowerCase())),
-    [selectedModels, testedInSuiteSet]
+  const selectedTypedKeys = useMemo(
+    () => [
+      ...selectedLocalModels.map((m) => `local:${m.toLowerCase()}`),
+      ...selectedCloudModels.map((m) => `cloud:${m.toLowerCase()}`),
+    ],
+    [selectedLocalModels, selectedCloudModels]
   );
 
-  // Per-model multi-run history on activeRun.suite (only fresh executions, newest first)
+  const untestedSelected = useMemo(
+    () => selectedTypedKeys.filter((k) => !testedTargetSet.has(k)),
+    [selectedTypedKeys, testedTargetSet]
+  );
+  const reusedSelected = useMemo(
+    () => selectedTypedKeys.filter((k) => testedTargetSet.has(k)),
+    [selectedTypedKeys, testedTargetSet]
+  );
+
+  // C10-M06: Per-(kind, canonical endpoint, model) multi-run history on activeRun.suite (only fresh runs)
   const historyByModel = useMemo(() => {
     const map: Record<
       string,
@@ -641,7 +705,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             tr('Sem telemetria de carga', 'No load telemetry'),
           loadLevel: ctx?.load_level || 'calm',
         };
-        const arr = (map[mr.model] = map[mr.model] || []);
+        const hKey = arenaModelHistoryKey(mr, r.ollama_base);
+        const arr = (map[hKey] = map[hKey] || []);
         if (!arr.some((x) => x.runId === r.id)) {
           arr.push(entry);
         }
@@ -734,7 +799,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             ) : (
               <button
                 className="eq-btn primary sm"
-                disabled={busy === 'run' || selectedModels.length === 0}
+                disabled={busy === 'run' || totalSelectedCount === 0}
                 onClick={handleRunArena}
                 title={
                   skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
@@ -750,9 +815,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 <Play size={12} />{' '}
                 {skipTested && untestedSelected.length > 0 && reusedSelected.length > 0
                   ? tr(`Rodar novos (${untestedSelected.length})`, `Run new (${untestedSelected.length})`)
-                  : skipTested && untestedSelected.length === 0 && selectedModels.length > 0
-                    ? tr(`Re-testar (${selectedModels.length})`, `Re-test (${selectedModels.length})`)
-                    : tr(`Rodar Arena (${selectedModels.length})`, `Run Arena (${selectedModels.length})`)}
+                  : skipTested && untestedSelected.length === 0 && totalSelectedCount > 0
+                    ? tr(`Re-testar (${totalSelectedCount})`, `Re-test (${totalSelectedCount})`)
+                    : tr(`Rodar Arena (${totalSelectedCount})`, `Run Arena (${totalSelectedCount})`)}
               </button>
             )}
           </div>
@@ -762,8 +827,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         <div style={{ padding: '10px 16px', borderTop: '1px solid var(--eq-line)', background: 'var(--eq-canvas)' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
-              {tr('GPU Local · $0', 'Local GPU · $0')} ({selectedModels.filter((m) => !isCloudModelId(m)).length}/{installedModels.length} ·{' '}
-              {tn(selectedModels.length, ['selecionado', 'selecionados'], ['selected', 'selected'])}
+              {tr('GPU Local · $0', 'Local GPU · $0')} ({selectedLocalModels.length}/{installedModels.length} ·{' '}
+              {tn(totalSelectedCount, ['selecionado', 'selecionados'], ['selected', 'selected'])}
               {reusedSelected.length > 0
                 ? tr(
                     ` · ${tn(reusedSelected.length, ['já testado', 'já testados'], ['already tested', 'already tested'])}`,
@@ -800,16 +865,14 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   className="eq-btn ghost sm"
                   style={{ padding: '1px 6px', fontSize: 11 }}
                   onClick={() => {
-                    const cloudKept = selectedModels.filter((m) => isCloudModelId(m));
-                    const localPicked = selectedModels.filter((m) => !isCloudModelId(m));
-                    setSelectedModels(
-                      localPicked.length === installedModels.length
-                        ? cloudKept
-                        : [...installedModels, ...cloudKept]
+                    setSelectedLocalModels(
+                      selectedLocalModels.length === installedModels.length
+                        ? []
+                        : [...installedModels]
                     );
                   }}
                 >
-                  {selectedModels.filter((m) => !isCloudModelId(m)).length === installedModels.length
+                  {selectedLocalModels.length === installedModels.length
                     ? tr('Limpar locais', 'Clear local')
                     : tr('Todos locais', 'All local')}
                 </button>
@@ -826,17 +889,22 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
           ) : (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {installedModels.map((m) => {
-                const picked = selectedModels.includes(m);
-                const isActive = data?.active_model === m;
-                const alreadyTested = testedInSuiteSet.has(m.toLowerCase());
+                const picked = selectedLocalModels.includes(m);
+                const isActive = isArenaLocalModelActive(
+                  m,
+                  data?.ollama_endpoint,
+                  data?.active_model,
+                  data?.active_model_endpoint
+                );
+                const alreadyTested = testedTargetSet.has(`local:${m.toLowerCase()}`);
                 return (
                   <button
-                    key={m}
+                    key={`local:${m}`}
                     type="button"
                     disabled={progress.running}
                     className={`eq-btn sm ${picked ? 'primary' : 'soft'}`}
                     style={{ fontSize: 11.5, padding: '4px 10px' }}
-                    onClick={() => toggleModel(m)}
+                    onClick={() => toggleLocalModel(m)}
                     title={
                       alreadyTested
                         ? tr('Já testado nesta suite', 'Already tested on this suite')
@@ -867,11 +935,11 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 {(data?.connected_cloud_models ?? []).map((cm) => {
-                  const picked = selectedModels.includes(cm.id);
-                  const alreadyTested = testedInSuiteSet.has(cm.id.toLowerCase());
+                  const picked = selectedCloudModels.includes(cm.id);
+                  const alreadyTested = testedTargetSet.has(`cloud:${cm.id.toLowerCase()}`);
                   return (
                     <button
-                      key={cm.id}
+                      key={`cloud:${cm.id}`}
                       type="button"
                       disabled={progress.running || !cm.installed}
                       className={`eq-btn sm ${picked ? 'primary' : 'soft'}`}
@@ -880,7 +948,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                         padding: '4px 10px',
                         opacity: cm.installed ? 1 : 0.45,
                       }}
-                      onClick={() => cm.installed && toggleModel(cm.id)}
+                      onClick={() => cm.installed && toggleCloudModel(cm.id)}
                       title={cm.installed ? `${cm.id} — ${cm.note_pt}` : cm.note_pt}
                     >
                       {picked && <Check size={11} />}
@@ -891,20 +959,18 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   );
                 })}
                 {/* Render any custom cloud targets added by the user */}
-                {selectedModels
+                {selectedCloudModels
                   .filter(
-                    (id) =>
-                      isCloudModelId(id) &&
-                      !(data?.connected_cloud_models ?? []).some((c) => c.id === id)
+                    (id) => !(data?.connected_cloud_models ?? []).some((c) => c.id === id)
                   )
                   .map((customId) => (
                     <button
-                      key={customId}
+                      key={`cloud-custom:${customId}`}
                       type="button"
                       disabled={progress.running}
                       className="eq-btn sm primary"
                       style={{ fontSize: 11.5, padding: '4px 10px' }}
-                      onClick={() => toggleModel(customId)}
+                      onClick={() => toggleCloudModel(customId)}
                     >
                       <Check size={11} />
                       <span className="mono">{customId}</span>
@@ -918,8 +984,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       onToast(tr('Use o formato claude/<modelo>, codex/<modelo>[:low|high] ou gemini/<modelo>.', 'Use the format claude/<model>, codex/<model>[:low|high], or gemini/<model>.'));
                       return;
                     }
-                    if (!selectedModels.includes(v)) {
-                      setSelectedModels((prev) => [...prev, v]);
+                    if (!selectedCloudModels.includes(v)) {
+                      setSelectedCloudModels((prev) => [...prev, v]);
                     }
                     setCustomCloudInput('');
                   }}
@@ -1155,21 +1221,93 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
               {!blindMode &&
                 activeRun.winner_model &&
-                !isCloudModelId(activeRun.winner_model) &&
-                activeRun.winner_model !== data?.active_model && (
-                  <button
-                    className="eq-btn primary sm"
-                    disabled={busy === `act_${activeRun.winner_model}`}
-                    onClick={() => {
-                      const winRow = activeRun.results.find((r) => r.model === activeRun.winner_model);
-                      void handleActivateWinner(activeRun.winner_model!, winRow?.endpoint_base);
-                    }}
-                  >
-                    {tr('Ativar vencedor', 'Use winner')}
-                  </button>
-                )}
+                (() => {
+                  const winRow =
+                    activeRun.results.find((r) => r.model === activeRun.winner_model) ??
+                    activeRun.results[0];
+                  if (!winRow || isArenaResultCloud(winRow)) return null;
+                  const winEp = resolveArenaModelEndpoint(winRow.endpoint_base, activeRun.ollama_base);
+                  const winIsActive = isArenaLocalModelActive(
+                    winRow.model,
+                    winEp,
+                    data?.active_model,
+                    data?.active_model_endpoint
+                  );
+                  if (winIsActive) return null;
+                  return (
+                    <button
+                      className="eq-btn primary sm"
+                      disabled={busy === `act_${winRow.model}`}
+                      onClick={() => void handleActivateWinner(winRow.model, winRow.endpoint_base)}
+                    >
+                      {tr('Ativar vencedor', 'Use winner')}
+                    </button>
+                  );
+                })()}
             </div>
           </div>
+
+          {legacyActivateConfirm && (
+            <div
+              style={{
+                padding: '10px 16px',
+                borderTop: '1px solid var(--eq-line)',
+                background: 'rgba(217, 119, 6, 0.08)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {tr(
+                  `Origem legada desconhecida para "${legacyActivateConfirm.model}". Escolha explicitamente em qual servidor Ollama ativar:`,
+                  `Unknown legacy endpoint provenance for "${legacyActivateConfirm.model}". Choose explicitly which Ollama server to activate:`
+                )}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {data?.ollama_endpoint && (
+                  <button
+                    type="button"
+                    className="eq-btn primary sm"
+                    onClick={() =>
+                      void handleActivateWinner(
+                        legacyActivateConfirm.model,
+                        null,
+                        data.ollama_endpoint
+                      )
+                    }
+                  >
+                    {data.ollama_endpoint}
+                  </button>
+                )}
+                {data?.ollama_endpoint !== 'http://127.0.0.1:11434/v1' && (
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    onClick={() =>
+                      void handleActivateWinner(
+                        legacyActivateConfirm.model,
+                        null,
+                        'http://127.0.0.1:11434/v1'
+                      )
+                    }
+                  >
+                    http://127.0.0.1:11434/v1
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="eq-btn ghost sm"
+                  onClick={() => setLegacyActivateConfirm(null)}
+                >
+                  {tr('Cancelar', 'Cancel')}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Inline Cross-Provider Judge Picker Strip (only when toggled) */}
           {judgePickerOpen && (
@@ -1392,8 +1530,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
             <>
               {/* Local vs Cloud Head-to-Head Summary Banner (only when both Local & Cloud ran together!) */}
               {(() => {
-                const bestLocal = activeRun.results.find((r) => !isCloudModelId(r.model));
-                const bestCloud = activeRun.results.find((r) => isCloudModelId(r.model));
+                const bestLocal = activeRun.results.find((r) => !isArenaResultCloud(r));
+                const bestCloud = activeRun.results.find((r) => isArenaResultCloud(r));
                 if (!bestLocal || !bestCloud) return null;
                 const parityPct = bestCloud.overall_score > 0
                   ? Math.round((bestLocal.overall_score / bestCloud.overall_score) * 100)
@@ -1431,19 +1569,29 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
               {/* Ranked Podium Rows */}
               {activeRun.results.map((mr) => {
-                const isCloud = isCloudModelId(mr.model) || (mr.provider_kind != null && mr.provider_kind !== 'local');
-                const provBadge = cloudProviderBadge(mr.provider_kind, mr.model, isEn);
+                const isCloud = isArenaResultCloud(mr);
+                const provBadge = cloudProviderBadge(mr.provider_kind, isEn);
                 const jScore = activeRun.judge_verdict?.model_scores?.[mr.model];
                 const jNote = activeRun.judge_verdict?.model_notes?.[mr.model];
                 const bWins = blindTally.counts[mr.model] || 0;
                 const mCtx = isCloud ? null : (mr.system_context ?? activeRun.system_context ?? null);
-                const hist = historyByModel[mr.model] ?? [];
-                const histOpen = expandedHistoryModel === mr.model;
+                const rowEp = resolveArenaModelEndpoint(mr.endpoint_base, activeRun.ollama_base);
+                const rowIsActive =
+                  !isCloud &&
+                  isArenaLocalModelActive(
+                    mr.model,
+                    rowEp,
+                    data?.active_model,
+                    data?.active_model_endpoint
+                  );
+                const hKey = arenaModelHistoryKey(mr, activeRun.ollama_base);
+                const hist = historyByModel[hKey] ?? [];
+                const histOpen = expandedHistoryModel === hKey;
                 const minTps = hist.length > 1 ? Math.min(...hist.map((h) => h.tps)) : 0;
                 const maxTps = hist.length > 1 ? Math.max(...hist.map((h) => h.tps)) : 0;
 
                 return (
-                  <div key={mr.model} style={{ borderBottom: '1px solid var(--eq-line)' }}>
+                  <div key={hKey} style={{ borderBottom: '1px solid var(--eq-line)' }}>
                     <div className="st-row" style={{ alignItems: 'center', borderBottom: 'none' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
                         <span className={`eq-pill ${mr.rank === 1 ? 'green' : 'gray'}`}>#{mr.rank}</span>
@@ -1460,7 +1608,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                 ({mr.resolved_model})
                               </span>
                             )}
-                            {!isCloud && mr.model === data?.active_model && (
+                            {rowIsActive && (
                               <span className="eq-pill green" style={{ fontFamily: 'inherit' }}>
                                 {tr('Ativo', 'Active')}
                               </span>
@@ -1502,7 +1650,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                                 type="button"
                                 className="eq-pill blue"
                                 style={{ fontFamily: 'inherit', fontSize: 11, cursor: 'pointer', border: 'none' }}
-                                onClick={() => setExpandedHistoryModel(histOpen ? null : mr.model)}
+                                onClick={() => setExpandedHistoryModel(histOpen ? null : hKey)}
                                 title={tr('Ver histórico de velocidade e carga em múltiplas rodadas', 'View speed and system load history across runs')}
                               >
                                 {tn(hist.length, ['rodada', 'rodadas'], ['run', 'runs'])} ({minTps.toFixed(0)}–{maxTps.toFixed(0)} t/s)
@@ -1549,7 +1697,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                             <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>/100</span>
                           </div>
                         </div>
-                        {!isCloud && mr.model !== data?.active_model && (
+                        {!isCloud && !rowIsActive && (
                           <button
                             className="eq-btn soft sm"
                             disabled={busy === `act_${mr.model}`}

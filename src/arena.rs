@@ -272,6 +272,49 @@ pub struct ArenaOverview {
     /// F-H02: Canonical loopback Ollama `/v1` endpoint used by Arena discovery & execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama_endpoint: Option<String>,
+    /// C10-M06: Canonical endpoint of the currently active primary local model so Arena NEVER
+    /// conflates same-name models across different endpoints (`/Team/v1` vs `/Other/v1`)!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model_endpoint: Option<String>,
+    /// C10-H03: Collision-free typed tested markers (`"local:<model_lower>"` / `"cloud:<model_lower>"`).
+    #[serde(default)]
+    pub tested_targets_by_suite: HashMap<String, Vec<String>>,
+}
+
+/// C10-H03 + C10-M06: Explicit typed Arena target specification separating local Ollama models
+/// (bound to a specific loopback endpoint) from explicit cloud subscription targets!
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ArenaTargetSpec {
+    /// "local" | "cloud"
+    pub kind: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArenaResolvedTarget {
+    Local { model: String, ollama_base: String },
+    Cloud { model: String, provider: String },
+}
+
+impl ArenaResolvedTarget {
+    pub(crate) fn model(&self) -> &str {
+        match self {
+            Self::Local { model, .. } | Self::Cloud { model, .. } => model,
+        }
+    }
+
+    pub(crate) fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud { .. })
+    }
+
+    pub(crate) fn provider_kind(&self) -> &str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Cloud { provider, .. } => provider,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -298,6 +341,12 @@ pub struct StartArenaRunReq {
     pub suite: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// C10-H03 + C10-M06: Preferred explicit typed targets carrying local vs cloud provenance & endpoint!
+    #[serde(default)]
+    pub targets: Vec<ArenaTargetSpec>,
+    /// C10-M06: Optional expected Ollama `/v1` endpoint from Arena overview to block silent cross-gateway redirection!
+    #[serde(default)]
+    pub ollama_endpoint: Option<String>,
     #[serde(default)]
     pub task_ids: Vec<String>,
     /// Default true: skips models already tested on this exact suite/task set and merges them into the podium
@@ -2075,18 +2124,19 @@ pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
     }
 }
 
-/// Finds the newest complete cached `ArenaModelResult` for each model that already ran
-/// on the exact same task set (`tasks_fingerprint` match, or exact `task_id` list ONLY for genuinely
-/// legacy runs with an empty `tasks_fingerprint`) AND (for local Ollama models) on the exact same
-/// canonical `target_ollama_base` (`F-M04`).
-pub fn find_reusable_model_results(
+/// Finds the newest complete cached `ArenaModelResult` keyed by `(is_cloud, model_lower)` for
+/// targets that already ran on the EXACT same task set (`tasks_fingerprint` match) AND canonical
+/// `target_ollama_base` (`F-M04` + `C10-M07` + `C10-H03`).
+/// - Cloud results STRICTLY require a matching non-empty `tasks_fingerprint` (NEVER reusing legacy unfingerprinted cloud runs!).
+/// - Local legacy ID-only fallback is restricted exclusively to default `http://127.0.0.1:11434` records with no explicit origin.
+pub fn find_reusable_model_results_typed(
     runs: &[ArenaRunResult],
     suite: &str,
     selected_tasks: &[ArenaTaskRow],
     tasks_fp: &str,
     target_ollama_base: &str,
-) -> HashMap<String, (ArenaModelResult, String, String)> {
-    let mut out: HashMap<String, (ArenaModelResult, String, String)> = HashMap::new();
+) -> HashMap<(bool, String), (ArenaModelResult, String, String)> {
+    let mut out: HashMap<(bool, String), (ArenaModelResult, String, String)> = HashMap::new();
     if selected_tasks.is_empty() {
         return out;
     }
@@ -2112,6 +2162,15 @@ pub fn find_reusable_model_results(
             if mr.tasks.iter().all(|t| t.error.is_some()) {
                 continue;
             }
+            let is_cloud = !mr.provider_kind.eq_ignore_ascii_case("local");
+            let looks_like_legacy_cloud = is_cloud
+                || (mr.endpoint_base.is_none()
+                    && run.ollama_base.is_none()
+                    && providers::parse_cloud_target(&mr.model).is_some());
+            // C10-M07: Cloud results MUST NEVER reuse legacy unfingerprinted records!
+            if is_legacy_unfingerprinted && looks_like_legacy_cloud {
+                continue;
+            }
             if is_legacy_unfingerprinted {
                 let ids_match = mr
                     .tasks
@@ -2123,9 +2182,6 @@ pub fn find_reusable_model_results(
                 }
             }
             // F-M04: Scope local Ollama reuse strictly by canonical native API base (case-sensitive path!).
-            // Cloud frontier targets (claude/codex/gemini) are independent of local Ollama origin.
-            let is_cloud = providers::parse_cloud_target(&mr.model).is_some()
-                || !mr.provider_kind.eq_ignore_ascii_case("local");
             if !is_cloud {
                 let explicit_origin = mr.endpoint_base.as_deref().or(run.ollama_base.as_deref());
                 // F-M04 Cycle 10: Legacy ID-only fallback (empty `tasks_fingerprint`) is permitted
@@ -2143,8 +2199,8 @@ pub fn find_reusable_model_results(
                     continue;
                 }
             }
-            let key = mr.model.to_ascii_lowercase();
-            // Runs are ordered newest-first, so first match is the freshest valid run for this model
+            let key = (is_cloud, mr.model.to_ascii_lowercase());
+            // Runs are ordered newest-first, so first match is the freshest valid run for this target
             out.entry(key).or_insert_with(|| {
                 let mut cloned = mr.clone();
                 if cloned.system_context.is_none() {
@@ -2165,6 +2221,20 @@ pub fn find_reusable_model_results(
         }
     }
     out
+}
+
+#[cfg(test)]
+pub fn find_reusable_model_results(
+    runs: &[ArenaRunResult],
+    suite: &str,
+    selected_tasks: &[ArenaTaskRow],
+    tasks_fp: &str,
+    target_ollama_base: &str,
+) -> HashMap<String, (ArenaModelResult, String, String)> {
+    find_reusable_model_results_typed(runs, suite, selected_tasks, tasks_fp, target_ollama_base)
+        .into_iter()
+        .map(|((_, model), val)| (model, val))
+        .collect()
 }
 
 pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
@@ -2223,6 +2293,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     let count_suite = |s: &str| tasks.iter().filter(|t| t.suite == s && t.enabled).count();
     let suite_ids = ["harness_pro", "personal", "codigo_tools", "raciocinio", "velocidade_resumo", "custom"];
     let mut tested_by_suite: HashMap<String, Vec<String>> = HashMap::new();
+    let mut tested_targets_by_suite: HashMap<String, Vec<String>> = HashMap::new();
     for sid in suite_ids {
         let stasks: Vec<ArenaTaskRow> = tasks
             .iter()
@@ -2231,29 +2302,39 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
             .collect();
         if stasks.is_empty() {
             tested_by_suite.insert(sid.to_string(), Vec::new());
+            tested_targets_by_suite.insert(sid.to_string(), Vec::new());
             continue;
         }
         let fp = compute_tasks_fingerprint(&stasks);
-        let reusable = find_reusable_model_results(&runs, sid, &stasks, &fp, &ollama_base);
+        let reusable = find_reusable_model_results_typed(&runs, sid, &stasks, &fp, &ollama_base);
         let mut tested: Vec<String> = installed_models
             .iter()
-            .filter(|m| reusable.contains_key(&m.to_ascii_lowercase()))
+            .filter(|m| reusable.contains_key(&(false, m.to_ascii_lowercase())))
             .cloned()
             .collect();
-        for cm in &connected_cloud_models {
-            if reusable.contains_key(&cm.id.to_ascii_lowercase()) {
-                tested.push(cm.id.clone());
+        let mut typed_tested: Vec<String> = Vec::new();
+        for m in &installed_models {
+            if reusable.contains_key(&(false, m.to_ascii_lowercase())) {
+                typed_tested.push(format!("local:{}", m.to_ascii_lowercase()));
             }
         }
-        // Also include any custom cloud/local target previously tested in this suite
-        for k in reusable.keys() {
-            if !tested.iter().any(|x| x.eq_ignore_ascii_case(k)) {
-                if let Some((mr, _, _)) = reusable.get(k) {
-                    tested.push(mr.model.clone());
-                }
+        for cm in &connected_cloud_models {
+            if reusable.contains_key(&(true, cm.id.to_ascii_lowercase())) {
+                tested.push(cm.id.clone());
+                typed_tested.push(format!("cloud:{}", cm.id.to_ascii_lowercase()));
+            }
+        }
+        for ((is_cloud, lower_m), (mr, _, _)) in &reusable {
+            let tk = format!("{}:{}", if *is_cloud { "cloud" } else { "local" }, lower_m);
+            if !typed_tested.contains(&tk) {
+                typed_tested.push(tk);
+            }
+            if !tested.iter().any(|x| x.eq_ignore_ascii_case(&mr.model)) {
+                tested.push(mr.model.clone());
             }
         }
         tested_by_suite.insert(sid.to_string(), tested);
+        tested_targets_by_suite.insert(sid.to_string(), typed_tested);
     }
 
     let current_system_context = Some(capture_system_context(false));
@@ -2332,6 +2413,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         },
     ];
 
+    let active_model_endpoint =
+        config::LocalEngineConfig::canonical_endpoint_identity(&cfg.local_engine.endpoint);
     ArenaOverview {
         installed_models,
         active_model: cfg.local_engine.model.clone(),
@@ -2348,6 +2431,8 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         rubric_version: "v2_unified_50_25_15_10".into(),
         connected_cloud_models,
         ollama_endpoint: Some(ollama_endpoint),
+        active_model_endpoint,
+        tested_targets_by_suite,
     }
 }
 
@@ -2371,40 +2456,170 @@ pub(crate) fn resolve_arena_local_ollama_base(le: &crate::config::LocalEngineCon
     "http://127.0.0.1:11434".to_string()
 }
 
-/// M5: Validates explicitly requested Arena local models against the live inventory of `ollama_base`
-/// (passing cloud targets through unchanged) so models from another Ollama daemon are rejected clearly!
+/// M5 + C10-H03 + C10-M06: Resolves Arena targets with explicit local vs cloud provenance and
+/// strict loopback Ollama endpoint verification:
+/// - Explicit typed `req.targets`: `kind == "local"` NEVER invokes `parse_cloud_target()` (even for
+///   namespaced Ollama tags like `codex/gpt-5:high`!) and verifies endpoint matches `ollama_base`!
+/// - Auto-discovered empty selection: ALWAYS retains `Local` provenance (NEVER classified as cloud!).
+/// - Legacy untyped `req.models`: rejects ambiguous names matching BOTH local inventory AND a cloud
+///   provider prefix, and verifies `req.ollama_endpoint` if provided!
+pub(crate) fn resolve_arena_targets(
+    req: &StartArenaRunReq,
+    installed_on_target: &[String],
+    ollama_base: &str,
+) -> Result<Vec<ArenaResolvedTarget>> {
+    let canonical_active_base =
+        config::LocalEngineConfig::canonicalize_native_ollama_base(ollama_base)
+            .unwrap_or_else(|| ollama_base.trim_end_matches('/').to_string());
+
+    let verify_expected_endpoint = |raw_ep: &str| -> Result<()> {
+        let ep_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(raw_ep)
+            .ok_or_else(|| anyhow!("Endpoint Ollama inválido na requisição da Arena: `{raw_ep}`."))?;
+        if !crate::llm::LocalEngineManager::is_loopback_endpoint(&ep_base) {
+            return Err(anyhow!(
+                "Arena local bloqueou endpoint não-loopback (`{raw_ep}`)."
+            ));
+        }
+        let canon_req = config::LocalEngineConfig::canonicalize_native_ollama_base(&ep_base)
+            .unwrap_or(ep_base);
+        if canon_req != canonical_active_base {
+            return Err(anyhow!(
+                "Endpoint Ollama da Arena mudou (`{canon_req}` != `{canonical_active_base}`). Atualize a Arena antes de iniciar o benchmark."
+            ));
+        }
+        Ok(())
+    };
+
+    if let Some(ref req_ep) = req.ollama_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        verify_expected_endpoint(req_ep)?;
+    }
+
+    if !req.targets.is_empty() {
+        let mut resolved = Vec::new();
+        let mut missing_local = Vec::new();
+        for spec in &req.targets {
+            let model = spec.model.trim();
+            if model.is_empty() {
+                continue;
+            }
+            match spec.kind.trim().to_ascii_lowercase().as_str() {
+                "local" => {
+                    if let Some(ref ep) = spec.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        verify_expected_endpoint(ep)?;
+                    }
+                    if let Some(found) = installed_on_target
+                        .iter()
+                        .find(|im| crate::llm::ollama_model_matches(im, model))
+                    {
+                        resolved.push(ArenaResolvedTarget::Local {
+                            model: found.clone(),
+                            ollama_base: canonical_active_base.clone(),
+                        });
+                    } else {
+                        missing_local.push(model.to_string());
+                    }
+                }
+                "cloud" => {
+                    let (provider, _, _) = providers::parse_cloud_target(model).ok_or_else(|| {
+                        anyhow!(
+                            "Alvo cloud inválido na Arena: `{model}`. Use o formato `claude/...`, `codex/...` ou `gemini/...`."
+                        )
+                    })?;
+                    resolved.push(ArenaResolvedTarget::Cloud {
+                        model: model.to_string(),
+                        provider,
+                    });
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Tipo de alvo inválido na Arena (`{other}`) para `{model}` — use `local` ou `cloud`."
+                    ));
+                }
+            }
+        }
+        if !missing_local.is_empty() {
+            return Err(anyhow!(
+                "Modelo(s) local(is) [{}] não encontrado(s) no servidor Ollama selecionado ({canonical_active_base}). Atualize a lista da Arena ou instale o modelo nesse servidor.",
+                missing_local.join(", ")
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    if !req.models.is_empty() {
+        let mut resolved = Vec::new();
+        let mut missing = Vec::new();
+        for raw in &req.models {
+            let m = raw.trim();
+            if m.is_empty() {
+                continue;
+            }
+            let local_match = installed_on_target
+                .iter()
+                .find(|im| crate::llm::ollama_model_matches(im, m));
+            let cloud_match = providers::parse_cloud_target(m);
+            match (local_match, cloud_match) {
+                (Some(_), Some(_)) => {
+                    return Err(anyhow!(
+                        "Alvo Arena ambíguo `{m}`: corresponde tanto a um modelo local Ollama quanto a um alvo cloud. Reenvie usando `targets` tipado (`local` ou `cloud`)."
+                    ));
+                }
+                (Some(found), None) => {
+                    resolved.push(ArenaResolvedTarget::Local {
+                        model: found.clone(),
+                        ollama_base: canonical_active_base.clone(),
+                    });
+                }
+                (None, Some((provider, _, _))) => {
+                    resolved.push(ArenaResolvedTarget::Cloud {
+                        model: m.to_string(),
+                        provider,
+                    });
+                }
+                (None, None) => {
+                    missing.push(m.to_string());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(anyhow!(
+                "Modelo(s) local(is) [{}] não encontrado(s) no servidor Ollama selecionado ({canonical_active_base}). Atualize a lista da Arena ou instale o modelo nesse servidor.",
+                missing.join(", ")
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    // Empty selection -> automatically discovered Ollama inventory STRICTLY keeps `Local` provenance!
+    Ok(installed_on_target
+        .iter()
+        .filter(|m| {
+            let l = m.to_ascii_lowercase();
+            !l.contains("embed") && !l.contains("nomic")
+        })
+        .map(|m| ArenaResolvedTarget::Local {
+            model: m.clone(),
+            ollama_base: canonical_active_base.clone(),
+        })
+        .collect())
+}
+
+#[cfg(test)]
 pub(crate) fn validate_arena_requested_models(
     requested: &[String],
     installed_on_target: &[String],
     ollama_base: &str,
 ) -> Result<Vec<String>> {
-    let mut validated = Vec::new();
-    let mut missing = Vec::new();
-    for raw in requested {
-        let m = raw.trim();
-        if m.is_empty() {
-            continue;
-        }
-        if providers::parse_cloud_target(m).is_some() {
-            validated.push(m.to_string());
-            continue;
-        }
-        if let Some(found) = installed_on_target
-            .iter()
-            .find(|im| crate::llm::ollama_model_matches(im, m))
-        {
-            validated.push(found.clone());
-        } else {
-            missing.push(m.to_string());
-        }
-    }
-    if !missing.is_empty() {
-        return Err(anyhow!(
-            "Modelo(s) local(is) [{}] não encontrado(s) no servidor Ollama selecionado ({ollama_base}). Atualize a lista da Arena ou instale o modelo nesse servidor.",
-            missing.join(", ")
-        ));
-    }
-    Ok(validated)
+    let req = StartArenaRunReq {
+        suite: None,
+        models: requested.to_vec(),
+        targets: vec![],
+        ollama_endpoint: None,
+        task_ids: vec![],
+        skip_tested: false,
+    };
+    resolve_arena_targets(&req, installed_on_target, ollama_base)
+        .map(|v| v.into_iter().map(|t| t.model().to_string()).collect())
 }
 
 async fn run_single_ollama_prompt(
@@ -2498,6 +2713,19 @@ pub async fn start_arena_run_with_config(
     {
         return Err(anyhow!("Já existe um benchmark Arena rodando na sua GPU."));
     }
+    // C10-M09: Construct RAII reset guard IMMEDIATELY after acquiring `ARENA_RUNNING` so ANY early
+    // initialization error (including `db.list_arena_tasks()?`) automatically releases the flag!
+    struct ArenaRunningGuard;
+    impl Drop for ArenaRunningGuard {
+        fn drop(&mut self) {
+            ARENA_RUNNING.store(false, Ordering::SeqCst);
+            ARENA_CANCEL.store(false, Ordering::SeqCst);
+            if let Ok(mut g) = live_progress().lock() {
+                g.running = false;
+            }
+        }
+    }
+    let run_guard = ArenaRunningGuard;
     ARENA_CANCEL.store(false, Ordering::SeqCst);
 
     let _ = ensure_builtin_tasks(&db);
@@ -2533,7 +2761,6 @@ pub async fn start_arena_run_with_config(
     };
 
     if selected_tasks.is_empty() {
-        ARENA_RUNNING.store(false, Ordering::SeqCst);
         return Err(anyhow!("Nenhuma tarefa ativa encontrada nesta suite. Ative ou crie pelo menos 1 tarefa."));
     }
 
@@ -2541,36 +2768,20 @@ pub async fn start_arena_run_with_config(
     let installed = setup::detect_ollama_models_live_http(&ollama_base)
         .await
         .unwrap_or_default();
-    let models: Vec<String> = if !req.models.is_empty() {
-        match validate_arena_requested_models(&req.models, &installed, &ollama_base) {
-            Ok(v) => v,
-            Err(e) => {
-                ARENA_RUNNING.store(false, Ordering::SeqCst);
-                return Err(e);
-            }
-        }
-    } else {
-        installed
-            .into_iter()
-            .filter(|m| {
-                let l = m.to_ascii_lowercase();
-                !l.contains("embed") && !l.contains("nomic")
-            })
-            .collect()
-    };
+    let targets = resolve_arena_targets(&req, &installed, &ollama_base)?;
 
-    if models.is_empty() {
-        ARENA_RUNNING.store(false, Ordering::SeqCst);
+    if targets.is_empty() {
         return Err(anyhow!("Nenhum modelo Ollama instalado foi encontrado para testar."));
     }
 
+    let models: Vec<String> = targets.iter().map(|t| t.model().to_string()).collect();
     let run_id = format!("arn_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let tasks_fp = compute_tasks_fingerprint(&selected_tasks);
 
     // Incremental Reuse: when skip_tested=true, reuse prior results on this exact suite/task set
-    // and ONLY run models that have NOT been tested yet!
+    // scoped strictly by `(is_cloud, model_lower)` and canonical Ollama origin (`C10-H03` + `C10-M07`)!
     let mut reused_results: Vec<ArenaModelResult> = Vec::new();
-    let mut models_to_run: Vec<String> = Vec::new();
+    let mut targets_to_run: Vec<ArenaResolvedTarget> = Vec::new();
     if req.skip_tested {
         let prior_runs: Vec<ArenaRunResult> = db
             .list_arena_runs(25)
@@ -2579,30 +2790,31 @@ pub async fn start_arena_run_with_config(
             .filter_map(|raw| serde_json::from_str::<ArenaRunResult>(&raw).ok())
             .collect();
         let reusable_map =
-            find_reusable_model_results(&prior_runs, &suite, &selected_tasks, &tasks_fp, &ollama_base);
-        for m in &models {
-            if let Some((mut prev, origin_id, orig_ts)) = reusable_map.get(&m.to_ascii_lowercase()).cloned() {
+            find_reusable_model_results_typed(&prior_runs, &suite, &selected_tasks, &tasks_fp, &ollama_base);
+        for target in &targets {
+            let key = (target.is_cloud(), target.model().to_ascii_lowercase());
+            if let Some((mut prev, origin_id, orig_ts)) = reusable_map.get(&key).cloned() {
                 prev.reused_from_run_id = Some(origin_id);
                 if prev.tested_at.is_none() {
                     prev.tested_at = Some(orig_ts);
                 }
                 reused_results.push(prev);
             } else {
-                models_to_run.push(m.clone());
+                targets_to_run.push(target.clone());
             }
         }
-        // If EVERY selected model was already tested, automatically run all fresh (re-test under current PC load!)
-        if models_to_run.is_empty() {
+        // If EVERY selected target was already tested, automatically run all fresh (re-test under current PC load!)
+        if targets_to_run.is_empty() {
             reused_results.clear();
-            models_to_run = models.clone();
+            targets_to_run = targets.clone();
         }
     } else {
-        models_to_run = models.clone();
+        targets_to_run = targets.clone();
     }
 
-    let fresh_count = models_to_run.len();
+    let fresh_count = targets_to_run.len();
     let reused_count = reused_results.len();
-    let total_steps = models_to_run.len() * selected_tasks.len();
+    let total_steps = targets_to_run.len() * selected_tasks.len();
     let reuse_note = if reused_count > 0 {
         let pt_reuse = if reused_count == 1 { "reaproveitado" } else { "reaproveitados" };
         format!(" (+{reused_count} {pt_reuse})")
@@ -2614,27 +2826,27 @@ pub async fn start_arena_run_with_config(
     } else {
         String::new()
     };
-    let pt_new = if models_to_run.len() == 1 { "modelo" } else { "modelos" };
+    let pt_new = if targets_to_run.len() == 1 { "modelo" } else { "modelos" };
     let pt_task = if selected_tasks.len() == 1 { "tarefa" } else { "tarefas" };
-    let en_new = if models_to_run.len() == 1 { "model" } else { "models" };
+    let en_new = if targets_to_run.len() == 1 { "model" } else { "models" };
     let en_task = if selected_tasks.len() == 1 { "task" } else { "tasks" };
     let initial = ArenaProgressState {
         running: true,
         run_id: Some(run_id.clone()),
         suite: suite.clone(),
-        current_model: models_to_run.first().cloned(),
+        current_model: targets_to_run.first().map(|t| t.model().to_string()),
         current_task_title: selected_tasks.first().map(|t| t.title.clone()),
         completed_steps: 0,
         total_steps,
         percent: 2,
         status_pt: format!(
             "Iniciando Arena: {} {pt_new} × {} {pt_task}{reuse_note}…",
-            models_to_run.len(),
+            targets_to_run.len(),
             selected_tasks.len()
         ),
         status_en: format!(
             "Starting Arena: {} {en_new} × {} {en_task}{reuse_note_en}…",
-            models_to_run.len(),
+            targets_to_run.len(),
             selected_tasks.len()
         ),
         last_tps: None,
@@ -2645,17 +2857,8 @@ pub async fn start_arena_run_with_config(
     let _ = tx.send(json!({"type": "arena_progress", "data": initial}).to_string());
 
     tokio::spawn(async move {
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                ARENA_RUNNING.store(false, Ordering::SeqCst);
-                ARENA_CANCEL.store(false, Ordering::SeqCst);
-                if let Ok(mut g) = live_progress().lock() {
-                    g.running = false;
-                }
-            }
-        }
-        let _guard = Guard;
+        // Transfer the RAII guard into the background task so dropping it on completion/panic clears ARENA_RUNNING!
+        let _guard = run_guard;
 
         let run_t0 = Instant::now();
         let run_system_ctx = tokio::task::spawn_blocking(|| capture_system_context(true))
@@ -2672,18 +2875,21 @@ pub async fn start_arena_run_with_config(
         let mut completed_steps = 0usize;
         let mut cancelled = false;
 
-        for (mi, model) in models_to_run.iter().enumerate() {
+        for (mi, target) in targets_to_run.iter().enumerate() {
             if ARENA_CANCEL.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
             }
 
-            let cloud_info = providers::parse_cloud_target(model);
-            let is_cloud = cloud_info.is_some();
-            let provider_kind = cloud_info
-                .as_ref()
-                .map(|(p, _, _)| p.clone())
-                .unwrap_or_else(|| "local".to_string());
+            // C10-H03: Dispatch strictly by typed target provenance — NEVER re-parsing local
+            // Ollama model names (e.g. `codex/gpt-5:high`) as cloud subscription targets!
+            let model = target.model().to_string();
+            let is_cloud = target.is_cloud();
+            let provider_kind = target.provider_kind().to_string();
+            let target_ollama_base = match target {
+                ArenaResolvedTarget::Local { ollama_base: b, .. } => b.as_str(),
+                ArenaResolvedTarget::Cloud { .. } => ollama_base.as_str(),
+            };
 
             let model_ctx = if is_cloud {
                 None
@@ -2697,27 +2903,27 @@ pub async fn start_arena_run_with_config(
                     g.status_pt = format!(
                         "Carregando {model} na GPU ({}/{}) · {}…",
                         mi + 1,
-                        models_to_run.len(),
+                        targets_to_run.len(),
                         ctx.label_pt
                     );
                     g.status_en = format!(
                         "Loading {model} onto GPU ({}/{}) · {}…",
                         mi + 1,
-                        models_to_run.len(),
+                        targets_to_run.len(),
                         ctx.label_en
                     );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-                // C2-H03 + H-04: Participate in the unified GPU residency coordinator during Arena warmup!
-                if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(&ollama_base, model).await {
+                // C2-H03 + H-04 + C10-M05: Participate in the unified GPU residency coordinator during Arena warmup!
+                if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
                     let preload_st = gpu_guard.preload_state;
                     let epoch = gpu_guard.ownership_epoch;
-                    let warm_ok = run_single_ollama_prompt(&client, &ollama_base, model, "Responda OK.", 8)
+                    let warm_ok = run_single_ollama_prompt(&client, target_ollama_base, &model, "Responda OK.", 8)
                         .await
                         .is_ok();
                     drop(gpu_guard);
                     if warm_ok {
-                        engine.record_ollama_load_succeeded(&ollama_base, model, preload_st, epoch).await;
+                        engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
                     }
                 }
                 Some(ctx)
@@ -2745,7 +2951,7 @@ pub async fn start_arena_run_with_config(
                     g.status_pt = format!(
                         "{prefix} {model} ({}/{}) · tarefa {}/{}: {}",
                         mi + 1,
-                        models_to_run.len(),
+                        targets_to_run.len(),
                         ti + 1,
                         selected_tasks.len(),
                         task.title
@@ -2753,7 +2959,7 @@ pub async fn start_arena_run_with_config(
                     g.status_en = format!(
                         "{prefix_en} {model} ({}/{}) · task {}/{}: {}",
                         mi + 1,
-                        models_to_run.len(),
+                        targets_to_run.len(),
                         ti + 1,
                         selected_tasks.len(),
                         task.title
@@ -2762,7 +2968,7 @@ pub async fn start_arena_run_with_config(
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
 
                 let outcome = if is_cloud {
-                    match providers::run_arena_cloud_prompt(&run_cfg, model, &task.prompt).await {
+                    match providers::run_arena_cloud_prompt(&run_cfg, &model, &task.prompt).await {
                         Ok(res) => {
                             total_in_tok += res.input_tokens;
                             total_out_tok += res.output_tokens;
@@ -2808,15 +3014,15 @@ pub async fn start_arena_run_with_config(
                     } else {
                         512
                     };
-                    // C2-H03 + H-04: Hold shared GPU residency read guard across every Arena local benchmark prompt!
-                    let arena_res = match engine.acquire_external_ollama_guard(&ollama_base, model).await {
+                    // C2-H03 + H-04 + C10-M05: Hold shared GPU residency read guard across every Arena local benchmark prompt!
+                    let arena_res = match engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
                         Ok(gpu_guard) => {
                             let preload_st = gpu_guard.preload_state;
                             let epoch = gpu_guard.ownership_epoch;
-                            let r = run_single_ollama_prompt(&client, &ollama_base, model, &task.prompt, max_tok).await;
+                            let r = run_single_ollama_prompt(&client, target_ollama_base, &model, &task.prompt, max_tok).await;
                             drop(gpu_guard);
                             if r.is_ok() {
-                                engine.record_ollama_load_succeeded(&ollama_base, model, preload_st, epoch).await;
+                                engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
                             }
                             r
                         }
@@ -3391,12 +3597,206 @@ mod tests {
             !find_reusable_model_results(
                 &[legacy_run],
                 "codigo_tools",
-                &[t1],
+                &[t1.clone()],
                 &fp1,
                 "http://127.0.0.1:18080/Team",
             )
             .contains_key("qwen3.5:9b")
         );
+
+        // Cycle 11 C10-M07: Legacy unfingerprinted cloud result (`claude/opus`) MUST NEVER reuse when prompt changes!
+        let mut legacy_cloud_run = ArenaRunResult {
+            id: "arn_legacy_cloud".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código".into(),
+            suite_label_en: "Code".into(),
+            models_tested: vec!["claude/opus".into()],
+            tasks_count: 1,
+            winner_model: Some("claude/opus".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 2.0,
+            cancelled: false,
+            results: vec![ArenaModelResult {
+                model: "claude/opus".into(),
+                rank: 1,
+                overall_score: 95.0,
+                quality_avg: 95.0,
+                speed_avg_tps: 40.0,
+                avg_latency_secs: 2.0,
+                checks_passed: 1,
+                checks_total: 1,
+                pass_rate_pct: 100.0,
+                tasks: vec![ArenaTaskOutcome {
+                    task_id: "t1".into(),
+                    task_title: "JSON".into(),
+                    category: "json".into(),
+                    weight: 2,
+                    quality_score: 95,
+                    speed_score: 95,
+                    total_score: 95,
+                    passed_checks: 1,
+                    total_checks: 1,
+                    checks: vec![],
+                    duration_ms: 2000,
+                    tokens_per_sec: 40.0,
+                    output_tokens: 40,
+                    output_preview: "{}".into(),
+                    error: None,
+                    correctness_score: 95,
+                    compliance_score: 95,
+                    resilience_score: 95,
+                    efficiency_score: 95,
+                    strict_passed: true,
+                    verified_by: "json".into(),
+                }],
+                system_context: None,
+                tested_at: None,
+                reused_from_run_id: None,
+                correctness_avg: 95.0,
+                compliance_avg: 95.0,
+                resilience_avg: 95.0,
+                efficiency_avg: 95.0,
+                strict_pass_count: 1,
+                strict_pass_rate_pct: 100.0,
+                provider_kind: "claude".into(),
+                resolved_model: None,
+                total_input_tokens: 10,
+                total_output_tokens: 40,
+                est_cost_usd: 0.01,
+                endpoint_base: None,
+            }],
+            blind_votes: HashMap::new(),
+            judge_verdict: None,
+            tasks_fingerprint: String::new(),
+            ollama_base: None,
+            system_context: None,
+            fresh_models_count: 1,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+        };
+        assert!(
+            find_reusable_model_results_typed(
+                &[legacy_cloud_run.clone()],
+                "codigo_tools",
+                &[t1.clone()],
+                &fp_edited_prompt,
+                "http://127.0.0.1:11434",
+            )
+            .is_empty(),
+            "C10-M07: Legacy cloud result with empty fingerprint MUST NOT be reused!"
+        );
+        legacy_cloud_run.tasks_fingerprint = fp1.clone();
+        assert!(
+            find_reusable_model_results_typed(
+                &[legacy_cloud_run],
+                "codigo_tools",
+                &[t1],
+                &fp1,
+                "http://127.0.0.1:11434",
+            )
+            .contains_key(&(true, "claude/opus".into())),
+            "C10-M07: Fingerprinted cloud result with matching fingerprint SHOULD reuse!"
+        );
+    }
+
+    #[tokio::test]
+    async fn c10_h03_m06_m09_arena_typed_targets_and_raii_running_guard() {
+        let installed = vec!["codex/gpt-5:high".to_string(), "qwen3.5:9b".to_string()];
+
+        // 1) C10-H03: Empty default discovery keeps STRICT `Local` provenance even for `codex/gpt-5:high`!
+        let auto_req = StartArenaRunReq {
+            suite: Some("codigo_tools".into()),
+            models: vec![],
+            targets: vec![],
+            ollama_endpoint: None,
+            task_ids: vec![],
+            skip_tested: false,
+        };
+        let auto_resolved = resolve_arena_targets(&auto_req, &installed, "http://127.0.0.1:11434").unwrap();
+        assert_eq!(auto_resolved.len(), 2);
+        assert!(
+            auto_resolved.iter().all(|t| !t.is_cloud()),
+            "C10-H03: Auto-discovered Ollama models MUST NEVER be classified as cloud targets! got={auto_resolved:?}"
+        );
+
+        // 2) C10-H03: Explicit typed `local` target keeps `Local` provenance!
+        let typed_local = StartArenaRunReq {
+            suite: Some("codigo_tools".into()),
+            models: vec![],
+            targets: vec![ArenaTargetSpec {
+                kind: "local".into(),
+                model: "codex/gpt-5:high".into(),
+                endpoint: Some("http://127.0.0.1:11434/v1".into()),
+            }],
+            ollama_endpoint: Some("http://127.0.0.1:11434/v1".into()),
+            task_ids: vec![],
+            skip_tested: false,
+        };
+        let r_local = resolve_arena_targets(&typed_local, &installed, "http://127.0.0.1:11434").unwrap();
+        assert_eq!(
+            r_local,
+            vec![ArenaResolvedTarget::Local {
+                model: "codex/gpt-5:high".into(),
+                ollama_base: "http://127.0.0.1:11434".into(),
+            }]
+        );
+
+        // 3) C10-H03: Legacy untyped `models: ["codex/gpt-5:high"]` colliding with installed local inventory is REJECTED as ambiguous!
+        let ambig_req = StartArenaRunReq {
+            suite: Some("codigo_tools".into()),
+            models: vec!["codex/gpt-5:high".into()],
+            targets: vec![],
+            ollama_endpoint: None,
+            task_ids: vec![],
+            skip_tested: false,
+        };
+        let ambig_err = resolve_arena_targets(&ambig_req, &installed, "http://127.0.0.1:11434")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ambig_err.to_ascii_lowercase().contains("ambíguo") || ambig_err.contains("targets"),
+            "C10-H03: Ambiguous untyped model matching both local inventory & cloud prefix MUST be rejected! got: {ambig_err}"
+        );
+
+        // 4) C10-M06: Endpoint mismatch between overview selection (`/Team/v1`) and active (`/Other/v1`) is REJECTED!
+        let mismatch_req = StartArenaRunReq {
+            suite: Some("codigo_tools".into()),
+            models: vec![],
+            targets: vec![ArenaTargetSpec {
+                kind: "local".into(),
+                model: "qwen3.5:9b".into(),
+                endpoint: Some("http://127.0.0.1:18080/Team/v1".into()),
+            }],
+            ollama_endpoint: Some("http://127.0.0.1:18080/Team/v1".into()),
+            task_ids: vec![],
+            skip_tested: false,
+        };
+        assert!(
+            resolve_arena_targets(&mismatch_req, &installed, "http://127.0.0.1:18080/Other").is_err(),
+            "C10-M06: Endpoint mismatch between Arena request and active gateway MUST fail closed!"
+        );
+
+        // 5) C10-M09: SQLite error during `start_arena_run_with_config` MUST release `ARENA_RUNNING` via RAII guard!
+        let dir = std::env::temp_dir().join(format!("equinox_c11_m09_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("broken_arena.db");
+        let db = Db::open(&db_path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DROP TABLE arena_tasks", []).unwrap();
+        }
+        let cfg = EquinoxConfig::default();
+        let eng = crate::llm::LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+        let (tx, _) = broadcast::channel::<String>(8);
+        let res = start_arena_run_with_config(db, cfg, eng, tx, auto_req).await;
+        assert!(res.is_err(), "Expected DB error after dropping arena_tasks table");
+        assert!(
+            !ARENA_RUNNING.load(Ordering::SeqCst),
+            "C10-M09: RAII guard MUST reset ARENA_RUNNING to false on initialization DB error!"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -893,6 +893,8 @@ async fn dispatch_tool_call(
                 crate::arena::StartArenaRunReq {
                     suite: suite.clone(),
                     models,
+                    targets: Vec::new(),
+                    ollama_endpoint: None,
                     task_ids,
                     skip_tested,
                 },

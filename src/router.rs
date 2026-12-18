@@ -35,15 +35,31 @@ pub async fn hub_chat(
         return Err(anyhow!("Digite uma mensagem primeiro."));
     }
 
+    // C10-H01: Normalize routing mode ONCE at entry so `"LOCAL"` uppercase matches explicit local
+    // mode consistently across both `brain::build_compact_digest` and chat dispatch, and `"auto"`
+    // NEVER receives local-private events or history!
+    let mode_norm = match mode.trim().to_ascii_lowercase().as_str() {
+        "local" => "local",
+        "claude" => "claude",
+        "codex" => "codex",
+        "gemini" => "gemini",
+        _ => "auto",
+    };
+
     let history = db.list_chat_messages(6).unwrap_or_default();
 
-    let digest = brain::build_compact_digest(db, scope, mode, 2000)
+    let digest_caller = if mode_norm == "local" {
+        "local"
+    } else {
+        "frontier"
+    };
+    let digest = brain::build_compact_digest(db, scope, digest_caller, 2000)
         .map(|d| d.markdown)
         .unwrap_or_default();
 
-    // N-M03: Build separate history blocks so local-only chat turns are NEVER forwarded across
-    // external frontier provider boundaries (`claude` / `codex` / `gemini`), while local chat
-    // can still see recent local context!
+    // N-M03 + C10-H01: Build separate history blocks so local-only chat turns are NEVER forwarded
+    // across external frontier provider boundaries (`claude` / `codex` / `gemini`) OR injected into
+    // `auto` mode triage (whose escalation routes to a frontier provider!).
     let build_history_block = |for_local: bool| -> String {
         let filtered: Vec<&ChatMessage> = history
             .iter()
@@ -74,7 +90,7 @@ pub async fn hub_chat(
 
     let frontier_fallback = cfg.routing.default_escalate_provider.clone();
 
-    let (provider_used, route_reason, reply, local_tok, saved_tok) = match mode {
+    let (provider_used, route_reason, reply, local_tok, saved_tok) = match mode_norm {
         "local" => {
             let (text, ltok) = call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, false).await?;
             let saved = ltok + 2500;
@@ -88,17 +104,18 @@ pub async fn hub_chat(
         }
         "claude" | "codex" | "gemini" => {
             let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
-            let text = providers::run_subscription_cli(cfg, mode, &full, None).await?;
+            let text = providers::run_subscription_cli(cfg, mode_norm, &full, None).await?;
             (
-                mode.to_string(),
-                format!("Executado via assinatura {mode}"),
+                mode_norm.to_string(),
+                format!("Executado via assinatura {mode_norm}"),
                 text,
                 0,
                 0,
             )
         }
         _ => {
-            // "auto" smart router
+            // "auto" smart router — strictly uses frontier-safe digest & history so auto-triage
+            // and automatic escalation NEVER carry private local-only conversation material!
             if should_prefer_frontier_upfront(trimmed) {
                 let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
                 match providers::run_subscription_cli(cfg, &frontier_fallback, &full, None).await {
@@ -112,7 +129,7 @@ pub async fn hub_chat(
                     Err(_) => {
                         // Fallback to local if subscription CLI failed
                         let (text, ltok) =
-                            call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, false).await?;
+                            call_local_chat(cfg, engine, &digest, &frontier_history_block, trimmed, false).await?;
                         (
                             "local".to_string(),
                             "Assinatura indisponível — respondido grátis no PC".to_string(),
@@ -123,8 +140,8 @@ pub async fn hub_chat(
                     }
                 }
             } else {
-                // Try free local silicon first!
-                match call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, true).await {
+                // Try free local silicon first with frontier-safe history ONLY (`C10-H01`)!
+                match call_local_chat(cfg, engine, &digest, &frontier_history_block, trimmed, true).await {
                     Ok((text, ltok)) if !text.trim_start().starts_with("ESCALATE:") => {
                         let saved = ltok + 3000;
                         (
@@ -136,19 +153,23 @@ pub async fn hub_chat(
                         )
                     }
                     other => {
-                        let note = match other {
-                            Ok((t, _)) => t,
+                        // C10-H01: NEVER forward free-form local LLM `ESCALATE:` text or raw local
+                        // diagnostics to external providers — use a fixed non-sensitive reason!
+                        let local_err_detail = match other {
+                            Ok(_) => "triagem local solicitou escalonamento".to_string(),
                             Err(e) => format!("IA local indisponível: {e}"),
                         };
+                        let fixed_external_note =
+                            "Triagem local solicitou reforço de provedor principal.";
                         let full = format!(
-                            "{digest}{frontier_history_block}\n---\nNota da triagem local: {note}\n\nPedido do usuário:\n{trimmed}"
+                            "{digest}{frontier_history_block}\n---\nNota da triagem local: {fixed_external_note}\n\nPedido do usuário:\n{trimmed}"
                         );
                         let text =
                             providers::run_subscription_cli(cfg, &frontier_fallback, &full, None)
                                 .await
                                 .map_err(|e| {
                                     anyhow!(
-                                        "IA local não conseguiu responder ({note}) e o fallback para {frontier_fallback} falhou: {e}"
+                                        "IA local não conseguiu responder ({local_err_detail}) e o fallback para {frontier_fallback} falhou: {e}"
                                     )
                                 })?;
                         (
@@ -164,12 +185,12 @@ pub async fn hub_chat(
         }
     };
 
-    // N-M03: Persist the user prompt ONLY AFTER execution succeeds (so a rejected local-only prompt
-    // is NEVER persisted into shared history!) and redact local-private prompts from global transit events!
-    let user_msg = db.insert_chat_message("user", mode, &provider_used, "", trimmed, 0, 0)?;
+    // N-M03 + C10-H01: Persist normalized `mode_norm` ONLY AFTER execution succeeds (so a rejected
+    // local-only prompt is NEVER persisted!) and redact local-private prompts from global events!
+    let user_msg = db.insert_chat_message("user", mode_norm, &provider_used, "", trimmed, 0, 0)?;
     let assistant_msg = db.insert_chat_message(
         "assistant",
-        mode,
+        mode_norm,
         &provider_used,
         &route_reason,
         &reply,
@@ -177,7 +198,7 @@ pub async fn hub_chat(
         saved_tok,
     )?;
 
-    let event_detail = if provider_used == "local" || mode == "local" {
+    let event_detail = if provider_used == "local" || mode_norm == "local" {
         "local_chat_turn (redacted for local privacy)".to_string()
     } else {
         trimmed.chars().take(160).collect::<String>()
@@ -185,7 +206,7 @@ pub async fn hub_chat(
     let _ = db.log_event(
         if provider_used == "local" { "local_private" } else { "handoff" },
         &provider_used,
-        &format!("Chat ({mode} -> {provider_used})"),
+        &format!("Chat ({mode_norm} -> {provider_used})"),
         &event_detail,
         local_tok,
         saved_tok,
@@ -563,6 +584,145 @@ mod tests {
             !frontier_digest.markdown.contains("SUPER_SECRET_COMPRESS_QUESTION"),
             "N-M03: context_compress events MUST NOT leak into frontier digest!"
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c10_h01_auto_escalation_and_uppercase_local_never_leak_canary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("equinox_c10_h01_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("c10_h01.db")).unwrap();
+        let capture_path = dir.join("captured_frontier_prompt.txt");
+
+        // Mock loopback OpenAI-compatible local server:
+        // - Turn 1 ("LOCAL"): returns normal local reply
+        // - Turn 2 ("auto" triage): echoes `ESCALATE: Need additional context for PRIVATE_PROJECT_CANARY`
+        //   AND records every request body so we verify auto-triage NEVER received the canary in history!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let turn_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_auto_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let tc = turn_counter.clone();
+        let sab = seen_auto_bodies.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let tc = tc.clone();
+                let sab = sab.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp_body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"local-canary-model"}]}"#.to_string()
+                    } else {
+                        let idx = tc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx == 0 {
+                            r#"{"choices":[{"message":{"role":"assistant","content":"Local answer about PRIVATE_PROJECT_CANARY"}}],"usage":{"prompt_tokens":10,"completion_tokens":10}}"#.to_string()
+                        } else {
+                            sab.lock().unwrap().push(req.clone());
+                            r#"{"choices":[{"message":{"role":"assistant","content":"ESCALATE: Need additional context for PRIVATE_PROJECT_CANARY"}}],"usage":{"prompt_tokens":10,"completion_tokens":10}}"#.to_string()
+                        }
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // Cross-platform fake frontier CLI shim that captures stdin to `capture_path` and prints reply.
+        let fake_cli = if cfg!(windows) {
+            let p = dir.join("fake_claude.cmd");
+            let script = format!(
+                "@echo off\r\nfindstr \"^\" > \"{}\"\r\necho FRONTIER_ESCALATED_OK\r\n",
+                capture_path.to_string_lossy()
+            );
+            std::fs::write(&p, script).unwrap();
+            p
+        } else {
+            let p = dir.join("fake_claude.sh");
+            let script = format!(
+                "#!/bin/sh\ncat > \"{}\"\necho FRONTIER_ESCALATED_OK\n",
+                capture_path.to_string_lossy()
+            );
+            std::fs::write(&p, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+            p
+        };
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = format!("http://127.0.0.1:{port}/v1");
+        cfg.local_engine.model = "local-canary-model".into();
+        cfg.routing.default_escalate_provider = "claude".into();
+        cfg.providers.claude_bin = fake_cli.to_string_lossy().to_string();
+
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+        let (tx, _) = broadcast::channel::<String>(8);
+
+        // Step 1: Complete an explicit uppercase `"LOCAL"` turn containing `PRIVATE_PROJECT_CANARY`.
+        let r1 = hub_chat(
+            &db,
+            &cfg,
+            &engine,
+            &tx,
+            "LOCAL",
+            "Analyze PRIVATE_PROJECT_CANARY locally only",
+            None,
+        )
+        .await
+        .expect("C10-H01: Uppercase LOCAL mode MUST succeed locally!");
+        assert_eq!(r1.assistant_message.provider_used, "local");
+        assert_eq!(r1.user_message.mode_requested, "local");
+
+        // Step 2: Submit ordinary request in `"auto"` mode -> local replies `ESCALATE: ... PRIVATE_PROJECT_CANARY`
+        // -> escalates to frontier CLI (`fake_claude`).
+        let r2 = hub_chat(
+            &db,
+            &cfg,
+            &engine,
+            &tx,
+            "auto",
+            "Explain Rust borrow checker basics",
+            None,
+        )
+        .await
+        .expect("C10-H01: Auto escalation to fake frontier CLI should succeed");
+        assert_eq!(r2.assistant_message.provider_used, "claude");
+
+        // Assert NEITHER auto-triage input NOR frontier CLI stdin EVER saw `PRIVATE_PROJECT_CANARY`!
+        let auto_reqs = seen_auto_bodies.lock().unwrap().clone();
+        assert!(!auto_reqs.is_empty(), "Expected local auto-triage request to run");
+        assert!(
+            auto_reqs.iter().all(|b| !b.contains("PRIVATE_PROJECT_CANARY")),
+            "C10-H01: Auto-triage MUST NOT receive private local-only history! bodies={auto_reqs:?}"
+        );
+        let frontier_stdin = std::fs::read_to_string(&capture_path).unwrap_or_default();
+        assert!(
+            !frontier_stdin.is_empty(),
+            "Expected fake frontier CLI to capture stdin prompt"
+        );
+        assert!(
+            !frontier_stdin.contains("PRIVATE_PROJECT_CANARY"),
+            "C10-H01: Automatic escalation MUST NEVER leak private local canary to frontier provider!\n{frontier_stdin}"
+        );
+
+        server.abort();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -888,14 +888,15 @@ impl LocalEngineConfig {
         Self::canonical_endpoint_identity(raw)
     }
 
-    /// M6: Returns `true` ONLY for the canonical default local IPv4/localhost Ollama endpoint
-    /// (`http://127.0.0.1:11434/v1` or `http://localhost:11434/v1`, with NO custom path prefix).
-    /// Excludes secondary loopback aliases (`127.0.0.2`), IPv6-only (`[::1]`), custom ports, and
-    /// path-prefixed gateways (`/Team/v1`) so automatic startup/label fallback NEVER hijacks them!
+    /// M6 + C10-H02: Returns `true` EXCLUSIVELY for the exact canonical IPv4 default Ollama endpoint
+    /// (`http://127.0.0.1:11434` / `http://127.0.0.1:11434/v1` with NO custom path prefix).
+    /// Explicitly excludes `localhost` (which can resolve to `[::1]` or a distinct virtual host),
+    /// secondary loopback aliases (`127.0.0.2`), IPv6 (`[::1]`), custom ports, and path-prefixed
+    /// gateways (`/Team/v1`) so implicit IPv4 fallback/uninstall NEVER targets the wrong server!
     pub fn is_canonical_default_ipv4_ollama_endpoint(endpoint: &str) -> bool {
         matches!(
             Self::ollama_native_api_base_from_endpoint(endpoint).as_deref(),
-            Some("http://127.0.0.1:11434" | "http://localhost:11434")
+            Some("http://127.0.0.1:11434")
         )
     }
 
@@ -1656,7 +1657,7 @@ impl EquinoxConfig {
                     11 => u32::try_from(read_u64_le(&mut f)? as i64).ok()?,
                     _ => return None,
                 };
-                if (1..=512).contains(&blocks) {
+                if (1..=Self::GGUF_MAX_SUPPORTED_BLOCKS).contains(&blocks) {
                     return Some(blocks);
                 }
                 return None;
@@ -1697,14 +1698,19 @@ impl EquinoxConfig {
         None
     }
 
-    /// M9 + F-M08 + H-05: Computes maximum model weight MiB that can reside in GPU VRAM for
+    /// C10-L03: Single shared upper bound for parsed GGUF `block_count` metadata so unknown-metadata
+    /// offload estimation ALWAYS uses the exact same `GGUF_MAX_SUPPORTED_BLOCKS + 1` denominator (513)
+    /// as the largest known architecture!
+    const GGUF_MAX_SUPPORTED_BLOCKS: u32 = 512;
+
+    /// M9 + F-M08 + H-05 + C10-L03: Computes maximum model weight MiB that can reside in GPU VRAM for
     /// `managed_llama_server`:
     /// - `gpu_layers == 0`: CPU-only -> `0` VRAM (100% host RAM)
     /// - `gpu_layers < 0`: `-fit on` auto-fit -> `usable_vram_mb`
     /// - `gpu_layers > 0` WITH verified GGUF `block_count`: scaled strictly by `gpu_layers / (block_count + 1)`
     /// - `gpu_layers > 0` WITH UNKNOWN layer metadata: NEVER infers complete offload (`0` spill)!
-    ///   Uses conservative 128-layer upper bound capped at 80% max offload so 80+ layer models with
-    ///   unreadable metadata (e.g. `gpu_layers = 64` on 12 GiB) NEVER get an unsafe `0 MiB` spill estimate!
+    ///   Uses `GGUF_MAX_SUPPORTED_BLOCKS + 1` (513) denominator capped at 50% offload credit so
+    ///   unreadable metadata is ALWAYS at least as conservative as ANY verified GGUF architecture!
     fn managed_max_vram_weights_mb(
         gpu_layers: i32,
         usable_vram_mb: u64,
@@ -1727,11 +1733,11 @@ impl EquinoxConfig {
             let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
             return layer_offload_mb.min(usable_vram_mb);
         }
-        // F-M08 + N-M01: Unknown GGUF layer count — use the parser's full supported upper bound
-        // (512 blocks) capped at 50% offload credit so unreadable metadata NEVER produces a less
-        // conservative RAM floor than ANY verified architecture (e.g. 160-block / gpu_layers=104)!
-        const CONSERVATIVE_UNKNOWN_UPPER_LAYERS: f64 = 512.0;
-        let frac = ((req_layers as f64) / CONSERVATIVE_UNKNOWN_UPPER_LAYERS).min(0.50);
+        // F-M08 + N-M01 + C10-L03: Unknown GGUF layer count — derive denominator from the exact
+        // `GGUF_MAX_SUPPORTED_BLOCKS + 1` (513) bound capped at 50% offload credit so unknown metadata
+        // NEVER admits an earlier RAM threshold than even a 512-block verified architecture!
+        let conservative_unknown_denom = (Self::GGUF_MAX_SUPPORTED_BLOCKS as f64) + 1.0;
+        let frac = ((req_layers as f64) / conservative_unknown_denom).min(0.50);
         let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
         layer_offload_mb.min(usable_vram_mb)
     }
@@ -5179,24 +5185,30 @@ mod tests {
             LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:18080/inference/v1", "external"),
             "magnitude"
         );
-        // F-L03 Cycle 10 parity: empty `?` / `#` delimiters & embedded whitespace MUST be rejected identically in Rust & TS!
+        // F-L03 + C10-L01 parity: empty `?` / `#`, whitespace & Unicode control chars MUST be rejected identically in Rust & TS!
         for bad_ep in [
             "http://127.0.0.1:11434/v1?",
             "http://127.0.0.1:11434/v1#",
             "http://localhost:11434/has space",
+            "http://127.0.0.1:11434/a\u{0001}b",
+            "http://127.0.0.1:11434/a\u{007F}b",
+            "http://127.0.0.1:11434/a\u{0085}b",
         ] {
             assert!(
                 LocalEngineConfig::parse_http_endpoint_url(bad_ep).is_err(),
-                "F-L03: Malformed endpoint `{bad_ep}` MUST be rejected by Rust parser!"
+                "F-L03/C10-L01: Malformed endpoint `{bad_ep:?}` MUST be rejected by Rust parser!"
             );
             assert_eq!(
                 LocalEngineConfig::backend_kind_for_endpoint(bad_ep, "external"),
                 "custom",
-                "F-L03: Malformed endpoint `{bad_ep}` MUST classify as `custom`!"
+                "F-L03/C10-L01: Malformed endpoint `{bad_ep:?}` MUST classify as `custom`!"
             );
         }
         assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/v1"));
-        assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://localhost:11434/v1"));
+        assert!(
+            !LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://localhost:11434/v1"),
+            "C10-H02: `localhost` MUST NOT match canonical literal IPv4 `127.0.0.1:11434`!"
+        );
         assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.2:11434/v1"));
         assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://[::1]:11434/v1"));
         assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/Team/v1"));
@@ -5266,6 +5278,46 @@ mod tests {
                 eff_min_ram_104 > 5000,
                 "N-M01: Unknown-metadata 12 GiB model at gpu_layers=104 MUST reject 5000 MiB available RAM! min={eff_min_ram_104}"
             );
+            // C10-L03 exact boundary check: unknown metadata MUST require >= known 512-block (denom 513) RAM
+            // at BOTH gpu_layers=104 AND gpu_layers=256 on 12,288 MiB weights!
+            let tmp_gguf_512 = std::env::temp_dir().join(format!(
+                "equinox_c11_gguf512_{}.gguf",
+                uuid::Uuid::new_v4()
+            ));
+            {
+                let mut hdr512 = Vec::new();
+                hdr512.extend_from_slice(b"GGUF");
+                hdr512.extend_from_slice(&3u32.to_le_bytes());
+                hdr512.extend_from_slice(&0u64.to_le_bytes());
+                hdr512.extend_from_slice(&1u64.to_le_bytes());
+                let key = b"llama.block_count";
+                hdr512.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                hdr512.extend_from_slice(key);
+                hdr512.extend_from_slice(&4u32.to_le_bytes()); // u32
+                hdr512.extend_from_slice(&512u32.to_le_bytes());
+                std::fs::write(&tmp_gguf_512, &hdr512).unwrap();
+            }
+            for gl in [104i32, 256i32] {
+                let known_vram = EquinoxConfig::managed_max_vram_weights_mb(
+                    gl,
+                    16_384u64.saturating_sub(1536),
+                    12_288,
+                    Some(&tmp_gguf_512.to_string_lossy()),
+                );
+                let unk_vram = EquinoxConfig::managed_max_vram_weights_mb(
+                    gl,
+                    16_384u64.saturating_sub(1536),
+                    12_288,
+                    Some(&tmp_unknown.to_string_lossy()),
+                );
+                let known_min_ram = 3072u64.max(12_288u64.saturating_sub(known_vram).saturating_add(2048));
+                let unk_min_ram = 3072u64.max(12_288u64.saturating_sub(unk_vram).saturating_add(2048));
+                assert!(
+                    unk_min_ram >= known_min_ram,
+                    "C10-L03: Unknown GGUF min RAM ({unk_min_ram}) MUST be >= known 512-block min RAM ({known_min_ram}) at gpu_layers={gl}!"
+                );
+            }
+            let _ = std::fs::remove_file(&tmp_gguf_512);
             let mut m9_unk = EquinoxConfig::default();
             m9_unk.local_engine.mode = "managed_llama_server".into();
             m9_unk.local_engine.gpu_layers = 1;

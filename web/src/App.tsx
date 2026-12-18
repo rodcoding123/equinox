@@ -33,6 +33,7 @@ import {
   buildNeeds,
   createSetupSyncState,
   formatInstallJobFeedback,
+  markSetupRefreshFailed,
   nextAi,
   qrSvgToDataUri,
   SetupSyncState,
@@ -293,6 +294,10 @@ export default function App() {
       }
       setNeedsPairing(false);
     } catch {
+      // C10-M08: Clear in-flight pending-daemon lock on error so subsequent SSE or refresh retries cleanly!
+      if (reqLoadSeq === loadSeqRef.current) {
+        setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
+      }
       // handled by auth-required event if remote 401
     }
   }, []);
@@ -423,7 +428,9 @@ export default function App() {
               window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: job }));
               const feedback = formatInstallJobFeedback(job, localeRef.current);
               if (feedback) showToast(feedback);
-              setRefreshTick((n) => n + 1);
+              if (sseRes.shouldRefetch) {
+                setRefreshTick((n) => n + 1);
+              }
               return;
             }
             if (sseRes.shouldRefetch) {
@@ -431,7 +438,8 @@ export default function App() {
               setRefreshTick((n) => n + 1);
               return;
             }
-            if (job.state === 'running') return;
+            // C10-M08: Foreign-daemon progress coalesced into already in-flight refresh, OR same-daemon running progress!
+            if (job.state === 'running' || sseRes.nextState.pendingSseJob !== null) return;
           }
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');
