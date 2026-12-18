@@ -194,7 +194,9 @@ async fn call_local_chat(
         json!({"role": "system", "content": sys}),
         json!({"role": "user", "content": prompt}),
     ];
-    let resp = engine.chat(&cfg.local_engine, &messages, None, 0.25, 2048).await?;
+    let resp = engine
+        .chat_loopback_only(&cfg.local_engine, &messages, None, 0.25, 2048)
+        .await?;
     Ok((resp.content.trim().to_string(), resp.prompt_tokens + resp.completion_tokens))
 }
 
@@ -280,7 +282,9 @@ Se não houver nada novo relevante, retorne [].
         json!({"role": "system", "content": "Você é o consolidador de memória do Equinox. Retorne apenas JSON array válido, sem markdown."}),
         json!({"role": "user", "content": prompt}),
     ];
-    let resp = engine.chat(&cfg.local_engine, &messages, None, 0.1, 1024).await?;
+    let resp = engine
+        .chat_loopback_only(&cfg.local_engine, &messages, None, 0.1, 1024)
+        .await?;
     let local_tokens = resp.prompt_tokens + resp.completion_tokens;
 
     let raw = extract_json_array(&resp.content);

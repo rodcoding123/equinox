@@ -827,7 +827,8 @@ pub async fn summarize_agora_with_gpu(
         json!({"role": "user", "content": batch_prompt}),
     ];
 
-    if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.15, 520).await {
+    // F-H01: Background Agora session digest MUST remain strictly loopback-only!
+    if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520).await {
         if let Some(parsed) = parse_json(&resp.content) {
             if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {
                 let now = Utc::now().to_rfc3339();

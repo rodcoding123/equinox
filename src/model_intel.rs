@@ -606,6 +606,7 @@ fn score_raw_gem_for_hardware(
         why_gem_pt,
         already_installed: installed,
         active,
+        target_endpoint: None,
     }
 }
 

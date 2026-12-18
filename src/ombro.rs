@@ -325,7 +325,8 @@ Responda ESTRITAMENTE em JSON válido:
             json!({"role": "system", "content": "Responda apenas JSON estrito em português natural e calmo."}),
             json!({"role": "user", "content": prompt}),
         ];
-        if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 220).await {
+        // F-H01: Background Ombro watcher MUST remain strictly loopback-only!
+        if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 220).await {
             if let Some(parsed) = parse_json(&resp.content) {
                 if let (Some(h), Some(n)) = (
                     parsed.get("headline").and_then(|v| v.as_str()),

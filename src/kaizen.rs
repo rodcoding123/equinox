@@ -447,6 +447,17 @@ pub async fn distill_user_corrections(
     engine: &LocalEngineManager,
 ) -> Result<DistillCorrectionsResponse> {
     let (scanned_sessions, raw_quotes) = collect_recent_user_corrections(30);
+    distill_user_corrections_from_quotes(db, cfg, engine, scanned_sessions, raw_quotes, true).await
+}
+
+pub(crate) async fn distill_user_corrections_from_quotes(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    scanned_sessions: usize,
+    raw_quotes: Vec<(String, String, String)>,
+    include_host_diet: bool,
+) -> Result<DistillCorrectionsResponse> {
     let corrections_found = raw_quotes.len();
 
     let mut proposals = Vec::new();
@@ -475,7 +486,9 @@ Correções coletadas:
             json!({"role": "system", "content": "Você é o Destilador Kaizen do Equinox. Responda apenas JSON válido."}),
             json!({"role": "user", "content": prompt}),
         ];
-        if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 1200).await {
+        // F-H01: Correction Distiller processes real user prompt/correction history on free local GPU —
+        // MUST enforce strict loopback-only execution (falling back to deterministic rules if remote)!
+        if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 1200).await {
             if let Some(parsed) = parse_json_obj(&resp.content) {
                 if let Some(arr) = parsed.get("proposals").and_then(|v| v.as_array()) {
                     for item in arr.iter().take(4) {
@@ -512,7 +525,7 @@ Correções coletadas:
 
     // Rich deterministic fallback when GPU is offline or no LLM JSON returned
     if proposals.is_empty() {
-        proposals = build_deterministic_correction_proposals(&raw_quotes, db);
+        proposals = build_deterministic_correction_proposals(&raw_quotes, db, include_host_diet);
     }
 
     Ok(DistillCorrectionsResponse {
@@ -606,6 +619,7 @@ fn collect_recent_user_corrections(max_files: usize) -> (usize, Vec<(String, Str
 fn build_deterministic_correction_proposals(
     quotes: &[(String, String, String)],
     db: &Db,
+    include_host_diet: bool,
 ) -> Vec<DistilledProposal> {
     let mut out = Vec::new();
     if !quotes.is_empty() {
@@ -620,17 +634,19 @@ fn build_deterministic_correction_proposals(
             rationale: format!("Detectadas {} correções recentes nas suas conversas.", quotes.len()),
         });
     }
-    let diet = insights::audit_context_diet(db);
-    if diet.total_turn0_tax_tokens > 15_000 {
-        out.push(DistilledProposal {
-            title: "Usar Meta-MCP Gateway e Filtro CLI RTK".into(),
-            scope: "global".into(),
-            kind: "rule_ssot".into(),
-            rule_text: "Para comandos longos (git diff, vitest, cargo test) use `equinox_run_filtered`; para servidores MCP secundários consulte sob demanda via `equinox_mcp_search`.".into(),
-            evidence_count: diet.providers.iter().map(|p| p.mcp_count).sum(),
-            sample_quotes: vec![format!("Imposto atual no Turno 0: ~{} tokens", diet.total_turn0_tax_tokens)],
-            rationale: "Reduz até 95% do custo fixo de inicialização e 70% do ruído de terminal.".into(),
-        });
+    if include_host_diet {
+        let diet = insights::audit_context_diet(db);
+        if diet.total_turn0_tax_tokens > 15_000 {
+            out.push(DistilledProposal {
+                title: "Usar Meta-MCP Gateway e Filtro CLI RTK".into(),
+                scope: "global".into(),
+                kind: "rule_ssot".into(),
+                rule_text: "Para comandos longos (git diff, vitest, cargo test) use `equinox_run_filtered`; para servidores MCP secundários consulte sob demanda via `equinox_mcp_search`.".into(),
+                evidence_count: diet.providers.iter().map(|p| p.mcp_count).sum(),
+                sample_quotes: vec![format!("Imposto atual no Turno 0: ~{} tokens", diet.total_turn0_tax_tokens)],
+                rationale: "Reduz até 95% do custo fixo de inicialização e 70% do ruído de terminal.".into(),
+            });
+        }
     }
     out.push(DistilledProposal {
         title: "Reservar arquivos (File Lease) em trabalho paralelo".into(),
@@ -884,7 +900,7 @@ pub async fn run_autoresearch_shootout(
             let mut measured = false;
             if let (Some(c), Some(origin)) = (
                 ps_client.as_ref(),
-                crate::config::LocalEngineConfig::ollama_native_api_base(endpoint),
+                crate::config::LocalEngineConfig::ollama_native_api_base_from_endpoint(endpoint),
             ) {
                 if let Ok(r) = c.get(format!("{origin}/api/ps")).send().await {
                     if r.status().is_success() {
@@ -1355,6 +1371,40 @@ mod tests {
         );
         assert_eq!(cand_ol.primary_backend.as_deref(), Some("ollama"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f_h01_correction_distiller_never_uses_remote_https_primary() {
+        let dir = std::env::temp_dir().join(format!("equinox_fh01_kzn_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("kzn.db")).unwrap();
+        let mut cfg = crate::config::EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-distiller".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+
+        let res = distill_user_corrections_from_quotes(
+            &db,
+            &cfg,
+            &engine,
+            1,
+            vec![(
+                "claude".into(),
+                "SecretRepo".into(),
+                "Never leak PRIVATE_USER_CORRECTION_HISTORY to remote servers".into(),
+            )],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res.generated_by_model, "deterministic",
+            "F-H01: Correction Distiller with non-empty private quotes MUST block remote HTTPS primary and stay deterministic! got: {}",
+            res.generated_by_model
+        );
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

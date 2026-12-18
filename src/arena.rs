@@ -162,6 +162,9 @@ pub struct ArenaModelResult {
     pub total_output_tokens: u64,
     #[serde(default)]
     pub est_cost_usd: f64,
+    /// F-M04: Canonical native Ollama API base that produced this local model result (None for cloud/legacy default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_base: Option<String>,
 }
 
 fn default_provider_local() -> String {
@@ -199,6 +202,9 @@ pub struct ArenaRunResult {
     pub judge_verdict: Option<ArenaJudgeVerdict>,
     #[serde(default)]
     pub tasks_fingerprint: String,
+    /// F-M04: Canonical native Ollama API base used for local models in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_base: Option<String>,
     #[serde(default)]
     pub system_context: Option<ArenaSystemContext>,
     #[serde(default)]
@@ -1969,6 +1975,15 @@ pub fn compute_tasks_fingerprint(tasks: &[ArenaTaskRow]) -> String {
         if let Some(mw) = t.max_words {
             mix(&mut h, &mw.to_le_bytes());
         }
+        // F-M04: Mix verification checks too so editing must_contain / must_not_contain invalidates reuse!
+        mix(&mut h, &(t.must_contain.len() as u64).to_le_bytes());
+        for mc in &t.must_contain {
+            mix(&mut h, mc.as_bytes());
+        }
+        mix(&mut h, &(t.must_not_contain.len() as u64).to_le_bytes());
+        for mnc in &t.must_not_contain {
+            mix(&mut h, mnc.as_bytes());
+        }
     }
     format!("{h:016x}")
 }
@@ -2055,23 +2070,34 @@ pub fn capture_system_context(include_cpu_sample: bool) -> ArenaSystemContext {
 }
 
 /// Finds the newest complete cached `ArenaModelResult` for each model that already ran
-/// on the exact same task set (`tasks_fingerprint` match, or exact `task_id` list for legacy runs).
+/// on the exact same task set (`tasks_fingerprint` match, or exact `task_id` list ONLY for genuinely
+/// legacy runs with an empty `tasks_fingerprint`) AND (for local Ollama models) on the exact same
+/// canonical `target_ollama_base` (`F-M04`).
 pub fn find_reusable_model_results(
     runs: &[ArenaRunResult],
     suite: &str,
     selected_tasks: &[ArenaTaskRow],
     tasks_fp: &str,
+    target_ollama_base: &str,
 ) -> HashMap<String, (ArenaModelResult, String, String)> {
     let mut out: HashMap<String, (ArenaModelResult, String, String)> = HashMap::new();
     if selected_tasks.is_empty() {
         return out;
     }
+    let canonical_target_base =
+        config::LocalEngineConfig::canonicalize_native_ollama_base(target_ollama_base)
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let expected_ids: Vec<&str> = selected_tasks.iter().map(|t| t.id.as_str()).collect();
     for run in runs {
         if run.cancelled || run.suite != suite {
             continue;
         }
-        let fp_matches = !run.tasks_fingerprint.is_empty() && run.tasks_fingerprint == tasks_fp;
+        // F-M04: When a run carries a non-empty `tasks_fingerprint`, require an EXACT match —
+        // NEVER fall through to task-ID equality when prompts or checks changed!
+        let is_legacy_unfingerprinted = run.tasks_fingerprint.is_empty();
+        if !is_legacy_unfingerprinted && run.tasks_fingerprint != tasks_fp {
+            continue;
+        }
         for mr in &run.results {
             if mr.tasks.len() != expected_ids.len() {
                 continue;
@@ -2080,14 +2106,30 @@ pub fn find_reusable_model_results(
             if mr.tasks.iter().all(|t| t.error.is_some()) {
                 continue;
             }
-            let ids_match = fp_matches
-                || mr
+            if is_legacy_unfingerprinted {
+                let ids_match = mr
                     .tasks
                     .iter()
                     .map(|t| t.task_id.as_str())
                     .eq(expected_ids.iter().copied());
-            if !ids_match {
-                continue;
+                if !ids_match {
+                    continue;
+                }
+            }
+            // F-M04: Scope local Ollama reuse strictly by canonical native API base (case-sensitive path!).
+            // Cloud frontier targets (claude/codex/gemini) are independent of local Ollama origin.
+            let is_cloud = providers::parse_cloud_target(&mr.model).is_some()
+                || !mr.provider_kind.eq_ignore_ascii_case("local");
+            if !is_cloud {
+                let mr_canon_base = mr
+                    .endpoint_base
+                    .as_deref()
+                    .or(run.ollama_base.as_deref())
+                    .and_then(config::LocalEngineConfig::canonicalize_native_ollama_base)
+                    .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+                if mr_canon_base != canonical_target_base {
+                    continue;
+                }
             }
             let key = mr.model.to_ascii_lowercase();
             // Runs are ordered newest-first, so first match is the freshest valid run for this model
@@ -2098,6 +2140,9 @@ pub fn find_reusable_model_results(
                 }
                 if cloned.tested_at.is_none() {
                     cloned.tested_at = Some(run.created_at.clone());
+                }
+                if !is_cloud && cloned.endpoint_base.is_none() {
+                    cloned.endpoint_base = Some(canonical_target_base.clone());
                 }
                 let origin_id = cloned
                     .reused_from_run_id
@@ -2175,7 +2220,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
             continue;
         }
         let fp = compute_tasks_fingerprint(&stasks);
-        let reusable = find_reusable_model_results(&runs, sid, &stasks, &fp);
+        let reusable = find_reusable_model_results(&runs, sid, &stasks, &fp, &ollama_base);
         let mut tested: Vec<String> = installed_models
             .iter()
             .filter(|m| reusable.contains_key(&m.to_ascii_lowercase()))
@@ -2302,7 +2347,7 @@ pub(crate) fn resolve_arena_local_ollama_base(le: &crate::config::LocalEngineCon
             .map(|b| b.eq_ignore_ascii_case("ollama"))
             .unwrap_or(false);
     if is_ollama && crate::llm::LocalEngineManager::is_loopback_endpoint(&le.endpoint) {
-        if let Some(base) = crate::config::LocalEngineConfig::ollama_native_api_base(&le.endpoint) {
+        if let Some(base) = crate::config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&le.endpoint) {
             if crate::llm::LocalEngineManager::is_loopback_endpoint(&base) {
                 return base;
             }
@@ -2518,7 +2563,8 @@ pub async fn start_arena_run_with_config(
             .into_iter()
             .filter_map(|raw| serde_json::from_str::<ArenaRunResult>(&raw).ok())
             .collect();
-        let reusable_map = find_reusable_model_results(&prior_runs, &suite, &selected_tasks, &tasks_fp);
+        let reusable_map =
+            find_reusable_model_results(&prior_runs, &suite, &selected_tasks, &tasks_fp, &ollama_base);
         for m in &models {
             if let Some((mut prev, origin_id, orig_ts)) = reusable_map.get(&m.to_ascii_lowercase()).cloned() {
                 prev.reused_from_run_id = Some(origin_id);
@@ -2860,6 +2906,11 @@ pub async fn start_arena_run_with_config(
                     0.0
                 };
 
+                let model_endpoint_base = if provider_kind.eq_ignore_ascii_case("local") {
+                    Some(ollama_base.clone())
+                } else {
+                    None
+                };
                 model_results.push(ArenaModelResult {
                     model: model.clone(),
                     rank: 0,
@@ -2885,6 +2936,7 @@ pub async fn start_arena_run_with_config(
                     total_input_tokens: total_in_tok,
                     total_output_tokens: total_out_tok,
                     est_cost_usd: (total_cost_usd * 10000.0).round() / 10000.0,
+                    endpoint_base: model_endpoint_base,
                 });
             }
         }
@@ -2963,6 +3015,7 @@ pub async fn start_arena_run_with_config(
             blind_votes: HashMap::new(),
             judge_verdict: None,
             tasks_fingerprint: tasks_fp,
+            ollama_base: Some(ollama_base.clone()),
             system_context: Some(run_system_ctx),
             fresh_models_count: fresh_count,
             reused_models_count: reused_count,
@@ -3189,10 +3242,12 @@ mod tests {
                 total_input_tokens: 0,
                 total_output_tokens: 40,
                 est_cost_usd: 0.0,
+                endpoint_base: Some("http://127.0.0.1:11434".into()),
             }],
             blind_votes: HashMap::new(),
             judge_verdict: None,
             tasks_fingerprint: fp1.clone(),
+            ollama_base: Some("http://127.0.0.1:11434".into()),
             system_context: Some(sys_ctx),
             fresh_models_count: 1,
             reused_models_count: 0,
@@ -3200,9 +3255,116 @@ mod tests {
             created_at: now,
         };
 
-        let reusable = find_reusable_model_results(&[run], "codigo_tools", &[t1], &fp1);
+        let reusable = find_reusable_model_results(
+            &[run.clone()],
+            "codigo_tools",
+            &[t1.clone()],
+            &fp1,
+            "http://127.0.0.1:11434",
+        );
         assert!(reusable.contains_key("qwen3.5:9b"));
         assert_eq!(reusable.get("qwen3.5:9b").unwrap().1, "arn_prev");
+
+        // F-M04: Switching to a different Ollama origin (or case-different gateway prefix) MUST NOT reuse
+        // local results from another server!
+        let reusable_other_origin = find_reusable_model_results(
+            &[run.clone()],
+            "codigo_tools",
+            &[t1.clone()],
+            &fp1,
+            "http://127.0.0.1:18080/Team",
+        );
+        assert!(
+            !reusable_other_origin.contains_key("qwen3.5:9b"),
+            "F-M04: Local result from :11434 MUST NOT be reused on /Team origin!"
+        );
+
+        let mut run_team_upper = run.clone();
+        run_team_upper.id = "arn_team_upper".into();
+        run_team_upper.ollama_base = Some("http://127.0.0.1:18080/Team".into());
+        run_team_upper.results[0].endpoint_base = Some("http://127.0.0.1:18080/Team".into());
+        assert!(
+            find_reusable_model_results(
+                &[run_team_upper.clone()],
+                "codigo_tools",
+                &[t1.clone()],
+                &fp1,
+                "http://127.0.0.1:18080/Team",
+            )
+            .contains_key("qwen3.5:9b"),
+            "F-M04: Matching canonical origin SHOULD reuse!"
+        );
+        assert!(
+            !find_reusable_model_results(
+                &[run_team_upper],
+                "codigo_tools",
+                &[t1.clone()],
+                &fp1,
+                "http://127.0.0.1:18080/team",
+            )
+            .contains_key("qwen3.5:9b"),
+            "F-M04: Case-different gateway prefix `/team` MUST NOT reuse `/Team` result!"
+        );
+
+        // F-M04: Edited task prompt or must_contain checks (same task_id, different non-empty fingerprint)
+        // MUST NOT fall through to task-ID equality!
+        let mut t1_edited = t1.clone();
+        t1_edited.prompt = "Return {\"ok\":true,\"v\":2}".into();
+        let fp_edited_prompt = compute_tasks_fingerprint(&[t1_edited.clone()]);
+        assert_ne!(fp1, fp_edited_prompt);
+        assert!(
+            !find_reusable_model_results(
+                &[run.clone()],
+                "codigo_tools",
+                &[t1_edited],
+                &fp_edited_prompt,
+                "http://127.0.0.1:11434",
+            )
+            .contains_key("qwen3.5:9b"),
+            "F-M04: Non-empty mismatched fingerprint MUST NOT reuse via task-ID fallback!"
+        );
+        let mut t1_edited_checks = t1.clone();
+        t1_edited_checks.must_contain = vec!["\"strict\"".into()];
+        let fp_edited_checks = compute_tasks_fingerprint(&[t1_edited_checks.clone()]);
+        assert_ne!(fp1, fp_edited_checks);
+        assert!(
+            !find_reusable_model_results(
+                &[run.clone()],
+                "codigo_tools",
+                &[t1_edited_checks],
+                &fp_edited_checks,
+                "http://127.0.0.1:11434",
+            )
+            .contains_key("qwen3.5:9b"),
+            "F-M04: Editing must_contain MUST change fingerprint and block stale reuse!"
+        );
+
+        // F-M04: Genuinely legacy run (`tasks_fingerprint == ""`, `ollama_base == None`) still reuses
+        // on matching task IDs strictly for the default `:11434` origin (never on a custom origin!).
+        let mut legacy_run = run;
+        legacy_run.tasks_fingerprint.clear();
+        legacy_run.ollama_base = None;
+        legacy_run.results[0].endpoint_base = None;
+        assert!(
+            find_reusable_model_results(
+                &[legacy_run.clone()],
+                "codigo_tools",
+                &[t1.clone()],
+                &fp1,
+                "http://127.0.0.1:11434",
+            )
+            .contains_key("qwen3.5:9b")
+        );
+        assert!(
+            !find_reusable_model_results(
+                &[legacy_run],
+                "codigo_tools",
+                &[t1],
+                &fp1,
+                "http://127.0.0.1:18080/Team",
+            )
+            .contains_key("qwen3.5:9b")
+        );
     }
 
     #[tokio::test]
@@ -3344,10 +3506,12 @@ mod tests {
                     total_input_tokens: 100,
                     total_output_tokens: 50,
                     est_cost_usd: 0.0,
+                    endpoint_base: None,
                 }],
                 blind_votes: HashMap::new(),
                 judge_verdict: None,
                 tasks_fingerprint: "fp".into(),
+                ollama_base: None,
                 system_context: None,
                 fresh_models_count: 1,
                 reused_models_count: 0,

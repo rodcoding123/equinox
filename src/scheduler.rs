@@ -444,7 +444,9 @@ async fn run_provider_prompt(
             json!({"role": "system", "content": format!("You are Equinox Local Automation Runner. Be concise, accurate, and follow all constraints.\n\n{digest}")}),
             json!({"role": "user", "content": prompt}),
         ];
-        let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 2048).await?;
+        let resp = engine
+            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 2048)
+            .await?;
         Ok((resp.content, resp.prompt_tokens + resp.completion_tokens))
     } else {
         let full = format!("{digest}\n---\n{prompt}");

@@ -774,8 +774,10 @@ async fn run_next_shadow_stage_for_repo(
         }),
     ];
 
+    // F-H01: Autonomous Shadow Copilot reads private git diffs & source code in the background —
+    // MUST enforce strict loopback-only execution so private repo material NEVER leaves the machine!
     let chat_res = engine
-        .chat(&cfg.local_engine, &messages, None, 0.15, stage.max_tokens)
+        .chat_loopback_only(&cfg.local_engine, &messages, None, 0.15, stage.max_tokens)
         .await;
     let duration_ms = t0.elapsed().as_millis() as u64;
 
@@ -1337,5 +1339,48 @@ mod tests {
         let clean_diff = strip_binary_diff_lines(mixed_diff);
         assert!(!clean_diff.contains("heavy_cannon_04.ogg"));
         assert!(clean_diff.contains("src/worker.rs") && clean_diff.contains("+new"));
+    }
+
+    #[tokio::test]
+    async fn f_h01_shadow_copilot_blocks_remote_https_primary() {
+        // F-H01: Even with a valid remote HTTPS primary configured and dirty git diff present,
+        // Shadow Copilot MUST refuse remote transmission via `chat_loopback_only`!
+        let dir = std::env::temp_dir().join(format!("equinox_fh01_shd_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("shd.db")).unwrap();
+        let _ = std::process::Command::new("git").args(["init"]).current_dir(&dir).output();
+        std::fs::write(dir.join("secret.rs"), "pub fn init() { let x = 1; }\n").unwrap();
+        let _ = std::process::Command::new("git").args(["add", "."]).current_dir(&dir).output();
+        let _ = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"])
+            .current_dir(&dir)
+            .output();
+        std::fs::write(dir.join("secret.rs"), "pub fn init() { let secret_token = 42; }\n").unwrap();
+
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-coder".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+        let (tx, _) = broadcast::channel::<String>(8);
+
+        let ran = run_next_shadow_stage_for_repo(
+            &db,
+            &cfg,
+            &engine,
+            &tx,
+            "claude",
+            "SecretProj",
+            &dir.to_string_lossy(),
+            "remote-coder",
+            true,
+        )
+        .await;
+        assert!(
+            !ran,
+            "F-H01: Shadow Copilot MUST NOT dispatch private git diffs to a remote HTTPS primary!"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

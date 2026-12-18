@@ -340,7 +340,7 @@ pub async fn ask_peer(
             json!({"role": "user", "content": combined}),
         ];
         let resp = engine
-            .chat(&cfg.local_engine, &messages, None, 0.2, 2048)
+            .chat_loopback_only(&cfg.local_engine, &messages, None, 0.2, 2048)
             .await?;
         let local_tok = resp.prompt_tokens + resp.completion_tokens;
         let saved_tok = local_tok + 2500;

@@ -1187,6 +1187,8 @@ export interface HfDiscoveredGem {
   why_gem_pt: string;
   already_installed: boolean;
   active: boolean;
+  /** F-H02: Canonical loopback Ollama endpoint bound to this gem. */
+  target_endpoint?: string;
 }
 
 export interface UserProfileConfig {
@@ -1315,6 +1317,8 @@ export interface ModelRecommendation {
   why_for_you_pt: string;
   placement?: ModelPlacement;
   recommended_backend?: string;
+  /** F-H02: Canonical target endpoint identity (preserving case-sensitive gateway prefixes). */
+  target_endpoint?: string;
   recommended: boolean;
   already_installed: boolean;
   active: boolean;
@@ -2510,7 +2514,7 @@ export const api = {
         ...(opts?.endpoint ? { endpoint: opts.endpoint } : {}),
       }),
     }),
-  setupUninstallModel: (model_id: string, backend?: string) =>
+  setupUninstallModel: (model_id: string, backend?: string, endpoint?: string) =>
     req<{
       ok: boolean;
       removed: string;
@@ -2519,7 +2523,11 @@ export const api = {
       message: string;
     }>('/api/setup/uninstall-model', {
       method: 'POST',
-      body: JSON.stringify({ model_id, ...(backend ? { backend } : {}) }),
+      body: JSON.stringify({
+        model_id,
+        ...(backend ? { backend } : {}),
+        ...(endpoint ? { endpoint } : {}),
+      }),
     }),
   modelsRecommend: (
     use_case: 'for_you' | 'coding' | 'balanced' | 'fast' | 'reasoning' | 'gems' = 'for_you',

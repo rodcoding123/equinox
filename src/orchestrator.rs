@@ -623,7 +623,10 @@ Objective: {objective}"#
         json!({"role": "system", "content": "You are Equinox's DAG Mission Planner. Output strict valid JSON only."}),
         json!({"role": "user", "content": prompt}),
     ];
-    if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 1200).await {
+    if let Ok(resp) = engine
+        .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 1200)
+        .await
+    {
         if let Some(parsed) = parse_json(&resp.content) {
             if let Some(arr) = parsed.get("beads").and_then(|v| v.as_array()) {
                 for item in arr.iter().take(5) {

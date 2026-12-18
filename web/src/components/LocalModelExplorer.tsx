@@ -217,7 +217,18 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     hfHasResultsRef.current = hfSearchResults !== null;
   }, [hfSearchResults]);
 
-  // L4: Keep active Hugging Face search results synchronized after model activation, install, or uninstall!
+  // L4 + F-L01: Clear Hugging Face results immediately AND increment search sequence so any
+  // in-flight automatic refresh or search cannot resurrect dismissed results!
+  function clearHfSearch() {
+    hfSearchSeqRef.current += 1;
+    hfQueryRef.current = '';
+    hfHasResultsRef.current = false;
+    setHfQuery('');
+    setHfSearchResults(null);
+    setSearchingHf(false);
+  }
+
+  // L4 + F-L01: Keep active Hugging Face search results synchronized after model activation, install, or uninstall!
   async function refreshActiveHfSearch() {
     if (!hfHasResultsRef.current) return;
     const q = hfQueryRef.current.trim();
@@ -228,12 +239,12 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     const seq = ++hfSearchSeqRef.current;
     try {
       const r = await api.modelsHfSearch(q);
-      if (seq === hfSearchSeqRef.current) {
+      if (seq === hfSearchSeqRef.current && hfHasResultsRef.current && hfQueryRef.current.trim() === q) {
         setHfSearchResults(r.gems);
       }
     } catch {
       // If refresh fails, invalidate stale results rather than keeping outdated Active badges
-      if (seq === hfSearchSeqRef.current) {
+      if (seq === hfSearchSeqRef.current && hfHasResultsRef.current && hfQueryRef.current.trim() === q) {
         setHfSearchResults(null);
       }
     }
@@ -328,7 +339,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
       const feedback = formatInstallJobFeedback(res, locale, displayName, opts?.backend);
-      onToast(feedback);
+      // F-M03: Suppress toast when a superseded activation returns empty feedback!
+      if (feedback) onToast(feedback);
       onRefresh();
       await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
     } catch (err) {
@@ -342,7 +354,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleUninstall(id: string, backend?: string) {
+  async function handleUninstall(id: string, backend?: string, endpoint?: string) {
     // H-05: Never allow Magnitude models to hit the Ollama disk deletion endpoint!
     if (backend === 'magnitude') {
       onToast(
@@ -356,7 +368,9 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     }
     setBusy(`del_${id}`);
     try {
-      const r = await api.setupUninstallModel(id, backend);
+      // F-H02: Always propagate canonical target endpoint identity so destructive Ollama removal
+      // targets the exact server shown in Studio (never defaulting blindly to :11434)!
+      const r = await api.setupUninstallModel(id, backend, endpoint);
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
@@ -424,24 +438,30 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     e.preventDefault();
     const q = hfQuery.trim();
     if (!q) {
-      setHfSearchResults(null);
+      clearHfSearch();
       return;
     }
+    hfQueryRef.current = q;
     const seq = ++hfSearchSeqRef.current;
     setSearchingHf(true);
     try {
       const r = await api.modelsHfSearch(q);
-      if (seq === hfSearchSeqRef.current) {
+      if (seq === hfSearchSeqRef.current && hfQueryRef.current.trim() === q) {
+        hfHasResultsRef.current = true;
         setHfSearchResults(r.gems);
       }
     } catch (err) {
-      onToast(
-        err instanceof Error
-          ? err.message
-          : t('Erro ao buscar no Hugging Face.', 'Failed to search Hugging Face.')
-      );
+      if (seq === hfSearchSeqRef.current) {
+        onToast(
+          err instanceof Error
+            ? err.message
+            : t('Erro ao buscar no Hugging Face.', 'Failed to search Hugging Face.')
+        );
+      }
     } finally {
-      setSearchingHf(false);
+      if (seq === hfSearchSeqRef.current) {
+        setSearchingHf(false);
+      }
     }
   }
 
@@ -1163,6 +1183,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                     onClick={() =>
                                       handleInstall(m.id, m.name, {
                                         backend: isMagRow ? 'magnitude' : m.recommended_backend || undefined,
+                                        endpoint: m.target_endpoint || undefined,
                                       })
                                     }
                                   >
@@ -1180,8 +1201,22 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                       <button
                                         type="button"
                                         className="eq-btn danger sm"
+                                        title={
+                                          m.target_endpoint
+                                            ? t(
+                                                `Remover de ${m.target_endpoint}`,
+                                                `Remove from ${m.target_endpoint}`
+                                              )
+                                            : undefined
+                                        }
                                         disabled={busy === `del_${m.id}`}
-                                        onClick={() => handleUninstall(m.id, m.recommended_backend || m.install_method)}
+                                        onClick={() =>
+                                          handleUninstall(
+                                            m.id,
+                                            m.recommended_backend || m.install_method,
+                                            m.target_endpoint
+                                          )
+                                        }
                                       >
                                         {busy === `del_${m.id}`
                                           ? t('Removendo…', 'Removing…')
@@ -1384,10 +1419,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   <button
                     type="button"
                     className="eq-btn soft sm"
-                    onClick={() => {
-                      setHfQuery('');
-                      setHfSearchResults(null);
-                    }}
+                    onClick={clearHfSearch}
                   >
                     Radar
                   </button>
@@ -1459,7 +1491,12 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           <button
                             className="eq-btn soft sm"
                             disabled={busy === `inst_${g.ollama_pull_ref}` || job?.state === 'running'}
-                            onClick={() => handleInstall(g.ollama_pull_ref, g.display_name)}
+                            onClick={() =>
+                              handleInstall(g.ollama_pull_ref, g.display_name, {
+                                backend: 'ollama',
+                                endpoint: g.target_endpoint || undefined,
+                              })
+                            }
                           >
                             <Download size={12} /> {g.already_installed ? t('Usar', 'Use') : t('Baixar', 'Download')}
                           </button>

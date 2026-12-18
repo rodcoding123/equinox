@@ -391,12 +391,13 @@ pub async fn get_setup_status(
     job: &Arc<RwLock<InstallJobState>>,
 ) -> SetupStatus {
     let eng_status = engine.status(&cfg.local_engine).await;
-    let ollama_installed = which_binary("ollama").is_some();
-    let ollama_models = if ollama_installed {
-        detect_ollama_models().await
-    } else {
-        vec![]
-    };
+    // F-M06: Query the configured Ollama origin directly without gating on `which_binary("ollama")`
+    // so custom ports, path-prefixed gateways, and IPv6 servers work without local CLI discovery!
+    let ollama_base = resolve_configured_ollama_native_base(&cfg.local_engine);
+    let ollama_probe = detect_ollama_models_probe(&ollama_base).await;
+    let ollama_reachable = matches!(ollama_probe, OllamaTagsProbe::Ready(_));
+    let ollama_models = resolve_ollama_models_from_probe(&ollama_base, ollama_probe);
+    let ollama_installed = which_binary("ollama").is_some() || ollama_reachable;
 
     let home = dirs::home_dir();
     if let Some(ref h) = home {
@@ -645,22 +646,28 @@ pub async fn activate_ollama_quick(
             anyhow!("Ollama iniciou, mas ainda não há nenhum modelo baixado nele. Rode `ollama pull qwen2.5:7b` ou instale o Qwen4.")
         })?;
 
-    {
+    let act_gen = {
         let mut cfg = cfg_lock.write().await;
         cfg.mutate_locked(|c| {
             // C2-H01: Use centralized setter so changing primary origin clears stale primary api_key!
-            c.local_engine
-                .set_primary_endpoint("http://127.0.0.1:11434/v1".to_string(), Some("auto"));
+            c.local_engine.set_primary_endpoint_with_backend(
+                "http://127.0.0.1:11434/v1".to_string(),
+                Some("auto"),
+                Some("ollama"),
+            );
             c.local_engine.model = chosen_model.clone();
             Ok(())
         })?;
-    }
+        // F-M03: Advance common activation generation inside cfg_lock write guard!
+        next_activation_generation()
+    };
     EquinoxConfig::invalidate_quota_caches();
     crate::warm_cache::evict_prefix("setup");
     crate::warm_cache::evict_prefix("models:");
 
     let cfg_now = cfg_lock.read().await.clone();
     let st = engine.status(&cfg_now.local_engine).await;
+    let superseded = current_activation_generation() != act_gen;
     let _ = db.log_event(
         "engine",
         "local",
@@ -669,13 +676,16 @@ pub async fn activate_ollama_quick(
         0,
         0,
     );
-    let _ = tx.send(json!({"type": "engine_updated", "data": {"status": st.status}}).to_string());
+    if !superseded {
+        let _ = tx.send(json!({"type": "engine_updated", "data": {"status": st.status}}).to_string());
+    }
 
     Ok(json!({
         "ok": true,
         "model": chosen_model,
         "endpoint": "http://127.0.0.1:11434/v1",
         "status": st.status,
+        "superseded": superseded,
     }))
 }
 
@@ -705,17 +715,72 @@ pub fn is_magnitude_binary_installed() -> bool {
     which_binary("magnitude").is_some()
 }
 
-/// N-M01 + H-08: Shared backend-qualified active-target collector reused across curated catalog
-/// generation, catalog enrichment, AND live Hugging Face search so EVERY view respects backend
-/// identity (and preserves multiple active Ollama models in Dual-Lane mode!).
+/// F-H02 + F-M06: Returns all distinct configured loopback Ollama endpoints across primary & coder
+/// lanes, preserving case-sensitive gateway prefixes and deduplicating by canonical endpoint identity.
+pub(crate) fn configured_ollama_endpoints_distinct(le: &config::LocalEngineConfig) -> Vec<String> {
+    let mut eps: Vec<String> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut push_if_ollama = |lane: &config::LocalEngineConfig| {
+        if lane.mode == "managed_llama_server" {
+            return;
+        }
+        let is_ollama = lane
+            .primary_backend
+            .as_deref()
+            .map(|b| b.eq_ignore_ascii_case("ollama"))
+            .unwrap_or(false)
+            || config::LocalEngineConfig::is_ollama_endpoint(&lane.endpoint);
+        if !is_ollama || !LocalEngineManager::is_loopback_endpoint(&lane.endpoint) {
+            return;
+        }
+        let norm = EquinoxConfig::normalize_local_endpoint(&lane.endpoint, &lane.mode);
+        if norm.is_empty() || !LocalEngineManager::is_loopback_endpoint(&norm) {
+            return;
+        }
+        let id = config::LocalEngineConfig::canonical_endpoint_identity(&norm)
+            .unwrap_or_else(|| norm.clone());
+        if !seen_ids.contains(&id) {
+            seen_ids.push(id);
+            eps.push(norm);
+        }
+    };
+    push_if_ollama(le);
+    if le.coder_model.is_some() || le.coder_endpoint.is_some() {
+        let coder = le.for_coder_role();
+        push_if_ollama(&coder);
+    }
+    eps
+}
+
+/// F-H02 + F-M06: Resolves the canonical configured loopback Ollama `/v1` endpoint (preferring
+/// primary lane, then coder lane, else default `http://127.0.0.1:11434/v1`).
+pub(crate) fn resolve_configured_ollama_endpoint(le: &config::LocalEngineConfig) -> String {
+    configured_ollama_endpoints_distinct(le)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string())
+}
+
+/// F-H02 + F-M06: Resolves the canonical native Ollama API base (e.g. `http://127.0.0.1:18080/Team`)
+/// from the configured loopback Ollama endpoint.
+pub(crate) fn resolve_configured_ollama_native_base(le: &config::LocalEngineConfig) -> String {
+    let ep = resolve_configured_ollama_endpoint(le);
+    config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&ep)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
+}
+
+/// N-M01 + H-08 + F-H02: Shared backend- AND endpoint-qualified active-target collector reused across
+/// curated catalog generation, catalog enrichment, AND live Hugging Face search so EVERY view respects
+/// BOTH backend identity AND case-sensitive gateway endpoint identity!
 pub(crate) fn collect_active_catalog_targets(
     cfg: &EquinoxConfig,
     eng_st: &crate::llm::EngineRuntimeStatus,
-) -> (Vec<(String, String)>, Vec<String>) {
+    catalog_ollama_endpoint: &str,
+) -> (Vec<(String, String, String)>, Vec<String>) {
     let primary_ep_for_kind = if eng_st.status == "ready" && !eng_st.active_endpoint.trim().is_empty() {
         eng_st.active_endpoint.clone()
     } else {
-        cfg.local_engine.endpoint.clone()
+        EquinoxConfig::normalize_local_endpoint(&cfg.local_engine.endpoint, &cfg.local_engine.mode)
     };
     let primary_matches_cfg = {
         let norm_cfg = EquinoxConfig::normalize_local_endpoint(&cfg.local_engine.endpoint, &cfg.local_engine.mode);
@@ -746,30 +811,34 @@ pub(crate) fn collect_active_catalog_targets(
         cfg.local_engine.model.clone()
     };
     let coder_lane = cfg.local_engine.for_coder_role();
+    let coder_ep = EquinoxConfig::normalize_local_endpoint(&coder_lane.endpoint, &coder_lane.mode);
     let coder_backend_id = coder_lane
         .primary_backend
         .clone()
         .unwrap_or_else(|| {
             config::LocalEngineConfig::backend_kind_for_endpoint(
-                &coder_lane.endpoint,
+                &coder_ep,
                 &coder_lane.mode,
             )
             .to_string()
         });
     let coder_model_id = coder_lane.model.clone();
-    let mut active_pairs: Vec<(String, String)> = Vec::new();
+    let mut active_triples: Vec<(String, String, String)> = Vec::new();
     if !primary_model_id.trim().is_empty() {
-        active_pairs.push((primary_backend_id, primary_model_id));
+        active_triples.push((primary_backend_id, primary_ep_for_kind, primary_model_id));
     }
     if cfg.local_engine.is_dual_lane_active() && !coder_model_id.trim().is_empty() {
-        active_pairs.push((coder_backend_id, coder_model_id));
+        active_triples.push((coder_backend_id, coder_ep, coder_model_id));
     }
-    let active_ollama_models: Vec<String> = active_pairs
+    let active_ollama_models: Vec<String> = active_triples
         .iter()
-        .filter(|(b, _)| b.eq_ignore_ascii_case("ollama"))
-        .map(|(_, m)| m.clone())
+        .filter(|(b, ep, _)| {
+            b.eq_ignore_ascii_case("ollama")
+                && config::LocalEngineConfig::endpoints_equal(ep, catalog_ollama_endpoint)
+        })
+        .map(|(_, _, m)| m.clone())
         .collect();
-    (active_pairs, active_ollama_models)
+    (active_triples, active_ollama_models)
 }
 
 pub async fn recommend_catalog(
@@ -781,35 +850,47 @@ pub async fn recommend_catalog(
 ) -> catalog::CatalogResponse {
     let hw = config::detect_hardware();
     let eng_st = engine.status(&cfg.local_engine).await;
-    let installed_ollama = if which_binary("ollama").is_some() {
-        detect_ollama_models().await
-    } else {
-        vec![]
-    };
-    let installed_magnitude: Vec<String> = eng_st
-        .discovered_backends
-        .iter()
-        .find(|b| {
-            b.online
-                && (b.name == "magnitude"
-                    || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
-        })
+    // F-H02 + F-M06: Query configured Ollama endpoint directly without CLI gating and stamp canonical
+    // `target_endpoint` on every catalog recommendation & HF gem!
+    let catalog_ollama_ep = resolve_configured_ollama_endpoint(&cfg.local_engine);
+    let catalog_ollama_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&catalog_ollama_ep)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let installed_ollama = detect_ollama_models_at(&catalog_ollama_base).await;
+    let mag_backend = eng_st.discovered_backends.iter().find(|b| {
+        b.online
+            && (b.name == "magnitude"
+                || config::LocalEngineConfig::is_magnitude_endpoint(&b.endpoint))
+    });
+    let installed_magnitude: Vec<String> = mag_backend
         .map(|b| b.models.clone())
         .unwrap_or_default();
-    let (active_pairs, active_ollama_models) = collect_active_catalog_targets(cfg, &eng_st);
-    let active_refs: Vec<(&str, &str)> = active_pairs
+    let catalog_magnitude_ep = mag_backend
+        .map(|b| b.endpoint.clone())
+        .or_else(|| {
+            cfg.local_engine
+                .coder_endpoint
+                .as_deref()
+                .filter(|ep| config::LocalEngineConfig::is_magnitude_endpoint(ep))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:10100/inference/v1".to_string());
+    let (active_triples, active_ollama_models) =
+        collect_active_catalog_targets(cfg, &eng_st, &catalog_ollama_ep);
+    let active_refs: Vec<(&str, &str, &str)> = active_triples
         .iter()
-        .map(|(b, m)| (b.as_str(), m.as_str()))
+        .map(|(b, ep, m)| (b.as_str(), ep.as_str(), m.as_str()))
         .collect();
-    let base = catalog::recommend_for_hardware_with_backend_identity(
+    let base = catalog::recommend_for_hardware_with_endpoint_identity(
         &hw,
         use_case,
         &installed_ollama,
         &installed_magnitude,
         &active_refs,
+        &catalog_ollama_ep,
+        &catalog_magnitude_ep,
         has_qwen4_fable_files(),
     );
-    crate::model_intel::enrich_catalog_response(
+    let mut enriched = crate::model_intel::enrich_catalog_response(
         db,
         cfg,
         base,
@@ -817,7 +898,11 @@ pub async fn recommend_catalog(
         &active_ollama_models,
         force_refresh,
     )
-    .await
+    .await;
+    for gem in &mut enriched.hf_gems {
+        gem.target_endpoint = Some(catalog_ollama_ep.clone());
+    }
+    enriched
 }
 
 pub async fn search_hf_models_for_hardware(
@@ -827,26 +912,29 @@ pub async fn search_hf_models_for_hardware(
 ) -> Vec<catalog::HfDiscoveredGem> {
     let hw = config::detect_hardware();
     let eng_st = engine.status(&cfg.local_engine).await;
-    let ollama_models = if which_binary("ollama").is_some() {
-        detect_ollama_models().await
-    } else {
-        vec![]
-    };
-    // N-M01: Reuse backend-qualified active Ollama targets in live HF search too!
-    let (active_pairs, active_ollama_models) = collect_active_catalog_targets(cfg, &eng_st);
-    let active_refs: Vec<(&str, &str)> = active_pairs
+    // F-H02 + F-M06: Query configured Ollama endpoint directly without CLI gating!
+    let catalog_ollama_ep = resolve_configured_ollama_endpoint(&cfg.local_engine);
+    let catalog_ollama_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&catalog_ollama_ep)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let ollama_models = detect_ollama_models_at(&catalog_ollama_base).await;
+    // N-M01 + F-H02: Reuse backend- & endpoint-qualified active Ollama targets in live HF search too!
+    let (active_triples, active_ollama_models) =
+        collect_active_catalog_targets(cfg, &eng_st, &catalog_ollama_ep);
+    let active_refs: Vec<(&str, &str, &str)> = active_triples
         .iter()
-        .map(|(b, m)| (b.as_str(), m.as_str()))
+        .map(|(b, ep, m)| (b.as_str(), ep.as_str(), m.as_str()))
         .collect();
-    let base = catalog::recommend_for_hardware_with_backend_identity(
+    let base = catalog::recommend_for_hardware_with_endpoint_identity(
         &hw,
         "coding",
         &ollama_models,
         &[],
         &active_refs,
+        &catalog_ollama_ep,
+        "http://127.0.0.1:10100/inference/v1",
         has_qwen4_fable_files(),
     );
-    crate::model_intel::search_hf_gguf(
+    let mut gems = crate::model_intel::search_hf_gguf(
         query,
         base.effective_vram_gb,
         base.usable_vram_gb,
@@ -854,7 +942,11 @@ pub async fn search_hf_models_for_hardware(
         &ollama_models,
         &active_ollama_models,
     )
-    .await
+    .await;
+    for gem in &mut gems {
+        gem.target_endpoint = Some(catalog_ollama_ep.clone());
+    }
+    gems
 }
 
 /// Unified 1-click installer/activator for ANY catalog model (Ollama streaming pull, Magnitude Dual-Lane, OR auto llama-server CUDA + Qwen4 Fable-5 + PLE).
@@ -913,7 +1005,13 @@ async fn publish_instant_activation_result(
 ) -> bool {
     let mut j = job.write().await;
     if current_activation_generation() != expected_activation_gen {
-        // M4: A newer activation already committed configuration — drop stale discovery result!
+        // M4 + F-M03: A newer activation already committed configuration — drop stale discovery
+        // result AND mark the caller's HTTP payload as `activation_superseded` so Studio suppresses
+        // stale success toasts!
+        done.instance_id = daemon_instance_id();
+        done.outcome_code = Some("activation_superseded".to_string());
+        done.step = "Substituído por ativação mais recente".to_string();
+        done.message = String::new();
         return false;
     }
     done.instance_id = daemon_instance_id();
@@ -1040,8 +1138,9 @@ pub async fn install_or_activate_model_with_backend(
                 (
                     "magnitude_ready".to_string(),
                     "Faixa Coder Magnitude pronta!".to_string(),
+                    // F-L02: Report verified config & model availability without asserting an unverified GPU-size VRAM policy!
                     format!(
-                        "{display_name} (`{runtime_model}`) pronto na faixa Coder via Magnitude ({resolved_ep}) com exclusão mútua de VRAM."
+                        "{display_name} (`{runtime_model}`) configurado e disponível na faixa Coder via Magnitude ({resolved_ep})."
                     ),
                 )
             } else if online {
@@ -1107,30 +1206,34 @@ pub async fn install_or_activate_model_with_backend(
         }
         None => "http://127.0.0.1:11434/v1".to_string(),
     };
-    let target_ollama_origin = config::LocalEngineConfig::ollama_native_api_base(&target_ollama_ep)
-        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let target_ollama_origin =
+        config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&target_ollama_ep)
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let is_default_ollama_origin = is_default_ollama_installation_origin(&target_ollama_origin);
     let should_reconcile_coder_to_ollama = norm_hint.as_deref() == Some("ollama");
 
-    // M7: Probe LIVE HTTP inventory at the exact selected `target_ollama_origin` FIRST so a live
-    // IPv6 (`[::1]:11434`) or custom server NEVER requires local CLI or probes hardcoded IPv4,
-    // and stale filesystem manifests NEVER override an authoritative empty live `/api/tags`!
+    // M7 + F-M06: Probe LIVE HTTP inventory with typed outcomes (`Ready` / `ConfirmedOffline` / `Error`)
+    // at the exact selected `target_ollama_origin` FIRST so HTTP 401/500/parse errors NEVER trigger
+    // `ollama serve` or manifest fallback, and live IPv6/custom servers never require local CLI!
     let resolve_live_ollama_inventory = |origin: String, is_default: bool| async move {
-        if let Ok(live) = detect_ollama_models_live_http(&origin).await {
-            return Ok(live);
+        match detect_ollama_models_probe(&origin).await {
+            OllamaTagsProbe::Ready(live) => Ok(live),
+            OllamaTagsProbe::Error(e) => Err(anyhow!(
+                "Erro ao consultar inventário Ollama em `{origin}/api/tags`: {e}"
+            )),
+            OllamaTagsProbe::ConfirmedOffline if is_default => {
+                let bin = which_binary("ollama").ok_or_else(|| {
+                    anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
+                })?;
+                ensure_ollama_running_at(&bin, &origin).await?;
+                detect_ollama_models_live_http(&origin)
+                    .await
+                    .map_err(|e| anyhow!("Ollama ({origin}) não respondeu em /api/tags após inicialização: {e}"))
+            }
+            OllamaTagsProbe::ConfirmedOffline => Err(anyhow!(
+                "Servidor Ollama selecionado ({origin}) está offline (conexão recusada em /api/tags)."
+            )),
         }
-        if is_default {
-            let bin = which_binary("ollama").ok_or_else(|| {
-                anyhow!("Ollama não está instalado neste PC. Instale em ollama.com ou escolha Qwen4 via llama-server.")
-            })?;
-            ensure_ollama_running_at(&bin, &origin).await?;
-            return detect_ollama_models_live_http(&origin)
-                .await
-                .map_err(|e| anyhow!("Ollama ({origin}) não respondeu em /api/tags após inicialização: {e}"));
-        }
-        Err(anyhow!(
-            "Servidor Ollama selecionado ({origin}) está offline ou não respondeu em /api/tags."
-        ))
     };
 
     let spec = if let Some(found) = catalog_spec {
@@ -1632,8 +1735,8 @@ pub async fn install_or_activate_model_with_backend(
             return;
         };
 
-        // Activate freshly pulled model on the EXACT winning origin & persist `primary_backend = "ollama"` (`M-06`)!
-        {
+        // Activate freshly pulled model on the EXACT winning origin & persist `primary_backend = "ollama"` (`M-06` + `F-M03`)!
+        let act_gen = {
             let mut cfg = cfg_lock.write().await;
             if let Err(e) = cfg.mutate_locked(|c| {
                 c.local_engine.set_primary_endpoint_with_backend(
@@ -1667,8 +1770,8 @@ pub async fn install_or_activate_model_with_backend(
                 );
                 return;
             }
-            let _ = next_activation_generation();
-        }
+            next_activation_generation()
+        };
         let cfg_now = cfg_lock.read().await.clone();
         let _ = engine.status(&cfg_now.local_engine).await;
 
@@ -1684,13 +1787,15 @@ pub async fn install_or_activate_model_with_backend(
             model_name: Some(spec.name.clone()),
             backend: Some("ollama".to_string()),
         };
-        set_job_done_owned(&job, &tx, my_job_id, done).await;
+        let published = set_job_done_owned(&job, &tx, my_job_id, Some(act_gen), done).await;
         crate::warm_cache::evict_local_engine_caches();
         let _ = db.log_event("engine", "local", &format!("{} instalado e ativo", spec.name), &final_model_tag, 0, 0);
-        notify::send_desktop_notification(
-            "Equinox — IA Local pronta!",
-            &format!("{} instalado e pronto para uso gratuito.", spec.name),
-        );
+        if published {
+            notify::send_desktop_notification(
+                "Equinox — IA Local pronta!",
+                &format!("{} instalado e pronto para uso gratuito.", spec.name),
+            );
+        }
     });
 
     Ok(initial)
@@ -1954,7 +2059,7 @@ pub async fn uninstall_model_with_backend(
         UninstallTargetBackend::Auto => is_exact_qwen4_record && ollama_spec.is_none(),
     };
 
-    let (removed_label, freed_gb, primary_was_removed) = if is_qwen4_managed {
+    let (removed_label, freed_gb, primary_was_removed, deleted_ollama_target) = if is_qwen4_managed {
         if endpoint_hint.map(str::trim).filter(|s| !s.is_empty()).is_some() {
             return Err(anyhow!(
                 "Remoção do modelo gerenciado Qwen4 não aceita endpoint personalizado."
@@ -1970,23 +2075,27 @@ pub async fn uninstall_model_with_backend(
         }
         let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
-            cfg.mutate_locked(|c| {
+            let cleared = cfg.mutate_locked(|c| {
                 Ok(reconcile_managed_qwen4_uninstall_config(
                     &mut c.local_engine,
                     &models_dir,
                     unloaded_managed_ep.as_deref(),
                 ))
-            })?
+            })?;
+            let _ = next_activation_generation();
+            cleared
         };
         crate::warm_cache::evict_local_engine_caches();
         (
             "Qwen4 35B Coding (Fable-5)".to_string(),
             (bytes as f64 / 1e9 * 10.0).round() / 10.0,
             primary_cleared,
+            None,
         )
     } else {
-        // H-06 + H5: Preserve case-sensitive gateway path prefix via canonical `ollama_native_api_base`
-        // so deleting a model from `http://127.0.0.1:18080/Team/v1` NEVER hits `/api/delete` on root `/v1`!
+        // H-06 + H5 + F-H02 + F-H03: Preserve case-sensitive gateway path prefix via single-strip
+        // `ollama_native_api_base_from_endpoint`, AND reject ambiguous endpoint-less uninstall
+        // whenever multiple Ollama servers OR a non-default Ollama server is configured!
         let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ep) => {
                 let norm = validate_local_http_endpoint(ep, true)?;
@@ -1998,28 +2107,52 @@ pub async fn uninstall_model_with_backend(
                 }
                 norm
             }
-            None => "http://127.0.0.1:11434/v1".to_string(),
+            None => {
+                let cfg_snap = cfg_lock.read().await.clone();
+                let configured_eps = configured_ollama_endpoints_distinct(&cfg_snap.local_engine);
+                if configured_eps.len() > 1 {
+                    return Err(anyhow!(
+                        "Desinstalação ambígua para `{trimmed}`: múltiplos servidores Ollama configurados ({}). Informe `endpoint` explicitamente.",
+                        configured_eps.join(", ")
+                    ));
+                }
+                if let Some(single_ep) = configured_eps.first() {
+                    let single_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(single_ep)
+                        .unwrap_or_default();
+                    if !is_default_ollama_installation_origin(&single_base) {
+                        return Err(anyhow!(
+                            "Desinstalação bloqueada sem `endpoint` explícito para `{trimmed}` porque o Ollama configurado usa um servidor não-padrão ({single_ep}). Informe `endpoint` para confirmar qual instalação remover."
+                        ));
+                    }
+                }
+                "http://127.0.0.1:11434/v1".to_string()
+            }
         };
-        let target_ollama_origin = config::LocalEngineConfig::ollama_native_api_base(&target_ollama_ep)
-            .ok_or_else(|| anyhow!("Endpoint Ollama inválido para desinstalação: `{target_ollama_ep}`."))?;
+        let target_ollama_origin =
+            config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&target_ollama_ep)
+                .ok_or_else(|| anyhow!("Endpoint Ollama inválido para desinstalação: `{target_ollama_ep}`."))?;
         let is_default_ollama = is_default_ollama_installation_origin(&target_ollama_origin);
 
-        // M7: Query live HTTP first so a functioning IPv6 or prefixed gateway doesn't probe hardcoded IPv4!
-        let (existing, bin) = match detect_ollama_models_live_http(&target_ollama_origin).await {
-            Ok(live) => {
+        // M7 + F-M06: Query live HTTP with typed probe first so HTTP 401/500/parse errors NEVER
+        // fall through to `ollama serve` or default-port CLI!
+        let (existing, bin) = match detect_ollama_models_probe(&target_ollama_origin).await {
+            OllamaTagsProbe::Ready(live) => {
                 let b = if is_default_ollama { which_binary("ollama") } else { None };
                 (live, b)
             }
-            Err(_) if is_default_ollama => {
+            OllamaTagsProbe::ConfirmedOffline if is_default_ollama => {
                 let b = which_binary("ollama")
                     .ok_or_else(|| anyhow!("Ollama não encontrado para remover o modelo `{trimmed}`."))?;
                 ensure_ollama_running_at(&b, &target_ollama_origin).await?;
-                let live = detect_ollama_models_live_http(&target_ollama_origin)
-                    .await
-                    .unwrap_or_default();
+                let live = detect_ollama_models_live_http(&target_ollama_origin).await?;
                 (live, Some(b))
             }
-            Err(e) => {
+            OllamaTagsProbe::ConfirmedOffline => {
+                return Err(anyhow!(
+                    "Servidor Ollama selecionado ({target_ollama_origin}) está offline (conexão recusada em /api/tags)."
+                ));
+            }
+            OllamaTagsProbe::Error(e) => {
                 return Err(anyhow!(
                     "Não foi possível consultar o inventário Ollama em `{target_ollama_origin}/api/tags`: {e}"
                 ));
@@ -2044,9 +2177,17 @@ pub async fn uninstall_model_with_backend(
             .await;
 
         let api_ok = del_resp.as_ref().map(|r| r.status().is_success()).unwrap_or(false);
+        let auth_rejected = del_resp
+            .as_ref()
+            .map(|r| matches!(r.status().as_u16(), 401 | 403))
+            .unwrap_or(false);
         if !api_ok {
-            if let Some(ref b) = bin {
+            // F-H02: Permit `ollama rm` CLI fallback ONLY for the verified default local installation
+            // (never on auth rejection!) AND bind `OLLAMA_HOST` explicitly to `target_ollama_origin`
+            // so ambient `OLLAMA_HOST` can NEVER redirect deletion to another server!
+            if let Some(ref b) = bin.filter(|_| is_default_ollama && !auth_rejected) {
                 let out = Command::new(b)
+                    .env("OLLAMA_HOST", &target_ollama_origin)
                     .args(["rm", &exact_tag])
                     .output()
                     .await
@@ -2073,11 +2214,11 @@ pub async fn uninstall_model_with_backend(
 
         let primary_cleared = {
             let mut cfg = cfg_lock.write().await;
-            cfg.mutate_locked(|c| {
-                // H-06 + H5: Reconcile primary ONLY if primary's canonical native Ollama base (including
-                // case-sensitive gateway prefix!) ACTUALLY matches the deleted Ollama target!
+            let cleared = cfg.mutate_locked(|c| {
+                // H-06 + H5 + F-H03: Reconcile primary ONLY if primary's canonical native Ollama base
+                // (preserving case-sensitive gateway prefix!) ACTUALLY matches the deleted Ollama target!
                 let primary_base =
-                    config::LocalEngineConfig::ollama_native_api_base(&c.local_engine.endpoint);
+                    config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&c.local_engine.endpoint);
                 let primary_is_target_ollama = c.local_engine.mode != "managed_llama_server"
                     && primary_base.as_deref() == Some(target_ollama_origin.as_str());
                 let primary_model_matches = c.local_engine.model.eq_ignore_ascii_case(&exact_tag)
@@ -2088,10 +2229,10 @@ pub async fn uninstall_model_with_backend(
                     c.local_engine.model.clear();
                 }
 
-                // H-06 + H5: Reconcile coder lane ONLY if the effective coder lane resolves to the exact deleted Ollama base!
+                // H-06 + H5 + F-H03: Reconcile coder lane ONLY if the effective coder lane resolves to the exact deleted Ollama base!
                 let effective_coder = c.local_engine.for_coder_role();
                 let coder_base =
-                    config::LocalEngineConfig::ollama_native_api_base(&effective_coder.endpoint);
+                    config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&effective_coder.endpoint);
                 let coder_is_target_ollama = c.local_engine.coder_model.is_some()
                     && effective_coder.mode != "managed_llama_server"
                     && coder_base.as_deref() == Some(target_ollama_origin.as_str())
@@ -2114,27 +2255,36 @@ pub async fn uninstall_model_with_backend(
                     c.local_engine.clear_coder_lane();
                 }
                 Ok(did_clear_primary)
-            })?
+            })?;
+            let _ = next_activation_generation();
+            cleared
         };
         crate::warm_cache::evict_local_engine_caches();
-        (friendly, (est_gb * 10.0).round() / 10.0, primary_cleared)
+        (
+            friendly,
+            (est_gb * 10.0).round() / 10.0,
+            primary_cleared,
+            Some((target_ollama_ep, target_ollama_origin)),
+        )
     };
 
-    // H-06: Fall back to another installed model ONLY if THIS uninstall actually removed the primary model
-    // (NEVER mutate an unrelated already-empty primary configuration)!
+    // H-06 + F-H02 + F-M06: Fall back to another installed model ONLY if THIS uninstall actually
+    // removed the primary model, staying on the deleted Ollama endpoint when applicable!
     let next_active = if primary_was_removed {
-        let remaining_ollama = if which_binary("ollama").is_some() {
-            detect_ollama_models().await
-        } else {
-            vec![]
-        };
+        let (fallback_ep, fallback_origin) = deleted_ollama_target.unwrap_or_else(|| {
+            (
+                "http://127.0.0.1:11434/v1".to_string(),
+                "http://127.0.0.1:11434".to_string(),
+            )
+        });
+        let remaining_ollama = detect_ollama_models_at(&fallback_origin).await;
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
             cfg.mutate_locked(|c| {
                 if c.local_engine.model.trim().is_empty() {
                     if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
                         c.local_engine.set_primary_endpoint_with_backend(
-                            "http://127.0.0.1:11434/v1".to_string(),
+                            fallback_ep.clone(),
                             Some("auto"),
                             Some("ollama"),
                         );
@@ -2150,6 +2300,7 @@ pub async fn uninstall_model_with_backend(
                 Ok(())
             })
             .context("Modelo removido, mas falhou ao persistir o modelo reserva em config.toml")?;
+            let _ = next_activation_generation();
         }
         cfg.local_engine.model.clone()
     } else {
@@ -2223,7 +2374,11 @@ async fn ensure_ollama_running_at(bin: &PathBuf, ollama_base: &str) -> Result<()
         return Ok(());
     }
     let mut cmd = std::process::Command::new(bin);
-    cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
+    // F-H02: Bind `OLLAMA_HOST` explicitly to the verified loopback `ollama_base`!
+    cmd.env("OLLAMA_HOST", ollama_base)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let _ = cmd.spawn();
     for _ in 0..16 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2237,7 +2392,10 @@ async fn ensure_ollama_running_at(bin: &PathBuf, ollama_base: &str) -> Result<()
             return Ok(());
         }
     }
-    Ok(())
+    // F-M06: Never report success after exhausting startup retries!
+    Err(anyhow!(
+        "Timeout aguardando o daemon Ollama responder em `{tags_url}` após iniciar `ollama serve`."
+    ))
 }
 
 /// Downloads official llama-server binary (CUDA + cudart on NVIDIA Windows, or macOS arm64 / CPU),
@@ -2422,7 +2580,7 @@ pub async fn start_qwen4_install(
         };
 
         if let Some(mpath) = model_gguf {
-            {
+            let qwen_act_gen = {
                 let mut cfg = cfg_lock.write().await;
                 if let Err(e) = cfg.mutate_locked(|c| {
                     // H-01: Clear stale primary credentials when switching to managed llama-server!
@@ -2459,8 +2617,8 @@ pub async fn start_qwen4_install(
                     );
                     return;
                 }
-                let _ = next_activation_generation();
-            }
+                next_activation_generation()
+            };
             crate::warm_cache::evict_local_engine_caches();
 
             set_job_progress_owned(
@@ -2473,8 +2631,8 @@ pub async fn start_qwen4_install(
             )
             .await;
 
-            // M-11 + H-05 + L5: Preserve full `routing.min_free_ram_mb`, verify `status == "ready"`,
-            // and keep success wording hardware-neutral unless GPU placement is measured!
+            // M-11 + H-05 + L5 + F-M03: Preserve full `routing.min_free_ram_mb`, verify `status == "ready"`,
+            // validate activation generation before publishing completion, and keep success wording hardware-neutral!
             let cfg_now = cfg_lock.read().await.clone();
             match engine.start_managed_for_config(&cfg_now).await {
                 Ok(st) if st.status == "ready" => {
@@ -2490,12 +2648,15 @@ pub async fn start_qwen4_install(
                         model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
                         backend: Some("llama-server".to_string()),
                     };
-                    set_job_done_owned(&job, &tx, my_job_id, done.clone()).await;
+                    let published =
+                        set_job_done_owned(&job, &tx, my_job_id, Some(qwen_act_gen), done.clone()).await;
                     let _ = db.log_event("engine", "local", "Qwen4-35B Coding (Fable-5) pronto", &done.message, 0, 0);
-                    notify::send_desktop_notification(
-                        "Equinox — Qwen4-35B pronto!",
-                        "Qwen4-35B Coding (Fable-5) instalado e pronto no motor local.",
-                    );
+                    if published {
+                        notify::send_desktop_notification(
+                            "Equinox — Qwen4-35B pronto!",
+                            "Qwen4-35B Coding (Fable-5) instalado e pronto no motor local.",
+                        );
+                    }
                 }
                 Ok(st) => {
                     let reason = st
@@ -2747,30 +2908,92 @@ pub(crate) fn is_default_ollama_installation_origin(origin_base: &str) -> bool {
     h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1"
 }
 
-/// N-M05: Strictly live HTTP `/api/tags` inventory query against `origin_base` (NO local filesystem
-/// manifest fallback!) — used for mandatory post-pull confirmation!
-pub(crate) async fn detect_ollama_models_live_http(origin_base: &str) -> Result<Vec<String>> {
+/// F-M06: Typed live `/api/tags` probe outcome distinguishing confirmed TCP refusal (`ConfirmedOffline`)
+/// from HTTP 401/500, malformed JSON, read timeout, or other transport errors (`Error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OllamaTagsProbe {
+    Ready(Vec<String>),
+    ConfirmedOffline,
+    Error(String),
+}
+
+fn is_reqwest_confirmed_connection_refused(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// F-M06: Typed live HTTP `/api/tags` inventory probe against `origin_base` (NO manifest fallback!).
+/// Returns `ConfirmedOffline` ONLY on confirmed TCP `ConnectionRefused` (using bounded Windows-safe
+/// loopback connect confirmation when `e.is_connect()`), and `Error(...)` on HTTP 401/500, malformed
+/// JSON, missing `models` array, or timeouts!
+pub(crate) async fn detect_ollama_models_probe(origin_base: &str) -> OllamaTagsProbe {
     let base = origin_base.trim_end_matches('/');
     let is_default_inst = is_default_ollama_installation_origin(base);
     if cfg!(test) && is_default_inst {
-        return Ok(Vec::new());
+        return OllamaTagsProbe::Ready(Vec::new());
     }
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(800))
         .timeout(Duration::from_millis(1500))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .build()?;
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return OllamaTagsProbe::Error(e.to_string()),
+    };
     let url = format!("{base}/api/tags");
-    let resp = client.get(&url).send().await?;
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            if is_reqwest_confirmed_connection_refused(&e) {
+                return OllamaTagsProbe::ConfirmedOffline;
+            }
+            // On Windows, TCP SYN retries to an unbound loopback port take ~2055ms (exceeding the
+            // 1500ms HTTP timeout). Confirm `ConnectionRefused` explicitly via bounded loopback TCP
+            // connect ONLY when `e.is_connect()` (a live hanging server completes TCP connect in <5ms!).
+            if e.is_connect() && LocalEngineManager::is_loopback_endpoint(base) {
+                if let Ok(parsed) = config::LocalEngineConfig::parse_http_endpoint_url(base) {
+                    if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                        let clean_host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                        if let Ok(Err(io_err)) = tokio::time::timeout(
+                            Duration::from_millis(3000),
+                            tokio::net::TcpStream::connect((clean_host.as_str(), port)),
+                        )
+                        .await
+                        {
+                            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                                return OllamaTagsProbe::ConfirmedOffline;
+                            }
+                        }
+                    }
+                }
+            }
+            return OllamaTagsProbe::Error(e.to_string());
+        }
+    };
     if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {} ao consultar {url}", resp.status()));
+        return OllamaTagsProbe::Error(format!("HTTP {} ao consultar {url}", resp.status()));
     }
-    let bytes = crate::llm::read_response_bytes_bounded(resp, 2 * 1024 * 1024).await?;
-    let val: Value = serde_json::from_slice(&bytes)?;
-    let arr = val
-        .get("models")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("Resposta /api/tags sem lista `models`"))?;
+    let bytes = match crate::llm::read_response_bytes_bounded(resp, 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return OllamaTagsProbe::Error(e.to_string()),
+    };
+    let val: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return OllamaTagsProbe::Error(format!("JSON inválido em {url}: {e}")),
+    };
+    let Some(arr) = val.get("models").and_then(|v| v.as_array()) else {
+        return OllamaTagsProbe::Error("Resposta /api/tags sem lista `models`".to_string());
+    };
     let mut found = Vec::new();
     for m in arr {
         if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
@@ -2781,56 +3004,73 @@ pub(crate) async fn detect_ollama_models_live_http(origin_base: &str) -> Result<
         }
     }
     found.sort();
-    Ok(found)
+    OllamaTagsProbe::Ready(found)
 }
 
-/// M-06 + H-06 + L-05 + N-M05 + M7: Authoritative live HTTP `/api/tags` inventory lookup with
-/// advisory filesystem manifest fallback ONLY when the canonical default local Ollama daemon is offline!
-/// When the selected daemon answers live (even with an empty `[]` list!), live inventory is authoritative
-/// and NEVER merged with stale `~/.ollama/models/manifests` entries!
-pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
-    let base = origin_base.trim_end_matches('/');
-    // 1. Live HTTP `/api/tags` at the exact `origin_base` is ALWAYS authoritative when reachable!
-    if let Ok(live) = detect_ollama_models_live_http(base).await {
-        return live;
+/// N-M05 + F-M06: Strictly live HTTP `/api/tags` inventory query against `origin_base` (NO local
+/// filesystem manifest fallback!) — used for mandatory post-pull confirmation!
+pub(crate) async fn detect_ollama_models_live_http(origin_base: &str) -> Result<Vec<String>> {
+    match detect_ollama_models_probe(origin_base).await {
+        OllamaTagsProbe::Ready(models) => Ok(models),
+        OllamaTagsProbe::ConfirmedOffline => {
+            Err(anyhow!("Servidor Ollama em `{origin_base}` está offline (conexão recusada)."))
+        }
+        OllamaTagsProbe::Error(msg) => Err(anyhow!("{msg}")),
     }
+}
 
-    // 2. Advisory filesystem scan of ~/.ollama/models/manifests ONLY when the verified default local
-    //    Ollama daemon is genuinely offline (never in tests, never for non-default/prefixed servers!).
-    let mut found: Vec<String> = Vec::new();
-    let is_default_inst = is_default_ollama_installation_origin(base);
-    if is_default_inst && !cfg!(test) {
-        if let Some(home) = dirs::home_dir() {
-            let lib_dir = home
-                .join(".ollama")
-                .join("models")
-                .join("manifests")
-                .join("registry.ollama.ai")
-                .join("library");
-            if let Ok(models) = std::fs::read_dir(&lib_dir) {
-                for model_entry in models.flatten() {
-                    if !model_entry.path().is_dir() {
-                        continue;
-                    }
-                    let model_name = model_entry.file_name().to_string_lossy().to_string();
-                    if let Ok(tags) = std::fs::read_dir(model_entry.path()) {
-                        for tag_entry in tags.flatten() {
-                            if tag_entry.path().is_file() {
-                                let tag = tag_entry.file_name().to_string_lossy().to_string();
-                                let full = format!("{model_name}:{tag}");
-                                if !found.contains(&full) {
-                                    found.push(full);
+fn resolve_ollama_models_from_probe(origin_base: &str, probe: OllamaTagsProbe) -> Vec<String> {
+    let base = origin_base.trim_end_matches('/');
+    match probe {
+        OllamaTagsProbe::Ready(live) => live,
+        // F-M06: HTTP 401/500, malformed JSON, or transport timeout MUST NEVER fall back to stale
+        // filesystem manifests!
+        OllamaTagsProbe::Error(_) => Vec::new(),
+        OllamaTagsProbe::ConfirmedOffline => {
+            let mut found: Vec<String> = Vec::new();
+            let is_default_inst = is_default_ollama_installation_origin(base);
+            if is_default_inst && !cfg!(test) {
+                if let Some(home) = dirs::home_dir() {
+                    let lib_dir = home
+                        .join(".ollama")
+                        .join("models")
+                        .join("manifests")
+                        .join("registry.ollama.ai")
+                        .join("library");
+                    if let Ok(models) = std::fs::read_dir(&lib_dir) {
+                        for model_entry in models.flatten() {
+                            if !model_entry.path().is_dir() {
+                                continue;
+                            }
+                            let model_name = model_entry.file_name().to_string_lossy().to_string();
+                            if let Ok(tags) = std::fs::read_dir(model_entry.path()) {
+                                for tag_entry in tags.flatten() {
+                                    if tag_entry.path().is_file() {
+                                        let tag = tag_entry.file_name().to_string_lossy().to_string();
+                                        let full = format!("{model_name}:{tag}");
+                                        if !found.contains(&full) {
+                                            found.push(full);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            found.sort();
+            found
         }
     }
+}
 
-    found.sort();
-    found
+/// M-06 + H-06 + L-05 + N-M05 + M7 + F-M06: Authoritative live HTTP `/api/tags` inventory lookup
+/// with advisory filesystem manifest fallback ONLY on `OllamaTagsProbe::ConfirmedOffline` for the
+/// canonical default local Ollama daemon (NEVER on HTTP 401/500/parse errors!).
+pub(crate) async fn detect_ollama_models_at(origin_base: &str) -> Vec<String> {
+    let base = origin_base.trim_end_matches('/');
+    let probe = detect_ollama_models_probe(base).await;
+    resolve_ollama_models_from_probe(base, probe)
 }
 
 fn claude_desktop_config_path() -> Option<PathBuf> {
@@ -4405,19 +4645,38 @@ async fn set_job_done_owned(
     job: &Arc<RwLock<InstallJobState>>,
     tx: &broadcast::Sender<String>,
     owner_job_id: u64,
+    expected_activation_gen: Option<u64>,
     mut done: InstallJobState,
-) {
+) -> bool {
     let mut cur = job.write().await;
-    if cur.job_id == owner_job_id {
-        done.instance_id = daemon_instance_id();
-        // M4: Always allocate monotonic `revision` STRICTLY INSIDE the job mutation lock!
-        done.revision = next_install_revision();
-        *cur = done.clone();
-        drop(cur);
-        // M-08: Always evict cached setup status on terminal job completion!
-        crate::warm_cache::evict_prefix("setup");
-        let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+    if cur.job_id != owner_job_id {
+        return false;
     }
+    if let Some(exp_gen) = expected_activation_gen {
+        if current_activation_generation() != exp_gen {
+            // F-M03: Another activation committed after this download persisted config —
+            // close the download bar cleanly without falsely announcing the superseded model!
+            cur.state = "idle".to_string();
+            cur.revision = next_install_revision();
+            cur.outcome_code = Some("activation_superseded".to_string());
+            cur.step = "Substituído por ativação mais recente".to_string();
+            cur.message = String::new();
+            let snap = cur.clone();
+            drop(cur);
+            crate::warm_cache::evict_prefix("setup");
+            let _ = tx.send(json!({"type": "setup_updated", "data": snap}).to_string());
+            return false;
+        }
+    }
+    done.instance_id = daemon_instance_id();
+    // M4: Always allocate monotonic `revision` STRICTLY INSIDE the job mutation lock!
+    done.revision = next_install_revision();
+    *cur = done.clone();
+    drop(cur);
+    // M-08: Always evict cached setup status on terminal job completion!
+    crate::warm_cache::evict_prefix("setup");
+    let _ = tx.send(json!({"type": "setup_updated", "data": done}).to_string());
+    true
 }
 
 fn create_windows_silent_launcher(exe: &str, open_browser: bool) -> Result<PathBuf> {
@@ -5944,7 +6203,8 @@ mod tests {
                 discovered_backends: vec![],
                 last_error: None,
             };
-            let (_, lm_active_ollama) = collect_active_catalog_targets(&lm_hf_cfg, &fake_st);
+            let (_, lm_active_ollama) =
+                collect_active_catalog_targets(&lm_hf_cfg, &fake_st, "http://127.0.0.1:11434/v1");
             assert!(
                 lm_active_ollama.is_empty(),
                 "N-M01: LM Studio hf.co model MUST NOT appear in active_ollama_models! got={lm_active_ollama:?}"
@@ -5963,7 +6223,8 @@ mod tests {
                 active_model: "granite4:tiny-h".into(),
                 ..fake_st
             };
-            let (_, dual_ol_active) = collect_active_catalog_targets(&dual_ol_cfg, &fake_st_ol);
+            let (_, dual_ol_active) =
+                collect_active_catalog_targets(&dual_ol_cfg, &fake_st_ol, "http://127.0.0.1:11434/v1");
             assert_eq!(
                 dual_ol_active,
                 vec!["granite4:tiny-h".to_string(), "qwen2.5-coder:14b".to_string()],
@@ -6303,6 +6564,362 @@ mod tests {
             assert_eq!(v6_res.outcome_code.as_deref(), Some("ollama_activated"));
             assert_eq!(v6_lock.read().await.local_engine.endpoint, format!("{v6_base}/v1"));
             v6_srv.abort();
+        }
+
+        // Cycle 9 F-H02 + F-M03 + F-M06 + F-L02 regressions:
+        // 1) F-H02: Ambiguous endpoint-less uninstall rejected when multiple or non-default Ollama
+        //    endpoints are configured; catalog active matching & target_endpoint preserve endpoint identity!
+        {
+            let mut amb_cfg = EquinoxConfig::default();
+            amb_cfg.local_engine.set_primary_endpoint_with_backend(
+                "http://127.0.0.1:11434/v1".into(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            amb_cfg.local_engine.model = "shared-coder:7b".into();
+            amb_cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:18080/Team/v1".into());
+            amb_cfg.local_engine.coder_backend = Some("ollama".into());
+            amb_cfg.local_engine.coder_model = Some("shared-coder:7b".into());
+            let amb_lock = Arc::new(RwLock::new(amb_cfg.clone()));
+            let amb_eng = LocalEngineManager::new_for_test(&amb_cfg.local_engine, Some(16_384), None);
+            let amb_err = uninstall_model_with_backend(
+                "shared-coder:7b",
+                Some("ollama"),
+                None,
+                amb_lock,
+                amb_eng,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                amb_err.to_ascii_lowercase().contains("ambígua")
+                    || amb_err.to_ascii_lowercase().contains("endpoint"),
+                "F-H02: Endpoint-less uninstall with multiple Ollama endpoints MUST be rejected! got: {amb_err}"
+            );
+
+            // Single non-default Ollama configured without explicit endpoint_hint MUST ALSO be rejected!
+            let mut single_custom = EquinoxConfig::default();
+            single_custom.local_engine.set_primary_endpoint_with_backend(
+                "http://127.0.0.1:18080/Team/v1".into(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            single_custom.local_engine.model = "shared-coder:7b".into();
+            let sc_lock = Arc::new(RwLock::new(single_custom.clone()));
+            let sc_eng = LocalEngineManager::new_for_test(&single_custom.local_engine, Some(16_384), None);
+            let sc_err = uninstall_model_with_backend(
+                "shared-coder:7b",
+                Some("ollama"),
+                None,
+                sc_lock,
+                sc_eng,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                sc_err.to_ascii_lowercase().contains("endpoint"),
+                "F-H02: Endpoint-less uninstall with non-default Ollama endpoint MUST be rejected! got: {sc_err}"
+            );
+
+            // Endpoint-aware catalog active & target_endpoint stamping:
+            let hw_ep = config::HardwareProfile {
+                os: "windows".into(),
+                arch: "x86_64".into(),
+                cpu_brand: "Test CPU".into(),
+                cpu_cores: 16,
+                ram_total_mb: 65_536,
+                ram_available_mb: 32_768,
+                equinox_rss_mb: 80.0,
+                gpu: Some(config::GpuInfo {
+                    name: "RTX 4090 24GB".into(),
+                    vram_total_mb: 24_576,
+                    vram_used_mb: 1024,
+                    vram_free_mb: 23_552,
+                    utilization_pct: 5,
+                }),
+                recommended_quant: "Q4_K_M".into(),
+                recommended_note: String::new(),
+            };
+            let cat_root = catalog::recommend_for_hardware_with_endpoint_identity(
+                &hw_ep,
+                "coding",
+                &["qwen2.5-coder:14b".into()],
+                &[],
+                &[("ollama", "http://127.0.0.1:18080/Team/v1", "qwen2.5-coder:14b")],
+                "http://127.0.0.1:11434/v1",
+                "http://127.0.0.1:10100/inference/v1",
+                false,
+            );
+            let card_root = cat_root
+                .models
+                .iter()
+                .find(|m| m.source_ref == "qwen2.5-coder:14b")
+                .unwrap();
+            assert_eq!(card_root.target_endpoint.as_deref(), Some("http://127.0.0.1:11434/v1"));
+            assert!(
+                !card_root.active,
+                "F-H02: Active model on /Team/v1 MUST NOT mark root :11434/v1 catalog card active!"
+            );
+            let cat_team = catalog::recommend_for_hardware_with_endpoint_identity(
+                &hw_ep,
+                "coding",
+                &["qwen2.5-coder:14b".into()],
+                &[],
+                &[("ollama", "http://127.0.0.1:18080/Team/v1", "qwen2.5-coder:14b")],
+                "http://127.0.0.1:18080/Team/v1",
+                "http://127.0.0.1:10100/inference/v1",
+                false,
+            );
+            let card_team = cat_team
+                .models
+                .iter()
+                .find(|m| m.source_ref == "qwen2.5-coder:14b")
+                .unwrap();
+            assert_eq!(card_team.target_endpoint.as_deref(), Some("http://127.0.0.1:18080/Team/v1"));
+            assert!(
+                card_team.active,
+                "F-H02: Matching /Team/v1 catalog card SHOULD be marked active!"
+            );
+        }
+
+        // 2) F-M03 + F-L02: Real competing concurrent activations (slow mock A vs fast mock B) +
+        //    no unconditional VRAM mutual-exclusion claim in `magnitude_ready`!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow_addr = slow_listener.local_addr().unwrap();
+            let slow_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = slow_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        let body = r#"{"data":[{"id":"slow-model-a"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fast_addr = fast_listener.local_addr().unwrap();
+            let fast_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = fast_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"data":[{"id":"fast-model-b"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let race_cfg = EquinoxConfig::default();
+            let race_lock = Arc::new(RwLock::new(race_cfg.clone()));
+            let race_eng = LocalEngineManager::new_for_test(&race_cfg.local_engine, Some(24_576), None);
+            let race_job = Arc::new(RwLock::new(InstallJobState::default()));
+
+            let slow_ep = format!("http://{slow_addr}/inference/v1");
+            let race_lock_a = race_lock.clone();
+            let race_eng_a = race_eng.clone();
+            let race_job_a = race_job.clone();
+            let db_a = db.clone();
+            let tx_a = tx.clone();
+            let fut_a = tokio::spawn(async move {
+                install_or_activate_model_with_backend(
+                    "slow-model-a",
+                    Some("magnitude"),
+                    Some(&slow_ep),
+                    race_lock_a,
+                    race_eng_a,
+                    race_job_a,
+                    db_a,
+                    tx_a,
+                )
+                .await
+            });
+            // Wait long enough for A to commit `cfg_lock` and enter slow `engine.status(&saved)` discovery
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let res_b = install_or_activate_model_with_backend(
+                "fast-model-b",
+                Some("magnitude"),
+                Some(&format!("http://{fast_addr}/inference/v1")),
+                race_lock.clone(),
+                race_eng.clone(),
+                race_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            let res_a = fut_a.await.unwrap().unwrap();
+
+            // F-L02: Magnitude ready response MUST NOT make an unconditional VRAM mutual-exclusion claim!
+            assert_eq!(res_b.outcome_code.as_deref(), Some("magnitude_ready"));
+            assert!(
+                !res_b.message.to_ascii_lowercase().contains("exclusão mútua"),
+                "F-L02: magnitude_ready message MUST NOT claim unconditional VRAM mutual exclusion! got: {}",
+                res_b.message
+            );
+            // F-M03: B wins config & shared job state, AND A's returned HTTP response reports `activation_superseded`!
+            assert_eq!(
+                res_a.outcome_code.as_deref(),
+                Some("activation_superseded"),
+                "F-M03: Superseded concurrent activation A MUST return outcome_code=activation_superseded! got: {:?}",
+                res_a
+            );
+            assert!(
+                res_a.message.is_empty(),
+                "F-M03: Superseded HTTP response should clear stale success message!"
+            );
+            assert_eq!(race_lock.read().await.local_engine.coder_model.as_deref(), Some("fast-model-b"));
+            assert_eq!(race_job.read().await.model_name.as_deref(), Some("fast-model-b"));
+
+            // Also verify `set_job_done_owned` rejects stale download activation generation:
+            let dl_job = Arc::new(RwLock::new(InstallJobState {
+                state: "running".into(),
+                percent: 95,
+                step: "downloading".into(),
+                message: "dl".into(),
+                job_id: 777,
+                instance_id: daemon_instance_id(),
+                revision: next_install_revision(),
+                outcome_code: None,
+                model_name: Some("old-dl".into()),
+                backend: Some("ollama".into()),
+            }));
+            let stale_gen = next_activation_generation();
+            let _newer_gen = next_activation_generation();
+            let dl_done = InstallJobState {
+                state: "done".into(),
+                percent: 100,
+                step: "Pronto!".into(),
+                message: "old-dl ativo".into(),
+                job_id: 777,
+                instance_id: daemon_instance_id(),
+                revision: 0,
+                outcome_code: Some("ollama_downloaded".into()),
+                model_name: Some("old-dl".into()),
+                backend: Some("ollama".into()),
+            };
+            let published = set_job_done_owned(&dl_job, &tx, 777, Some(stale_gen), dl_done).await;
+            assert!(!published, "F-M03: Superseded download completion MUST NOT publish stale success!");
+            assert_eq!(dl_job.read().await.outcome_code.as_deref(), Some("activation_superseded"));
+            assert_eq!(dl_job.read().await.state, "idle");
+
+            slow_srv.abort();
+            fast_srv.abort();
+        }
+
+        // 3) F-M06: Typed `/api/tags` probe distinguishes HTTP 401 / 500 / malformed JSON (`Error`)
+        //    from `ConfirmedOffline`, AND custom-port server discovery works via `get_setup_status`!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let err_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let err_addr = err_listener.local_addr().unwrap();
+            let err_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let err_mode_c = err_mode.clone();
+            let err_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = err_listener.accept().await else { break };
+                    let mc = err_mode_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = match mc.load(Ordering::SeqCst) {
+                            0 => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(),
+                            1 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string(),
+                            2 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{malformed".to_string(),
+                            _ => {
+                                let body = r#"{"models":[{"name":"custom-cli-free:7b"}]}"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let err_base = format!("http://{err_addr}");
+            err_mode.store(0, Ordering::SeqCst);
+            assert!(
+                matches!(detect_ollama_models_probe(&err_base).await, OllamaTagsProbe::Error(_)),
+                "F-M06: HTTP 401 MUST classify as Error, NEVER ConfirmedOffline!"
+            );
+            err_mode.store(1, Ordering::SeqCst);
+            assert!(
+                matches!(detect_ollama_models_probe(&err_base).await, OllamaTagsProbe::Error(_)),
+                "F-M06: HTTP 500 MUST classify as Error, NEVER ConfirmedOffline!"
+            );
+            err_mode.store(2, Ordering::SeqCst);
+            assert!(
+                matches!(detect_ollama_models_probe(&err_base).await, OllamaTagsProbe::Error(_)),
+                "F-M06: Malformed JSON MUST classify as Error, NEVER ConfirmedOffline!"
+            );
+            // Live ready custom-port server discovered directly in `get_setup_status` without CLI gating!
+            err_mode.store(3, Ordering::SeqCst);
+            let mut st_cfg = EquinoxConfig::default();
+            st_cfg.local_engine.set_primary_endpoint_with_backend(
+                format!("{err_base}/v1"),
+                Some("auto"),
+                Some("ollama"),
+            );
+            let st_eng = LocalEngineManager::new_for_test(&st_cfg.local_engine, Some(16_384), None);
+            let st_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let setup_st = get_setup_status(&st_cfg, &st_eng, &st_job).await;
+            assert_eq!(
+                setup_st.ollama_models,
+                vec!["custom-cli-free:7b".to_string()],
+                "F-M06: get_setup_status MUST discover configured custom-port Ollama inventory!"
+            );
+            err_srv.abort();
+
+            // Unbound loopback port MUST classify as ConfirmedOffline, while a live hanging TCP
+            // listener MUST classify as Error (NEVER ConfirmedOffline)!
+            let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hang_addr = hang_listener.local_addr().unwrap();
+            let hang_srv = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = hang_listener.accept().await {
+                    held.push(sock);
+                }
+            });
+            assert!(
+                matches!(
+                    detect_ollama_models_probe(&format!("http://{hang_addr}")).await,
+                    OllamaTagsProbe::Error(_)
+                ),
+                "F-M06: Live hanging TCP server MUST classify as Error, NEVER ConfirmedOffline!"
+            );
+            hang_srv.abort();
+
+            let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_port = closed_listener.local_addr().unwrap().port();
+            drop(closed_listener);
+            assert_eq!(
+                detect_ollama_models_probe(&format!("http://127.0.0.1:{closed_port}")).await,
+                OllamaTagsProbe::ConfirmedOffline,
+                "F-M06: Closed loopback port MUST classify as ConfirmedOffline!"
+            );
         }
 
         drop(db);

@@ -30,9 +30,10 @@ import { useLocale } from './i18n';
 import {
   buildNeeds,
   formatInstallJobFeedback,
-  mergeInstallJobState,
   nextAi,
   qrSvgToDataUri,
+  reconcileSetupSnapshot,
+  reconcileSseInstallJob,
 } from './selectors';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
@@ -257,37 +258,18 @@ export default function App() {
     }, action ? 6500 : 3800);
   }, []);
 
-  // M-08 + M3 + L-04: Track monotonic load + SSE setup generations, retire superseded daemon
-  // `instance_id`s so late cross-instance responses can NEVER regress a restarted daemon's live job,
-  // buffer early SSE install states arriving before initial `setup` loads, and track latest locale ref!
+  // M-08 + M3 + F-M02 + L-04: Track monotonic load + SSE setup generations, retire superseded daemon
+  // `instance_id`s, keep a synchronous `setupRef` so stale cross-instance snapshots are rejected
+  // atomically (never mixing daemon A config with daemon B job!), and gate SSE side effects!
   const loadSeqRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
+  const setupRef = useRef<SetupStatus | null>(null);
   const pendingSseJobRef = useRef<SetupStatus['install_job'] | null>(null);
   const retiredInstanceIdsRef = useRef<Set<string>>(new Set());
   const localeRef = useRef(locale);
   useEffect(() => {
     localeRef.current = locale;
   }, [locale]);
-
-  const mergeWithInstanceTracking = useCallback(
-    (
-      baseline: SetupStatus['install_job'] | undefined,
-      incoming: SetupStatus['install_job'],
-      staleSnapshot: boolean
-    ): SetupStatus['install_job'] => {
-      const merged = mergeInstallJobState(baseline, incoming, {
-        staleSnapshot,
-        retiredInstanceIds: retiredInstanceIdsRef.current,
-      });
-      const prevInst = (baseline?.instance_id || '').trim();
-      const nextInst = (merged.instance_id || '').trim();
-      if (prevInst && nextInst && prevInst !== nextInst) {
-        retiredInstanceIdsRef.current.add(prevInst);
-      }
-      return merged;
-    },
-    []
-  );
 
   const loadCore = useCallback(async (force = false) => {
     const reqLoadSeq = ++loadSeqRef.current;
@@ -301,19 +283,29 @@ export default function App() {
       if (reqLoadSeq !== loadSeqRef.current) return;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
       setOverview(ov);
-      setSetup((prev) => {
-        const baselineJob = prev?.install_job ?? pendingSseJobRef.current ?? undefined;
-        pendingSseJobRef.current = null;
-        return {
-          ...st,
-          install_job: mergeWithInstanceTracking(baselineJob, st.install_job, staleSnapshot),
-        };
+      const rec = reconcileSetupSnapshot(setupRef.current, st, {
+        pendingSseJob: pendingSseJobRef.current,
+        staleSnapshot,
+        retiredInstanceIds: retiredInstanceIdsRef.current,
       });
+      if (rec.retiredInstanceId) {
+        retiredInstanceIdsRef.current.add(rec.retiredInstanceId);
+      }
+      if (!rec.accepted) {
+        if (rec.shouldRefetch) {
+          invalidateCachedPrefix('setup:');
+          setRefreshTick((n) => n + 1);
+        }
+      } else {
+        pendingSseJobRef.current = null;
+        setupRef.current = rec.next;
+        setSetup(rec.next);
+      }
       setNeedsPairing(false);
     } catch {
       // handled by auth-required event if remote 401
     }
-  }, [mergeWithInstanceTracking]);
+  }, []);
 
   // Auto-pair if phone scanned QR link `/?remote=1&pin=123456`
   useEffect(() => {
@@ -422,22 +414,36 @@ export default function App() {
           sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            setSetup((prev) => {
-              if (!prev) {
-                pendingSseJobRef.current = mergeWithInstanceTracking(
-                  pendingSseJobRef.current ?? undefined,
-                  job,
-                  false
-                );
-                return prev;
+            const baselineJob = setupRef.current?.install_job ?? pendingSseJobRef.current ?? undefined;
+            const sseRec = reconcileSseInstallJob(baselineJob, job, retiredInstanceIdsRef.current);
+            if (!sseRec.accepted) {
+              // F-M02: Reject stale / retired-instance SSE job BEFORE state mutation, notifications, or toast!
+              return;
+            }
+            if (sseRec.retiredInstanceId) {
+              retiredInstanceIdsRef.current.add(sseRec.retiredInstanceId);
+            }
+            const curSetup = setupRef.current;
+            if (!curSetup) {
+              pendingSseJobRef.current = sseRec.merged;
+            } else {
+              const curInst = (curSetup.install_job?.instance_id || '').trim();
+              const nextInst = (sseRec.merged.instance_id || '').trim();
+              const nextSetup = { ...curSetup, install_job: sseRec.merged };
+              setupRef.current = nextSetup;
+              setSetup(nextSetup);
+              if (curInst && nextInst && curInst !== nextInst) {
+                pendingSseJobRef.current = sseRec.merged;
+                invalidateCachedPrefix('setup:');
+                setRefreshTick((n) => n + 1);
               }
-              return {
-                ...prev,
-                install_job: mergeWithInstanceTracking(prev.install_job, job, false),
-              };
-            });
+            }
             if (job.state === 'running') return;
-            if (job.state === 'done' || job.state === 'error') {
+            if (
+              job.state === 'done' ||
+              job.state === 'error' ||
+              job.outcome_code === 'activation_superseded'
+            ) {
               invalidateCachedPrefix('setup:');
               invalidateCachedPrefix('models:');
               invalidateCachedPrefix('arena');

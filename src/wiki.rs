@@ -187,7 +187,8 @@ pub async fn compile_project_wiki(
             json!({"role": "system", "content": "Você é o compilador de LLM Wiki do Equinox. Escreva apenas 3 bullets curtos e factuais em português."}),
             json!({"role": "user", "content": prompt}),
         ];
-        if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.2, 260).await {
+        // F-H01: LLM Wiki local GPU compiler MUST remain strictly loopback-only!
+        if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 260).await {
             let trimmed = resp.content.trim();
             if !trimmed.is_empty() {
                 overview_blurb = trimmed.to_string();
@@ -303,7 +304,8 @@ pub async fn run_passive_auto_mem(
                 json!({"role": "system", "content": "Responda apenas JSON válido e conciso em português."}),
                 json!({"role": "user", "content": prompt}),
             ];
-            if let Ok(resp) = engine.chat(&cfg.local_engine, &msgs, None, 0.15, 180).await {
+            // F-H01: Passive Auto-Mem background distillation MUST remain strictly loopback-only!
+            if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 180).await {
                 if let Some(v) = parse_json(&resp.content) {
                     lesson_title = v.get("title").and_then(|x| x.as_str()).map(|x| x.trim().to_string());
                     lesson_body = v.get("lesson").and_then(|x| x.as_str()).map(|x| x.trim().to_string());

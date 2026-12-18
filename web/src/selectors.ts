@@ -1094,6 +1094,149 @@ export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
   }
 }
 
+/**
+ * F-L03: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
+ * `LocalEngineConfig::is_loopback_url` (rejects `https://127.example.test/v1`, userinfo,
+ * query/fragment, and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
+ */
+export function isLoopbackEndpointUrl(raw: string): boolean {
+  const tRaw = raw.trim();
+  if (!tRaw) return false;
+  try {
+    const u = new URL(tRaw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password || u.search || u.hash) return false;
+    const h = u.hostname.toLowerCase();
+    if (!h) return false;
+    if (h === 'localhost') return true;
+    const clean = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1') return true;
+    const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+    if (m) {
+      return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-studio' | 'custom';
+
+/**
+ * F-L03: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
+ * `LocalEngineConfig::backend_kind_for_endpoint` and `is_magnitude_endpoint`:
+ * - Reserved ports `:11434` (ollama), `:8080` (llama-server), `:1234` (lm-studio), `:10100` (magnitude)
+ * - Exact path `/inference/v1` (NOT suffix `/Team/inference/v1`!) on non-reserved ports -> `magnitude`
+ * - Everything else -> `custom`.
+ */
+export function classifyEndpointToBackend(epRaw?: string | null): EndpointBackendKind | null {
+  const ep = epRaw?.trim() ?? '';
+  if (!ep) return null;
+  try {
+    const u = new URL(ep);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'custom';
+    if (u.username || u.password || u.search || u.hash) return 'custom';
+    const port = u.port;
+    if (port === '11434') return 'ollama';
+    if (port === '8080') return 'llama-server';
+    if (port === '1234') return 'lm-studio';
+    if (port === '10100') return 'magnitude';
+    const pathTrimmed = u.pathname.replace(/\/+$/, '').toLowerCase();
+    if (pathTrimmed === '/inference/v1') return 'magnitude';
+    return 'custom';
+  } catch {
+    return 'custom';
+  }
+}
+
+/**
+ * F-M09: Binds remote HTTPS consent to canonical endpoint identity (including case-sensitive path!),
+ * resetting consent whenever `/Team/v1` -> `/team/v1` or any host/port/path changes.
+ */
+export function shouldResetRemoteConsent(prevEp: string, nextEp: string): boolean {
+  return !endpointsEqualCaseSensitivePath(prevEp, nextEp);
+}
+
+/**
+ * F-M02: Atomic cross-instance snapshot reconciliation for `SetupStatus`.
+ * Rejects the ENTIRE stale/retired cross-instance snapshot (returning `accepted: false, shouldRefetch: true`)
+ * so settings like `coder_model` from daemon A are NEVER combined with `install_job` from daemon B!
+ */
+export function reconcileSetupSnapshot<T extends { install_job: InstallJobState }>(
+  prev: T | null,
+  incoming: T,
+  opts?: {
+    pendingSseJob?: InstallJobState | null;
+    staleSnapshot?: boolean;
+    retiredInstanceIds?: ReadonlySet<string>;
+  }
+): {
+  next: T | null;
+  accepted: boolean;
+  shouldRefetch: boolean;
+  retiredInstanceId: string | null;
+} {
+  const baselineJob = prev?.install_job ?? opts?.pendingSseJob ?? undefined;
+  const baseInst = (baselineJob?.instance_id || '').trim();
+  const inInst = (incoming.install_job?.instance_id || '').trim();
+  const mergedJob = mergeInstallJobState(baselineJob, incoming.install_job, {
+    staleSnapshot: opts?.staleSnapshot,
+    retiredInstanceIds: opts?.retiredInstanceIds,
+  });
+
+  if (baseInst && inInst && baseInst !== inInst) {
+    // Incoming snapshot belongs to a stale or already-retired daemon instance:
+    // Reject the ENTIRE snapshot (preserving coherent `prev`) and request a fresh snapshot!
+    if (mergedJob === baselineJob) {
+      return {
+        next: prev,
+        accepted: false,
+        shouldRefetch: true,
+        retiredInstanceId: null,
+      };
+    }
+    return {
+      next: { ...incoming, install_job: mergedJob },
+      accepted: true,
+      shouldRefetch: false,
+      retiredInstanceId: baseInst,
+    };
+  }
+
+  return {
+    next: { ...incoming, install_job: mergedJob },
+    accepted: true,
+    shouldRefetch: false,
+    retiredInstanceId: null,
+  };
+}
+
+/**
+ * F-M02: Accepts or rejects an SSE `install_job` update before ANY terminal notification,
+ * cache invalidation, or toast side effect runs!
+ */
+export function reconcileSseInstallJob(
+  prevJob: InstallJobState | undefined,
+  incomingJob: InstallJobState,
+  retiredInstanceIds?: ReadonlySet<string>
+): {
+  merged: InstallJobState;
+  accepted: boolean;
+  retiredInstanceId: string | null;
+} {
+  const merged = mergeInstallJobState(prevJob, incomingJob, {
+    staleSnapshot: false,
+    retiredInstanceIds,
+  });
+  const accepted = merged === incomingJob;
+  const prevInst = (prevJob?.instance_id || '').trim();
+  const nextInst = (merged.instance_id || '').trim();
+  const retiredInstanceId =
+    accepted && prevInst && nextInst && prevInst !== nextInst ? prevInst : null;
+  return { merged, accepted, retiredInstanceId };
+}
+
 function isTerminalInstallState(state: string | undefined): boolean {
   return state === 'done' || state === 'error';
 }
@@ -1192,6 +1335,9 @@ export function formatInstallJobFeedback(
   const code = job.outcome_code;
 
   switch (code) {
+    case 'activation_superseded':
+      // F-M03: Suppress stale success toast when a newer activation already won!
+      return '';
     case 'magnitude_ready':
       return isEn
         ? `Coder lane configuration saved (Magnitude · ${name || 'model'} · ready).`

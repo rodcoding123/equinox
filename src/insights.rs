@@ -2518,7 +2518,8 @@ Dados reais do ecossistema:
         json!({"role": "system", "content": "Responda estritamente em JSON válido em pt-BR, sem blocos markdown extras, baseando-se apenas nos dados fornecidos."}),
         json!({"role": "user", "content": prompt}),
     ];
-    let resp = engine.chat(&cfg.local_engine, &msgs, None, 0.25, 2200).await?;
+    // F-H01: Local GPU Insights narrative MUST remain strictly loopback-only!
+    let resp = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.25, 2200).await?;
     let trimmed = resp.content.trim();
     let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if e > s { &trimmed[s..=e] } else { trimmed }

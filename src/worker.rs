@@ -763,8 +763,10 @@ pub async fn compress_context(
         }),
     ];
 
+    // F-H01: Context Compressor is advertised as free local GPU compression ($0) —
+    // MUST enforce strict loopback-only execution so private files/logs NEVER leave the machine!
     let resp = engine
-        .chat(&cfg.local_engine, &messages, None, 0.1, 900)
+        .chat_loopback_only(&cfg.local_engine, &messages, None, 0.1, 900)
         .await
         .context("Local GPU Context Compressor call failed")?;
 
@@ -7699,5 +7701,43 @@ mod cycle7_verify_tests {
         );
         drop(db_iso);
         let _ = std::fs::remove_dir_all(&dir_iso);
+    }
+
+    #[tokio::test]
+    async fn f_h01_context_compressor_blocks_remote_https_primary() {
+        let dir = std::env::temp_dir().join(format!("equinox_fh01_cmp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("cmp.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-model".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let err = compress_context(
+            &db,
+            &cfg,
+            &engine,
+            &tx,
+            CompressContextReq {
+                caller_provider: "claude".into(),
+                question: "Summarize secret code".into(),
+                repo_path: None,
+                paths: vec![],
+                raw_text: Some("PRIVATE_REPO_SOURCE_SNIPPET_DO_NOT_EXFILTRATE".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.to_ascii_lowercase().contains("loopback")
+                || msg.contains("--local-only")
+                || msg.contains("remoto"),
+            "F-H01: Context Compressor MUST block remote HTTPS primary! got: {msg}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

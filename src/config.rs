@@ -855,32 +855,37 @@ impl LocalEngineConfig {
         }
     }
 
-    /// H5: Canonical native Ollama API base URL that normalizes scheme/host/default-port and strips
-    /// ONE trailing `/v1` or `/api` segment while PRESERVING any case-sensitive gateway path prefix!
+    /// H5 + F-H03: Derives the canonical native Ollama API base URL from an OpenAI-compatible
+    /// endpoint URL by normalizing scheme/host/default-port and stripping AT MOST ONE trailing `/v1`
+    /// segment (NEVER stripping `/api`!) while PRESERVING any case-sensitive gateway path prefix!
     /// Examples:
-    /// - `http://127.0.0.1:18080/Team/v1` -> `http://127.0.0.1:18080/Team`
-    /// - `http://127.0.0.1:18080/v1`      -> `http://127.0.0.1:18080`
-    /// - `http://127.0.0.1:11434`         -> `http://127.0.0.1:11434`
-    pub fn ollama_native_api_base(raw: &str) -> Option<String> {
+    /// - `http://127.0.0.1:18080/Team/api/v1` -> `http://127.0.0.1:18080/Team/api`
+    /// - `http://127.0.0.1:18080/Team/v1`     -> `http://127.0.0.1:18080/Team`
+    /// - `http://127.0.0.1:18080/v1`          -> `http://127.0.0.1:18080`
+    /// - `http://127.0.0.1:11434`             -> `http://127.0.0.1:11434`
+    pub fn ollama_native_api_base_from_endpoint(raw: &str) -> Option<String> {
         let url = Self::parse_http_endpoint_url(raw).ok()?;
         let scheme = url.scheme().to_ascii_lowercase();
         let host = url.host_str()?.to_ascii_lowercase();
         let port = url.port_or_known_default()?;
         let default_port = if scheme == "https" { 443 } else { 80 };
         let trimmed_path = url.path().trim_end_matches('/');
-        let base_path = if let Some(prefix) = trimmed_path.strip_suffix("/v1") {
-            prefix
-        } else if let Some(prefix) = trimmed_path.strip_suffix("/api") {
-            prefix
-        } else {
-            trimmed_path
-        };
-        let base_path = base_path.trim_end_matches('/');
+        let base_path = trimmed_path
+            .strip_suffix("/v1")
+            .unwrap_or(trimmed_path)
+            .trim_end_matches('/');
         if port == default_port {
             Some(format!("{scheme}://{host}{base_path}"))
         } else {
             Some(format!("{scheme}://{host}:{port}{base_path}"))
         }
+    }
+
+    /// F-H03: Idempotently canonicalizes an ALREADY-RESOLVED native Ollama API base (normalizing
+    /// scheme/host/default-port/trailing-slash WITHOUT stripping `/v1` or `/api`!) so repeated
+    /// normalization across chat, ownership recording, and eviction NEVER shifts gateway prefixes!
+    pub fn canonicalize_native_ollama_base(raw: &str) -> Option<String> {
+        Self::canonical_endpoint_identity(raw)
     }
 
     /// M6: Returns `true` ONLY for the canonical default local IPv4/localhost Ollama endpoint
@@ -889,7 +894,7 @@ impl LocalEngineConfig {
     /// path-prefixed gateways (`/Team/v1`) so automatic startup/label fallback NEVER hijacks them!
     pub fn is_canonical_default_ipv4_ollama_endpoint(endpoint: &str) -> bool {
         matches!(
-            Self::ollama_native_api_base(endpoint).as_deref(),
+            Self::ollama_native_api_base_from_endpoint(endpoint).as_deref(),
             Some("http://127.0.0.1:11434" | "http://localhost:11434")
         )
     }
@@ -1687,10 +1692,14 @@ impl EquinoxConfig {
         None
     }
 
-    /// M9 + H-05: Computes maximum model weight MiB that can reside in GPU VRAM for `managed_llama_server`,
-    /// strictly honoring `gpu_layers == 0` (CPU-only -> 0 VRAM), `gpu_layers < 0` (`-fit on` -> `usable_vram_mb`),
-    /// and partial `gpu_layers > 0` scaled by actual GGUF `block_count` (or conservative 64-layer fallback when
-    /// layer metadata is unavailable so `-ngl 1` on a 16 GiB GPU NEVER understates host RAM spill!).
+    /// M9 + F-M08 + H-05: Computes maximum model weight MiB that can reside in GPU VRAM for
+    /// `managed_llama_server`:
+    /// - `gpu_layers == 0`: CPU-only -> `0` VRAM (100% host RAM)
+    /// - `gpu_layers < 0`: `-fit on` auto-fit -> `usable_vram_mb`
+    /// - `gpu_layers > 0` WITH verified GGUF `block_count`: scaled strictly by `gpu_layers / (block_count + 1)`
+    /// - `gpu_layers > 0` WITH UNKNOWN layer metadata: NEVER infers complete offload (`0` spill)!
+    ///   Uses conservative 128-layer upper bound capped at 80% max offload so 80+ layer models with
+    ///   unreadable metadata (e.g. `gpu_layers = 64` on 12 GiB) NEVER get an unsafe `0 MiB` spill estimate!
     fn managed_max_vram_weights_mb(
         gpu_layers: i32,
         usable_vram_mb: u64,
@@ -1703,17 +1712,19 @@ impl EquinoxConfig {
         if gpu_layers < 0 {
             return usable_vram_mb;
         }
-        const CONSERVATIVE_UNKNOWN_TOTAL_LAYERS: u32 = 64;
-        let effective_total_layers = model_path
-            .and_then(|p| Self::read_gguf_block_count(Path::new(p)))
-            .map(|b| b.saturating_add(1))
-            .unwrap_or(CONSERVATIVE_UNKNOWN_TOTAL_LAYERS)
-            .max(1);
         let req_layers = gpu_layers as u32;
-        if req_layers >= effective_total_layers {
-            return usable_vram_mb;
+        if let Some(blocks) = model_path.and_then(|p| Self::read_gguf_block_count(Path::new(p))) {
+            let effective_total_layers = blocks.saturating_add(1).max(1);
+            if req_layers >= effective_total_layers {
+                return usable_vram_mb;
+            }
+            let frac = (req_layers as f64) / (effective_total_layers as f64);
+            let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
+            return layer_offload_mb.min(usable_vram_mb);
         }
-        let frac = (req_layers as f64) / (effective_total_layers as f64);
+        // F-M08: Unknown GGUF layer count — conservative 128-layer ceiling, never assuming 100% offload!
+        const CONSERVATIVE_UNKNOWN_UPPER_LAYERS: f64 = 128.0;
+        let frac = ((req_layers as f64) / CONSERVATIVE_UNKNOWN_UPPER_LAYERS).min(0.80);
         let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
         layer_offload_mb.min(usable_vram_mb)
     }
@@ -5109,18 +5120,57 @@ mod tests {
             "H1: Coder path change `/Team/v1` -> `/team/v1` MUST clear coder_api_key!"
         );
 
-        // Cycle 8 H5 + M6: Canonical native Ollama API base preserves case-sensitive gateway prefixes!
+        // Cycle 8 H5 + Cycle 9 F-H03 + M6: Single-strip endpoint->native-base AND idempotent native-base canonicalizer!
         assert_eq!(
-            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/Team/v1").as_deref(),
+            LocalEngineConfig::ollama_native_api_base_from_endpoint("http://127.0.0.1:18080/Team/v1").as_deref(),
             Some("http://127.0.0.1:18080/Team")
         );
         assert_eq!(
-            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/team/v1/").as_deref(),
+            LocalEngineConfig::ollama_native_api_base_from_endpoint("http://127.0.0.1:18080/team/v1/").as_deref(),
             Some("http://127.0.0.1:18080/team")
         );
         assert_eq!(
-            LocalEngineConfig::ollama_native_api_base("http://127.0.0.1:18080/v1").as_deref(),
+            LocalEngineConfig::ollama_native_api_base_from_endpoint("http://127.0.0.1:18080/v1").as_deref(),
             Some("http://127.0.0.1:18080")
+        );
+        // F-H03 exact counterexample: `/Team/api/v1` strips `/v1` ONCE -> `/Team/api`, and
+        // `canonicalize_native_ollama_base` NEVER strips `/api` or `/v1` a second time!
+        let nested_base = LocalEngineConfig::ollama_native_api_base_from_endpoint(
+            "http://127.0.0.1:18080/Team/api/v1",
+        )
+        .unwrap();
+        assert_eq!(nested_base, "http://127.0.0.1:18080/Team/api");
+        assert_eq!(
+            LocalEngineConfig::canonicalize_native_ollama_base(&nested_base).as_deref(),
+            Some("http://127.0.0.1:18080/Team/api"),
+            "F-H03: Re-canonicalizing a native base MUST NEVER strip `/api` into `/Team`!"
+        );
+        let double_v1 = LocalEngineConfig::ollama_native_api_base_from_endpoint(
+            "http://127.0.0.1:18080/v1/v1",
+        )
+        .unwrap();
+        assert_eq!(double_v1, "http://127.0.0.1:18080/v1");
+        assert_eq!(
+            LocalEngineConfig::canonicalize_native_ollama_base(&double_v1).as_deref(),
+            Some("http://127.0.0.1:18080/v1"),
+            "F-H03: Re-canonicalizing `/v1` native base MUST remain idempotent!"
+        );
+
+        // F-L03 shared endpoint classification & loopback parity fixture table (mirrored in web/test_magnitude_selectors.mjs!):
+        assert!(!LocalEngineConfig::is_loopback_url(
+            &LocalEngineConfig::parse_http_endpoint_url("https://127.example.test/v1").unwrap()
+        ));
+        assert!(LocalEngineConfig::is_loopback_url(
+            &LocalEngineConfig::parse_http_endpoint_url("http://127.0.0.1:11434/v1").unwrap()
+        ));
+        assert_eq!(
+            LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:18080/Team/inference/v1", "external"),
+            "custom",
+            "F-L03: Prefixed `/Team/inference/v1` on non-reserved port MUST classify as `custom`, NOT `magnitude`!"
+        );
+        assert_eq!(
+            LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:18080/inference/v1", "external"),
+            "magnitude"
         );
         assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/v1"));
         assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://localhost:11434/v1"));
@@ -5149,6 +5199,30 @@ mod tests {
             assert!(
                 6144u64.saturating_sub(max_vram_unk) >= 5800,
                 "M9: Unknown-metadata 6 GiB model at gpu_layers=1 on 16 GiB GPU MUST estimate heavy RAM spill! max_vram={max_vram_unk}"
+            );
+            // F-M08 exact counterexample: 12 GiB (12288 MiB) unknown-metadata GGUF at `gpu_layers = 64`
+            // on 16 GiB GPU MUST NOT assume full offload (0 MiB spill); MUST keep >= 2579 MiB spill!
+            let max_vram_64_unk = EquinoxConfig::managed_max_vram_weights_mb(
+                64,
+                16_384u64.saturating_sub(1536),
+                12_288,
+                Some(&tmp_unknown.to_string_lossy()),
+            );
+            let spill_64_unk = 12_288u64.saturating_sub(max_vram_64_unk);
+            assert!(
+                spill_64_unk >= 2579,
+                "F-M08: Unknown-metadata 12 GiB model at gpu_layers=64 MUST NOT infer 0 spill! got={spill_64_unk}"
+            );
+            // Even high gpu_layers=999 with unknown metadata retains conservative spill floor (>0):
+            let max_vram_999_unk = EquinoxConfig::managed_max_vram_weights_mb(
+                999,
+                16_384u64.saturating_sub(1536),
+                12_288,
+                Some(&tmp_unknown.to_string_lossy()),
+            );
+            assert!(
+                12_288u64.saturating_sub(max_vram_999_unk) >= 2000,
+                "F-M08: Unknown GGUF metadata MUST NEVER infer complete 0-spill offload!"
             );
             let mut m9_unk = EquinoxConfig::default();
             m9_unk.local_engine.mode = "managed_llama_server".into();

@@ -1052,11 +1052,9 @@ async fn dispatch_tool_call(
             };
 
             let hw = crate::config::detect_hardware();
-            let ollama_models = if crate::config::which_binary("ollama").is_some() {
-                crate::setup::detect_ollama_models().await
-            } else {
-                vec![]
-            };
+            // F-M06: Query configured Ollama native base directly without CLI gating!
+            let ollama_base = crate::setup::resolve_configured_ollama_native_base(&active_cfg.local_engine);
+            let ollama_models = crate::setup::detect_ollama_models_at(&ollama_base).await;
             let eng_st = engine.status(&active_cfg.local_engine).await;
             let mut cat = crate::catalog::recommend_for_hardware(
                 &hw,

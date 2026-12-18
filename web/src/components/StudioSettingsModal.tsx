@@ -20,9 +20,12 @@ import type { ShowToastFn } from '../App';
 import { invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
+  classifyEndpointToBackend,
   endpointsEqualCaseSensitivePath,
   formatInstallJobFeedback,
+  isLoopbackEndpointUrl,
   qrSvgToDataUri,
+  shouldResetRemoteConsent,
 } from '../selectors';
 import { Overlay } from './Overlay';
 
@@ -79,38 +82,6 @@ export function StudioSettingsModal({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
-
-  function isLoopbackEndpointUrl(raw: string): boolean {
-    const tRaw = raw.trim();
-    if (!tRaw) return true;
-    try {
-      const u = new URL(tRaw);
-      const h = u.hostname.toLowerCase();
-      return h === 'localhost' || h === '::1' || h === '[::1]' || h.startsWith('127.');
-    } catch {
-      return false;
-    }
-  }
-
-  function classifyEndpointToBackend(epRaw?: string | null): CoderBackendChoice | null {
-    const ep = epRaw?.trim().toLowerCase() ?? '';
-    if (!ep) return null;
-    try {
-      const u = new URL(ep);
-      const port = u.port;
-      if (port === '11434') return 'ollama';
-      if (port === '8080') return 'llama-server';
-      if (port === '1234') return 'lm-studio';
-      if (port === '10100' || u.pathname.replace(/\/+$/, '').endsWith('/inference/v1')) return 'magnitude';
-      return 'custom';
-    } catch {
-      if (ep.includes(':11434')) return 'ollama';
-      if (ep.includes(':8080')) return 'llama-server';
-      if (ep.includes(':1234')) return 'lm-studio';
-      if (ep.includes(':10100') || ep.endsWith('/inference/v1')) return 'magnitude';
-      return 'custom';
-    }
-  }
 
   function deriveBackendFromSetup(s: SetupStatus): CoderBackendChoice {
     const b = s.coder_backend?.trim().toLowerCase();
@@ -890,10 +861,9 @@ equinox filter -- git status`
                             value={coderEndpointInput}
                             onChange={(e) => {
                               const nextVal = e.target.value;
-                              // H-07: Reset remote HTTPS consent whenever the destination origin changes!
-                              const prevOrigin = deriveOriginFromEndpoint(coderEndpointInput, '').url;
-                              const nextOrigin = deriveOriginFromEndpoint(nextVal, '').url;
-                              if (prevOrigin !== nextOrigin) {
+                              // H-07 + F-M09: Reset remote HTTPS consent whenever canonical endpoint
+                              // identity (including case-sensitive path `/Team/v1` vs `/team/v1`) changes!
+                              if (shouldResetRemoteConsent(coderEndpointInput, nextVal)) {
                                 setAllowRemoteEndpoint(false);
                               }
                               setCoderEndpointInput(nextVal);

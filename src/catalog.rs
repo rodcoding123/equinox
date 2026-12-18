@@ -75,6 +75,9 @@ pub struct HfDiscoveredGem {
     pub why_gem_pt: String,
     pub already_installed: bool,
     pub active: bool,
+    /// F-H02: Canonical loopback Ollama endpoint whose inventory & install/uninstall target this gem belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +163,9 @@ pub struct ModelRecommendation {
     pub placement: crate::config::ModelPlacement,
     #[serde(default)]
     pub recommended_backend: String,
+    /// F-H02: Canonical target endpoint identity (preserving case-sensitive gateway prefixes) bound to this card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_endpoint: Option<String>,
     pub recommended: bool,
     pub already_installed: bool,
     pub active: bool,
@@ -1142,6 +1148,35 @@ pub fn recommend_for_hardware_with_backend_identity(
     active_targets: &[(&str, &str)],
     qwen4_fable_present: bool,
 ) -> CatalogResponse {
+    let ep_targets: Vec<(&str, &str, &str)> = active_targets
+        .iter()
+        .map(|(b, m)| (*b, "", *m))
+        .collect();
+    recommend_for_hardware_with_endpoint_identity(
+        hw,
+        use_case,
+        installed_ollama,
+        installed_magnitude,
+        &ep_targets,
+        "http://127.0.0.1:11434/v1",
+        "http://127.0.0.1:10100/inference/v1",
+        qwen4_fable_present,
+    )
+}
+
+/// F-H02: Endpoint-identity-aware catalog recommendation carrying canonical `target_endpoint`
+/// per card and requiring BOTH backend AND canonical case-sensitive endpoint match for `active`!
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_for_hardware_with_endpoint_identity(
+    hw: &HardwareProfile,
+    use_case: &str,
+    installed_ollama: &[String],
+    installed_magnitude: &[String],
+    active_targets: &[(&str, &str, &str)],
+    target_ollama_endpoint: &str,
+    target_magnitude_endpoint: &str,
+    qwen4_fable_present: bool,
+) -> CatalogResponse {
     let normalized_use = match use_case {
         "for_you" | "balanced" | "fast" | "reasoning" | "gems" | "coding" => use_case,
         _ => "for_you",
@@ -1349,7 +1384,12 @@ pub fn recommend_for_hardware_with_backend_identity(
                 "llama_server_qwen4" => "llama-server",
                 _ => "ollama",
             };
-            let active = active_targets.iter().any(|(act_backend, act_model)| {
+            let card_target_endpoint = match m.install_method.as_str() {
+                "magnitude" => target_magnitude_endpoint.to_string(),
+                "llama_server_qwen4" => "http://127.0.0.1:8080/v1".to_string(),
+                _ => target_ollama_endpoint.to_string(),
+            };
+            let active = active_targets.iter().any(|(act_backend, act_endpoint, act_model)| {
                 let am = act_model.trim();
                 if am.is_empty() {
                     return false;
@@ -1359,6 +1399,14 @@ pub fn recommend_for_hardware_with_backend_identity(
                     || (expected_backend == "llama-server"
                         && act_backend.eq_ignore_ascii_case("llama_server_qwen4"));
                 if !backend_ok {
+                    return false;
+                }
+                // F-H02: When canonical endpoint identity is provided, require case-sensitive endpoint match
+                // so a model active on `/Team/v1` never marks the root `:11434/v1` card active!
+                let ae = act_endpoint.trim();
+                if !ae.is_empty()
+                    && !crate::config::LocalEngineConfig::endpoints_equal(ae, &card_target_endpoint)
+                {
                     return false;
                 }
                 am.eq_ignore_ascii_case(&m.source_ref)
@@ -1469,6 +1517,7 @@ pub fn recommend_for_hardware_with_backend_identity(
                     why_for_you_pt,
                     placement,
                     recommended_backend,
+                    target_endpoint: Some(card_target_endpoint),
                     recommended: false,
                     already_installed: installed,
                     active,
