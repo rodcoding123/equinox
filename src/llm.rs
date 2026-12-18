@@ -134,7 +134,7 @@ impl LocalEngineManager {
         loopback_only: bool,
     ) -> Vec<DiscoveredBackend> {
         let mut candidates = Vec::new();
-        let configured = cfg.endpoint.trim_end_matches('/').to_string();
+        let configured = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
         if !loopback_only || Self::is_loopback_endpoint(&configured) {
             candidates.push(("configured".to_string(), configured));
         }
@@ -528,10 +528,21 @@ impl LocalEngineManager {
             ));
         }
         let backends = self.probe_backends_filtered(cfg, require_loopback).await;
-        let wants_ollama = cfg.endpoint.contains(":11434") && cfg.mode != "managed_llama_server";
+        let norm_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
+        let wants_ollama = norm_ep.contains(":11434") && cfg.mode != "managed_llama_server";
 
-        // Prefer configured endpoint if online
-        if let Some(b) = backends.iter().find(|b| b.name == "configured" && b.online) {
+        // Prefer configured endpoint if online (or discovered Ollama :11434/v1 when wants_ollama)
+        if let Some(b) = backends
+            .iter()
+            .find(|b| b.name == "configured" && b.online)
+            .or_else(|| {
+                if wants_ollama {
+                    backends.iter().find(|b| b.name == "ollama" && b.online)
+                } else {
+                    None
+                }
+            })
+        {
             let model = pick_preferred_model(&b.models, &cfg.model);
             let mut st = self.inner.write().await;
             st.last_used = Some(Instant::now());
@@ -545,7 +556,11 @@ impl LocalEngineManager {
         if wants_ollama {
             if self.try_start_ollama().await {
                 let re_probed = self.probe_backends_filtered(cfg, require_loopback).await;
-                if let Some(b) = re_probed.iter().find(|b| b.name == "configured" && b.online) {
+                if let Some(b) = re_probed
+                    .iter()
+                    .find(|b| b.name == "configured" && b.online)
+                    .or_else(|| re_probed.iter().find(|b| b.name == "ollama" && b.online))
+                {
                     let model = pick_preferred_model(&b.models, &cfg.model);
                     let mut st = self.inner.write().await;
                     st.last_used = Some(Instant::now());
@@ -739,13 +754,16 @@ impl LocalEngineManager {
             // Keep per-turn generation tightly bounded so small local coders never burn 65s in runaway loops
             let capped_predict = if is_coding_agent {
                 if is_heavy_model {
-                    max_tokens.min(2048)
+                    max_tokens.min(1536)
                 } else {
-                    max_tokens.min(3072)
+                    max_tokens.min(2048)
                 }
             } else {
                 max_tokens
             };
+            // Cycle 16 empirical fix: Stronger repeat_penalty + repeat_last_n prevents small local
+            // coders (e.g. rnj-1:latest) from degenerating into 60x THOUGHT: repetition loops on repair steps!
+            let repeat_penalty = if is_coding_agent { 1.18 } else { 1.10 };
             let mut p = json!({
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
@@ -755,7 +773,8 @@ impl LocalEngineManager {
                     "num_ctx": num_ctx,
                     "temperature": temperature,
                     "num_predict": capped_predict,
-                    "repeat_penalty": 1.08,
+                    "repeat_penalty": repeat_penalty,
+                    "repeat_last_n": 160,
                 }
             });
             // Cycle 14 fix: ALWAYS disable unbounded hidden `<think>` chains on Ollama reasoning models
@@ -773,12 +792,15 @@ impl LocalEngineManager {
             }
             (url, p)
         } else {
+            let is_coding_agent = tools.map(|t| !t.is_empty()).unwrap_or(false);
             let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
             let mut p = json!({
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": if is_coding_agent { max_tokens.min(2048) } else { max_tokens },
+                "frequency_penalty": if is_coding_agent { 0.35 } else { 0.1 },
+                "presence_penalty": if is_coding_agent { 0.15 } else { 0.0 },
             });
             if let Some(t) = tools {
                 if !t.is_empty() {

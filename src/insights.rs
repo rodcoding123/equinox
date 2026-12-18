@@ -1911,14 +1911,46 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
     let mut by_repo: HashMap<String, Vec<&telemetry::LiveSession>> = HashMap::new();
 
     fn norm_repo_key(raw: &str) -> String {
-        raw.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let resolved = std::fs::canonicalize(trimmed)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string());
+        let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
+        stripped
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
     }
 
-    // M14-10: Restrict read-only heuristic to explicit read-only instructions (avoid hiding real edits
-    // merely because a prompt mentions "adversarial" or "second opinion").
+    fn lease_pattern_covers_file(pattern: &str, file: &str) -> bool {
+        let p = pattern.trim().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+        let f = file.trim().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+        if p.is_empty() || f.is_empty() {
+            return false;
+        }
+        if p == "*" || p == "**" || p == "**/*" || p == "." || p == f {
+            return true;
+        }
+        if let Some(prefix) = p.strip_suffix("/**") {
+            return f == prefix || f.starts_with(&format!("{prefix}/"));
+        }
+        if let Some(prefix) = p.strip_suffix("/*") {
+            return f.starts_with(&format!("{prefix}/")) && !f[prefix.len() + 1..].contains('/');
+        }
+        if let Some(prefix) = p.strip_suffix('/') {
+            return f.starts_with(&format!("{prefix}/"));
+        }
+        false
+    }
+
+    // M14-10: Restrict read-only heuristic to explicit read-only instructions AND exclude prompts
+    // that also request edits/fixes/implementation!
     fn is_read_only_audit_session(s: &telemetry::LiveSession) -> bool {
         let hay = format!("{} {}", s.title, s.recent_user_goal).to_ascii_lowercase();
-        let markers = [
+        let ro_markers = [
             "read-only",
             "read only",
             "somente leitura",
@@ -1927,23 +1959,35 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             "without modifying",
             "strictly read-only",
         ];
-        markers.iter().any(|m| hay.contains(m))
+        if !ro_markers.iter().any(|m| hay.contains(m)) {
+            return false;
+        }
+        let write_markers = [
+            "implement ",
+            "fix ",
+            "refactor ",
+            "edit ",
+            "write ",
+            "implemente ",
+            "corrija ",
+            "edite ",
+            "aplique ",
+        ];
+        !write_markers.iter().any(|m| hay.contains(m))
     }
 
-    // H14-04: Repos genuinely coordinated by Equinox using strict canonical repo keys,
-    // explicit active-mission allowlist (excluding `"done"`, `"completed"`, `"cancelled"`, `"failed"`),
-    // active leases on that exact repo, and explicit coordination messages between providers.
-    let mut coordinated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut lease_providers_by_repo: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    // H15-05: Track missions, active lease patterns, and canonical checkout coordination cleanly.
+    // A single unrelated lease by one provider MUST NOT suppress a genuine dirty-file collision!
+    let mut mission_coordinated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut lease_entries_by_repo: HashMap<String, Vec<(String, String)>> = HashMap::new();
     if let Ok(leases) = db.list_active_leases(None) {
         for l in leases {
             let k = norm_repo_key(&l.repo_path);
             if !k.is_empty() {
-                lease_providers_by_repo
-                    .entry(k.clone())
+                lease_entries_by_repo
+                    .entry(k)
                     .or_default()
-                    .insert(l.holder_provider.to_ascii_lowercase());
-                coordinated_keys.insert(k);
+                    .push((l.holder_provider.to_ascii_lowercase(), l.file_pattern));
             }
         }
     }
@@ -1952,13 +1996,25 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             if matches!(m.status.as_str(), "planning" | "running" | "active" | "in_progress") {
                 let k = norm_repo_key(&m.repo_path);
                 if !k.is_empty() {
-                    coordinated_keys.insert(k);
+                    mission_coordinated_keys.insert(k);
                 }
             }
         }
     }
+    // Count how many distinct canonical checkouts share each project basename so basename-only
+    // messages cannot falsely suppress collisions across two identically-named checkouts!
+    let mut project_key_counts: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    for s in &live {
+        if let Some(ref rp) = s.repo_path {
+            let k = norm_repo_key(rp);
+            let p = s.project.trim().to_ascii_lowercase();
+            if !k.is_empty() && !p.is_empty() {
+                project_key_counts.entry(p).or_default().insert(k);
+            }
+        }
+    }
     let msg_cutoff = (now - Duration::minutes(60)).to_rfc3339();
-    let mut coordinated_msg_projects: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut coordinated_msg_keys: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     if let Ok(msgs) = db.list_agent_messages(None, false, 40) {
         for m in msgs {
             if m.created_at >= msg_cutoff
@@ -1981,9 +2037,23 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
                 .iter()
                 .any(|kw| text.contains(kw));
                 if is_coord_msg {
-                    let p = m.project.trim().to_ascii_lowercase();
-                    if !p.is_empty() {
-                        let e = coordinated_msg_projects.entry(p).or_default();
+                    let p_raw = m.project.trim();
+                    let p_low = p_raw.to_ascii_lowercase();
+                    // Resolve message target to a canonical checkout key only if unambiguous
+                    let target_key = if p_raw.contains('/') || p_raw.contains('\\') {
+                        Some(norm_repo_key(p_raw))
+                    } else if let Some(keys) = project_key_counts.get(&p_low) {
+                        if keys.len() == 1 {
+                            keys.iter().next().cloned()
+                        } else {
+                            // Multiple checkouts share this basename: require explicit checkout path in message text
+                            keys.iter().find(|k| text.contains(k.as_str())).cloned()
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(tk) = target_key.filter(|s| !s.is_empty()) {
+                        let e = coordinated_msg_keys.entry(tk).or_default();
                         e.insert(m.from_provider.to_ascii_lowercase());
                         e.insert(m.to_provider.to_ascii_lowercase());
                     }
@@ -2029,8 +2099,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             )
         };
 
-        // M14-10: Group by exact checkout path (including linked worktrees — two sessions in the SAME
-        // linked worktree can collide, whereas different worktrees naturally have different repo keys!).
+        // M14-10: Group by exact canonical checkout path (including linked worktrees)
         if idle_secs <= 300 && !is_read_only_audit_session(s) {
             if let Some(ref rp) = s.repo_path {
                 let k = norm_repo_key(rp);
@@ -2072,21 +2141,32 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
             provs.sort();
             provs.dedup();
             let first = group[0];
-            let proj_lower = first.project.trim().to_ascii_lowercase();
-            let has_lease_or_mission = coordinated_keys.contains(&repo_key);
-            let lease_covers_participant = lease_providers_by_repo
+            let has_active_mission = mission_coordinated_keys.contains(&repo_key);
+            // H15-05: Leases only mark a checkout coordinated when BOTH/all active providers hold leases
+            // OR active leases actually cover the colliding dirty files (not an unrelated single-file lease!).
+            let leases_cover_collision = lease_entries_by_repo
                 .get(&repo_key)
-                .map(|holders| provs.iter().any(|p| holders.contains(&p.to_ascii_lowercase())))
+                .map(|entries| {
+                    let holders: std::collections::HashSet<&str> =
+                        entries.iter().map(|(h, _)| h.as_str()).collect();
+                    let all_provs_leased =
+                        provs.len() >= 2 && provs.iter().all(|p| holders.contains(p.to_ascii_lowercase().as_str()));
+                    let dirty_covered = !first.dirty_files_preview.is_empty()
+                        && first.dirty_files_preview.iter().all(|f| {
+                            entries
+                                .iter()
+                                .any(|(h, pat)| provs.iter().any(|p| p.eq_ignore_ascii_case(h)) && lease_pattern_covers_file(pat, f))
+                        });
+                    all_provs_leased || dirty_covered
+                })
                 .unwrap_or(false);
-            let msg_covers_participants = coordinated_msg_projects
-                .get(&proj_lower)
+            let msg_covers_participants = coordinated_msg_keys
+                .get(&repo_key)
                 .map(|parts| {
                     provs.len() >= 2 && provs.iter().all(|p| parts.contains(&p.to_ascii_lowercase()))
                 })
                 .unwrap_or(false);
-            let is_coordinated =
-                (has_lease_or_mission && (lease_covers_participant || !lease_providers_by_repo.contains_key(&repo_key)))
-                    || msg_covers_participants;
+            let is_coordinated = has_active_mission || leases_cover_collision || msg_covers_participants;
 
             if is_coordinated {
                 if !coordinated_repos.contains(&repo_key) {
@@ -2113,7 +2193,7 @@ pub fn compute_attention_radar(db: &Db) -> AttentionRadar {
         }
     }
     // Surface repos with active leases or active missions as coordinated
-    for k in coordinated_keys {
+    for k in mission_coordinated_keys.into_iter().chain(lease_entries_by_repo.into_keys()) {
         if !coordinated_repos.contains(&k) {
             coordinated_repos.push(k);
         }

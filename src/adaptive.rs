@@ -761,11 +761,30 @@ fn max_hint_file_lines(repo_path: &str, files_hint: &[String]) -> usize {
 
 /// Records a completed local Work Order into the real-world trajectory log AND updates
 /// the `(provider, local_model)` AIMD Auto-Dialer state machine.
+/// Cycle 16 empirical fix: Infrastructure/connectivity failures and pre-flight scope-gate
+/// rejections (0 steps taken) must NEVER penalize a local model's AIMD complexity level!
+fn is_infra_or_scope_gate_failure(wo: &WorkOrder) -> bool {
+    if wo.status != "failed" || wo.steps_taken > 0 {
+        return false;
+    }
+    let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    err.contains("offline")
+        || err.contains("gate de escopo")
+        || err.contains("failed calling local llm")
+        || err.contains("error sending request")
+        || err.contains("connection refused")
+        || err.contains("ram livre")
+        || err.contains("vram")
+}
+
 pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     if wo.assigned_engine != "local" {
         return;
     }
     if !matches!(wo.status.as_str(), "succeeded" | "applied" | "failed") {
+        return;
+    }
+    if is_infra_or_scope_gate_failure(wo) {
         return;
     }
 
@@ -1391,9 +1410,18 @@ pub fn compute_weekly_coordinator_fast(db: &Db, cfg: &EquinoxConfig) -> WeeklyCo
     }
     if !cfg!(test) {
         let cache_path = EquinoxConfig::home_dir().join("weekly_cache.json");
-        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
-            if let Ok(parsed) = serde_json::from_str::<WeeklyCoordinatorSummary>(&raw) {
-                return parsed;
+        // M15-02: Enforce freshness (<= 120s) on the fast disk cache so stale snapshots never outlive settings changes!
+        let fresh = std::fs::metadata(&cache_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| mt.elapsed().ok())
+            .map(|age| age.as_secs() <= 120)
+            .unwrap_or(false);
+        if fresh {
+            if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+                if let Ok(parsed) = serde_json::from_str::<WeeklyCoordinatorSummary>(&raw) {
+                    return parsed;
+                }
             }
         }
     }
@@ -1831,63 +1859,92 @@ fn compute_weekly_coordinator_inner(
 pub fn update_weekly_quota_config(
     cfg: &mut EquinoxConfig,
     req: UpdateWeeklyQuotaReq,
-) -> WeeklyQuotaConfig {
+) -> Result<WeeklyQuotaConfig, String> {
+    let mut candidate = cfg.clone();
     if let Some(ref bundle) = req.plan_bundle {
-        cfg.weekly_quota.apply_bundle(bundle, &mut cfg.economics);
+        candidate.weekly_quota.apply_bundle(bundle, &mut candidate.economics);
     }
     let mut custom_caps = false;
     if let Some(ref t) = req.claude_tier {
-        cfg.weekly_quota.apply_provider_tier("claude", t, &mut cfg.economics);
+        candidate.weekly_quota.apply_provider_tier("claude", t, &mut candidate.economics);
         custom_caps = true;
     }
     if let Some(ref t) = req.codex_tier {
-        cfg.weekly_quota.apply_provider_tier("codex", t, &mut cfg.economics);
+        candidate.weekly_quota.apply_provider_tier("codex", t, &mut candidate.economics);
         custom_caps = true;
     }
     if let Some(ref t) = req.gemini_tier {
-        cfg.weekly_quota.apply_provider_tier("gemini", t, &mut cfg.economics);
+        candidate.weekly_quota.apply_provider_tier("gemini", t, &mut candidate.economics);
         custom_caps = true;
     }
+    // M15-02: Changing reset weekday clears any stale exact `reset_at_iso` anchor on that provider!
     if let Some(d) = req.claude_reset_weekday {
-        cfg.weekly_quota.claude_reset_weekday = d % 7;
+        let wd = d % 7;
+        if wd != candidate.weekly_quota.claude_reset_weekday {
+            candidate.weekly_quota.clear_reported_reset("claude");
+        }
+        candidate.weekly_quota.claude_reset_weekday = wd;
     }
     if let Some(d) = req.codex_reset_weekday {
-        cfg.weekly_quota.codex_reset_weekday = d % 7;
+        let wd = d % 7;
+        if wd != candidate.weekly_quota.codex_reset_weekday {
+            candidate.weekly_quota.clear_reported_reset("codex");
+        }
+        candidate.weekly_quota.codex_reset_weekday = wd;
     }
     if let Some(d) = req.gemini_reset_weekday {
-        cfg.weekly_quota.gemini_reset_weekday = d % 7;
+        let wd = d % 7;
+        if wd != candidate.weekly_quota.gemini_reset_weekday {
+            candidate.weekly_quota.clear_reported_reset("gemini");
+        }
+        candidate.weekly_quota.gemini_reset_weekday = wd;
     }
     if let Some(c) = req.claude_weekly_cap {
-        cfg.weekly_quota.claude_weekly_cap = c.clamp(100_000, 200_000_000);
+        candidate.weekly_quota.claude_weekly_cap = c.clamp(100_000, 200_000_000);
         custom_caps = true;
     }
     if let Some(c) = req.codex_weekly_cap {
-        cfg.weekly_quota.codex_weekly_cap = c.clamp(100_000, 200_000_000);
+        candidate.weekly_quota.codex_weekly_cap = c.clamp(100_000, 200_000_000);
         custom_caps = true;
     }
     if let Some(c) = req.gemini_weekly_cap {
-        cfg.weekly_quota.gemini_weekly_cap = c.clamp(100_000, 200_000_000);
+        candidate.weekly_quota.gemini_weekly_cap = c.clamp(100_000, 200_000_000);
         custom_caps = true;
     }
+    // M15-02 + M14-06: Price-only edits invalidate stale empirical weekly API-$ calibration!
     if let Some(m) = req.claude_monthly_usd {
-        cfg.economics.claude_monthly_usd = m.max(0.0);
+        let next = m.max(0.0);
+        if (next - candidate.economics.claude_monthly_usd).abs() > 0.5 {
+            candidate.weekly_quota.clear_reported_calibration("claude");
+        }
+        candidate.economics.claude_monthly_usd = next;
         custom_caps = true;
     }
     if let Some(m) = req.codex_monthly_usd {
-        cfg.economics.codex_monthly_usd = m.max(0.0);
+        let next = m.max(0.0);
+        if (next - candidate.economics.codex_monthly_usd).abs() > 0.5 {
+            candidate.weekly_quota.clear_reported_calibration("codex");
+        }
+        candidate.economics.codex_monthly_usd = next;
         custom_caps = true;
     }
     if let Some(m) = req.gemini_monthly_usd {
-        cfg.economics.gemini_monthly_usd = m.max(0.0);
+        let next = m.max(0.0);
+        if (next - candidate.economics.gemini_monthly_usd).abs() > 0.5 {
+            candidate.weekly_quota.clear_reported_calibration("gemini");
+        }
+        candidate.economics.gemini_monthly_usd = next;
         custom_caps = true;
     }
     if custom_caps && req.plan_bundle.is_none() {
-        cfg.weekly_quota.plan_bundle = "custom".to_string();
+        candidate.weekly_quota.plan_bundle = "custom".to_string();
     }
-    let _ = cfg.save();
-    crate::warm_cache::evict_prefix("adaptive");
-    crate::warm_cache::evict_prefix("economics:");
-    cfg.weekly_quota.clone()
+    candidate
+        .save()
+        .map_err(|e| format!("Failed saving config: {e}"))?;
+    *cfg = candidate;
+    EquinoxConfig::invalidate_quota_caches();
+    Ok(cfg.weekly_quota.clone())
 }
 
 /// Builds a razor-short 2-line provider-specific adaptive directive injected into

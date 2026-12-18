@@ -1330,15 +1330,21 @@ async fn unload_local_engine(State(state): State<AppState>) -> impl IntoResponse
 
 async fn update_local_engine_config(
     State(state): State<AppState>,
-    Json(new_le): Json<LocalEngineConfig>,
+    Json(mut new_le): Json<LocalEngineConfig>,
 ) -> impl IntoResponse {
-    let mut cfg = state.cfg.write().await;
-    cfg.local_engine = new_le;
-    if let Err(e) = cfg.save() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    let st = state.engine.status(&cfg.local_engine).await;
-    (StatusCode::OK, Json(json!({"local_engine": cfg.local_engine, "status": st}))).into_response()
+    new_le.endpoint = EquinoxConfig::normalize_local_endpoint(&new_le.endpoint, &new_le.mode);
+    let saved_le = {
+        let mut cfg = state.cfg.write().await;
+        let mut candidate = cfg.clone();
+        candidate.local_engine = new_le;
+        if let Err(e) = candidate.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        *cfg = candidate;
+        cfg.local_engine.clone()
+    };
+    let st = state.engine.status(&saved_le).await;
+    (StatusCode::OK, Json(json!({"local_engine": saved_le, "status": st}))).into_response()
 }
 
 async fn serve_embedded_ui(uri: Uri) -> Response {
@@ -2708,45 +2714,55 @@ async fn update_economics_config(
 ) -> impl IntoResponse {
     let updated = {
         let mut cfg = state.cfg.write().await;
+        let mut candidate = cfg.clone();
         if let Some(cur) = req.currency {
             let norm = cur.trim().to_ascii_uppercase();
             if norm == "USD" || norm == "BRL" {
-                cfg.economics.currency = norm;
+                candidate.economics.currency = norm;
             }
         }
         if let Some(fx) = req.usd_to_brl {
             if fx.is_finite() && (1.0..=20.0).contains(&fx) {
-                cfg.economics.usd_to_brl = fx;
+                candidate.economics.usd_to_brl = fx;
             }
         }
+        // M15-02 + M14-06: Price-only updates clear stale empirical weekly calibration!
         if let Some(v) = req.claude_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                cfg.economics.claude_monthly_usd = v;
+                if (v - candidate.economics.claude_monthly_usd).abs() > 0.5 {
+                    candidate.weekly_quota.clear_reported_calibration("claude");
+                }
+                candidate.economics.claude_monthly_usd = v;
             }
         }
         if let Some(v) = req.codex_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                cfg.economics.codex_monthly_usd = v;
+                if (v - candidate.economics.codex_monthly_usd).abs() > 0.5 {
+                    candidate.weekly_quota.clear_reported_calibration("codex");
+                }
+                candidate.economics.codex_monthly_usd = v;
             }
         }
         if let Some(v) = req.gemini_monthly_usd {
             if v.is_finite() && (0.0..=5000.0).contains(&v) {
-                cfg.economics.gemini_monthly_usd = v;
+                if (v - candidate.economics.gemini_monthly_usd).abs() > 0.5 {
+                    candidate.weekly_quota.clear_reported_calibration("gemini");
+                }
+                candidate.economics.gemini_monthly_usd = v;
             }
         }
         if let Some(v) = req.electricity_kwh_usd {
             if v.is_finite() && (0.0..=5.0).contains(&v) {
-                cfg.economics.electricity_kwh_usd = v;
+                candidate.economics.electricity_kwh_usd = v;
             }
         }
-        if let Err(e) = cfg.save() {
+        if let Err(e) = candidate.save() {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
+        *cfg = candidate;
         cfg.economics.clone()
     };
-    economics::invalidate_economics_cache();
-    warm_cache::evict_prefix("economics:");
-    warm_cache::evict_prefix("adaptive");
+    EquinoxConfig::invalidate_quota_caches();
     let _ = state.tx.send(json!({"type": "economics_updated"}).to_string());
     (StatusCode::OK, Json(json!({ "ok": true, "economics": updated }))).into_response()
 }
@@ -2820,44 +2836,85 @@ async fn update_adaptive_weekly_api(
     State(state): State<AppState>,
     Json(req): Json<crate::adaptive::UpdateWeeklyQuotaReq>,
 ) -> impl IntoResponse {
-    let wq = {
+    let res = {
         let mut cfg = state.cfg.write().await;
         crate::adaptive::update_weekly_quota_config(&mut cfg, req)
     };
-    economics::invalidate_economics_cache();
-    let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
-    (StatusCode::OK, Json(wq)).into_response()
+    match res {
+        Ok(wq) => {
+            let _ = state.tx.send(json!({"type": "adaptive_updated"}).to_string());
+            (StatusCode::OK, Json(wq)).into_response()
+        }
+        Err(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
 }
 
 async fn ask_providers_quota_api(State(state): State<AppState>) -> impl IntoResponse {
-    let mut cfg = state.cfg.write().await;
-    let res = crate::portfolio::ask_providers_for_quota(&state.db, &mut cfg, &state.tx);
-    (StatusCode::OK, Json(res)).into_response()
+    // M15-03: Probe telemetry & scan transcripts strictly OUTSIDE the global config write lock!
+    let cfg_snapshot = state.cfg.read().await.clone();
+    let (live, pre_api_usd) = tokio::task::spawn_blocking(move || {
+        let live = crate::portfolio::read_codex_live_rate_limits();
+        let pre_usd = live.as_ref().and_then(|cx| {
+            let req = crate::portfolio::build_codex_live_req(cx);
+            let validated = crate::portfolio::validate_quota_report(&req).ok()?;
+            Some(crate::portfolio::measure_validated_quota_api_usd(&cfg_snapshot, &validated))
+        });
+        (live, pre_usd)
+    })
+    .await
+    .unwrap_or((None, None));
+    let res = {
+        let mut cfg = state.cfg.write().await;
+        crate::portfolio::apply_ask_providers_for_quota(&state.db, &mut cfg, &state.tx, live, pre_api_usd)
+    };
+    match res {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
+            err_json(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
 }
 
 async fn report_provider_quota_api(
     State(state): State<AppState>,
     Json(req): Json<crate::portfolio::ReportQuotaReq>,
 ) -> impl IntoResponse {
+    // H15-03 + M15-03 + C15-CL-L03: Validate pure -> measure transcripts off-lock -> commit atomically!
+    let validated = match crate::portfolio::validate_quota_report(&req) {
+        Ok(v) => v,
+        Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
+            return err_json(StatusCode::BAD_REQUEST, msg);
+        }
+        Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+        }
+    };
+    let cfg_snapshot = state.cfg.read().await.clone();
+    let v_for_scan = validated.clone();
+    let api_usd_week = tokio::task::spawn_blocking(move || {
+        crate::portfolio::measure_validated_quota_api_usd(&cfg_snapshot, &v_for_scan)
+    })
+    .await
+    .unwrap_or(0.0);
     let res = {
         let mut cfg = state.cfg.write().await;
-        crate::portfolio::report_provider_quota(&state.db, &mut cfg, req)
+        crate::portfolio::apply_validated_quota_report(&mut cfg, validated, api_usd_week)
     };
     match res {
         Ok(snap) => {
-            economics::invalidate_economics_cache();
             let _ = state
                 .tx
                 .send(json!({"type": "adaptive_updated", "action": "quota_reported"}).to_string());
             (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))).into_response()
         }
-        Err(msg) => {
-            let status = if msg.starts_with("Failed saving config") {
-                StatusCode::INTERNAL_SERVER_ERROR
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            err_json(status, msg)
+        Err(crate::portfolio::QuotaReportError::Validation(msg)) => {
+            err_json(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(crate::portfolio::QuotaReportError::Persist(msg)) => {
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, msg)
         }
     }
 }

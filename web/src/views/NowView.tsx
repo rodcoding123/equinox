@@ -1205,12 +1205,18 @@ export function NowView({
             <div className="eq-matrix-head">
               <span>{t('Projeto', 'Project')}</span>
               {headerProviders.map((hp) => {
-                const pct = hp.node?.weekly_used_pct != null ? Math.round(hp.node.weekly_used_pct) : null;
-                const reset = hp.node?.reset_countdown_pt || hp.node?.reset_day_label_pt;
-                const src =
-                  adaptive?.weekly_coordinator?.providers.find((x) => x.provider === hp.id)?.data_source ??
-                  hp.node?.weekly_data_source ??
-                  'estimated_api';
+                // M15-09: Resolve percentage, reset, and provenance from ONE authoritative snapshot
+                // (weekly_coordinator preferred, topology node fallback) — never mix two snapshots!
+                const coordProv = adaptive?.weekly_coordinator?.providers.find((x) => x.provider === hp.id);
+                const pct = coordProv
+                  ? Math.round(coordProv.weekly_used_pct)
+                  : hp.node?.weekly_used_pct != null
+                    ? Math.round(hp.node.weekly_used_pct)
+                    : null;
+                const reset = coordProv
+                  ? coordProv.reset_countdown_pt || coordProv.reset_day_label_pt
+                  : hp.node?.reset_countdown_pt || hp.node?.reset_day_label_pt;
+                const src = coordProv ? coordProv.data_source : (hp.node?.weekly_data_source ?? 'estimated_api');
                 const srcWord =
                   src === 'live_telemetry'
                     ? t('medido', 'measured')

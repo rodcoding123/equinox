@@ -223,8 +223,9 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const [lRepo, setLRepo] = useState('');
   const [lFiles, setLFiles] = useState('');
   const [lProvider, setLProvider] = useState('claude');
+  const [lPreviewPaths, setLPreviewPaths] = useState<string[]>([]);
 
-  // L14-01: Preserve full collision context when arriving from Now > "Coordinate in Flow"
+  // L14-01 + L15-01: Preserve full collision context (including filesPreview!) when arriving from Now > "Coordinate in Flow"
   useEffect(() => {
     if (!coordIntent) return;
     setSub('map');
@@ -232,7 +233,12 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     if (coordIntent.provider && ['claude', 'codex', 'gemini'].includes(coordIntent.provider)) {
       setLProvider(coordIntent.provider);
     }
-    setLFiles('');
+    const previewTokens = (coordIntent.filesPreview || '')
+      .split(/[,\n·•]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !/\s{2,}/.test(s) && /[./\\]/.test(s) && s.length <= 160);
+    setLPreviewPaths(previewTokens);
+    setLFiles(previewTokens.join(', '));
     setLeaseModal(true);
     onClearCoordIntent?.();
   }, [coordIntent, onClearCoordIntent]);
@@ -1475,7 +1481,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   aria-hidden="true"
                                 />
                                 {aiDisplay}
-                                {pct >= 80 && (
+                                {!isEst && pct >= 80 && (
                                   <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--eq-ink-3)' }}>
                                     {pct}%
                                   </span>
@@ -2672,6 +2678,31 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               <option value="local">{t('GPU Local', 'Local GPU')}</option>
             </select>
           </div>
+          {lPreviewPaths.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                {t('Arquivos detectados:', 'Detected files:')}
+              </span>
+              {lPreviewPaths.map((fp) => {
+                const curList = lFiles.split(',').map((s) => s.trim()).filter(Boolean);
+                const selected = curList.includes(fp);
+                return (
+                  <button
+                    key={fp}
+                    type="button"
+                    className={`eq-pill ${selected ? 'blue' : 'gray'} mono`}
+                    style={{ cursor: 'pointer', fontSize: 11, border: 'none' }}
+                    onClick={() => {
+                      const next = selected ? curList.filter((x) => x !== fp) : [...curList, fp];
+                      setLFiles(next.join(', '));
+                    }}
+                  >
+                    {fp}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <input
             className="eq-input mono"
             placeholder={t(

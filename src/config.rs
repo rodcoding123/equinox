@@ -171,6 +171,18 @@ impl Default for WeeklyQuotaConfig {
 }
 
 impl WeeklyQuotaConfig {
+    pub fn clear_reported_reset(&mut self, provider: &str) {
+        if let Some(snap) = self.reported.get_mut(provider) {
+            snap.reset_at_iso = None;
+        }
+    }
+
+    pub fn clear_reported_calibration(&mut self, provider: &str) {
+        if let Some(snap) = self.reported.get_mut(provider) {
+            snap.calibrated_weekly_api_usd = None;
+        }
+    }
+
     pub fn apply_bundle(&mut self, bundle: &str, econ: &mut EconomicsConfig) {
         match bundle.trim().to_ascii_lowercase().as_str() {
             "trio_20" | "smart_20" | "entry" => {
@@ -761,23 +773,42 @@ impl EquinoxConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        // C14-01: Unit tests must NEVER overwrite the operator's real `~/.equinox/config.toml`!
-        // Only persist in tests when an explicit isolated `EQUINOX_CONFIG_PATH` or `EQUINOX_HOME` is set.
+        // C15-01: Unit tests must NEVER mutate operational config files (even when EQUINOX_HOME
+        // or EQUINOX_CONFIG_PATH is inherited from the caller's environment). Tests exercising
+        // persistence must call `save_to(&explicit_temp_path)` directly.
         if cfg!(test) {
-            let has_override = std::env::var("EQUINOX_CONFIG_PATH")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .is_some()
-                || std::env::var("EQUINOX_HOME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .is_some();
-            if !has_override {
-                return Ok(());
-            }
+            return Ok(());
         }
         let path = Self::config_path();
         self.save_to(&path)
+    }
+
+    /// Normalizes local engine endpoints so standard Ollama base URLs like
+    /// `http://127.0.0.1:11434` automatically resolve to their OpenAI-compatible `/v1` base.
+    pub fn normalize_local_endpoint(endpoint: &str, mode: &str) -> String {
+        let trimmed = endpoint.trim().trim_end_matches('/');
+        if mode != "managed_llama_server"
+            && (trimmed.eq_ignore_ascii_case("http://127.0.0.1:11434")
+                || trimmed.eq_ignore_ascii_case("http://localhost:11434")
+                || trimmed.eq_ignore_ascii_case("http://[::1]:11434"))
+        {
+            return format!("{trimmed}/v1");
+        }
+        trimmed.to_string()
+    }
+
+    /// M15-02: Central cache invalidation for quota, weekly reset, tier, and monthly price changes
+    /// across warm RAM caches and the fast-path `weekly_cache.json` disk snapshot.
+    pub fn invalidate_quota_caches() {
+        crate::warm_cache::evict_prefix("adaptive");
+        crate::warm_cache::evict_prefix("weekly_coordinator");
+        crate::warm_cache::evict_prefix("economics:");
+        crate::warm_cache::evict_prefix("topology");
+        crate::warm_cache::evict_prefix("agora");
+        crate::economics::invalidate_economics_cache();
+        if !cfg!(test) {
+            let _ = std::fs::remove_file(Self::home_dir().join("weekly_cache.json"));
+        }
     }
 
     pub fn base_url(&self) -> String {

@@ -133,19 +133,50 @@ function parseResetInput(
     if (total > 0 && total <= 168) return { ok: true, reset_in_hours: Number(total.toFixed(2)) };
     return { ok: false };
   }
-  const dayMap: Array<[RegExp, number]> = [
-    [/^(mon|seg)/, 0],
-    [/^(tue|ter)/, 1],
-    [/^(wed|qua)/, 2],
-    [/^(thu|qui)/, 3],
-    [/^(fri|sex)/, 4],
-    [/^(sat|sáb|sab)/, 5],
-    [/^(sun|dom)/, 6],
-  ];
-  for (const [re, wd] of dayMap) {
-    if (re.test(s)) return { ok: true, reset_weekday: wd };
+  // M15-10: Strict full-token weekday matching (rejects "monkey"!) with optional time ("Fri 17:00" / "Fri 3:00 AM")!
+  const weekdayMatch = s.match(
+    /^(mon(?:day)?|seg(?:unda(?:-feira)?)?|tue(?:sday)?|ter(?:[cç]a(?:-feira)?)?|wed(?:nesday)?|qua(?:rta(?:-feira)?)?|thu(?:rsday)?|qui(?:nta(?:-feira)?)?|fri(?:day)?|sex(?:ta(?:-feira)?)?|sat(?:urday)?|s[aá]b(?:ado)?|sun(?:day)?|dom(?:ingo)?)(?:\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?)?$/
+  );
+  if (!weekdayMatch) return { ok: false };
+  const dayTok = weekdayMatch[1];
+  let wd = 0;
+  if (/^(mon|seg)/.test(dayTok)) wd = 0;
+  else if (/^(tue|ter)/.test(dayTok)) wd = 1;
+  else if (/^(wed|qua)/.test(dayTok)) wd = 2;
+  else if (/^(thu|qui)/.test(dayTok)) wd = 3;
+  else if (/^(fri|sex)/.test(dayTok)) wd = 4;
+  else if (/^(sat|s[aá]b)/.test(dayTok)) wd = 5;
+  else wd = 6;
+
+  if (weekdayMatch[2] != null && weekdayMatch[3] != null) {
+    let hour = parseInt(weekdayMatch[2], 10);
+    const min = parseInt(weekdayMatch[3], 10);
+    const ampm = weekdayMatch[4];
+    if (min > 59) return { ok: false };
+    if (ampm) {
+      if (hour < 1 || hour > 12) return { ok: false };
+      if (ampm === 'pm' && hour < 12) hour += 12;
+      if (ampm === 'am' && hour === 12) hour = 0;
+    } else if (hour > 23) {
+      return { ok: false };
+    }
+    // Convert JS Sunday=0..Saturday=6 into Monday=0..Sunday=6 and compute exact hours to next occurrence
+    const now = new Date();
+    const curWd = (now.getDay() + 6) % 7;
+    const target = new Date(now);
+    let deltaDays = (wd - curWd + 7) % 7;
+    target.setDate(now.getDate() + deltaDays);
+    target.setHours(hour, min, 0, 0);
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 7);
+    }
+    const hrs = (target.getTime() - now.getTime()) / 3_600_000;
+    if (hrs > 0 && hrs <= 168) {
+      return { ok: true, reset_in_hours: Number(hrs.toFixed(2)) };
+    }
+    return { ok: false };
   }
-  return { ok: false };
+  return { ok: true, reset_weekday: wd };
 }
 
 export function HealthView({
@@ -190,8 +221,11 @@ export function HealthView({
   const [granularErr, setGranularErr] = useState<string | null>(null);
   const granularGenRef = useRef(0);
 
-  // Inline quota calibration strip inside Health > Limits (M14-08: dirty-tracked reset + auto-converting mode)
+  // Inline quota calibration strip inside Health > Limits (M14-08 + M15-10: dirty-tracked + provider/gen guarded)
   const [syncProv, setSyncProv] = useState<string | null>(null);
+  const syncProvRef = useRef<string | null>(null);
+  syncProvRef.current = syncProv;
+  const syncSaveGenRef = useRef(0);
   const [syncMode, setSyncMode] = useState<'left' | 'used'>('left');
   const [syncPct, setSyncPct] = useState('');
   const [syncReset, setSyncReset] = useState('');
@@ -326,13 +360,19 @@ export function HealthView({
         })
         .catch((err) => {
           if (granularGenRef.current !== gGen) return;
-          setGranularErr(err instanceof Error ? err.message : t('Falha ao ler logs locais.', 'Failed to read local transcripts.'));
+          setGranularErr(
+            err instanceof Error
+              ? err.message
+              : locale === 'en'
+                ? 'Failed to read local transcripts.'
+                : 'Falha ao ler logs locais.'
+          );
         })
         .finally(() => {
           if (granularGenRef.current === gGen) setLoadingGranular(false);
         });
     }
-  }, [drawer, days]);
+  }, [drawer, days, locale]);
 
   const lastRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
@@ -495,6 +535,7 @@ export function HealthView({
         ...(parsed.reset_weekday != null ? { reset_weekday: parsed.reset_weekday } : {}),
       };
     }
+    const saveGen = ++syncSaveGenRef.current;
     setSavingSync(true);
     try {
       await api.adaptiveReportQuota({
@@ -506,10 +547,13 @@ export function HealthView({
       invalidateCachedPrefix('adaptive');
       invalidateCachedPrefix('topology');
       invalidateCachedPrefix('agora');
-      setSyncProv(null);
-      setSyncPct('');
-      setSyncReset('');
-      setSyncResetDirty(false);
+      // M15-10: Only clear the inline form if user is still editing this exact provider & save generation!
+      if (syncSaveGenRef.current === saveGen && syncProvRef.current === provider) {
+        setSyncProv(null);
+        setSyncPct('');
+        setSyncReset('');
+        setSyncResetDirty(false);
+      }
       await loadAll(true);
       onToast(
         t(
@@ -520,7 +564,7 @@ export function HealthView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Falha ao calibrar limite.', 'Failed to sync limit.'));
     } finally {
-      setSavingSync(false);
+      if (syncSaveGenRef.current === saveGen) setSavingSync(false);
     }
   }
 
@@ -1147,7 +1191,7 @@ export function HealthView({
                             {t('ao vivo', 'live')}
                           </span>
                         )}
-                        {bar.dataSource === 'user_calibrated' && (
+                        {(bar.dataSource === 'user_calibrated' || bar.dataSource === 'mcp_report') && (
                           <span className="eq-pill blue" style={{ fontSize: 10, padding: '1px 6px' }}>
                             {t('calibrado', 'synced')}
                           </span>

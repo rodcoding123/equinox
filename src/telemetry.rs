@@ -126,17 +126,55 @@ pub fn invalidate_metrics_cache() {
     }
 }
 
-/// H14-06: Exact event-timestamp-filtered billable tokens & API-equivalent USD strictly inside `[since_utc, now]`
-/// so weekly quota calibration and pacing NEVER include consumption from prior weeks of long multi-week sessions!
+/// C15-CL-L05: Canonical API-equivalent USD per 1M tokens rate table shared across weekly
+/// quota accounting and granular reports (`(input_and_cache_write, cache_read, output)`).
+pub fn provider_api_rates_usd_per_1m(provider: &str) -> (f64, f64, f64) {
+    match crate::adaptive::normalize_provider(provider) {
+        "claude" => (3.00, 0.30, 15.00),
+        "codex" => (2.50, 0.625, 10.00),
+        _ => (1.25, 0.3125, 10.00),
+    }
+}
+
+pub fn estimate_provider_api_usd(
+    provider: &str,
+    input_plus_cache_write: u64,
+    cache_read: u64,
+    output: u64,
+) -> f64 {
+    let (in_p, cr_p, out_p) = provider_api_rates_usd_per_1m(provider);
+    (input_plus_cache_write as f64 / 1_000_000.0) * in_p
+        + (cache_read as f64 / 1_000_000.0) * cr_p
+        + (output as f64 / 1_000_000.0) * out_p
+}
+
+/// H15-06: Strict bounded RFC3339 timestamp predicate shared across ALL usage & granular parsers.
+/// Rejects missing, malformed, pre-cutoff, AND future (`> upper_bound`) timestamps!
+fn ts_strictly_in_window(
+    ts_str: Option<&str>,
+    cutoff: DateTime<Utc>,
+    upper_bound: DateTime<Utc>,
+) -> bool {
+    ts_str
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| {
+            let u = dt.with_timezone(&Utc);
+            u >= cutoff && u <= upper_bound
+        })
+        .unwrap_or(false)
+}
+
+/// H14-06 + H15-06: Exact event-timestamp-filtered billable tokens & API-equivalent USD strictly
+/// inside `[since_utc, now + 60s]`, keyed by EXACT reset timestamp (zero coarse-bucket bleed!).
 pub fn compute_provider_window_api_usd(provider: &str, since_utc: DateTime<Utc>) -> (u64, f64) {
     if cfg!(test) {
         return (0, 0.0);
     }
     let prov = crate::adaptive::normalize_provider(provider).to_string();
-    let bucket = since_utc.timestamp() / 300;
+    let exact_key = since_utc.timestamp();
     let cache = WINDOW_USD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
-        if let Some((at, val)) = g.get(&(prov.clone(), bucket)) {
+        if let Some((at, val)) = g.get(&(prov.clone(), exact_key)) {
             if at.elapsed().as_secs() < 20 {
                 return *val;
             }
@@ -148,18 +186,14 @@ pub fn compute_provider_window_api_usd(provider: &str, since_utc: DateTime<Utc>)
         "codex" => scan_codex_metrics(since_utc, active_cutoff),
         _ => scan_gemini_metrics(since_utc, active_cutoff),
     };
-    let (in_p, cr_p, out_p) = match prov.as_str() {
-        "claude" => (3.00, 0.30, 15.00),
-        "codex" => (2.50, 0.625, 10.00),
-        _ => (1.25, 0.3125, 10.00),
-    };
     let inp_tok = m.input_tokens.saturating_add(m.cache_write_tokens);
-    let usd = (inp_tok as f64 / 1_000_000.0) * in_p
-        + (m.cache_read_tokens as f64 / 1_000_000.0) * cr_p
-        + (m.output_tokens as f64 / 1_000_000.0) * out_p;
+    let usd = estimate_provider_api_usd(&prov, inp_tok, m.cache_read_tokens, m.output_tokens);
     let res = (m.billable_tokens, (usd * 100.0).round() / 100.0);
     if let Ok(mut g) = cache.lock() {
-        g.insert((prov, bucket), (Instant::now(), res));
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert((prov, exact_key), (Instant::now(), res));
     }
     res
 }
@@ -350,6 +384,7 @@ fn parse_claude_file_usage(
     let mut anon_idx: u64 = 0;
     let mut last_model: Option<String> = None;
 
+    let upper_bound = Utc::now() + Duration::seconds(60);
     for line in reader.lines().flatten() {
         if !line.contains("\"output_tokens\"") {
             continue;
@@ -357,12 +392,8 @@ fn parse_claude_file_usage(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
-            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                if ts.with_timezone(&Utc) < cutoff {
-                    continue;
-                }
-            }
+        if !ts_strictly_in_window(v.get("timestamp").and_then(|x| x.as_str()), cutoff, upper_bound) {
+            continue;
         }
         let msg = v.get("message").unwrap_or(&v);
         let Some(usage) = msg.get("usage") else {
@@ -483,27 +514,14 @@ fn parse_codex_file_usage(
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(64 * 1024, file);
 
-    // Track cumulative deltas of `total_token_usage` inside the window so multi-day sessions
-    // accurately count ONLY tokens consumed on or after `cutoff`!
-    let mut baseline: Option<(u64, u64, u64, u64)> = None;
-    let mut latest_in_window: Option<(u64, u64, u64, u64)> = None;
-    let mut started_in_window = false;
-    let mut first_line = true;
+    // H15-06: Accumulate reset-aware positive deltas across strictly bounded `[cutoff, now+60s]`
+    // events so mid-session counter resets preserve prior usage and invalid/future timestamps are ignored!
+    let upper_bound = Utc::now() + Duration::seconds(60);
+    let mut prev_counters: Option<(u64, u64, u64, u64)> = None;
+    let (mut acc_i, mut acc_cw, mut acc_cr, mut acc_o) = (0u64, 0u64, 0u64, 0u64);
     let mut model: Option<String> = None;
 
     for line in reader.lines().flatten() {
-        if first_line {
-            first_line = false;
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
-                    if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                        if ts.with_timezone(&Utc) >= cutoff {
-                            started_in_window = true;
-                        }
-                    }
-                }
-            }
-        }
         if model.is_none() && line.contains("\"thread_settings\"") {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if let Some(m) = v.pointer("/payload/thread_settings/model").and_then(|x| x.as_str()) {
@@ -534,36 +552,37 @@ fn parse_codex_file_usage(
         let out = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
         let fresh_in = raw_in.saturating_sub(cr);
 
-        let ts_in_window = v
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc) >= cutoff)
-            .unwrap_or(true);
-
-        if !ts_in_window {
-            baseline = Some((fresh_in, cw, cr, out));
-        } else {
-            latest_in_window = Some((fresh_in, cw, cr, out));
+        let ts_in_window = ts_strictly_in_window(
+            v.get("timestamp").and_then(|x| x.as_str()),
+            cutoff,
+            upper_bound,
+        );
+        if ts_in_window {
+            let (di, dcw, dcr, dout) = match prev_counters {
+                Some((pi, pcw, pcr, po)) => {
+                    let reset = fresh_in < pi || out < po;
+                    if reset {
+                        (fresh_in, cw, cr, out)
+                    } else {
+                        (
+                            fresh_in.saturating_sub(pi),
+                            cw.saturating_sub(pcw),
+                            cr.saturating_sub(pcr),
+                            out.saturating_sub(po),
+                        )
+                    }
+                }
+                None => (fresh_in, cw, cr, out),
+            };
+            acc_i = acc_i.saturating_add(di);
+            acc_cw = acc_cw.saturating_add(dcw);
+            acc_cr = acc_cr.saturating_add(dcr);
+            acc_o = acc_o.saturating_add(dout);
         }
+        prev_counters = Some((fresh_in, cw, cr, out));
     }
 
-    let Some((li, lcw, lcr, lo)) = latest_in_window else {
-        return Ok((0, 0, 0, 0, model));
-    };
-    let (bi, bcw, bcr, bo) = if started_in_window {
-        (0, 0, 0, 0)
-    } else {
-        baseline.unwrap_or((0, 0, 0, 0))
-    };
-
-    Ok((
-        li.saturating_sub(bi),
-        lcw.saturating_sub(bcw),
-        lcr.saturating_sub(bcr),
-        lo.saturating_sub(bo),
-        model,
-    ))
+    Ok((acc_i, acc_cw, acc_cr, acc_o, model))
 }
 
 // ---------- GEMINI / ANTIGRAVITY METRICS ----------
@@ -648,6 +667,7 @@ fn parse_antigravity_file_usage(
     let (mut ti, mut tcr, mut to) = (0u64, 0u64, 0u64);
     let mut last_model: Option<String> = None;
 
+    let upper_bound = Utc::now() + Duration::seconds(60);
     for line in reader.lines().flatten() {
         if !line.contains("\"PLANNER_RESPONSE\"") {
             continue;
@@ -655,12 +675,8 @@ fn parse_antigravity_file_usage(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(ts_str) = v.get("created_at").and_then(|x| x.as_str()) {
-            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                if ts.with_timezone(&Utc) < cutoff {
-                    continue;
-                }
-            }
+        if !ts_strictly_in_window(v.get("created_at").and_then(|x| x.as_str()), cutoff, upper_bound) {
+            continue;
         }
         ti += v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
         tcr += v
@@ -2624,12 +2640,12 @@ fn parse_claude_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let ts_in_window = v
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|ts| ts.with_timezone(&Utc) >= cutoff)
-            .unwrap_or(false);
+        let upper_bound = Utc::now() + Duration::seconds(60);
+        let ts_in_window = ts_strictly_in_window(
+            v.get("timestamp").and_then(|x| x.as_str()),
+            cutoff,
+            upper_bound,
+        );
 
         let msg = v.get("message").unwrap_or(&v);
         if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
@@ -2639,8 +2655,8 @@ fn parse_claude_file_granular(
                     let tid = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
                     let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
                     if !name.is_empty() {
-                        // M14-12: Retain id->tool mapping even before cutoff so cross-boundary results attribute!
-                        if !tid.is_empty() && id_to_tool.len() < 4096 {
+                        // M15-07: Retire completed calls via `.remove()`, preventing map saturation in huge sessions!
+                        if !tid.is_empty() && id_to_tool.len() < 8192 {
                             id_to_tool.insert(tid.to_string(), name.to_string());
                         }
                         if ts_in_window && (tid.is_empty() || seen_tool_ids.insert(tid.to_string())) {
@@ -2648,14 +2664,16 @@ fn parse_claude_file_granular(
                             builder.record_tool("claude", name, tok, false, true);
                         }
                     }
-                } else if ctype == "tool_result" && ts_in_window {
+                } else if ctype == "tool_result" {
                     let tid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("");
-                    // M14-11: Deduplicate repeated tool_result records by tool_use_id!
-                    if !tid.is_empty() && seen_result_ids.insert(tid.to_string()) {
-                        if let Some(name) = id_to_tool.get(tid).cloned() {
-                            let tok = item.get("content").map(json_payload_tokens).unwrap_or(16);
-                            let is_err = item.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
-                            builder.record_tool("claude", &name, tok, is_err, false);
+                    if !tid.is_empty() {
+                        let mapped = id_to_tool.remove(tid);
+                        if ts_in_window && seen_result_ids.insert(tid.to_string()) {
+                            if let Some(name) = mapped {
+                                let tok = item.get("content").map(json_payload_tokens).unwrap_or(16);
+                                let is_err = item.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                                builder.record_tool("claude", &name, tok, is_err, false);
+                            }
                         }
                     }
                 }
@@ -2740,13 +2758,13 @@ fn parse_codex_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        // M14-12 + C14-L-02: Strict timestamp parsing (missing/unparseable timestamp is NOT assumed in-window!)
-        let ts_in_window = v
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc) >= cutoff)
-            .unwrap_or(false);
+        // M14-12 + H15-06: Strict bounded timestamp parsing (rejects missing/malformed/future timestamps!)
+        let upper_bound = Utc::now() + Duration::seconds(60);
+        let ts_in_window = ts_strictly_in_window(
+            v.get("timestamp").and_then(|x| x.as_str()),
+            cutoff,
+            upper_bound,
+        );
 
         let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
         if ptype == "thread_settings_applied" {
@@ -2763,7 +2781,7 @@ fn parse_codex_file_granular(
             let name = v.pointer("/payload/name").and_then(|x| x.as_str()).unwrap_or("");
             let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
             if !name.is_empty() {
-                if !cid.is_empty() && call_to_tool.len() < 4096 {
+                if !cid.is_empty() && call_to_tool.len() < 8192 {
                     call_to_tool.insert(cid.to_string(), name.to_string());
                 }
                 if ts_in_window && (cid.is_empty() || seen_calls.insert(cid.to_string())) {
@@ -2772,15 +2790,18 @@ fn parse_codex_file_granular(
                     builder.record_tool("codex", name, tok, false, true);
                 }
             }
-        } else if ts_in_window && (ptype == "function_call_output" || ptype == "custom_tool_call_output") {
+        } else if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
             let cid = v.pointer("/payload/call_id").and_then(|x| x.as_str()).unwrap_or("");
-            if !cid.is_empty() && seen_outputs.insert(cid.to_string()) {
-                if let Some(name) = call_to_tool.get(cid).cloned() {
-                    let out_v = v.pointer("/payload/output");
-                    let tok = out_v.map(json_payload_tokens).unwrap_or(16);
-                    let out_str = out_v.and_then(|x| x.as_str()).unwrap_or("");
-                    let is_err = codex_output_is_error(out_str);
-                    builder.record_tool("codex", &name, tok, is_err, false);
+            if !cid.is_empty() {
+                let mapped = call_to_tool.remove(cid);
+                if ts_in_window && seen_outputs.insert(cid.to_string()) {
+                    if let Some(name) = mapped {
+                        let out_v = v.pointer("/payload/output");
+                        let tok = out_v.map(json_payload_tokens).unwrap_or(16);
+                        let out_str = out_v.and_then(|x| x.as_str()).unwrap_or("");
+                        let is_err = codex_output_is_error(out_str);
+                        builder.record_tool("codex", &name, tok, is_err, false);
+                    }
                 }
             }
         } else if ptype == "token_count" {
@@ -2850,12 +2871,12 @@ fn parse_antigravity_file_granular(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let ts_in_window = v
-            .get("created_at")
-            .and_then(|x| x.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|ts| ts.with_timezone(&Utc) >= cutoff)
-            .unwrap_or(false);
+        let upper_bound = Utc::now() + Duration::seconds(60);
+        let ts_in_window = ts_strictly_in_window(
+            v.get("created_at").and_then(|x| x.as_str()),
+            cutoff,
+            upper_bound,
+        );
         if !ts_in_window {
             continue;
         }
@@ -2913,11 +2934,16 @@ fn parse_antigravity_file_granular(
             }
             pending_batch_len = pending_tools.len() as i64;
         } else if stype == "GENERIC" {
-            // M14-13: Only pair FIFO when step_index falls within the contiguous batch of the immediate PLANNER_RESPONSE!
-            let step_ok = match (last_planner_step, v.get("step_index").and_then(|x| x.as_i64())) {
-                (Some(ps), Some(gs)) => gs > ps && gs <= ps + pending_batch_len.max(1) + 2,
-                _ => true,
-            };
+            // M15-07: Strictly require BOTH planner & generic `step_index` (reject missing indexes!)
+            // and require `source == "MODEL"` within the exact contiguous tool-call batch!
+            let is_model_tool_step = v.get("source").and_then(|x| x.as_str()) == Some("MODEL");
+            let step_ok = is_model_tool_step
+                && match (last_planner_step, v.get("step_index").and_then(|x| x.as_i64())) {
+                    (Some(ps), Some(gs)) if pending_batch_len > 0 => {
+                        gs > ps && gs <= ps + pending_batch_len
+                    }
+                    _ => false,
+                };
             if step_ok {
                 if let Some(tool_name) = pending_tools.pop_front() {
                     let tok = v.get("content").map(json_payload_tokens).unwrap_or(16);
@@ -3054,15 +3080,16 @@ mod tests {
         .unwrap();
         parse_claude_file_granular(&cf, cutoff, &mut b).unwrap();
 
-        // 2. Antigravity file with call_mcp_tool + GENERIC result
+        // 2. Antigravity file with call_mcp_tool + step_index-correlated GENERIC results + orphan missing-index event
         let af = dir.join("agy_g.jsonl");
         std::fs::write(
             &af,
             format!(
-                "{{\"type\":\"USER_INPUT\",\"created_at\":\"{now}\",\"content\":\"Fix dashboard UI CSS modal\"}}\n\
-                 {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{now}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":3000,\"cache_read_tokens\":40000,\"output_tokens\":500,\"tool_calls\":[{{\"name\":\"call_mcp_tool\",\"args\":{{\"ServerName\":\"equinox\",\"ToolName\":\"equinox_get_context\"}}}},{{\"name\":\"read_file\",\"args\":{{\"Path\":\"a.ts\"}}}}]}}\n\
-                 {{\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n\
-                 {{\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n",
+                "{{\"step_index\":1,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"created_at\":\"{now}\",\"content\":\"Fix dashboard UI CSS modal\"}}\n\
+                 {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{now}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":3000,\"cache_read_tokens\":40000,\"output_tokens\":500,\"tool_calls\":[{{\"name\":\"call_mcp_tool\",\"args\":{{\"ServerName\":\"equinox\",\"ToolName\":\"equinox_get_context\"}}}},{{\"name\":\"read_file\",\"args\":{{\"Path\":\"a.ts\"}}}}]}}\n\
+                 {{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n\
+                 {{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"DONE\",\"content\":\"{}\"}}\n\
+                 {{\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"created_at\":\"{now}\",\"status\":\"ERROR\",\"content\":\"unrelated system event without step_index\"}}\n",
                 "y".repeat(800),
                 "z".repeat(1200)
             ),
@@ -3079,10 +3106,28 @@ mod tests {
             .find(|r| r.qualified == "equinox/equinox_get_context")
             .expect("equinox MCP tool aggregated across providers");
         assert_eq!(eq_mcp.calls, 2);
+        assert_eq!(eq_mcp.errors, 0, "Orphan system GENERIC must not attribute as tool error");
         assert_eq!(eq_mcp.providers, vec!["claude".to_string(), "gemini".to_string()]);
         assert!(rep.work_types.iter().any(|w| w.kind == "review_audit"));
         assert!(rep.work_types.iter().any(|w| w.kind == "debugging"));
         assert!(!rep.top_sinks.is_empty());
+
+        // H15-06: Codex counter reset preserves pre-reset + post-reset consumption & rejects missing/future timestamps!
+        let future = (Utc::now() + Duration::hours(2)).to_rfc3339();
+        let cxf = dir.join("codex_reset.jsonl");
+        std::fs::write(
+            &cxf,
+            format!(
+                "{{\"timestamp\":\"{now}\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":500,\"cached_input_tokens\":100,\"output_tokens\":50}}}}}}}}\n\
+                 {{\"timestamp\":\"{now}\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":25}}}}}}}}\n\
+                 {{\"timestamp\":\"{future}\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":99999,\"cached_input_tokens\":0,\"output_tokens\":9999}}}}}}}}\n\
+                 {{\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":88888,\"cached_input_tokens\":0,\"output_tokens\":8888}}}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        let (xi, _xcw, xcr, xo, _) = parse_codex_file_usage(&cxf, cutoff).unwrap();
+        // Pre-reset fresh_in=400, cr=100, out=50 + post-reset fresh_in=150, cr=50, out=25 => (550, 150, 75)
+        assert_eq!((xi, xcr, xo), (550, 150, 75));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

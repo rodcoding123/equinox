@@ -471,21 +471,23 @@ export function buildNeeds(
   }
 
   // Rank 4: Weekly use >= 90% on an AI currently working (ONLY when measured or user-synced — NEVER on uncalibrated estimates!)
+  // M15-09: Resolve percentage, provenance, and reset atomically from ONE record (coordinator preferred, topology fallback)
+  // so a stale topology estimate % can NEVER be paired with a fresh coordinator `synced` badge!
   if (!nextRec.unavailable) {
     for (const pn of topology?.providers ?? []) {
       if (pn.provider !== 'claude' && pn.provider !== 'codex' && pn.provider !== 'gemini') continue;
-      const src =
-        adaptive?.weekly_coordinator?.providers.find((x) => x.provider === pn.provider)?.data_source ??
-        pn.weekly_data_source ??
-        'estimated_api';
+      const coordProv = adaptive?.weekly_coordinator?.providers.find((x) => x.provider === pn.provider);
+      const src = coordProv ? coordProv.data_source : (pn.weekly_data_source ?? 'estimated_api');
       if (src === 'estimated_api') continue;
-      const pct = Math.round(pn.weekly_used_pct ?? 0);
+      const pct = Math.round(coordProv ? coordProv.weekly_used_pct : (pn.weekly_used_pct ?? 0));
       if (pct >= 90 && pn.active_count > 0 && pn.provider !== nextRec.provider) {
         const aiLabel = providerName(pn.provider, locale);
         const id = `quota:${pn.provider}`;
         if (seen.has(id)) continue;
         seen.add(id);
-        const resetTxt = pn.reset_countdown_pt || pn.reset_day_label_pt || t('esta semana', 'this week');
+        const resetTxt =
+          (coordProv ? coordProv.reset_countdown_pt || coordProv.reset_day_label_pt : pn.reset_countdown_pt || pn.reset_day_label_pt) ||
+          t('esta semana', 'this week');
         const srcWord =
           src === 'live_telemetry'
             ? t('medido', 'measured')
@@ -653,7 +655,7 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
       i++;
       continue;
     }
-    if (ch === ';' || ch === '|') {
+    if (ch === ';' || ch === '|' || ch === '&') {
       if (cur.trim()) out.push({ seg: cur.trim(), opBefore });
       cur = '';
       opBefore = ch;
@@ -665,12 +667,13 @@ function splitShellCommands(raw: string): Array<{ seg: string; opBefore: string 
   return out;
 }
 
-function isAlwaysFalseNoop(seg: string): boolean {
+function isShortCircuitControlNoop(seg: string): boolean {
   const s = seg
     .trim()
     .toLowerCase()
     .replace(/^(?:env\s+)?(?:[a-z_][a-z0-9_]*=\S+\s+)*/i, '');
-  return /^(?:false\b|exit\s+[1-9]\d*(?:\s|$))/.test(s);
+  // M15-08: Reject `false`, `exit`, `exit 0`, `exit N`, `return` which can skip or mask subsequent `&&` commands!
+  return /^(?:false\b|exit(?:\s+\d+)?(?:\s|$)|return(?:\s+\d+)?(?:\s|$))/.test(s);
 }
 
 function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
@@ -679,9 +682,14 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
     .replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/, '');
   const s = trimmed.toLowerCase();
   if (!s) return 'none';
-  if (/^(?:echo|printf|true|false|:|exit|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
-  // Preserve case for `-V` (version) so verbose `pytest -v` still counts as `'tests'`!
-  if (/(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--collect-only)(?:\s|$)/.test(trimmed)) {
+  if (/^(?:echo|printf|true|false|:|exit|return|cd|pwd|ls|dir|type|cat)\b/.test(s)) return 'custom';
+  // Preserve case for `-V` (version) so verbose `pytest -v` still counts as `'tests'`;
+  // M15-08: reject collection-only / dry-run flags (`--co`, `--collect-only`, `--listTests`, `--list-tests`)!
+  if (
+    /(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--list|--listTests|--list-tests|--collect-only|--co)(?:\s|$)/.test(
+      trimmed
+    )
+  ) {
     return 'custom';
   }
   if (/^git\s+diff\b.*--check\b/.test(s)) return 'whitespace';
@@ -716,13 +724,17 @@ function classifySingleVerifySegment(seg: string): VerifyStrengthKind {
 export function verifyStrength(verifyCmd: string | null | undefined): VerifyStrengthKind {
   const raw = (verifyCmd || '').trim();
   if (!raw) return 'none';
+  // M15-08: Reject subshell/background/redirection control constructs (`&`, `|`, `||`, `;`, newlines)
+  if (/[\r\n]/.test(raw)) return 'custom';
   const tokens = splitShellCommands(raw);
-  // M14-04: Any pipeline (`|`), fallback (`||`), or `;`-separated chain can mask earlier exit codes ->
-  // conservatively classify ONLY strict `&&`-chained sequences as strong test/build verification!
-  if (tokens.some((tok) => tok.opBefore === '|' || tok.opBefore === '||' || tok.opBefore === ';')) {
+  if (
+    tokens.some(
+      (tok) => tok.opBefore === '|' || tok.opBefore === '||' || tok.opBefore === ';' || tok.opBefore === '&'
+    )
+  ) {
     return 'custom';
   }
-  if (tokens.some((tok) => isAlwaysFalseNoop(tok.seg))) {
+  if (tokens.some((tok) => isShortCircuitControlNoop(tok.seg))) {
     return 'custom';
   }
   const rank: Record<VerifyStrengthKind, number> = {

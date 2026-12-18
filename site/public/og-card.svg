@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <linearGradient id="bg-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7f5f0"/>
+      <stop offset="100%" stop-color="#ede9df"/>
+    </linearGradient>
+    <linearGradient id="bg-right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111214"/>
+      <stop offset="100%" stop-color="#090a0c"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="600" height="630" fill="url(#bg-left)"/>
+  <rect x="600" y="0" width="600" height="630" fill="url(#bg-right)"/>
+  <line x1="600" y1="0" x2="600" y2="630" stroke="#7d7a72" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="104" cy="96" r="22" fill="none" stroke="#111214" stroke-width="3"/>
+  <path d="M104 74a22 22 0 0 0 0 44z" fill="#111214"/>
+  <text x="142" y="106" font-family="Georgia, serif" font-size="30" font-weight="600" fill="#111214">Equinox</text>
+  <text x="82" y="255" font-family="Georgia, serif" font-size="78" font-weight="500" fill="#111214">Three AIs.</text>
+  <text x="82" y="345" font-family="Georgia, serif" font-size="78" font-weight="500" fill="#111214">One memory.</text>
+  <text x="82" y="425" font-family="sans-serif" font-size="24" fill="#4c4a45">Shared context, file leases, and handoffs</text>
+  <text x="82" y="460" font-family="sans-serif" font-size="24" fill="#4c4a45">for Claude Code, Codex, and Gemini.</text>
+  <text x="82" y="545" font-family="monospace" font-size="18" fill="#6b675e">127.0.0.1:7420 · 18 MB Rust · MIT Source</text>
+  <text x="664" y="106" font-family="monospace" font-size="18" fill="#8b949e">LOCALHOST-ONLY DAEMON</text>
+  <rect x="664" y="160" width="472" height="312" rx="14" fill="#17191d" stroke="#2c3038" stroke-width="1.5"/>
+  <text x="694" y="216" font-family="monospace" font-size="22" fill="#e6edf3">Claude Code  ──┐</text>
+  <text x="694" y="266" font-family="monospace" font-size="22" fill="#e6edf3">Codex CLI    ──┼─▶ Equinox Hub</text>
+  <text x="694" y="316" font-family="monospace" font-size="22" fill="#e6edf3">Gemini       ──┘      │</text>
+  <text x="694" y="366" font-family="monospace" font-size="22" fill="#7ee787">Local GPU ($0) ◀──────┘</text>
+  <text x="694" y="432" font-family="monospace" font-size="17" fill="#8b949e">Zero accounts · Zero telemetry · Verified diffs</text>
+  <text x="664" y="545" font-family="monospace" font-size="18" fill="#8b949e">https://equinox.outfight.studio</text>
+</svg>

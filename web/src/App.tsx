@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdaptiveDashboard,
   AgoraSnapshot,
   api,
   getRemoteToken,
@@ -57,18 +58,26 @@ export interface CoordinateIntent {
   filesPreview?: string;
 }
 
-class ViewErrorBoundary extends Component<{ children: ReactNode; onReset?: () => void }, { hasError: boolean }> {
+class ViewErrorBoundary extends Component<
+  { children: ReactNode; locale: 'pt' | 'en'; onReset?: () => void },
+  { hasError: boolean }
+> {
   state = { hasError: false };
   static getDerivedStateFromError() {
     return { hasError: true };
   }
   render() {
     if (this.state.hasError) {
+      const isEn = this.props.locale === 'en';
       return (
         <div className="st-panel-pad" style={{ textAlign: 'center', padding: '40px 20px' }}>
-          <div style={{ fontSize: 15, fontWeight: 600 }}>Something went wrong loading this view.</div>
+          <div style={{ fontSize: 15, fontWeight: 600 }}>
+            {isEn ? 'Something went wrong loading this view.' : 'Algo deu errado ao carregar esta tela.'}
+          </div>
           <div style={{ fontSize: 13, color: 'var(--eq-ink-3)', marginTop: 6 }}>
-            Reload to continue safely — your daemon and data were not affected.
+            {isEn
+              ? 'Reload to continue safely — your daemon and data were not affected.'
+              : 'Recarregue para continuar com segurança — seu daemon e dados não foram afetados.'}
           </div>
           <button
             type="button"
@@ -79,7 +88,7 @@ class ViewErrorBoundary extends Component<{ children: ReactNode; onReset?: () =>
               this.props.onReset?.();
             }}
           >
-            Reload view
+            {isEn ? 'Reload view' : 'Recarregar tela'}
           </button>
         </div>
       );
@@ -115,18 +124,22 @@ export default function App() {
   const [qrCopied, setQrCopied] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
   const [coordIntent, setCoordIntent] = useState<CoordinateIntent | null>(null);
+  const clearCoordIntent = useCallback(() => setCoordIntent(null), []);
+  const clearRequestedDrawer = useCallback(() => setRequestedHealthDrawer(null), []);
 
   // Non-modal topbar `[⋯]` menu (no inert lock; Escape/Tab/outside click close; Arrow keys rove)
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // Urgent needs count synced with `buildNeeds()` so Now-tab amber dot matches Now hero
+  // Urgent needs count synced with `buildNeeds()` so Now-tab amber dot matches Now hero (C15-CL-M01)
   const [urgentNeedsCount, setUrgentNeedsCount] = useState<number>(() => {
     const ag = getCached<AgoraSnapshot>('agora');
     const tp = getCached<LiveTopologySnapshot>('topology');
-    const rec = nextAi(tp, getCached<SetupStatus>('setup:status'), ag);
-    return buildNeeds(ag, tp, rec, locale).urgentCount;
+    const st = getCached<SetupStatus>('setup:status');
+    const ad = getCached<AdaptiveDashboard>('adaptive');
+    const rec = nextAi(tp, st, ag, ad);
+    return buildNeeds(ag, tp, rec, locale, ad, st).urgentCount;
   });
 
   useEffect(() => {
@@ -138,13 +151,14 @@ export default function App() {
     return () => window.removeEventListener('equinox:needs-count', onNeeds);
   }, []);
 
-  // Recompute urgent needs count whenever cache refreshes
+  // Recompute urgent needs count whenever cache refreshes (C15-CL-M01: include adaptive + setup!)
   useEffect(() => {
     const ag = getCached<AgoraSnapshot>('agora');
     const tp = getCached<LiveTopologySnapshot>('topology');
+    const ad = getCached<AdaptiveDashboard>('adaptive');
     if (ag) {
-      const rec = nextAi(tp, setup, ag);
-      setUrgentNeedsCount(buildNeeds(ag, tp, rec, locale).urgentCount);
+      const rec = nextAi(tp, setup, ag, ad);
+      setUrgentNeedsCount(buildNeeds(ag, tp, rec, locale, ad, setup).urgentCount);
     }
   }, [refreshTick, setup, locale, tab]);
 
@@ -671,7 +685,7 @@ export default function App() {
       <main className="st-main">
         {tab === 'now' &&
           (overview && setup ? (
-            <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+            <ViewErrorBoundary locale={locale} onReset={() => setRefreshTick((n) => n + 1)}>
               <NowView
                 overview={overview}
                 setup={setup}
@@ -696,7 +710,7 @@ export default function App() {
           ))}
 
         {tab === 'flow' && (
-          <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+          <ViewErrorBoundary locale={locale} onReset={() => setRefreshTick((n) => n + 1)}>
             <Suspense
               fallback={
                 <div className="eq-skeleton-stack">
@@ -708,7 +722,7 @@ export default function App() {
               <FlowView
                 refreshTick={refreshTick}
                 coordIntent={coordIntent}
-                onClearCoordIntent={() => setCoordIntent(null)}
+                onClearCoordIntent={clearCoordIntent}
                 onRefresh={() => setRefreshTick((n) => n + 1)}
                 onToast={showToast}
               />
@@ -717,7 +731,7 @@ export default function App() {
         )}
 
         {tab === 'health' && (
-          <ViewErrorBoundary onReset={() => setRefreshTick((n) => n + 1)}>
+          <ViewErrorBoundary locale={locale} onReset={() => setRefreshTick((n) => n + 1)}>
             <Suspense
               fallback={
                 <div className="eq-skeleton-stack">
@@ -731,7 +745,7 @@ export default function App() {
                 refreshTick={refreshTick}
                 setup={setup}
                 requestedDrawer={requestedHealthDrawer}
-                onClearRequestedDrawer={() => setRequestedHealthDrawer(null)}
+                onClearRequestedDrawer={clearRequestedDrawer}
                 onToast={showToast}
               />
             </Suspense>
@@ -811,11 +825,17 @@ export default function App() {
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <button
                         className="eq-btn soft sm"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(qrStatus.pair_url || qrStatus.preferred_url);
-                          setQrCopied(true);
-                          showToast(t('Link de pareamento copiado.', 'Pairing link copied.'));
-                          setTimeout(() => setQrCopied(false), 2000);
+                        onClick={async () => {
+                          try {
+                            const urlToCopy = qrStatus.pair_url || qrStatus.preferred_url;
+                            if (!urlToCopy || !navigator.clipboard?.writeText) throw new Error('blocked');
+                            await navigator.clipboard.writeText(urlToCopy);
+                            setQrCopied(true);
+                            showToast(t('Link de pareamento copiado.', 'Pairing link copied.'));
+                            setTimeout(() => setQrCopied(false), 2000);
+                          } catch {
+                            showToast(t('Não foi possível copiar o link.', 'Could not copy pairing link.'));
+                          }
                         }}
                       >
                         {qrCopied ? <Check size={12} /> : <Copy size={12} />}

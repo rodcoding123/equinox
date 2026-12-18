@@ -1045,6 +1045,7 @@ Rules:
 
     let mut finished_summary: Option<String> = None;
     let mut last_verify_passed: Option<bool> = None;
+    let mut last_optional_verify_passed: Option<bool> = None;
     let mut last_verify_output: Option<String> = None;
     let mut last_verified_patch_sha: Option<String> = None;
     let mut in_place_verify_digest: Option<String> = None;
@@ -1176,6 +1177,9 @@ Rules:
         if resp.tool_calls.is_empty() {
             let trimmed = resp.content.trim();
             let lower = trimmed.to_ascii_lowercase();
+            let is_repeat_loop = is_degenerate_repetition(trimmed);
+            let verify_currently_failing =
+                last_verify_passed == Some(false) || last_optional_verify_passed == Some(false);
             let looks_mid_task = !trimmed.is_empty()
                 && trimmed.len() < 260
                 && (trimmed.ends_with(':')
@@ -1185,12 +1189,36 @@ Rules:
                     || lower.starts_with("let me ")
                     || lower.starts_with("agora vou"));
             let unverified_edits = edited_since_verify && wo.verify_cmd.is_some();
+            let rem_secs_turn = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
 
-            // Recovery 1: Local model (e.g. granite4/qwen) produced an empty turn or dropped a malformed
-            // JSON tool call (eval_count > 0, content == "", tool_calls == []) before touching ANY file!
-            if touched_files.is_empty() && nudged_empty_turn_count < 2 && step < wo.max_steps {
+            // Recovery 1: Empty/no-tool turn before editing OR degenerate repetition loop OR prose-only turn while verification is failing!
+            let needs_tool_recovery = touched_files.is_empty() || is_repeat_loop || verify_currently_failing;
+            if needs_tool_recovery
+                && nudged_empty_turn_count < 2
+                && step < wo.max_steps
+                && rem_secs_turn >= 18
+            {
                 nudged_empty_turn_count += 1;
-                let nudge_msg = if trimmed.is_empty() {
+                let nudge_msg = if is_repeat_loop {
+                    let err_tail = last_verify_output
+                        .as_deref()
+                        .map(|o| truncate(o.trim(), 450))
+                        .unwrap_or_default();
+                    format!(
+                        "Your previous reply got stuck repeating thoughts without emitting a tool call. STOP writing THOUGHT prose. Call `read_file` or `write_file`/`patch_file` RIGHT NOW to fix {}, then call `run_verify`.{}",
+                        files_hint_str,
+                        if err_tail.is_empty() { String::new() } else { format!("\nLast verify output:\n{err_tail}") }
+                    )
+                } else if verify_currently_failing {
+                    let err_tail = last_verify_output
+                        .as_deref()
+                        .map(|o| truncate(o.trim(), 450))
+                        .unwrap_or_else(|| "Verification failed.".to_string());
+                    format!(
+                        "Verification is still failing and you emitted no tool call. Emit a `patch_file`, `replace_lines`, or `write_file` tool call NOW to fix {}, then call `run_verify`.\nLast verify output:\n{err_tail}",
+                        files_hint_str
+                    )
+                } else if trimmed.is_empty() {
                     format!(
                         "Your previous turn produced no valid tool call (likely malformed JSON escaping inside write_file/replace_lines/patch_file arguments). Retry now: invoke `replace_lines`, `write_file`, or `patch_file` with strictly valid JSON escaping (use \\n for newlines and \\\" for quotes) for target: {}.",
                         files_hint_str
@@ -1201,10 +1229,16 @@ Rules:
                         files_hint_str
                     )
                 };
-                if !trimmed.is_empty() {
+                // Never feed 16KB degenerate repetition spam back into context (it reinforces the loop!)
+                if !trimmed.is_empty() && !is_repeat_loop {
                     messages.push(json!({
                         "role": "assistant",
-                        "content": resp.content
+                        "content": truncate(trimmed, 400)
+                    }));
+                } else if is_repeat_loop {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": "[previous repetitive response omitted]"
                     }));
                 }
                 messages.push(json!({
@@ -1215,23 +1249,19 @@ Rules:
                     &wo.id,
                     step,
                     "guard",
-                    Some("empty_turn_retry"),
-                    "Recovered empty/no-tool turn",
-                    if trimmed.is_empty() {
-                        "Model emitted empty/unparsed tool turn (0 files touched) — nudged to retry with strict JSON escaping."
-                    } else {
-                        "Model replied in prose without tool calls (0 files touched) — nudged to invoke write_file/patch_file."
-                    },
+                    Some(if is_repeat_loop { "repetition_loop_recovery" } else { "empty_turn_retry" }),
+                    if is_repeat_loop { "Broke local model repetition loop" } else { "Recovered empty/no-tool turn" },
+                    &truncate(&nudge_msg, 320),
                     t0.elapsed().as_millis() as i64,
                 );
                 continue;
             }
 
-            if !nudged_premature_stop && step < wo.max_steps && (looks_mid_task || unverified_edits) {
+            if !nudged_premature_stop && step < wo.max_steps && rem_secs_turn >= 18 && (looks_mid_task || unverified_edits) {
                 nudged_premature_stop = true;
                 messages.push(json!({
                     "role": "assistant",
-                    "content": resp.content
+                    "content": truncate(trimmed, 400)
                 }));
                 messages.push(json!({
                     "role": "user",
@@ -1240,11 +1270,11 @@ Rules:
                 continue;
             }
 
-            // Model replied with plain text (no tool calls) — treat as final summary
+            // Model replied with plain text (no tool calls) — treat as final summary (sanitized!)
             let summary = if trimmed.is_empty() {
                 "Local worker ended turn without tool calls.".to_string()
             } else {
-                resp.content.clone()
+                sanitize_worker_summary(trimmed)
             };
             let _ = db.add_work_order_step(
                 &wo.id,
@@ -1352,13 +1382,21 @@ Rules:
                     } else {
                         None
                     };
+                    // H15-02: Capture pre-verification digest for in-place mode as well so mid-verify mutation is caught!
+                    let pre_in_place = if is_official && wo.worktree_path.is_none() {
+                        compute_touched_files_digest(&workspace_dir, &touched_files)
+                    } else {
+                        None
+                    };
+                    let rem_exec = hard_deadline.saturating_duration_since(Instant::now());
                     let ws = workspace_dir.clone();
                     let rr = effective_repo_root.clone();
                     let tname = tc.name.clone();
                     let targs = tc.arguments.clone();
                     let vcmd = wo.verify_cmd.clone();
+                    // H15-01: Propagate exact remaining SLA deadline into the verification subprocess!
                     let (mut v_ok, mut v_out) = tokio::task::spawn_blocking(move || {
-                        execute_worker_tool(&ws, &rr, &tname, &targs, vcmd.as_deref())
+                        execute_worker_tool_with_deadline(&ws, &rr, &tname, &targs, vcmd.as_deref(), rem_exec)
                     })
                     .await
                     .unwrap_or_else(|e| (false, format!("verify thread join error: {e}")));
@@ -1384,6 +1422,16 @@ Rules:
                                     v_out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{v_out}");
                                 }
                             }
+                        } else {
+                            let post_in_place = compute_touched_files_digest(&workspace_dir, &touched_files);
+                            if pre_in_place.is_none() || post_in_place != pre_in_place {
+                                v_ok = false;
+                                v_out = format!(
+                                    "TOCTOU rejeitado: os arquivos alterados in-place mudaram durante a verificação (pre != post).\n{v_out}"
+                                );
+                            } else {
+                                certified_sha = post_in_place;
+                            }
                         }
                     }
                     (v_ok, v_out, if is_official { certified_sha } else { None })
@@ -1405,6 +1453,7 @@ Rules:
             if matches!(tc.name.as_str(), "write_file" | "patch_file" | "replace_lines") && ok {
                 edited_since_verify = true;
                 last_verified_patch_sha = None;
+                in_place_verify_digest = None;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
                     let clean = p.trim().replace('\\', "/");
                     if !clean.is_empty() {
@@ -1427,20 +1476,24 @@ Rules:
                 };
                 if is_official {
                     last_verify_passed = Some(ok);
+                    last_optional_verify_passed = None;
                     last_verify_output = Some(output.clone());
-                    last_verified_patch_sha = if ok { official_verify_sha } else { None };
+                    last_verified_patch_sha = if ok && wo.worktree_path.is_some() {
+                        official_verify_sha.clone()
+                    } else {
+                        None
+                    };
                     in_place_verify_digest = if ok && wo.worktree_path.is_none() {
-                        compute_touched_files_digest(&workspace_dir, &touched_files)
+                        official_verify_sha
                     } else {
                         None
                     };
                     edited_since_verify = false;
                     // Cycle 15: Auto-finish immediately when official verification PASSES and all hinted files are touched!
-                    // Eliminates an unnecessary extra LLM turn (and prevents post-pass hallucinations).
                     if ok && !touched_files.is_empty() {
                         let (missing_all, missing_tests) =
                             missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
-                        if missing_all.is_empty() && missing_tests.is_empty() {
+                        if !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests) {
                             finished_summary = Some(format!(
                                 "Edited {} and passed official verification.",
                                 touched_files.iter().cloned().collect::<Vec<_>>().join(", ")
@@ -1448,20 +1501,23 @@ Rules:
                             stop_loop = true;
                         }
                     }
-                } else if !ok {
-                    // H14-03: Never hide a failed optional/model-requested verification behind a clean success!
-                    last_verify_passed = Some(false);
+                } else {
+                    // M15-04: Track optional/model-requested verification independently so a subsequent
+                    // passing retry clears the prior optional failure WITHOUT forging an official certificate!
+                    last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
-                    last_verified_patch_sha = None;
-                    in_place_verify_digest = None;
+                    if !ok {
+                        last_verified_patch_sha = None;
+                        in_place_verify_digest = None;
+                    }
                 }
             }
             if tc.name == "finish" {
                 let (missing_all, missing_tests) =
                     missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
-                let incomplete_on_finish = !missing_tests.is_empty()
-                    || (wo.files_hint.len() <= 3 && !missing_all.is_empty())
-                    || (wo.files_hint.len() > 3 && missing_all.len() * 2 > wo.files_hint.len());
+                // M15-05: Use ONE unified completeness predicate across mid-loop and final gates!
+                let incomplete_on_finish =
+                    files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests);
                 let rem_secs = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
                 if incomplete_on_finish && nudged_completeness_count < 2 && step < wo.max_steps && rem_secs >= 20 {
                     nudged_completeness_count += 1;
@@ -1485,9 +1541,10 @@ Rules:
                     }));
                     continue;
                 }
-                // Cycle 15 Self-Repair Gate: Small local coders often give up on the first failing test with 10+ steps
-                // remaining. Reject premature finish up to 2 times so the model actually repairs the bug and re-verifies!
-                if last_verify_passed == Some(false)
+                // Cycle 15 Self-Repair Gate: Reject premature finish while verification is failing (official or optional)
+                let verify_failed =
+                    last_verify_passed == Some(false) || last_optional_verify_passed == Some(false);
+                if verify_failed
                     && nudged_verify_repair_count < 2
                     && step < wo.max_steps
                     && rem_secs >= 20
@@ -1527,8 +1584,8 @@ Rules:
                     .arguments
                     .get("summary")
                     .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| Some(output.clone()));
+                    .map(sanitize_worker_summary)
+                    .or_else(|| Some(sanitize_worker_summary(&output)));
                 stop_loop = true;
             }
 
@@ -1602,57 +1659,102 @@ Rules:
     }
 
     // Final verification gate if verify_cmd exists and edits happened since last official run
+    // H15-01 + H15-02: Bound BOTH the lock wait and verify execution by `hard_deadline`, and certify pre==post in BOTH worktree & in-place modes!
     if wo.error.is_none() {
         if let Some(vcmd) = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             if last_verify_passed.is_none() || edited_since_verify {
-                let _vguard = verify_gate().lock().await;
-                let pre_sha = wo
-                    .worktree_path
-                    .as_deref()
-                    .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
-                    .map(|b| sha256_bytes(&b));
-                let vt0 = Instant::now();
-                let (mut ok, mut out) =
-                    run_shell_in_dir_with_repo(&workspace_dir, Some(&effective_repo_root), vcmd);
-                let mut certified_sha: Option<String> = None;
-                if ok {
-                    if let Some(wt_str) = wo.worktree_path.as_deref() {
-                        match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
-                            Ok(post_bytes) => {
-                                let post_sha = sha256_bytes(&post_bytes);
-                                if pre_sha.as_deref() != Some(post_sha.as_str()) {
+                let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
+                if rem_lock.is_zero() {
+                    last_verify_passed = Some(false);
+                    last_verify_output = Some("SLA local atingido antes da verificação final.".to_string());
+                    last_verified_patch_sha = None;
+                    in_place_verify_digest = None;
+                } else if let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await {
+                    let pre_sha = wo
+                        .worktree_path
+                        .as_deref()
+                        .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
+                        .map(|b| sha256_bytes(&b));
+                    let pre_in_place = if wo.worktree_path.is_none() {
+                        compute_touched_files_digest(&workspace_dir, &touched_files)
+                    } else {
+                        None
+                    };
+                    let vt0 = Instant::now();
+                    let rem_exec = hard_deadline.saturating_duration_since(Instant::now());
+                    let ws_f = workspace_dir.clone();
+                    let rr_f = effective_repo_root.clone();
+                    let vcmd_owned = vcmd.to_string();
+                    let (mut ok, mut out) = tokio::task::spawn_blocking(move || {
+                        run_shell_in_dir_with_deadline(&ws_f, Some(&rr_f), &vcmd_owned, rem_exec)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (false, format!("final verify join error: {e}")));
+                    let mut certified_sha: Option<String> = None;
+                    let mut certified_in_place: Option<String> = None;
+                    if ok {
+                        if let Some(wt_str) = wo.worktree_path.as_deref() {
+                            match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                                Ok(post_bytes) => {
+                                    let post_sha = sha256_bytes(&post_bytes);
+                                    if pre_sha.as_deref() != Some(post_sha.as_str()) {
+                                        ok = false;
+                                        out = format!(
+                                            "TOCTOU rejeitado: a worktree mudou durante a verificação final (pre != post).\n{out}"
+                                        );
+                                    } else if !post_bytes.is_empty() {
+                                        certified_sha = Some(post_sha);
+                                    }
+                                }
+                                Err(e) => {
                                     ok = false;
-                                    out = format!(
-                                        "TOCTOU rejeitado: a worktree mudou durante a verificação final (pre != post).\n{out}"
-                                    );
-                                } else if !post_bytes.is_empty() {
-                                    certified_sha = Some(post_sha);
+                                    out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{out}");
                                 }
                             }
-                            Err(e) => {
+                        } else {
+                            let post_in_place = compute_touched_files_digest(&workspace_dir, &touched_files);
+                            if pre_in_place.is_none() || post_in_place != pre_in_place {
                                 ok = false;
-                                out = format!("Falha ao capturar snapshot verificável da worktree: {e}\n{out}");
+                                out = format!(
+                                    "TOCTOU rejeitado: os arquivos in-place mudaram durante a verificação final (pre != post).\n{out}"
+                                );
+                            } else {
+                                certified_in_place = post_in_place;
                             }
                         }
                     }
+                    last_verify_passed = Some(ok);
+                    last_verify_output = Some(out.clone());
+                    last_verified_patch_sha = if ok { certified_sha } else { None };
+                    in_place_verify_digest = if ok { certified_in_place } else { None };
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        wo.steps_taken + 1,
+                        "verifier",
+                        Some("final_verify"),
+                        vcmd,
+                        &truncate(&out, 800),
+                        vt0.elapsed().as_millis() as i64,
+                    );
+                } else {
+                    last_verify_passed = Some(false);
+                    last_verify_output = Some("SLA local atingido aguardando fila da verificação final.".to_string());
+                    last_verified_patch_sha = None;
+                    in_place_verify_digest = None;
                 }
-                last_verify_passed = Some(ok);
-                last_verify_output = Some(out.clone());
-                last_verified_patch_sha = if ok { certified_sha } else { None };
-                let _ = db.add_work_order_step(
-                    &wo.id,
-                    wo.steps_taken + 1,
-                    "verifier",
-                    Some("final_verify"),
-                    vcmd,
-                    &truncate(&out, 800),
-                    vt0.elapsed().as_millis() as i64,
-                );
             }
         }
     }
 
-    wo.verify_passed = last_verify_passed;
+    // M15-04: Official `last_verify_passed` is authoritative; a failed optional verify blocks clean
+    // success, while a passing optional verify clears the failure without forging `Some(true)`.
+    wo.verify_passed = last_verify_passed.or_else(|| {
+        if last_optional_verify_passed == Some(false) {
+            Some(false)
+        } else {
+            None
+        }
+    });
     wo.verify_output = last_verify_output;
 
     if is_git {
@@ -1693,8 +1795,9 @@ Rules:
         let expected_edits = !wo.files_hint.is_empty();
         let (missing_all, missing_tests) =
             missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, diff_str);
-        let severe_incomplete = !missing_tests.is_empty()
-            || (wo.files_hint.len() >= 2 && missing_all.len() * 2 > wo.files_hint.len());
+        // M15-05: Identical completeness predicate to the mid-loop finish gate!
+        let severe_incomplete =
+            files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests);
 
         if expected_edits && touched_files.is_empty() && diff_empty {
             wo.status = "failed".to_string();
@@ -1762,8 +1865,8 @@ Rules:
         }
     }
 
-    // H1: Confirm the live worktree diff STILL matches the exact SHA-256 captured DURING verification (zero post-verify TOCTOU!).
-    // Any missing certificate OR recapture failure MUST invalidate `succeeded` / `verify_passed` so unapplicable patches earn $0!
+    // H15-02: Confirm final live state STILL matches the exact pre==post SHA-256 captured DURING verification
+    // for BOTH worktree AND in-place execution modes (zero post-verify TOCTOU!).
     if wo.status == "succeeded" && wo.verify_passed == Some(true) {
         if let Some(ref wt_str) = wo.worktree_path {
             match (last_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
@@ -1797,7 +1900,35 @@ Rules:
                     );
                 }
             }
+        } else if wo.verify_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            let live_digest = compute_touched_files_digest(&workspace_dir, &touched_files);
+            match (in_place_verify_digest.as_deref(), live_digest.as_deref()) {
+                (Some(certified), Some(live)) if certified == live => {
+                    wo.verified_patch_sha256 = Some(certified.to_string());
+                }
+                (Some(_), _) => {
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
+                    wo.verified_patch_sha256 = None;
+                    wo.error = Some(
+                        "TOCTOU bloqueado: arquivos alterados in-place mudaram entre a verificação e o fechamento do Work Order."
+                            .to_string(),
+                    );
+                }
+                (None, _) => {
+                    wo.status = "failed".to_string();
+                    wo.verify_passed = Some(false);
+                    wo.verified_patch_sha256 = None;
+                    wo.error = Some(
+                        "Work Order in-place sem certificado de verificação — re-verifique antes de considerar concluído."
+                            .to_string(),
+                    );
+                }
+            }
         }
+    }
+    if let Some(ref s) = wo.summary {
+        wo.summary = Some(sanitize_worker_summary(s));
     }
 
     // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
@@ -2992,6 +3123,24 @@ fn execute_worker_tool(
     args: &Value,
     default_verify_cmd: Option<&str>,
 ) -> (bool, String) {
+    execute_worker_tool_with_deadline(
+        workspace,
+        repo_root,
+        name,
+        args,
+        default_verify_cmd,
+        Duration::from_secs(90),
+    )
+}
+
+fn execute_worker_tool_with_deadline(
+    workspace: &Path,
+    repo_root: &Path,
+    name: &str,
+    args: &Value,
+    default_verify_cmd: Option<&str>,
+    max_verify_timeout: Duration,
+) -> (bool, String) {
     match name {
         "list_files" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -3263,8 +3412,12 @@ fn execute_worker_tool(
                         "Override rejected: configured verify_cmd is `{expected}`. Omit `command` to run official verification."
                     ),
                 ),
-                (Some(expected), _) => run_shell_in_dir_with_repo(workspace, Some(repo_root), expected),
-                (None, Some(ov)) => run_shell_in_dir_with_repo(workspace, Some(repo_root), ov),
+                (Some(expected), _) => {
+                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), expected, max_verify_timeout)
+                }
+                (None, Some(ov)) => {
+                    run_shell_in_dir_with_deadline(workspace, Some(repo_root), ov, max_verify_timeout)
+                }
                 (None, None) => (false, "No verification command configured".to_string()),
             }
         }
@@ -3288,6 +3441,21 @@ pub fn run_shell_in_dir_with_repo(
     repo_root: Option<&Path>,
     command: &str,
 ) -> (bool, String) {
+    run_shell_in_dir_with_deadline(dir, repo_root, command, Duration::from_secs(90))
+}
+
+/// H15-01: Executes a verification shell command strictly bounded by `max_timeout` (never exceeding
+/// the outer 150s worker SLA), with full process-tree termination and bounded pipe drain!
+pub fn run_shell_in_dir_with_deadline(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    command: &str,
+    max_timeout: Duration,
+) -> (bool, String) {
+    let timeout = max_timeout.min(Duration::from_secs(90));
+    if timeout.is_zero() {
+        return (false, "SLA local atingido antes da execução da verificação.".to_string());
+    }
     let mut cmd = if cfg!(windows) {
         // Windows PowerShell 5.1 rejects `&&` command chaining, which LLMs emit constantly
         // in verify_cmd (e.g. `node --check a.js && node --check b.js`). Prefer PowerShell 7
@@ -3330,29 +3498,31 @@ pub fn run_shell_in_dir_with_repo(
         Err(e) => return (false, format!("Command execution error: {e}")),
     };
     let pid = child.id();
-    let timeout = Duration::from_secs(90);
 
-    // Drain stdout and stderr concurrently on background threads so large test outputs never block on OS pipe buffers!
+    // Drain stdout and stderr concurrently via bounded channels so orphaned grandchildren holding
+    // inherited pipe handles can NEVER hang `.join()` past the SLA deadline (H15-01)!
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stdout_pipe {
+            let _ = r.take(512 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stderr_pipe {
+            let _ = r.take(512 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
-    // Poll cleanly with hard 90s timeout + full Windows process-tree kill so child Vitest/Node workers never leak RAM!
+    // Poll cleanly with deadline-derived timeout + full process-tree kill!
     let mut timed_out = false;
     let exit_status = loop {
         match child.try_wait() {
@@ -3363,10 +3533,10 @@ pub fn run_shell_in_dir_with_repo(
                     kill_process_tree(pid, &mut child);
                     break Err(format!(
                         "verify_cmd timed out after {}s and its process tree was terminated to protect host RAM.",
-                        timeout.as_secs()
+                        timeout.as_secs().max(1)
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
                 kill_process_tree(pid, &mut child);
@@ -3375,8 +3545,13 @@ pub fn run_shell_in_dir_with_repo(
         }
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let pipe_wait = if timed_out {
+        Duration::from_millis(350)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout_bytes = out_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(pipe_wait).unwrap_or_default();
     if timed_out {
         return (false, exit_status.unwrap_err());
     }
@@ -3540,8 +3715,181 @@ fn is_windows_reserved_name(seg: &std::ffi::OsStr) -> bool {
     )
 }
 
-/// H14-02: Containment-safe, single-handle bounded reader for preloading small target files.
-/// Validates path + handle metadata, reads at most `max_bytes + 1` bytes (eliminating growth races),
+/// M15-05: Authoritative single completeness predicate shared across the mid-loop finish gate,
+/// auto-finish gate, and final work-order completion check!
+fn files_hint_is_incomplete(
+    files_hint: &[String],
+    missing_all: &[String],
+    missing_tests: &[String],
+) -> bool {
+    !missing_tests.is_empty()
+        || (files_hint.len() <= 3 && !missing_all.is_empty())
+        || (files_hint.len() > 3 && missing_all.len() * 2 > files_hint.len())
+}
+
+/// Cycle 16 empirical fix: Detects local-model repetition degeneration (e.g. `THOUGHT:` sentence
+/// repeated 3+ times until token budget exhaustion) so the worker breaks the loop instead of aborting!
+fn is_degenerate_repetition(text: &str) -> bool {
+    if text.len() < 240 {
+        return false;
+    }
+    let thought_hits = text.matches("THOUGHT:").count();
+    if thought_hits >= 3 {
+        return true;
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for para in text.split("\n\n").map(str::trim).filter(|p| p.len() >= 48) {
+        let key = &para[..para.floor_char_boundary(96)];
+        let c = counts.entry(key).or_insert(0);
+        *c += 1;
+        if *c >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sanitizes worker summaries so degenerate `THOUGHT:` loops never pollute SQLite or Studio UI.
+fn sanitize_worker_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Local worker completed turn.".to_string();
+    }
+    if is_degenerate_repetition(trimmed) {
+        let first = trimmed
+            .split("\n\n")
+            .map(str::trim)
+            .find(|p| !p.is_empty())
+            .unwrap_or(trimmed);
+        return format!(
+            "{} [repetitive local-model output trimmed]",
+            truncate(first, 320)
+        );
+    }
+    truncate(trimmed, 900)
+}
+
+/// C15-02 + H15-04: Win32 opened-handle identity, link-count, and final resolved path verification
+/// via kernel32 FFI (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW`), preventing NTFS
+/// hard-link truncation escapes and concurrent path-swap TOCTOU races without external crates.
+#[cfg(windows)]
+mod win_handle {
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_NAME_NORMALIZED: u32 = 0x0;
+
+    #[derive(Debug, Clone)]
+    pub struct HandleIdentity {
+        pub volume_serial: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
+        pub number_of_links: u32,
+        pub final_path: PathBuf,
+    }
+
+    pub fn inspect_handle(file: &File) -> anyhow::Result<HandleIdentity> {
+        let raw = file.as_raw_handle();
+        let mut info = ByHandleFileInformation::default();
+        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
+        if ok == 0 {
+            return Err(anyhow::anyhow!(
+                "GetFileInformationByHandle failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Err(anyhow::anyhow!(
+                "Opened handle is a reparse point or directory (attr=0x{:x})",
+                info.file_attributes
+            ));
+        }
+        let needed = unsafe {
+            GetFinalPathNameByHandleW(raw, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED)
+        };
+        if needed == 0 || needed > 32_768 {
+            return Err(anyhow::anyhow!(
+                "GetFinalPathNameByHandleW size query failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED)
+        };
+        if written == 0 || (written as usize) >= buf.len() {
+            return Err(anyhow::anyhow!(
+                "GetFinalPathNameByHandleW read failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        buf.truncate(written as usize);
+        let final_path = PathBuf::from(OsString::from_wide(&buf));
+        Ok(HandleIdentity {
+            volume_serial: info.volume_serial_number,
+            file_index_high: info.file_index_high,
+            file_index_low: info.file_index_low,
+            number_of_links: info.number_of_links,
+            final_path,
+        })
+    }
+
+    pub fn handle_in_root(final_path: &Path, canon_root: &Path) -> bool {
+        let norm = |p: &Path| -> String {
+            let s = p.to_string_lossy().replace('/', "\\");
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            stripped.trim_end_matches('\\').to_ascii_lowercase()
+        };
+        let fp = norm(final_path);
+        let rp = norm(canon_root);
+        fp == rp || fp.starts_with(&format!("{rp}\\"))
+    }
+}
+
+/// H14-02 + H15-04: Containment-safe, single-handle bounded reader for preloading small target files.
+/// Validates path + opened handle identity (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW`
+/// on Windows, `dev/ino` + `O_NOFOLLOW` on Unix), rejects hard links, reads at most `max_bytes + 1` bytes,
 /// and rejects symlinks/reparse points and NUL/binary payloads.
 fn read_file_contained_bounded(
     workspace: &Path,
@@ -3574,13 +3922,35 @@ fn read_file_contained_bounded(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if hmeta.dev() != pmeta.dev() || hmeta.ino() != pmeta.ino() {
+        if hmeta.dev() != pmeta.dev() || hmeta.ino() != pmeta.ino() || hmeta.nlink() > 1 {
+            return Ok(None);
+        }
+        let canon = std::fs::canonicalize(&path)?;
+        if !canon.starts_with(&canon_root) {
             return Ok(None);
         }
     }
-    let canon = std::fs::canonicalize(&path)?;
-    if !canon.starts_with(&canon_root) {
-        return Ok(None);
+    #[cfg(windows)]
+    {
+        let Ok(hid) = win_handle::inspect_handle(&file) else {
+            return Ok(None);
+        };
+        if hid.number_of_links > 1 || !win_handle::handle_in_root(&hid.final_path, &canon_root) {
+            return Ok(None);
+        }
+        if let Ok(check_file) = std::fs::OpenOptions::new().read(true).open(&path) {
+            let Ok(pid) = win_handle::inspect_handle(&check_file) else {
+                return Ok(None);
+            };
+            if hid.volume_serial != pid.volume_serial
+                || hid.file_index_high != pid.file_index_high
+                || hid.file_index_low != pid.file_index_low
+            {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
     }
     let mut buf = Vec::with_capacity((max_bytes + 1).min(16_384));
     file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
@@ -3707,8 +4077,32 @@ fn write_file_contained(workspace: &Path, target: &Path, content: &str) -> Resul
     }
     #[cfg(windows)]
     {
-        if handle_meta.len() != post_meta.len() || handle_meta.created().ok() != post_meta.created().ok() {
-            return Err(anyhow!("Opened handle metadata mismatch (path race) on `{}`", cur.display()));
+        // C15-02: Validate NTFS volume serial, file index, link count (<= 1), and final handle path
+        // directly on the opened handle BEFORE calling `set_len(0)` so NTFS hard links & swaps cannot escape!
+        let hid = win_handle::inspect_handle(&file)?;
+        if hid.number_of_links > 1 {
+            return Err(anyhow!(
+                "Refusing to overwrite NTFS hard-linked file `{}` (nlink={})",
+                cur.display(),
+                hid.number_of_links
+            ));
+        }
+        if !win_handle::handle_in_root(&hid.final_path, &canon_root) {
+            return Err(anyhow!(
+                "Opened handle `{}` resolved outside canonical workspace root",
+                hid.final_path.display()
+            ));
+        }
+        let check_file = std::fs::OpenOptions::new().read(true).open(&cur)?;
+        let pid = win_handle::inspect_handle(&check_file)?;
+        if hid.volume_serial != pid.volume_serial
+            || hid.file_index_high != pid.file_index_high
+            || hid.file_index_low != pid.file_index_low
+        {
+            return Err(anyhow!(
+                "Opened handle file-ID mismatch (path race) on `{}`",
+                cur.display()
+            ));
         }
     }
     let canon_file = std::fs::canonicalize(&cur)?;
@@ -4708,5 +5102,47 @@ mod cycle7_verify_tests {
         assert_eq!(idx_before, idx_after, "Read-only diff capture MUST NOT mutate .git/index!");
         let diff_str = String::from_utf8_lossy(&diff_bytes);
         assert!(diff_str.contains("new_untracked.txt") && diff_str.contains("+brand new"), "Read-only diff should include untracked file:\n{diff_str}");
+    }
+
+    #[test]
+    fn cycle16_hardlink_containment_completeness_and_repetition_detector() {
+        // C15-02 + H15-04: Hard link pointing outside workspace MUST be blocked before truncation or preload read!
+        let base = std::env::temp_dir().join(format!("eq_c16_hl_{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "SECRET_OUTSIDE_CONTENT").unwrap();
+        let link_in_ws = ws.join("escape.txt");
+        if std::fs::hard_link(&outside, &link_in_ws).is_ok() {
+            let canon_link = std::fs::canonicalize(&link_in_ws).unwrap();
+            let write_res = write_file_contained(&ws, &canon_link, "OVERWRITTEN");
+            assert!(write_res.is_err(), "Hard-linked file write MUST be rejected before truncate!");
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "SECRET_OUTSIDE_CONTENT",
+                "Outside hard-linked file MUST remain completely intact!"
+            );
+            let read_res = read_file_contained_bounded(&ws, None, "escape.txt", 4096).unwrap();
+            assert!(read_res.is_none(), "Hard-linked preload read MUST be rejected!");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+
+        // M15-05: 2 required non-test files with 1 missing MUST count as incomplete!
+        assert!(files_hint_is_incomplete(
+            &["a.rs".into(), "b.rs".into()],
+            &["b.rs".into()],
+            &[]
+        ));
+        assert!(!files_hint_is_incomplete(
+            &["a.rs".into(), "b.rs".into()],
+            &[],
+            &[]
+        ));
+
+        // Empirical GPU repetition-loop detector & summary sanitizer
+        let spam = "THOUGHT: The test failed due to a syntax error.\n\n".repeat(8);
+        assert!(is_degenerate_repetition(&spam));
+        let cleaned = sanitize_worker_summary(&spam);
+        assert!(cleaned.len() < 420 && cleaned.contains("trimmed"));
     }
 }

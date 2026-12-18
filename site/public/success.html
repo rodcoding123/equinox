@@ -12,7 +12,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=Instrument+Sans:wdth,wght@75..100,400..700&family=M+PLUS+1+Code:wght@400..700&display=swap"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.16.3" />
+    <link rel="stylesheet" href="/styles.css?v=5.16.4" />
   </head>
   <body data-tone="night">
     <header class="success-topbar">
@@ -29,15 +29,17 @@
     </header>
 
     <main class="success-shell">
-      <div class="success-card" aria-live="polite">
-        <div class="eyebrow" id="success-badge">
-          <i class="led" aria-hidden="true"></i>
-          <span>VERIFYING STRIPE CHECKOUT SESSION</span>
+      <div class="success-card">
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <div class="eyebrow" id="success-badge">
+            <i class="led" aria-hidden="true"></i>
+            <span>VERIFYING STRIPE CHECKOUT SESSION</span>
+          </div>
+          <h1 id="success-title">Issuing your offline Ed25519 key…</h1>
+          <p class="hero-sub" id="success-subtitle">
+            Confirming payment directly with Stripe and signing your standalone offline key.
+          </p>
         </div>
-        <h1 id="success-title">Issuing your offline Ed25519 key…</h1>
-        <p class="hero-sub" id="success-subtitle">
-          Confirming payment directly with Stripe and signing your standalone offline key.
-        </p>
 
         <div id="license-result" class="hidden">
           <div class="sandbox-banner hidden" id="success-sandbox-note">
@@ -76,6 +78,6 @@ equinox license status</code></pre>
       </div>
     </main>
 
-    <script src="/success.js?v=5.16.3" defer></script>
+    <script src="/success.js?v=5.16.4" defer></script>
   </body>
 </html>

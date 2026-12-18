@@ -1126,22 +1126,54 @@ async fn dispatch_tool_call(
             if weekly_used_pct.is_none() && remaining_pct.is_none() {
                 return Err((-32602, "Missing `weekly_used_pct` or `remaining_pct` (0..100)".to_string()));
             }
+            // M15-06: Checked conversion for `reset_weekday` — reject 256 / negative / non-integer cleanly!
+            let reset_weekday = match args.get("reset_weekday") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or((
+                        -32602,
+                        "`reset_weekday` must be an integer 0..=6 (Mon..Sun)".to_string(),
+                    ))?;
+                    let wd = u8::try_from(raw).map_err(|_| {
+                        (
+                            -32602,
+                            "`reset_weekday` must be an integer 0..=6 (Mon..Sun)".to_string(),
+                        )
+                    })?;
+                    Some(wd)
+                }
+            };
             let req = crate::portfolio::ReportQuotaReq {
                 provider: provider.to_string(),
                 weekly_used_pct,
                 remaining_pct,
                 reset_at: args.get("reset_at").and_then(|v| v.as_str()).map(String::from),
                 reset_in_hours: args.get("reset_in_hours").and_then(|v| v.as_f64()),
-                reset_weekday: args.get("reset_weekday").and_then(|v| v.as_u64()).map(|v| v as u8),
+                reset_weekday,
                 plan_tier: args.get("plan_tier").and_then(|v| v.as_str()).map(String::from),
                 monthly_usd: args.get("monthly_usd").and_then(|v| v.as_f64()),
                 source: Some("mcp_report".to_string()),
                 note: args.get("note").and_then(|v| v.as_str()).map(String::from),
             };
+            // M15-03 + M15-06: Validate off-lock, scan transcripts off-lock, persist atomically with distinct error codes!
+            let validated = crate::portfolio::validate_quota_report(&req).map_err(|e| match e {
+                crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
+                crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
+            })?;
+            let cfg_snap = cfg_lock.read().await.clone();
+            let v_scan = validated.clone();
+            let api_usd_week = tokio::task::spawn_blocking(move || {
+                crate::portfolio::measure_validated_quota_api_usd(&cfg_snap, &v_scan)
+            })
+            .await
+            .unwrap_or(0.0);
             let snap = {
                 let mut w = cfg_lock.write().await;
-                crate::portfolio::report_provider_quota(db, &mut w, req)
-                    .map_err(|e| (-32602, e))?
+                crate::portfolio::apply_validated_quota_report(&mut w, validated, api_usd_week)
+                    .map_err(|e| match e {
+                        crate::portfolio::QuotaReportError::Validation(m) => (-32602, m),
+                        crate::portfolio::QuotaReportError::Persist(m) => (-32000, m),
+                    })?
             };
             let _ = tx.send(json!({"type": "adaptive_updated", "action": "mcp_quota_report"}).to_string());
             Ok(tool_text_ok(&format!(
