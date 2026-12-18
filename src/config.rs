@@ -1249,6 +1249,29 @@ pub fn parse_git_porcelain_z(stdout: &[u8]) -> Result<Vec<String>> {
         }
         let x = entry[0];
         let y = entry[1];
+        // M20-03: Validate porcelain v1 status code combinations against the Git specification
+        // so impossible/corrupt status bytes like `ZZ` or `  ` fail closed instead of silently passing!
+        let valid_status = matches!(
+            (x, y),
+            (b'?', b'?')
+                | (b'!', b'!')
+                | (b'D', b'D')
+                | (b'A', b'U')
+                | (b'U', b'D')
+                | (b'U', b'A')
+                | (b'D', b'U')
+                | (b'A', b'A')
+                | (b'U', b'U')
+        ) || (matches!(x, b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C')
+            && matches!(y, b' ' | b'M' | b'T' | b'D')
+            && !(x == b' ' && y == b' '));
+        if !valid_status {
+            anyhow::bail!(
+                "Invalid git status -z porcelain code ({:#04x}, {:#04x})",
+                x,
+                y
+            );
+        }
         let path_str = std::str::from_utf8(&entry[3..])
             .context("Non-UTF-8 path encountered in git status -z output (cannot safely represent path identity)")?
             .to_string();
@@ -1567,6 +1590,23 @@ mod tests {
         assert!(
             parse_git_porcelain_z(b"R  src/dst.rs\0\0").is_err(),
             "Rename with empty source path MUST fail closed!"
+        );
+        // M20-03: Invalid porcelain status byte combinations MUST fail closed!
+        assert!(
+            parse_git_porcelain_z(b"ZZ file.rs\0").is_err(),
+            "Impossible status code `ZZ` MUST fail closed!"
+        );
+        assert!(
+            parse_git_porcelain_z(b"   file.rs\0").is_err(),
+            "Blank status code `  ` MUST fail closed!"
+        );
+        assert_eq!(
+            parse_git_porcelain_z(b"UU conflict.rs\0AM added_mod.rs\0 M worktree.rs\0").unwrap(),
+            vec![
+                "conflict.rs".to_string(),
+                "added_mod.rs".to_string(),
+                "worktree.rs".to_string(),
+            ]
         );
 
         // H17-05: Two sibling subdirectories of one Git checkout share the exact same canonical_repo_key!

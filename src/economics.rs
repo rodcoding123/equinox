@@ -30,6 +30,7 @@ struct EconomicsCacheSig {
     codex_cents: i64,
     gemini_cents: i64,
     electricity_milli: i64,
+    terse_mode: String,
 }
 
 impl EconomicsCacheSig {
@@ -41,6 +42,7 @@ impl EconomicsCacheSig {
             codex_cents: crate::config::usd_cents(cfg.economics.codex_monthly_usd),
             gemini_cents: crate::config::usd_cents(cfg.economics.gemini_monthly_usd),
             electricity_milli: (cfg.economics.electricity_kwh_usd * 1000.0).round() as i64,
+            terse_mode: cfg.routing.terse_mode.clone(),
         }
     }
 }

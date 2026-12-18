@@ -62,6 +62,10 @@ pub struct LiveSession {
     /// H16-04: Complete dirty-file list (up to 512) for collision lease coverage; omitted from JSON!
     #[serde(skip_serializing, default)]
     pub dirty_files_all: Vec<String>,
+    /// M20-03: Surfaced explicitly when Git root or dirty-file discovery fails, so telemetry never
+    /// misrepresents an errored/indeterminate checkout as a clean working tree.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub git_discovery_error: Option<String>,
     pub title: String,
     pub recent_user_goal: String,
     pub last_summary: String,
@@ -925,6 +929,7 @@ fn inspect_claude_session(
             .as_ref()
             .map(|g| g.dirty_files.iter().take(512).cloned().collect())
             .unwrap_or_default(),
+        git_discovery_error: git.as_ref().and_then(|g| g.dirty_discovery_error.clone()),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
         last_summary,
@@ -1077,6 +1082,7 @@ fn inspect_codex_session(
             .as_ref()
             .map(|g| g.dirty_files.iter().take(512).cloned().collect())
             .unwrap_or_default(),
+        git_discovery_error: git.as_ref().and_then(|g| g.dirty_discovery_error.clone()),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
         last_summary,
@@ -1204,6 +1210,7 @@ fn inspect_gemini_session(
             .as_ref()
             .map(|g| g.dirty_files.iter().take(512).cloned().collect())
             .unwrap_or_default(),
+        git_discovery_error: git.as_ref().and_then(|g| g.dirty_discovery_error.clone()),
         title,
         recent_user_goal: if recent_user.is_empty() { first_user } else { recent_user },
         last_summary,
@@ -1559,7 +1566,9 @@ pub fn build_parallel_awareness_markdown(db: &Db, scope: &str, caller: &str) -> 
             scope
         ));
         for s in live {
-            let files_str = if s.dirty_files_preview.is_empty() {
+            let files_str = if let Some(ref gerr) = s.git_discovery_error {
+                format!("git status unavailable ({})", compact_snippet(gerr, 60))
+            } else if s.dirty_files_preview.is_empty() {
                 "clean tree".to_string()
             } else {
                 format!(
@@ -1590,18 +1599,77 @@ pub fn build_parallel_awareness_markdown(db: &Db, scope: &str, caller: &str) -> 
 // ---------- GIT & IO HELPERS ----------
 
 pub fn inspect_git_snapshot(dir: &Path) -> GitSnapshot {
-    let toplevel = run_git(dir, &["rev-parse", "--show-toplevel"]);
-    let Some(root) = toplevel else {
-        return GitSnapshot {
-            git_root: None,
-            is_worktree: false,
-            branch: None,
-            head: None,
-            recent_commits: vec![],
-            dirty_files: vec![],
-            dirty_discovery_error: None,
-            diff_stat: None,
-        };
+    // M20-03: Distinguish a confirmed non-Git directory from operational Git root discovery failure
+    // so broken checkouts propagate `dirty_discovery_error` into `LiveSession` instead of looking clean!
+    let toplevel = match Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    {
+        Ok(out) if out.status.success() => match String::from_utf8(out.stdout) {
+            Ok(raw) => {
+                let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
+                if trimmed.is_empty() {
+                    Err("git rev-parse --show-toplevel returned empty output".to_string())
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Err(e) => Err(format!("Non-UTF-8 git toplevel path: {e}")),
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let low = stderr.to_ascii_lowercase();
+            let has_git_ancestor = std::env::var_os("GIT_DIR").is_some()
+                || std::fs::canonicalize(dir)
+                    .map(|c| {
+                        c.ancestors()
+                            .any(|a| a.join(".git").try_exists().unwrap_or(true))
+                    })
+                    .unwrap_or(true);
+            if out.status.code() == Some(128)
+                && low.contains("not a git repository")
+                && !has_git_ancestor
+            {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "git rev-parse --show-toplevel failed (exit {:?}): {}",
+                    out.status.code(),
+                    stderr.trim()
+                ))
+            }
+        }
+        Err(e) => Err(format!("Failed executing git rev-parse: {e}")),
+    };
+    let root = match toplevel {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return GitSnapshot {
+                git_root: None,
+                is_worktree: false,
+                branch: None,
+                head: None,
+                recent_commits: vec![],
+                dirty_files: vec![],
+                dirty_discovery_error: None,
+                diff_stat: None,
+            };
+        }
+        Err(err_msg) => {
+            tracing::warn!(repo = %dir.display(), "Git root discovery failed in telemetry snapshot: {err_msg}");
+            return GitSnapshot {
+                git_root: None,
+                is_worktree: false,
+                branch: None,
+                head: None,
+                recent_commits: vec![],
+                dirty_files: vec![],
+                dirty_discovery_error: Some(err_msg),
+                diff_stat: None,
+            };
+        }
     };
     let root_path = Path::new(&root);
     let is_worktree = root_path.join(".git").is_file();

@@ -1542,6 +1542,10 @@ pub async fn set_terse_mode(
             c.routing.terse_mode = normalized.to_string();
             Ok(())
         })?;
+        // L20-02: Invalidate economics caches under the write lock when `terse_mode` changes so
+        // cached economics reports never keep suggesting terse-mode activation after enabling it.
+        crate::economics::invalidate_economics_cache();
+        crate::warm_cache::evict_prefix("economics:");
     }
 
     let maybe_block = terse_mode_block(normalized);

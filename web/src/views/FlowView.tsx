@@ -575,8 +575,16 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       setLSelectedFiles([]);
       setLPreviewPaths([]);
       setLUnsupportedPaths([]);
+      const rejCount = r.rejected?.length ?? 0;
+      const rejSuffix =
+        rejCount > 0
+          ? t(
+              ` · ${tn(rejCount, ['caminho inválido ignorado', 'caminhos inválidos ignorados'], ['invalid path rejected', 'invalid paths rejected'])}.`,
+              ` · ${tn(rejCount, ['caminho inválido ignorado', 'caminhos inválidos ignorados'], ['invalid path rejected', 'invalid paths rejected'])}.`
+            )
+          : '';
       onToast(
-        r.conflicts.length > 0
+        (r.conflicts.length > 0
           ? t(
               `Conflito em ${r.conflicts[0].requested_file} (em uso por ${providerName(r.conflicts[0].held_by_provider, locale)}).`,
               `Conflict on ${r.conflicts[0].requested_file} (held by ${providerName(r.conflicts[0].held_by_provider, locale)}).`
@@ -584,7 +592,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
           : t(
               `${tn(r.acquired.length, ['arquivo reservado', 'arquivos reservados'], ['file locked', 'files locked'])} por 30 min.`,
               `${tn(r.acquired.length, ['arquivo reservado', 'arquivos reservados'], ['file locked', 'files locked'])} for 30 min.`
-            )
+            )) + rejSuffix
       );
       await loadAll();
     } catch (err) {

@@ -1122,13 +1122,16 @@ Rules:
                 "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
                 wo.steps_taken
             );
-            // M19-03: Distinguish zero-step runtime/GPU stall (Infrastructure) from multi-step
-            // model reasoning exhausting the wall-clock complexity budget (ModelQuality).
-            let sla_cat = if wo.steps_taken == 0 {
-                WorkOrderFailureCategory::Infrastructure
-            } else {
-                WorkOrderFailureCategory::ModelQuality
-            };
+            // M19-03 + M20-02: Preserve any outstanding verification infrastructure failure category
+            // until a subsequent edit or passing retry supersedes it! Only apply the step-count
+            // heuristic when model execution itself caused the timeout.
+            let sla_cat = last_verify_failure_category.unwrap_or_else(|| {
+                if wo.steps_taken == 0 {
+                    WorkOrderFailureCategory::Infrastructure
+                } else {
+                    WorkOrderFailureCategory::ModelQuality
+                }
+            });
             mark_work_order_failed(&mut wo, sla_cat, sla_msg);
             let _ = db.add_work_order_step(
                 &wo.id,
@@ -1200,11 +1203,13 @@ Rules:
                 let msg = format!(
                     "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
                 );
-                let sla_cat = if wo.steps_taken == 0 {
-                    WorkOrderFailureCategory::Infrastructure
-                } else {
-                    WorkOrderFailureCategory::ModelQuality
-                };
+                let sla_cat = last_verify_failure_category.unwrap_or_else(|| {
+                    if wo.steps_taken == 0 {
+                        WorkOrderFailureCategory::Infrastructure
+                    } else {
+                        WorkOrderFailureCategory::ModelQuality
+                    }
+                });
                 mark_work_order_failed(&mut wo, sla_cat, msg.clone());
                 let _ = db.add_work_order_step(
                     &wo.id,
@@ -1902,7 +1907,9 @@ Rules:
 
         if expected_edits && touched_files.is_empty() && diff_empty {
             wo.status = "failed".to_string();
-            wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
+            wo.failure_category.get_or_insert(
+                last_verify_failure_category.unwrap_or(WorkOrderFailureCategory::ModelQuality),
+            );
             wo.error = Some(
                 "Worker local encerrou sem alterar nenhum arquivo (git_diff vazio).".to_string(),
             );
@@ -1914,7 +1921,9 @@ Rules:
             }
         } else if severe_incomplete {
             wo.status = "failed".to_string();
-            wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
+            wo.failure_category.get_or_insert(
+                last_verify_failure_category.unwrap_or(WorkOrderFailureCategory::ModelQuality),
+            );
             wo.error = Some(format!(
                 "Conclusão parcial bloqueada (Completeness Gate): {} de {} arquivos obrigatórios não foram criados/alterados ({}).",
                 missing_all.len(),
@@ -2728,6 +2737,43 @@ fn validate_registered_git_worktree(
     Ok(canon_wt)
 }
 
+/// H11-01 + H20-01: Preflight escalation workspace AND fallible Git discovery strictly BEFORE
+/// transitioning to `running` or invoking any frontier provider CLI!
+fn preflight_escalation_target(wo: &WorkOrder) -> Result<(String, GitRepoState)> {
+    let target_dir = if wo.use_worktree {
+        let wt = wo.worktree_path.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Escalonamento bloqueado: Work Order `{}` exigiu worktree isolada, mas nenhuma worktree está ativa.",
+                wo.id
+            )
+        })?;
+        let canon = validate_registered_git_worktree(
+            Path::new(&wo.repo_path),
+            Path::new(wt),
+            wo.branch_name.as_deref(),
+        )?;
+        canon.to_string_lossy().to_string()
+    } else {
+        let p = Path::new(&wo.repo_path);
+        if !p.is_dir() {
+            return Err(anyhow!(
+                "Repositório `{}` não encontrado para escalonamento.",
+                wo.repo_path
+            ));
+        }
+        std::fs::canonicalize(p)
+            .with_context(|| format!("Falha ao canonicalizar diretório `{}` para escalonamento", p.display()))?
+            .to_string_lossy()
+            .to_string()
+    };
+    let git_state = detect_git_toplevel(Path::new(&target_dir)).with_context(|| {
+        format!(
+            "Escalonamento bloqueado — estado Git indeterminado em `{target_dir}` (provider não foi invocado)"
+        )
+    })?;
+    Ok((target_dir, git_state))
+}
+
 pub async fn escalate_work_order(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -2740,26 +2786,31 @@ pub async fn escalate_work_order(
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
 
-    // H11-01: Independently verify Git worktree registration, repo identity & branch on escalation!
-    let target_dir = if wo.use_worktree {
-        let wt = wo.worktree_path.as_deref().ok_or_else(|| {
-            anyhow!("Escalonamento bloqueado: Work Order `{wo_id}` exigiu worktree isolada, mas nenhuma worktree está ativa.")
-        })?;
-        let canon = validate_registered_git_worktree(
-            Path::new(&wo.repo_path),
-            Path::new(wt),
-            wo.branch_name.as_deref(),
-        )?;
-        canon.to_string_lossy().to_string()
-    } else {
-        let p = Path::new(&wo.repo_path);
-        if !p.is_dir() {
-            return Err(anyhow!("Repositório `{}` não encontrado para escalonamento.", wo.repo_path));
+    // H11-01 + H20-01: Complete worktree validation AND fallible Git discovery strictly BEFORE
+    // invoking the escalation provider! On indeterminate Git state, persist terminal Infrastructure
+    // failure and return immediately without running any external CLI.
+    let (target_dir, _preflight_git_state) = match preflight_escalation_target(&wo) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let err_msg = format!("{e}");
+            wo.verify_passed = Some(false);
+            wo.verified_patch_sha256 = None;
+            mark_work_order_failed(
+                &mut wo,
+                WorkOrderFailureCategory::Infrastructure,
+                truncate(&err_msg, 1200),
+            );
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            if let Err(db_err) = db.update_work_order(&wo) {
+                tracing::error!(
+                    work_order_id = %wo.id,
+                    "Failed to persist preflight-rejected escalation state: {db_err}"
+                );
+            } else {
+                emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            }
+            return Err(e);
         }
-        std::fs::canonicalize(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .to_string()
     };
 
     // H11-04: Immediately invalidate any prior verification certificate BEFORE mutating files!
@@ -2796,13 +2847,15 @@ pub async fn escalate_work_order(
             wo.assigned_engine = target_provider.to_string();
             wo.summary = Some(truncate(&out, 4000));
             wo.error = None;
-            // H19-01 + M19-03: Propagate Git discovery and diff capture failures during escalation
-            // instead of silently discarding them via `.ok()`.
+            // H19-01 + M19-03 + M20-01: Execute post-escalation Git discovery and diff capture
+            // inside an explicit closure error boundary so EVERY `?` (including dirty-path discovery)
+            // routes into the terminal failure persistence handler instead of returning early!
             let target_p = Path::new(&target_dir);
-            let esc_diff_res: Result<Option<String>> = match detect_git_toplevel(target_p) {
-                Ok(GitRepoState::NotAGitRepo) => Ok(None),
-                Ok(GitRepoState::GitRoot(root)) => {
-                    if wo.worktree_path.is_some() {
+            let is_wt = wo.worktree_path.is_some();
+            let esc_diff_res: Result<Option<String>> = (|| match detect_git_toplevel(target_p)? {
+                GitRepoState::NotAGitRepo => Ok(None),
+                GitRepoState::GitRoot(root) => {
+                    if is_wt {
                         capture_git_diff(target_p).map(Some)
                     } else {
                         let dirty = crate::config::collect_git_dirty_paths_z(&root, 4096)?;
@@ -2810,8 +2863,7 @@ pub async fn escalate_work_order(
                         capture_scoped_in_place_diff(&root, &scope).map(Some)
                     }
                 }
-                Err(e) => Err(e),
-            };
+            })();
             match esc_diff_res {
                 Ok(diff_opt) => {
                     wo.git_diff = diff_opt;
@@ -2827,8 +2879,14 @@ pub async fn escalate_work_order(
                         truncate(&err_msg, 1200),
                     );
                     wo.finished_at = Some(Utc::now().to_rfc3339());
-                    db.update_work_order(&wo)?;
-                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    if let Err(db_err) = db.update_work_order(&wo) {
+                        tracing::error!(
+                            work_order_id = %wo.id,
+                            "Failed to persist post-escalation diff-error state: {db_err}"
+                        );
+                    } else {
+                        emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    }
                     return Err(anyhow!("{err_msg}"));
                 }
             }
@@ -5307,19 +5365,49 @@ fn capture_git_diff(dir: &Path) -> Result<String> {
     Ok(truncate(&diff, 32_000))
 }
 
+/// M20-03: Fallible HEAD presence check distinguishing a genuinely unborn initial branch
+/// (`symbolic-ref --quiet HEAD` succeeds while `rev-parse --verify HEAD` reports no commits yet)
+/// from operational Git failures (corrupt repo, missing git binary, permission error).
+fn has_git_head(dir: &Path) -> Result<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .with_context(|| format!("Failed executing `git rev-parse --verify HEAD` in {}", dir.display()))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let low = stderr.to_ascii_lowercase();
+    if out.status.code() == Some(128)
+        && (low.contains("needed a single revision") || low.contains("unknown revision"))
+    {
+        let sym = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .with_context(|| format!("Failed checking unborn HEAD in {}", dir.display()))?;
+        if sym.status.success() {
+            return Ok(false);
+        }
+    }
+    anyhow::bail!(
+        "Failed determining Git HEAD state in `{}` (exit {:?}): {}",
+        dir.display(),
+        out.status.code(),
+        stderr.trim()
+    )
+}
+
 fn capture_scoped_in_place_diff(dir: &Path, touched: &HashSet<String>) -> Result<String> {
     if touched.is_empty() {
         return Ok(String::new());
     }
     let mut sorted: Vec<&String> = touched.iter().collect();
     sorted.sort();
-    let has_head = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let has_head = has_git_head(dir)?;
     // M19-01: Pass `--literal-pathspecs` BEFORE `-C` so filenames containing Git glob syntax
     // (such as `src/[a]pi.rs`) are ALWAYS treated as literal filenames, never pathspec patterns!
     let mut cmd = Command::new("git");
@@ -6079,6 +6167,59 @@ mod cycle7_verify_tests {
             detect_git_toplevel(&corrupt_git_dir).is_err(),
             "Corrupt `.git` MUST fail closed (`Err`) instead of degrading to NotAGitRepo!"
         );
+        // H20-01: In-place escalation preflight MUST reject corrupt `.git` BEFORE provider execution!
+        let corrupt_wo = WorkOrder {
+            id: "wo_c21_corrupt_esc".into(),
+            requested_by: "claude".into(),
+            assigned_engine: "local".into(),
+            repo_path: corrupt_git_dir.to_string_lossy().to_string(),
+            title: "Corrupt escalation test".into(),
+            spec: "noop".into(),
+            files_hint: vec![],
+            verify_cmd: None,
+            use_worktree: false,
+            status: "failed".into(),
+            worktree_path: None,
+            branch_name: None,
+            steps_taken: 1,
+            max_steps: 4,
+            summary: None,
+            git_diff: None,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            verify_passed: Some(false),
+            verify_output: None,
+            local_tokens_in: 0,
+            local_tokens_out: 0,
+            frontier_tokens_saved: 0,
+            duration_ms: 0,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            quality_score: 0,
+            local_model: "rnj-1:latest".into(),
+            task_category: "tests".into(),
+            verified_patch_sha256: None,
+            failure_category: None,
+            audit_report: None,
+            escalate_to: Some("codex".into()),
+            tool_errors: 0,
+        };
+        assert!(
+            preflight_escalation_target(&corrupt_wo).is_err(),
+            "In-place escalation preflight MUST fail closed on corrupt `.git` before provider invocation!"
+        );
+        // M20-03: Fallible `has_git_head` distinguishes genuinely unborn repo (Ok(false)) from corrupt `.git` (Err)
+        let unborn_dir = std::env::temp_dir().join(format!(
+            "eqx_unborn_c21_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&unborn_dir).args(["init", "-q"]).output().unwrap().status.success());
+        assert_eq!(has_git_head(&unborn_dir).unwrap(), false, "Unborn git repo must return Ok(false)");
+        assert!(has_git_head(&corrupt_git_dir).is_err(), "Corrupt `.git` must fail closed in has_git_head!");
+        let _ = std::fs::remove_dir_all(&unborn_dir);
         let _ = std::fs::remove_dir_all(&non_git_dir);
         let _ = std::fs::remove_dir_all(&corrupt_git_dir);
 
@@ -6132,8 +6273,13 @@ mod cycle7_verify_tests {
             }
             #[cfg(unix)]
             {
-                let alive = unsafe { libc::kill(dpid as libc::pid_t, 0) } == 0;
-                assert!(!alive, "Descendant PID {dpid} must be terminated on timeout!");
+                // L20-01: Accept ONLY `ESRCH` as proof of process absence (fail on `EPERM` or alive!).
+                let rc = unsafe { libc::kill(dpid as libc::pid_t, 0) };
+                let err = std::io::Error::last_os_error();
+                assert!(
+                    rc == -1 && err.raw_os_error() == Some(libc::ESRCH),
+                    "Descendant PID {dpid} must be absent with ESRCH on timeout! rc={rc}, err={err:?}"
+                );
             }
         }
 

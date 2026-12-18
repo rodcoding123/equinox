@@ -235,6 +235,10 @@ pub struct AgentFileLease {
     pub id: String,
     pub repo_path: String,
     pub file_pattern: String,
+    /// M20-04: True when created from structured verbatim filenames (`literal_files`);
+    /// literal leases never expand `*`/`?` wildcards during overlap checks!
+    #[serde(default)]
+    pub is_literal: bool,
     pub holder_provider: String,
     pub holder_session: String,
     pub reason: String,
@@ -804,6 +808,7 @@ impl Db {
                 id TEXT PRIMARY KEY,
                 repo_path TEXT NOT NULL,
                 file_pattern TEXT NOT NULL,
+                is_literal INTEGER NOT NULL DEFAULT 0,
                 holder_provider TEXT NOT NULL,
                 holder_session TEXT NOT NULL,
                 reason TEXT NOT NULL DEFAULT '',
@@ -1032,6 +1037,7 @@ impl Db {
             "ALTER TABLE work_orders ADD COLUMN failure_category TEXT",
             "ALTER TABLE arena_tasks ADD COLUMN curated_by TEXT NOT NULL DEFAULT 'builtin'",
             "ALTER TABLE events ADD COLUMN work_order_id TEXT",
+            "ALTER TABLE agent_file_leases ADD COLUMN is_literal INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -2912,7 +2918,7 @@ impl Db {
         let _ = self.prune_expired_leases();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at
+            "SELECT id, repo_path, file_pattern, is_literal, holder_provider, holder_session, reason, expires_at, created_at
              FROM agent_file_leases ORDER BY created_at DESC",
         )?;
         let rf = repo_filter.map(|s| s.replace('\\', "/").to_ascii_lowercase());
@@ -2922,11 +2928,12 @@ impl Db {
                     id: r.get(0)?,
                     repo_path: r.get(1)?,
                     file_pattern: r.get(2)?,
-                    holder_provider: r.get(3)?,
-                    holder_session: r.get(4)?,
-                    reason: r.get(5)?,
-                    expires_at: r.get(6)?,
-                    created_at: r.get(7)?,
+                    is_literal: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                    holder_provider: r.get(4)?,
+                    holder_session: r.get(5)?,
+                    reason: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })?
             .filter_map(|x| x.ok())
@@ -2955,7 +2962,7 @@ impl Db {
         let _ = tx.execute("DELETE FROM agent_file_leases WHERE expires_at <= ?1", params![now]);
         let mut existing: Vec<AgentFileLease> = {
             let mut stmt = tx.prepare(
-                "SELECT id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at
+                "SELECT id, repo_path, file_pattern, is_literal, holder_provider, holder_session, reason, expires_at, created_at
                  FROM agent_file_leases
                  WHERE expires_at > ?1
                  ORDER BY created_at DESC",
@@ -2965,11 +2972,12 @@ impl Db {
                     id: r.get(0)?,
                     repo_path: r.get(1)?,
                     file_pattern: r.get(2)?,
-                    holder_provider: r.get(3)?,
-                    holder_session: r.get(4)?,
-                    reason: r.get(5)?,
-                    expires_at: r.get(6)?,
-                    created_at: r.get(7)?,
+                    is_literal: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                    holder_provider: r.get(4)?,
+                    holder_session: r.get(5)?,
+                    reason: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -2983,12 +2991,13 @@ impl Db {
                 continue;
             }
             tx.execute(
-                "INSERT INTO agent_file_leases (id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO agent_file_leases (id, repo_path, file_pattern, is_literal, holder_provider, holder_session, reason, expires_at, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     cand.id,
                     cand.repo_path,
                     cand.file_pattern,
+                    if cand.is_literal { 1i64 } else { 0i64 },
                     cand.holder_provider,
                     cand.holder_session,
                     cand.reason,
@@ -3007,12 +3016,13 @@ impl Db {
     pub fn insert_file_lease(&self, lease: &AgentFileLease) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO agent_file_leases (id, repo_path, file_pattern, holder_provider, holder_session, reason, expires_at, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO agent_file_leases (id, repo_path, file_pattern, is_literal, holder_provider, holder_session, reason, expires_at, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 lease.id,
                 lease.repo_path,
                 lease.file_pattern,
+                if lease.is_literal { 1i64 } else { 0i64 },
                 lease.holder_provider,
                 lease.holder_session,
                 lease.reason,

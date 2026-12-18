@@ -27,6 +27,9 @@ pub struct LeaseConflict {
 pub struct LeaseAcquireResult {
     pub acquired: Vec<AgentFileLease>,
     pub conflicts: Vec<LeaseConflict>,
+    /// M20-04: Invalid/oversized entries explicitly reported instead of silently dropped!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,30 +247,64 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
     (wa && is_path_within(&pb, &pa)) || (wb && is_path_within(&pa, &pb))
 }
 
+/// M20-04: Literal-aware lease overlap matcher. Two literal filenames match ONLY on exact
+/// normalized identity (never expanding `*` or `?`!), while a glob pattern matches literal
+/// filenames one-way and matches another glob symmetrically.
+fn leases_overlap(a_pat: &str, a_literal: bool, b_pat: &str, b_literal: bool) -> bool {
+    let ka = normalize_path_key(a_pat);
+    let kb = normalize_path_key(b_pat);
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    match (a_literal, b_literal) {
+        (true, true) => ka == kb,
+        (true, false) => glob_matches_path(&kb, &ka),
+        (false, true) => glob_matches_path(&ka, &kb),
+        (false, false) => patterns_overlap(a_pat, b_pat),
+    }
+}
+
+/// M20-04: Matches Studio's JavaScript `string.length <= 512` (UTF-16 code units!) so Unicode
+/// paths up to 512 JS characters (even >512 UTF-8 bytes) are accepted consistently across layers!
+fn is_valid_lease_entry(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.encode_utf16().count() <= 512
+        && !raw.contains('\0')
+        && !raw.contains('\r')
+        && !raw.contains('\n')
+}
+
 pub fn acquire_file_leases(
     db: &Db,
     tx: &broadcast::Sender<String>,
     req: AcquireLeaseReq,
 ) -> Result<LeaseAcquireResult> {
-    // M19-04: Preserve structured literal filenames AND verbatim `files` entries intact (NO `.trim()`,
-    // NO unconditional backslash rewriting!) so `" a.ts"` or Unix literal backslashes persist verbatim!
-    let mut cleaned_files: Vec<String> = Vec::new();
-    let mut seen_files: HashSet<String> = HashSet::new();
-    for raw in req.literal_files.into_iter().chain(req.files.into_iter()) {
-        if raw.is_empty()
-            || raw.len() > 512
-            || raw.contains('\0')
-            || raw.contains('\r')
-            || raw.contains('\n')
-        {
+    // M19-04 + M20-04: Keep `literal_files` (`is_literal = true`) and manual `files` (`is_literal = false`)
+    // distinct through database persistence, align UTF-16 length cap with Studio, and explicitly
+    // report any rejected entries instead of silently filtering them out!
+    let mut cleaned_entries: Vec<(String, bool)> = Vec::new();
+    let mut seen_keys: HashSet<(String, bool)> = HashSet::new();
+    let mut rejected: Vec<String> = Vec::new();
+
+    for (raw, is_lit) in req
+        .literal_files
+        .into_iter()
+        .map(|s| (s, true))
+        .chain(req.files.into_iter().map(|s| (s, false)))
+    {
+        if !is_valid_lease_entry(&raw) {
+            rejected.push(raw);
             continue;
         }
-        if seen_files.insert(raw.clone()) {
-            cleaned_files.push(raw);
+        if seen_keys.insert((raw.clone(), is_lit)) {
+            cleaned_entries.push((raw, is_lit));
         }
     }
-    if cleaned_files.is_empty() {
-        return Err(anyhow!("Informe ao menos 1 arquivo ou padrão válido em `files`."));
+    if cleaned_entries.is_empty() {
+        return Err(anyhow!(
+            "Informe ao menos 1 arquivo ou padrão válido em `files` ({} rejeitado(s)).",
+            rejected.len()
+        ));
     }
     let ttl = req.ttl_mins.unwrap_or(15).clamp(2, 180);
     let now = Utc::now();
@@ -287,12 +324,13 @@ pub fn acquire_file_leases(
         });
     let reason = req.reason.unwrap_or_default();
 
-    let candidates: Vec<AgentFileLease> = cleaned_files
+    let candidates: Vec<AgentFileLease> = cleaned_entries
         .into_iter()
-        .map(|f_clean| AgentFileLease {
+        .map(|(f_clean, is_literal)| AgentFileLease {
             id: format!("lse_{}", &Uuid::new_v4().simple().to_string()[..10]),
             repo_path: req.repo_path.clone(),
             file_pattern: f_clean,
+            is_literal,
             holder_provider: req.holder_provider.clone(),
             holder_session: holder_session.clone(),
             reason: reason.clone(),
@@ -305,7 +343,12 @@ pub fn acquire_file_leases(
     let holder_sess_cmp = holder_session.clone();
     let (acquired, raw_conflicts) = db.acquire_file_leases_atomic(candidates, |existing, cand| {
         normalize_repo_key(&existing.repo_path) == repo_norm
-            && patterns_overlap(&existing.file_pattern, &cand.file_pattern)
+            && leases_overlap(
+                &existing.file_pattern,
+                existing.is_literal,
+                &cand.file_pattern,
+                cand.is_literal,
+            )
             && !(existing.holder_provider.eq_ignore_ascii_case(&holder_prov_cmp)
                 && existing.holder_session == holder_sess_cmp)
     })?;
@@ -338,7 +381,11 @@ pub fn acquire_file_leases(
         let _ = tx.send(json!({"type": "orchestrator_updated", "data": {"leases": acquired.len()}}).to_string());
     }
 
-    Ok(LeaseAcquireResult { acquired, conflicts })
+    Ok(LeaseAcquireResult {
+        acquired,
+        conflicts,
+        rejected,
+    })
 }
 
 // ============================================================================
@@ -1964,6 +2011,72 @@ mod lease_wildcard_tests {
         )
         .unwrap();
         assert_eq!(r3.conflicts.len(), 1, "Exact ` a.ts` MUST conflict across providers");
+
+        // M20-04: Persisted `is_literal` prevents literal `*`/`?` filenames from acting as globs,
+        // aligns 512 UTF-16 code units across Studio & Rust (accepting 305-char / 605-byte Unicode),
+        // and explicitly reports rejected entries instead of silently dropping them!
+        let r_lit_q = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec![],
+                literal_files: vec!["a?c.rs".into(), "*".into()],
+                holder_provider: "claude".into(),
+                holder_session: Some("s1".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(r_lit_q.acquired.len(), 2);
+        assert!(r_lit_q.acquired.iter().all(|l| l.is_literal));
+
+        let unicode_305 = format!("{}.ts", "a/é".repeat(100)); // 303 chars, >400 bytes
+        assert!(unicode_305.encode_utf16().count() <= 512);
+        let unicode_605_bytes = format!("{}.ts", "éé/".repeat(101)); // 306 UTF-16 units, 508+ UTF-8 bytes
+        let unicode_over_512_bytes = format!("{}.ts", "é".repeat(302)); // 305 UTF-16 units, 607 UTF-8 bytes!
+        assert!(unicode_over_512_bytes.len() > 512 && unicode_over_512_bytes.encode_utf16().count() <= 512);
+
+        let r_lit_other = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec!["bad\nentry.ts".into()],
+                literal_files: vec!["abc.rs".into(), unicode_over_512_bytes.clone()],
+                holder_provider: "codex".into(),
+                holder_session: Some("s2".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert!(
+            r_lit_other.conflicts.is_empty(),
+            "Literal `a?c.rs` and literal `*` MUST NOT falsely conflict with `abc.rs` or Unicode literal!"
+        );
+        assert_eq!(r_lit_other.acquired.len(), 2);
+        assert_eq!(r_lit_other.rejected, vec!["bad\nentry.ts".to_string()]);
+        let _ = (unicode_305, unicode_605_bytes);
+
+        // Manual glob `*` DOES still conflict against literal leases!
+        let r_glob_star = acquire_file_leases(
+            &db,
+            &tx,
+            AcquireLeaseReq {
+                repo_path: tmp_dir.to_string_lossy().to_string(),
+                files: vec!["*".into()],
+                literal_files: vec![],
+                holder_provider: "gemini".into(),
+                holder_session: Some("s3".into()),
+                reason: None,
+                ttl_mins: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(r_glob_star.conflicts.len(), 1, "Manual glob `*` must still conflict with literal leases");
+
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

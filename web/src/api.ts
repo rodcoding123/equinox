@@ -2634,6 +2634,7 @@ export const api = {
         reason: string;
         expires_at?: string;
       }>;
+      rejected?: string[];
     }>(
       '/api/orchestrator/leases',
       { method: 'POST', body: JSON.stringify(body) }

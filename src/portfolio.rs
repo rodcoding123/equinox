@@ -698,11 +698,16 @@ pub fn apply_validated_quota_report_inner(
             "Concurrent config/quota update detected for `{prov}` while scanning usage — retry sync."
         )));
     }
-    // M17-06 + M18-02: Reload latest persisted config under the interprocess lock so concurrent
-    // standalone MCP processes cannot overwrite newer persisted state; on disk conflict, refresh
-    // in-memory `cfg` + invalidate caches BEFORE returning Conflict so the next retry succeeds!
+    // M17-06 + M18-02 + M20-05: Use fallible `try_exists()` under the interprocess lock so
+    // metadata errors NEVER look like a missing file and bypass disk revision checking!
     let mut candidate = if let Some(path) = persisted_path {
-        if path.exists() {
+        let exists = path.try_exists().map_err(|e| {
+            QuotaReportError::Persist(format!(
+                "Failed checking persisted config {}: {e}",
+                path.display()
+            ))
+        })?;
+        if exists {
             let disk_cfg = EquinoxConfig::load_from(path)
                 .map_err(|e| QuotaReportError::Persist(format!("Failed reloading config: {e}")))?;
             let disk_rev = capture_provider_quota_revision(&disk_cfg, prov);
@@ -1558,12 +1563,15 @@ mod tests {
         let mut child_a = spawn_racer("44", &ready_a, &res_a);
         let mut child_b = spawn_racer("66", &ready_b, &res_b);
         let t_wait = std::time::Instant::now();
-        while (!ready_a.exists() || !ready_b.exists())
+        while (!ready_a.try_exists().unwrap_or(false) || !ready_b.try_exists().unwrap_or(false))
             && t_wait.elapsed() < std::time::Duration::from_secs(10)
         {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        assert!(ready_a.exists() && ready_b.exists(), "Both OS racer processes must reach barrier");
+        assert!(
+            ready_a.try_exists().unwrap() && ready_b.try_exists().unwrap(),
+            "Both OS racer processes must reach barrier"
+        );
         std::fs::write(&go_flag, "go").unwrap();
         assert!(child_a.wait().unwrap().success(), "Racer A must exit cleanly");
         assert!(child_b.wait().unwrap().success(), "Racer B must exit cleanly");
@@ -1616,10 +1624,10 @@ mod tests {
 
         std::fs::write(&ready_path, "ready").unwrap();
         let t0 = std::time::Instant::now();
-        while !go_path.exists() && t0.elapsed() < std::time::Duration::from_secs(10) {
+        while !go_path.try_exists().unwrap_or(false) && t0.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(go_path.exists(), "Barrier go signal must arrive");
+        assert!(go_path.try_exists().unwrap(), "Barrier go signal must arrive");
 
         let first = crate::config::with_file_lock(&lock_path, || {
             Ok(apply_validated_quota_report_inner(
