@@ -464,29 +464,37 @@ pub fn send_agent_message(
         // `antigravity_queue` sessions FIRST (persisting `execution_verified = 1` on success) BEFORE
         // acknowledging delivered source missions so unauthenticated terminal reports can NEVER
         // consume source missions!
-        if db
-            .complete_relay_session_on_verified_reply_with_checkout(
-                &msg.from_provider,
-                &msg.to_provider,
-                &msg.project,
-                Some(&msg.id),
-                None,
-                None,
-                None,
-                req.session_claim_token.as_deref(),
-                false,
-                &msg.thread_id,
-                msg.session_outcome,
-                &format!("Concluído via resposta inbox: {}", msg.subject),
-                &msg.created_at,
-            )
-            .unwrap_or(false)
-        {
-            let _ = tx.send(
-                json!({"type": "master_relay_updated", "session_id": msg.thread_id}).to_string(),
-            );
+        match db.complete_relay_session_on_verified_reply_with_checkout(
+            &msg.from_provider,
+            &msg.to_provider,
+            &msg.project,
+            Some(&msg.id),
+            None,
+            None,
+            None,
+            req.session_claim_token.as_deref(),
+            false,
+            &msg.thread_id,
+            msg.session_outcome,
+            &format!("Concluído via resposta inbox: {}", msg.subject),
+            &msg.created_at,
+        ) {
+            Ok(true) => {
+                let _ = tx.send(
+                    json!({"type": "master_relay_updated", "session_id": msg.thread_id}).to_string(),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    msg_id = %msg.id,
+                    thread_id = %msg.thread_id,
+                    error = %e,
+                    "SQL error completing relay session on peer reply"
+                );
+            }
         }
-        let _ = db.ack_replied_peer_messages_for_thread_at_with_token(
+        if let Err(e) = db.ack_replied_peer_messages_for_thread_at_with_token(
             &msg.from_provider,
             &msg.to_provider,
             &msg.project,
@@ -494,7 +502,14 @@ pub fn send_agent_message(
             Some(&msg.created_at),
             Some(&msg.id),
             req.session_claim_token.as_deref(),
-        );
+        ) {
+            tracing::warn!(
+                msg_id = %msg.id,
+                thread_id = %msg.thread_id,
+                error = %e,
+                "SQL error acknowledging replied peer messages"
+            );
+        }
     }
     let _ = db.log_event(
         "agent_mail",

@@ -512,23 +512,26 @@ pub struct KnownCheckoutRecord {
     pub aliases: Vec<String>,
 }
 
-/// H38-01 + H38-03 + H39-03: Unread peer message projected WITH its persisted ingestion-time
-/// checkout identity & explicit `checkout_state` (`resolved` | `unresolved_invalid` | `alias` |
-/// legacy `None`), excluding messages already tracked in durable `message_deliveries`!
+/// H38-01 + H38-03 + H39-03 + H41-03: Unread peer message projected WITH its persisted ingestion-time
+/// checkout identity, explicit `checkout_state` (`resolved` | `unresolved_invalid` | `alias` |
+/// legacy `None`), and optional `rearmed_at_ns` recovery timestamp, excluding messages already
+/// tracked in durable `message_deliveries`!
 #[derive(Debug, Clone)]
 pub struct WatchdogCandidateMessage {
     pub msg: AgentMessage,
     pub checkout_canon_key: Option<String>,
     pub checkout_requires_git: Option<bool>,
     pub checkout_state: Option<String>,
+    pub rearmed_at_ns: Option<i64>,
 }
 
-/// M38-08 + H38-04 + H39-03 + H39-04 + M39-02 + CL-L38-01: Lightweight body-free metadata
-/// projection for indexed sargable background sweep (zero `body` payload read, carrying persisted
-/// checkout identity, explicit `checkout_state`, normalized `created_at_ns`, and verified
-/// execution provenance!).
+/// M38-08 + H38-04 + H39-03 + H39-04 + M39-02 + H41-03 + CL-L38-01: Lightweight body-free metadata
+/// projection for indexed sargable background sweep (zero `body` payload read, carrying SQLite
+/// `rowid`, persisted checkout identity, explicit `checkout_state`, normalized `created_at_ns`,
+/// recovery watermark (`rearmed_at_ns`, `rearm_after_rowid`), and verified execution provenance!).
 #[derive(Debug, Clone)]
 pub struct SweepMessageMeta {
+    pub rowid: i64,
     pub id: String,
     pub from_provider: String,
     pub to_provider: String,
@@ -542,6 +545,8 @@ pub struct SweepMessageMeta {
     pub checkout_requires_git: Option<bool>,
     pub checkout_state: Option<String>,
     pub execution_verified: bool,
+    pub rearmed_at_ns: Option<i64>,
+    pub rearm_after_rowid: Option<i64>,
 }
 
 /// H38-02: Collector-only dispatch payload returned EXCLUSIVELY by atomic claim collection
@@ -1217,7 +1222,9 @@ impl Db {
                 checkout_requires_git INTEGER,
                 checkout_state TEXT,
                 created_at_ns INTEGER,
-                execution_verified INTEGER NOT NULL DEFAULT 0
+                execution_verified INTEGER NOT NULL DEFAULT 0,
+                rearmed_at_ns INTEGER,
+                rearm_after_rowid INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS spawned_sessions (
@@ -1246,7 +1253,9 @@ impl Db {
                 claim_expires_at TEXT,
                 spawn_notification_msg_id TEXT,
                 created_at_ns INTEGER,
-                legacy_unclaimed INTEGER NOT NULL DEFAULT 0
+                legacy_unclaimed INTEGER NOT NULL DEFAULT 0,
+                legacy_unclaimed_verified INTEGER NOT NULL DEFAULT 0,
+                execution_started INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS known_checkouts (
@@ -1276,7 +1285,14 @@ impl Db {
                 msg_id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 rearmed_at TEXT NOT NULL,
+                rearmed_at_ns INTEGER,
                 PRIMARY KEY (msg_id, session_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -1476,6 +1492,7 @@ impl Db {
         };
         let mut added_claim_token = false;
         let mut added_legacy_unclaimed = false;
+        let mut added_legacy_unclaimed_verified = false;
         let mut added_known_source = false;
         for (table, col, ddl) in [
             ("work_orders", "local_model", "ALTER TABLE work_orders ADD COLUMN local_model TEXT NOT NULL DEFAULT ''"),
@@ -1498,6 +1515,8 @@ impl Db {
             ("agent_messages", "checkout_state", "ALTER TABLE agent_messages ADD COLUMN checkout_state TEXT"),
             ("agent_messages", "created_at_ns", "ALTER TABLE agent_messages ADD COLUMN created_at_ns INTEGER"),
             ("agent_messages", "execution_verified", "ALTER TABLE agent_messages ADD COLUMN execution_verified INTEGER NOT NULL DEFAULT 0"),
+            ("agent_messages", "rearmed_at_ns", "ALTER TABLE agent_messages ADD COLUMN rearmed_at_ns INTEGER"),
+            ("agent_messages", "rearm_after_rowid", "ALTER TABLE agent_messages ADD COLUMN rearm_after_rowid INTEGER"),
             ("spawned_sessions", "delivered_msg_ids", "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_ids TEXT NOT NULL DEFAULT '[]'"),
             ("spawned_sessions", "delivery_trusted", "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0"),
             ("spawned_sessions", "state_updated_at", "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT"),
@@ -1508,7 +1527,9 @@ impl Db {
             ("spawned_sessions", "spawn_notification_msg_id", "ALTER TABLE spawned_sessions ADD COLUMN spawn_notification_msg_id TEXT"),
             ("spawned_sessions", "created_at_ns", "ALTER TABLE spawned_sessions ADD COLUMN created_at_ns INTEGER"),
             ("spawned_sessions", "legacy_unclaimed", "ALTER TABLE spawned_sessions ADD COLUMN legacy_unclaimed INTEGER NOT NULL DEFAULT 0"),
+            ("spawned_sessions", "legacy_unclaimed_verified", "ALTER TABLE spawned_sessions ADD COLUMN legacy_unclaimed_verified INTEGER NOT NULL DEFAULT 0"),
             ("spawned_sessions", "execution_started", "ALTER TABLE spawned_sessions ADD COLUMN execution_started INTEGER NOT NULL DEFAULT 0"),
+            ("message_delivery_rearms", "rearmed_at_ns", "ALTER TABLE message_delivery_rearms ADD COLUMN rearmed_at_ns INTEGER"),
             ("known_checkouts", "had_own_git_root_source", "ALTER TABLE known_checkouts ADD COLUMN had_own_git_root_source TEXT NOT NULL DEFAULT 'unknown'"),
         ] {
             let added = ensure_column(table, col, ddl)?;
@@ -1517,6 +1538,9 @@ impl Db {
             }
             if table == "spawned_sessions" && col == "legacy_unclaimed" && added {
                 added_legacy_unclaimed = true;
+            }
+            if table == "spawned_sessions" && col == "legacy_unclaimed_verified" && added {
+                added_legacy_unclaimed_verified = true;
             }
             if table == "known_checkouts" && col == "had_own_git_root_source" && added {
                 added_known_source = true;
@@ -1535,22 +1559,7 @@ impl Db {
             "#,
         )?;
 
-        // M39-06 + H40-03: One-time upgrade provenance marker — ONLY genuinely pre-Cycle 38
-        // databases (that lacked BOTH `claim_token` AND `legacy_unclaimed` before this migration!)
-        // grant `legacy_unclaimed = 1` to pre-existing active Relay rows. Corrupted Cycle 38/39
-        // NULL-token rows (where `claim_token` ALREADY existed!) remain `legacy_unclaimed = 0`!
-        if added_claim_token && added_legacy_unclaimed {
-            tx.execute(
-                "UPDATE spawned_sessions
-                 SET legacy_unclaimed = 1
-                 WHERE mode = 'antigravity_queue'
-                   AND status IN ('dispatched_to_app', 'running')
-                   AND (claim_token IS NULL OR TRIM(claim_token) = '')",
-                [],
-            )?;
-        }
-
-        // M39-02 + M39-07: Backfill `created_at_ns` for migrated rows with NULL `created_at_ns`!
+        // M39-02 + M39-07: Backfill `created_at_ns` for migrated rows BEFORE provenance/rearm checks!
         for table in ["agent_messages", "spawned_sessions"] {
             let mut stmt = tx.prepare(&format!(
                 "SELECT id, created_at FROM {table} WHERE created_at_ns IS NULL"
@@ -1566,6 +1575,113 @@ impl Db {
                         params![rid, ns],
                     )?;
                 }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT msg_id, session_id, rearmed_at FROM message_delivery_rearms WHERE rearmed_at_ns IS NULL",
+            )?;
+            let r_rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (mid, sid, ts) in r_rows {
+                if let Some(ns) = parse_rfc3339_utc_nanos(&ts) {
+                    tx.execute(
+                        "UPDATE message_delivery_rearms SET rearmed_at_ns = ?3 WHERE msg_id = ?1 AND session_id = ?2",
+                        params![mid, sid, ns],
+                    )?;
+                }
+            }
+        }
+
+        // M39-06 + H40-03 + M41-05: Explicit schema provenance for legacy unclaimed exemptions:
+        // - Direct pre-Cycle 38 upgrade (`added_claim_token && added_legacy_unclaimed`): grant BOTH
+        //   `legacy_unclaimed = 1` AND `legacy_unclaimed_verified = 1`, recording `verified_pre_c38`.
+        // - Direct Cycle 38/39 upgrade (`!added_claim_token && added_legacy_unclaimed`): leave both 0,
+        //   recording `verified_post_c38`.
+        // - Upgrade from Cycle 40/41 (`!added_legacy_unclaimed && added_legacy_unclaimed_verified`):
+        //   record `unverified_c40_c41_upgrade`; revoke any provably post-Cycle-38 rows (where an
+        //   earlier/contemporary Relay session already held a `claim_token`), and leave any remaining
+        //   unverified `legacy_unclaimed = 1` rows with `legacy_unclaimed_verified = 0` so they CANNOT
+        //   auto-authorize unauthenticated completion/ack without explicit recovery/rearm!
+        {
+            let now_meta_iso = Utc::now().to_rfc3339();
+            if added_claim_token && added_legacy_unclaimed {
+                tx.execute(
+                    "UPDATE spawned_sessions
+                     SET legacy_unclaimed = 1, legacy_unclaimed_verified = 1
+                     WHERE mode = 'antigravity_queue'
+                       AND status IN ('dispatched_to_app', 'running')
+                       AND (claim_token IS NULL OR TRIM(claim_token) = '')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                     VALUES ('legacy_unclaimed_provenance', 'verified_pre_c38', ?1)",
+                    params![now_meta_iso],
+                )?;
+            } else if !added_claim_token && added_legacy_unclaimed {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value, updated_at)
+                     VALUES ('legacy_unclaimed_provenance', 'verified_post_c38', ?1)",
+                    params![now_meta_iso],
+                )?;
+            } else if !added_legacy_unclaimed && added_legacy_unclaimed_verified {
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value, updated_at)
+                     VALUES ('legacy_unclaimed_provenance', 'unverified_c40_c41_upgrade', ?1)",
+                    params![now_meta_iso],
+                )?;
+                let mut stmt = tx.prepare(
+                    "SELECT id, rowid, COALESCE(created_at_ns, 0)
+                     FROM spawned_sessions
+                     WHERE legacy_unclaimed != 0 AND legacy_unclaimed_verified = 0",
+                )?;
+                let unverified_rows: Vec<(String, i64, i64)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+                let mut still_unverified: Vec<String> = Vec::new();
+                for (sid, s_rowid, s_ns) in unverified_rows {
+                    let earlier_claimed_cnt: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM spawned_sessions
+                         WHERE mode = 'antigravity_queue'
+                           AND claim_token IS NOT NULL AND TRIM(claim_token) != ''
+                           AND (
+                               (?1 > 0 AND created_at_ns IS NOT NULL AND created_at_ns <= ?1)
+                               OR rowid <= ?2
+                           )",
+                        params![s_ns, s_rowid],
+                        |r| r.get(0),
+                    )?;
+                    if earlier_claimed_cnt > 0 {
+                        tx.execute(
+                            "UPDATE spawned_sessions
+                             SET legacy_unclaimed = 0, legacy_unclaimed_verified = 0
+                             WHERE id = ?1",
+                            params![sid],
+                        )?;
+                        tracing::warn!(
+                            session_id = %sid,
+                            "Revoked invalid historical legacy_unclaimed exemption from Cycle 40/41 migration (earlier claimed sessions prove post-Cycle-38 origin)"
+                        );
+                    } else {
+                        still_unverified.push(sid);
+                    }
+                }
+                if !still_unverified.is_empty() {
+                    tracing::warn!(
+                        sessions = ?still_unverified,
+                        "Found legacy_unclaimed session(s) upgraded from Cycle 40/41 without verified pre-Cycle-38 provenance; automatic tokenless exemption withheld until explicit reauthorization or operator rearm"
+                    );
+                }
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value, updated_at)
+                     VALUES ('legacy_unclaimed_provenance', 'fresh_c42', ?1)",
+                    params![now_meta_iso],
+                )?;
             }
         }
 
@@ -1695,21 +1811,60 @@ impl Db {
                 }
             }
         }
-        // H39-01 + H38-03 + H39-02 + H40-01 + H40-04 + M40-03: Exact per-message delivery
+        // H39-01 + H38-03 + H39-02 + H40-01 + H40-04 + H41-04 + M40-03: Exact per-message delivery
         // reconciliation & backfill inside ONE `BEGIN IMMEDIATE` transaction!
+        // Respects BOTH exact `(msg_id, session_id)` tombstones AND per-message rearm watermarks
+        // (`rearmed_at_ns`) so historical sessions created at or before an explicit rearm can NEVER
+        // resurrect a rearmed message, while genuinely newer post-rearm sessions cleanly own it!
         {
             let now_iso = Utc::now().to_rfc3339();
-            let mut rearm_stmt = tx.prepare("SELECT msg_id, session_id FROM message_delivery_rearms")?;
-            let rearmed_pairs: std::collections::HashSet<(String, String)> = rearm_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+            let mut rearm_stmt = tx.prepare(
+                "SELECT msg_id, session_id, COALESCE(rearmed_at_ns, 0) FROM message_delivery_rearms",
+            )?;
+            let mut rearmed_pairs: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut rearmed_msg_max_ns: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            let rearm_rows: Vec<(String, String, i64)> = rearm_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(rearm_stmt);
+            for (mid, sid, r_ns) in rearm_rows {
+                rearmed_pairs.insert((mid.clone(), sid));
+                if r_ns > 0 {
+                    rearmed_msg_max_ns
+                        .entry(mid)
+                        .and_modify(|cur| {
+                            if r_ns > *cur {
+                                *cur = r_ns;
+                            }
+                        })
+                        .or_insert(r_ns);
+                }
+            }
+            let mut msg_rearm_stmt = tx.prepare(
+                "SELECT id, rearmed_at_ns FROM agent_messages WHERE rearmed_at_ns IS NOT NULL AND rearmed_at_ns > 0",
+            )?;
+            let msg_rearm_rows: Vec<(String, i64)> = msg_rearm_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(msg_rearm_stmt);
+            for (mid, r_ns) in msg_rearm_rows {
+                rearmed_msg_max_ns
+                    .entry(mid)
+                    .and_modify(|cur| {
+                        if r_ns > *cur {
+                            *cur = r_ns;
+                        }
+                    })
+                    .or_insert(r_ns);
+            }
 
             let mut sess_stmt = tx.prepare(
                 "SELECT id, status, COALESCE(delivered_msg_ids, '[]'),
                         COALESCE(delivery_trusted, 0), COALESCE(execution_started, 0),
                         started_at, COALESCE(state_updated_at, finished_at, created_at),
-                        external_session_id, error
+                        external_session_id, error, created_at, created_at_ns
                  FROM spawned_sessions",
             )?;
             #[allow(clippy::type_complexity)]
@@ -1724,6 +1879,7 @@ impl Db {
                     String,
                     Option<String>,
                     Option<String>,
+                    i64,
                 ),
             > = std::collections::HashMap::new();
             let sess_rows = sess_stmt
@@ -1738,22 +1894,49 @@ impl Db {
                         r.get::<_, String>(6)?,
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, Option<String>>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<i64>>(10)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(sess_stmt);
-            for (sid, st, ids_json, trusted_i, exec_i, started_opt, ts, ext_opt, err_opt) in sess_rows {
+            for (sid, st, ids_json, trusted_i, exec_i, started_opt, ts, ext_opt, err_opt, created_at, created_ns_opt) in sess_rows {
                 let ids_set: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(&ids_json)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 let has_started = started_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some();
+                let sess_created_ns = created_ns_opt
+                    .or_else(|| parse_rfc3339_utc_nanos(&created_at))
+                    .unwrap_or(0);
                 sess_map.insert(
                     sid,
-                    (st, ids_set, trusted_i != 0, exec_i != 0, has_started, ts, ext_opt, err_opt),
+                    (
+                        st,
+                        ids_set,
+                        trusted_i != 0,
+                        exec_i != 0,
+                        has_started,
+                        ts,
+                        ext_opt,
+                        err_opt,
+                        sess_created_ns,
+                    ),
                 );
             }
+
+            let is_superseded_by_rearm = |mid: &str, sid: &str, sess_created_ns: i64| -> bool {
+                if rearmed_pairs.contains(&(mid.to_string(), sid.to_string())) {
+                    return true;
+                }
+                if let Some(&max_rearm_ns) = rearmed_msg_max_ns.get(mid) {
+                    if max_rearm_ns > 0 && sess_created_ns <= max_rearm_ns {
+                        return true;
+                    }
+                }
+                false
+            };
 
             let compute_delivery_status =
                 |st: &str, ext_opt: &Option<String>, err_opt: &Option<String>| -> &'static str {
@@ -1785,30 +1968,32 @@ impl Db {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(md_stmt);
             for (mid, sid, cur_d_status) in md_rows {
-                let keep = if rearmed_pairs.contains(&(mid.clone(), sid.clone())) {
-                    false
-                } else if let Some((st, ids_set, trusted, exec_started, has_started, _, ext_opt, err_opt)) =
+                let keep = if let Some((st, ids_set, trusted, exec_started, has_started, _, ext_opt, err_opt, sess_created_ns)) =
                     sess_map.get(&sid)
                 {
-                    let belongs_to_session = ids_set.contains(&mid);
-                    let active_or_executed = *trusted
-                        || *exec_started
-                        || *has_started
-                        || matches!(st.as_str(), "queued" | "running" | "dispatched_to_app" | "succeeded");
-                    if belongs_to_session && active_or_executed {
-                        let expected_status = compute_delivery_status(st, ext_opt, err_opt);
-                        if cur_d_status != expected_status
-                            && (cur_d_status == "active"
-                                || (cur_d_status == "completed" && st == "failed"))
-                        {
-                            tx.execute(
-                                "UPDATE message_deliveries SET status = ?2, updated_at = ?3 WHERE msg_id = ?1",
-                                params![mid, expected_status, now_iso],
-                            )?;
-                        }
-                        true
-                    } else {
+                    if is_superseded_by_rearm(&mid, &sid, *sess_created_ns) {
                         false
+                    } else {
+                        let belongs_to_session = ids_set.contains(&mid);
+                        let active_or_executed = *trusted
+                            || *exec_started
+                            || *has_started
+                            || matches!(st.as_str(), "queued" | "running" | "dispatched_to_app" | "succeeded");
+                        if belongs_to_session && active_or_executed {
+                            let expected_status = compute_delivery_status(st, ext_opt, err_opt);
+                            if cur_d_status != expected_status
+                                && (cur_d_status == "active"
+                                    || (cur_d_status == "completed" && st == "failed"))
+                            {
+                                tx.execute(
+                                    "UPDATE message_deliveries SET status = ?2, updated_at = ?3 WHERE msg_id = ?1",
+                                    params![mid, expected_status, now_iso],
+                                )?;
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     }
                 } else {
                     false
@@ -1818,7 +2003,11 @@ impl Db {
                 }
             }
 
-            for (sid, (st, ids_set, trusted, exec_started, has_started, ts, ext_opt, err_opt)) in &sess_map {
+            // Deterministic newest-first ordering when backfilling historical deliveries so if two
+            // non-superseded sessions ever existed, the newer session wins cleanly!
+            let mut ordered_sessions: Vec<(&String, _)> = sess_map.iter().collect();
+            ordered_sessions.sort_by(|a, b| b.1.8.cmp(&a.1.8).then_with(|| b.0.cmp(a.0)));
+            for (sid, (st, ids_set, trusted, exec_started, has_started, ts, ext_opt, err_opt, sess_created_ns)) in ordered_sessions {
                 if ids_set.is_empty() {
                     continue;
                 }
@@ -1831,7 +2020,7 @@ impl Db {
                 }
                 let d_status = compute_delivery_status(st, ext_opt, err_opt);
                 for mid in ids_set {
-                    if rearmed_pairs.contains(&(mid.clone(), sid.clone())) {
+                    if is_superseded_by_rearm(mid, sid, *sess_created_ns) {
                         continue;
                     }
                     tx.execute(
@@ -4214,9 +4403,25 @@ impl Db {
         Ok(rows)
     }
 
-    /// H38-01 + H38-03 + H39-03 + M39-07: Returns ALL unread messages inside the watchdog window
-    /// WITH persisted `(checkout_canon_key, checkout_requires_git, checkout_state)`, excluding
-    /// `'unresolved_invalid'` ingestions AND messages already tracked in `message_deliveries`!
+    /// M41-02: Shared SQL predicate matching `crate::master_relay::is_synthetic_dispatch_subject`
+    /// AND `'unresolved_invalid'` exclusion identically across BOTH unread and reply sweep scans!
+    const SQL_SWEEP_NON_SYNTHETIC_VALID: &'static str = "
+        COALESCE(checkout_state, '') != 'unresolved_invalid'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') NOT LIKE '[spawn %'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') != '[spawn]'
+        AND INSTR(LOWER(subject), '[auto-wake]') = 0
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') NOT LIKE '[falha %'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') != '[falha]'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') NOT LIKE '[concluído %'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') != '[concluído]'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') NOT LIKE '[concluido %'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') != '[concluido]'
+        AND REPLACE(LOWER(TRIM(subject)), 'Í', 'í') NOT LIKE '[overwatch]%'
+    ";
+
+    /// H38-01 + H38-03 + H39-03 + M39-07 + H41-03: Returns ALL unread messages inside the watchdog
+    /// window (or freshly rearmed within the window!) WITH persisted checkout identity & `rearmed_at_ns`,
+    /// excluding `'unresolved_invalid'` ingestions AND messages already tracked in `message_deliveries`!
     pub fn list_unread_agent_messages_for_watchdog(
         &self,
         since_iso: &str,
@@ -4226,18 +4431,20 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.from_provider, m.to_provider, m.project, m.subject, m.body,
                     m.thread_id, m.kind, m.session_outcome, m.status, m.created_at,
-                    m.checkout_canon_key, m.checkout_requires_git, m.checkout_state
+                    m.checkout_canon_key, m.checkout_requires_git, m.checkout_state,
+                    m.rearmed_at_ns
              FROM agent_messages m
              WHERE m.status = 'unread'
                AND COALESCE(m.checkout_state, '') != 'unresolved_invalid'
                AND (
-                   (m.created_at_ns IS NOT NULL AND m.created_at_ns >= ?1)
+                   (m.rearmed_at_ns IS NOT NULL AND m.rearmed_at_ns >= ?1)
+                   OR (m.created_at_ns IS NOT NULL AND m.created_at_ns >= ?1)
                    OR (m.created_at_ns IS NULL AND julianday(m.created_at) IS NOT NULL AND julianday(m.created_at) >= julianday(?2))
                )
                AND NOT EXISTS (
                    SELECT 1 FROM message_deliveries md WHERE md.msg_id = m.id
                )
-             ORDER BY COALESCE(m.created_at_ns, 0) ASC, m.created_at ASC, m.id ASC",
+             ORDER BY COALESCE(m.rearmed_at_ns, m.created_at_ns, 0) ASC, m.created_at ASC, m.id ASC",
         )?;
         let rows = stmt
             .query_map(params![since_ns, since_iso], |r| {
@@ -4245,11 +4452,13 @@ impl Db {
                 let ck: Option<String> = r.get(11)?;
                 let rg: Option<i64> = r.get(12)?;
                 let cs: Option<String> = r.get(13)?;
+                let rearmed_ns: Option<i64> = r.get(14)?;
                 Ok(WatchdogCandidateMessage {
                     msg,
                     checkout_canon_key: ck,
                     checkout_requires_git: rg.map(|v| v != 0),
                     checkout_state: cs,
+                    rearmed_at_ns: rearmed_ns,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4257,32 +4466,37 @@ impl Db {
     }
 
     fn row_to_sweep_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SweepMessageMeta> {
-        let raw_outcome: Option<String> = r.get(6)?;
-        let created_at_ns: Option<i64> = r.get(8)?;
-        let ck: Option<String> = r.get(9)?;
-        let rg: Option<i64> = r.get(10)?;
-        let cs: Option<String> = r.get(11)?;
-        let ev: i64 = r.get(12)?;
+        let raw_outcome: Option<String> = r.get(7)?;
+        let created_at_ns: Option<i64> = r.get(9)?;
+        let ck: Option<String> = r.get(10)?;
+        let rg: Option<i64> = r.get(11)?;
+        let cs: Option<String> = r.get(12)?;
+        let ev: i64 = r.get(13)?;
+        let rearmed_at_ns: Option<i64> = r.get(14)?;
+        let rearm_after_rowid: Option<i64> = r.get(15)?;
         Ok(SweepMessageMeta {
-            id: r.get(0)?,
-            from_provider: r.get(1)?,
-            to_provider: r.get(2)?,
-            project: r.get(3)?,
-            subject: r.get(4)?,
-            thread_id: r.get(5)?,
+            rowid: r.get(0)?,
+            id: r.get(1)?,
+            from_provider: r.get(2)?,
+            to_provider: r.get(3)?,
+            project: r.get(4)?,
+            subject: r.get(5)?,
+            thread_id: r.get(6)?,
             session_outcome: raw_outcome.as_deref().and_then(AgentMessageOutcome::parse),
-            created_at: r.get(7)?,
+            created_at: r.get(8)?,
             created_at_ns,
             checkout_canon_key: ck,
             checkout_requires_git: rg.map(|v| v != 0),
             checkout_state: cs,
             execution_verified: ev != 0,
+            rearmed_at_ns,
+            rearm_after_rowid,
         })
     }
 
-    /// M37-05 + H37-02 + M38-08 + M39-02 + M40-01: Keyset-paginated, body-free actionable unread
-    /// metadata scan excluding synthetic notices & `'unresolved_invalid'` rows directly in SQL so
-    /// 500+ non-actionable rows can NEVER starve real unread peer missions!
+    /// M37-05 + H37-02 + M38-08 + M39-02 + M40-01 + M41-02: Keyset-paginated, body-free actionable
+    /// unread metadata scan excluding synthetic notices (matching Rust identically!) &
+    /// `'unresolved_invalid'` rows directly in SQL so unrelated rows never starve real missions!
     pub fn list_unread_for_sweep_page(
         &self,
         after_cursor: Option<(i64, &str)>,
@@ -4292,48 +4506,39 @@ impl Db {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().unwrap();
+        let pred = Self::SQL_SWEEP_NON_SYNTHETIC_VALID;
         let rows = if let Some((after_ns, after_id)) = after_cursor {
-            let mut stmt = conn.prepare(
-                "SELECT id, from_provider, to_provider, project, subject, thread_id,
+            let sql = format!(
+                "SELECT rowid, id, from_provider, to_provider, project, subject, thread_id,
                         session_outcome, created_at, created_at_ns,
                         checkout_canon_key, checkout_requires_git, checkout_state,
-                        COALESCE(execution_verified, 0)
+                        COALESCE(execution_verified, 0), rearmed_at_ns, rearm_after_rowid
                  FROM agent_messages
                  WHERE status = 'unread'
-                   AND COALESCE(checkout_state, '') != 'unresolved_invalid'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[spawn %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[falha %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[concluído %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[concluido %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[auto-wake]%'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[overwatch]%'
+                   AND {pred}
                    AND (
                        COALESCE(created_at_ns, 0) > ?1
                        OR (COALESCE(created_at_ns, 0) = ?1 AND id > ?2)
                    )
                  ORDER BY COALESCE(created_at_ns, 0) ASC, id ASC
-                 LIMIT ?3",
-            )?;
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             stmt.query_map(params![after_ns, after_id, limit as i64], Self::row_to_sweep_meta)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, from_provider, to_provider, project, subject, thread_id,
+            let sql = format!(
+                "SELECT rowid, id, from_provider, to_provider, project, subject, thread_id,
                         session_outcome, created_at, created_at_ns,
                         checkout_canon_key, checkout_requires_git, checkout_state,
-                        COALESCE(execution_verified, 0)
+                        COALESCE(execution_verified, 0), rearmed_at_ns, rearm_after_rowid
                  FROM agent_messages
                  WHERE status = 'unread'
-                   AND COALESCE(checkout_state, '') != 'unresolved_invalid'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[spawn %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[falha %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[concluído %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[concluido %'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[auto-wake]%'
-                   AND LOWER(TRIM(subject)) NOT LIKE '[overwatch]%'
+                   AND {pred}
                  ORDER BY COALESCE(created_at_ns, 0) ASC, id ASC
-                 LIMIT ?1",
-            )?;
+                 LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             stmt.query_map(params![limit as i64], Self::row_to_sweep_meta)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -4356,9 +4561,39 @@ impl Db {
         Ok(rows)
     }
 
-    /// M38-08 + M39-01 + M39-02 + M40-01 + H38-04 + CL-L39-01 + CL-L39-06: Keyset-paginated,
-    /// sargable, body-free reply scan per canonical pair on `idx_agent_msgs_lower_pair_created_ns`,
-    /// allowing early-stop once needed targets match while never starving behind 500+ unrelated replies!
+    /// H41-02 + M41-02: Returns all message IDs currently reserved in `message_deliveries` so sweep
+    /// knows which unread missions require session-scoped authenticated ack rather than early-stop fallback.
+    pub fn list_reserved_delivery_msg_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT msg_id FROM message_deliveries")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        Ok(ids)
+    }
+
+    /// M41-05: Counts upgraded `antigravity_queue` rows carrying `legacy_unclaimed = 1` without
+    /// verified pre-Cycle-38 provenance (`legacy_unclaimed_verified = 0`) so operators see them clearly.
+    pub fn count_unverified_legacy_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM spawned_sessions
+             WHERE mode = 'antigravity_queue'
+               AND status IN ('dispatched_to_app', 'running')
+               AND legacy_unclaimed != 0
+               AND legacy_unclaimed_verified = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    /// M38-08 + M39-01 + M39-02 + M40-01 + M41-01 + M41-02 + H38-04 + CL-L39-01 + CL-L39-06:
+    /// Single-query global keyset-paginated, sargable, body-free reply scan across ALL canonical
+    /// provider aliases (`LOWER(from_provider) IN (...) AND LOWER(to_provider) IN (...)`) with
+    /// aligned SQL synthetic/`unresolved_invalid` filtering and `page_limit + 1` continuation!
+    /// Guarantees ZERO skipped rows and ZERO duplicates across alias page boundaries even under
+    /// 500+ identical-nanosecond ties!
     pub fn list_targeted_peer_replies_for_pair_page(
         &self,
         from_c: &str,
@@ -4370,75 +4605,73 @@ impl Db {
         if page_limit == 0 {
             return Ok((Vec::new(), None));
         }
-        let conn = self.conn.lock().unwrap();
-        let mut out = Vec::new();
-        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut any_alias_hit_limit = false;
-        for &fa in peer_provider_sql_aliases(from_c) {
-            for &ta in peer_provider_sql_aliases(to_c) {
-                let rows = if let Some((before_ns, before_id)) = before_cursor {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, from_provider, to_provider, project, subject, thread_id,
-                                session_outcome, created_at, created_at_ns,
-                                checkout_canon_key, checkout_requires_git, checkout_state,
-                                COALESCE(execution_verified, 0)
-                         FROM agent_messages
-                         WHERE LOWER(from_provider) = ?1
-                           AND LOWER(to_provider) = ?2
-                           AND created_at_ns >= ?3
-                           AND (
-                               created_at_ns < ?4
-                               OR (created_at_ns = ?4 AND id < ?5)
-                           )
-                         ORDER BY created_at_ns DESC, id DESC
-                         LIMIT ?6",
-                    )?;
-                    stmt.query_map(
-                        params![fa, ta, min_ns, before_ns, before_id, page_limit as i64],
-                        Self::row_to_sweep_meta,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                } else {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, from_provider, to_provider, project, subject, thread_id,
-                                session_outcome, created_at, created_at_ns,
-                                checkout_canon_key, checkout_requires_git, checkout_state,
-                                COALESCE(execution_verified, 0)
-                         FROM agent_messages
-                         WHERE LOWER(from_provider) = ?1
-                           AND LOWER(to_provider) = ?2
-                           AND created_at_ns >= ?3
-                         ORDER BY created_at_ns DESC, id DESC
-                         LIMIT ?4",
-                    )?;
-                    stmt.query_map(
-                        params![fa, ta, min_ns, page_limit as i64],
-                        Self::row_to_sweep_meta,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                if rows.len() >= page_limit {
-                    any_alias_hit_limit = true;
-                }
-                for row in rows {
-                    if seen_ids.insert(row.id.clone()) {
-                        out.push(row);
-                    }
-                }
-            }
+        let from_aliases = peer_provider_sql_aliases(from_c);
+        let to_aliases = peer_provider_sql_aliases(to_c);
+        if from_aliases.is_empty() || to_aliases.is_empty() {
+            return Ok((Vec::new(), None));
         }
-        out.sort_by(|a, b| {
-            let ans = a.created_at_ns.unwrap_or(0);
-            let bns = b.created_at_ns.unwrap_or(0);
-            bns.cmp(&ans).then_with(|| b.id.cmp(&a.id))
-        });
-        let next_cursor = if any_alias_hit_limit {
-            out.last()
+        let conn = self.conn.lock().unwrap();
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        let mut from_ph = Vec::with_capacity(from_aliases.len());
+        for &fa in from_aliases {
+            params_vec.push(rusqlite::types::Value::Text(fa.to_string()));
+            from_ph.push(format!("?{}", params_vec.len()));
+        }
+        let mut to_ph = Vec::with_capacity(to_aliases.len());
+        for &ta in to_aliases {
+            params_vec.push(rusqlite::types::Value::Text(ta.to_string()));
+            to_ph.push(format!("?{}", params_vec.len()));
+        }
+        params_vec.push(rusqlite::types::Value::Integer(min_ns));
+        let min_ns_idx = params_vec.len();
+
+        let cursor_clause = if let Some((before_ns, before_id)) = before_cursor {
+            params_vec.push(rusqlite::types::Value::Integer(before_ns));
+            let b_ns_idx = params_vec.len();
+            params_vec.push(rusqlite::types::Value::Text(before_id.to_string()));
+            let b_id_idx = params_vec.len();
+            format!(
+                "AND (created_at_ns < ?{b_ns_idx} OR (created_at_ns = ?{b_ns_idx} AND id < ?{b_id_idx}))"
+            )
+        } else {
+            String::new()
+        };
+        let fetch_limit = (page_limit as i64).saturating_add(1);
+        params_vec.push(rusqlite::types::Value::Integer(fetch_limit));
+        let limit_idx = params_vec.len();
+
+        let pred = Self::SQL_SWEEP_NON_SYNTHETIC_VALID;
+        let sql = format!(
+            "SELECT rowid, id, from_provider, to_provider, project, subject, thread_id,
+                    session_outcome, created_at, created_at_ns,
+                    checkout_canon_key, checkout_requires_git, checkout_state,
+                    COALESCE(execution_verified, 0), rearmed_at_ns, rearm_after_rowid
+             FROM agent_messages
+             WHERE LOWER(from_provider) IN ({})
+               AND LOWER(to_provider) IN ({})
+               AND created_at_ns >= ?{min_ns_idx}
+               AND {pred}
+               {cursor_clause}
+             ORDER BY created_at_ns DESC, id DESC
+             LIMIT ?{limit_idx}",
+            from_ph.join(", "),
+            to_ph.join(", "),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(rusqlite::params_from_iter(params_vec), Self::row_to_sweep_meta)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = rows.len() > page_limit;
+        if has_more {
+            rows.truncate(page_limit);
+        }
+        let next_cursor = if has_more {
+            rows.last()
                 .map(|r| (r.created_at_ns.unwrap_or(0), r.id.clone()))
         } else {
             None
         };
-        Ok((out, next_cursor))
+        Ok((rows, next_cursor))
     }
 
     /// M38-06 + H38-04: Checks whether a genuinely migrated legacy path-addressed message/reply
@@ -4617,7 +4850,30 @@ impl Db {
     /// M38-08 + M39-03 + H37-02 + H38-04 + H39-03: Transactionally loads BOTH the live target
     /// message AND the live authorizing reply (`reply_id`) inside ONE `BEGIN IMMEDIATE` transaction,
     /// revalidating BOTH persisted checkouts, live filesystem integrity, non-synthetic subjects,
+    /// H41-03: Prevents pre-rearm historical replies from immediately re-acknowledging an explicitly
+    /// rearmed mission! Uses monotonic SQLite `rowid` (immune to coarse Windows wall-clock ties),
+    /// with strict nanosecond fallback when no persisted reply rowid is available.
+    fn reply_passes_rearm_floor(
+        msg_rearm_after_rowid: Option<i64>,
+        msg_rearmed_at_ns: Option<i64>,
+        reply_rowid: Option<i64>,
+        reply_dt: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        if let Some(floor_rowid) = msg_rearm_after_rowid {
+            if let Some(r_rowid) = reply_rowid {
+                return r_rowid > floor_rowid;
+            }
+            if let (Some(r_dt), Some(r_ns)) = (reply_dt, msg_rearmed_at_ns) {
+                return r_dt.timestamp_nanos_opt().unwrap_or(0) > r_ns;
+            }
+            return false;
+        }
+        true
+    }
+
     /// provider direction, and strict chronology BEFORE conditionally flipping `'unread' -> 'read'`!
+    /// H41-02 + H41-03: Excludes messages reserved in `message_deliveries` AND historical replies
+    /// inserted at or before `msg.rearm_after_rowid`!
     pub fn ack_unread_message_for_reply_atomic(
         &self,
         msg_id: &str,
@@ -4625,6 +4881,17 @@ impl Db {
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // H41-02: ProjectFallback MUST NEVER consume a message reserved in `message_deliveries`!
+        let reserved_cnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM message_deliveries WHERE msg_id = ?1",
+            params![msg_id],
+            |r| r.get(0),
+        )?;
+        if reserved_cnt > 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        #[allow(clippy::type_complexity)]
         let target_opt: Option<(
             String,
             String,
@@ -4635,12 +4902,70 @@ impl Db {
             Option<String>,
             Option<i64>,
             Option<String>,
+            Option<i64>,
+            Option<i64>,
         )> = tx
             .query_row(
                 "SELECT status, from_provider, to_provider, project, subject, created_at,
-                        checkout_canon_key, checkout_requires_git, checkout_state
+                        checkout_canon_key, checkout_requires_git, checkout_state,
+                        rearmed_at_ns, rearm_after_rowid
                  FROM agent_messages WHERE id = ?1",
                 params![msg_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            status,
+            msg_from,
+            msg_to,
+            msg_proj,
+            msg_subject,
+            msg_created_at,
+            msg_ck,
+            msg_rg,
+            msg_cs,
+            msg_rearmed_ns,
+            msg_rearm_after_rowid,
+        )) = target_opt
+        else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        if status != "unread" || crate::master_relay::is_synthetic_dispatch_subject(&msg_subject) {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        #[allow(clippy::type_complexity)]
+        let reply_opt: Option<(
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        )> = tx
+            .query_row(
+                "SELECT rowid, from_provider, to_provider, project, subject, created_at,
+                        checkout_canon_key, checkout_requires_git, checkout_state
+                 FROM agent_messages WHERE id = ?1",
+                params![reply_id],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -4657,54 +4982,7 @@ impl Db {
             )
             .optional()?;
         let Some((
-            status,
-            msg_from,
-            msg_to,
-            msg_proj,
-            msg_subject,
-            msg_created_at,
-            msg_ck,
-            msg_rg,
-            msg_cs,
-        )) = target_opt
-        else {
-            tx.rollback()?;
-            return Ok(false);
-        };
-        if status != "unread" || crate::master_relay::is_synthetic_dispatch_subject(&msg_subject) {
-            tx.rollback()?;
-            return Ok(false);
-        }
-        let reply_opt: Option<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-        )> = tx
-            .query_row(
-                "SELECT from_provider, to_provider, project, subject, created_at,
-                        checkout_canon_key, checkout_requires_git, checkout_state
-                 FROM agent_messages WHERE id = ?1",
-                params![reply_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
+            reply_rowid,
             reply_from,
             reply_to,
             reply_proj,
@@ -4728,6 +5006,15 @@ impl Db {
         let msg_dt = chrono::DateTime::parse_from_rfc3339(&msg_created_at)
             .ok()
             .map(|dt| dt.with_timezone(&Utc));
+        if !Self::reply_passes_rearm_floor(
+            msg_rearm_after_rowid,
+            msg_rearmed_ns,
+            Some(reply_rowid),
+            reply_dt,
+        ) {
+            tx.rollback()?;
+            return Ok(false);
+        }
         if !peer_reply_matches_message(
             &reply_from,
             &reply_to,
@@ -4767,7 +5054,9 @@ impl Db {
             return Ok(false);
         }
         let updated = tx.execute(
-            "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
+            "UPDATE agent_messages SET status = 'read'
+             WHERE id = ?1 AND status = 'unread'
+               AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.msg_id = ?1)",
             params![msg_id],
         )?;
         tx.commit()?;
@@ -4782,12 +5071,17 @@ impl Db {
         )? > 0)
     }
 
-    /// H39-02 + H40-01 + CL-L39-03: Explicit operator re-arm for uncertain or post-handoff failed
-    /// deliveries (`'uncertain_timeout'` | `'failed_after_handoff'` ONLY — NEVER touches `'active'`
-    /// or `'completed'` rows!), recording durable rearm provenance in `message_delivery_rearms`,
-    /// removing `msg_id` from the failed session's `delivered_msg_ids` (so migration never
-    /// resurrects it!), and returning `(target_provider, checkout_canon_key)` so callers can clear
-    /// live Watchdog in-memory promotion/cooldown state immediately after commit!
+    /// H39-02 + H40-01 + H41-03 + H41-04 + CL-L39-03: Explicit operator re-arm for uncertain or
+    /// post-handoff failed deliveries (`'uncertain_timeout'` | `'failed_after_handoff'` ONLY —
+    /// NEVER touches `'active'` or `'completed'` rows!):
+    /// 1. Strips `msg_id` from EVERY historical `spawned_sessions` row referencing it AND records
+    ///    durable `(msg_id, sid, rearmed_at, rearmed_at_ns)` tombstones in `message_delivery_rearms`
+    ///    so migration NEVER resurrects it even across Cycle 40 multi-session upgrade fixtures!
+    /// 2. Deletes `msg_id` from `message_deliveries`.
+    /// 3. Transactionally restores `agent_messages.status = 'unread'`, stamps `rearmed_at_ns`
+    ///    (lifting the 4h Watchdog window for old rearmed missions while preserving original
+    ///    `created_at`), and stamps `rearm_after_rowid` so historical replies cannot immediately
+    ///    re-consume the recovered mission!
     pub fn rearm_message_delivery(&self, msg_id: &str) -> Result<Option<(String, String)>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -4806,57 +5100,83 @@ impl Db {
             tx.rollback()?;
             return Ok(None);
         }
-        let sess_meta: Option<(String, Option<String>, String)> = tx
-            .query_row(
-                "SELECT target_provider, checkout_canon_key, COALESCE(delivered_msg_ids, '[]')
-                 FROM spawned_sessions WHERE id = ?1",
-                params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
         let now_iso = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT OR REPLACE INTO message_delivery_rearms (msg_id, session_id, rearmed_at)
-             VALUES (?1, ?2, ?3)",
-            params![msg_id, session_id, now_iso],
+        let now_ns = parse_rfc3339_utc_nanos(&now_iso).unwrap_or(0);
+
+        // H41-04: Find ALL historical sessions whose `delivered_msg_ids` references `msg_id`,
+        // strip `msg_id` from EVERY one of them, and record tombstones for ALL historical owners!
+        let mut owner_stmt = tx.prepare(
+            "SELECT id, target_provider, checkout_canon_key, COALESCE(delivered_msg_ids, '[]')
+             FROM spawned_sessions
+             WHERE id = ?1 OR INSTR(COALESCE(delivered_msg_ids, '[]'), ?2) > 0",
         )?;
-        let (target_provider, checkout_ck) = if let Some((tp, ck_opt, ids_json)) = sess_meta {
+        let owner_rows: Vec<(String, String, Option<String>, String)> = owner_stmt
+            .query_map(params![session_id, msg_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(owner_stmt);
+
+        let mut target_provider = String::new();
+        let mut checkout_ck = String::new();
+        let mut recorded_primary = false;
+        for (sid, tp, ck_opt, ids_json) in owner_rows {
             let mut ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
-            ids.retain(|x| x != msg_id);
-            let new_ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
-            let new_trusted: i64 = if ids.is_empty() { 0 } else { 1 };
+            let had_msg = ids.iter().any(|x| x == msg_id);
+            if sid == session_id {
+                target_provider = tp;
+                checkout_ck = ck_opt.unwrap_or_default();
+                recorded_primary = true;
+            }
+            if had_msg || sid == session_id {
+                tx.execute(
+                    "INSERT OR REPLACE INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![msg_id, sid, now_iso, now_ns],
+                )?;
+                if had_msg {
+                    ids.retain(|x| x != msg_id);
+                    let new_ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+                    let new_trusted: i64 = if ids.is_empty() { 0 } else { 1 };
+                    tx.execute(
+                        "UPDATE spawned_sessions
+                         SET delivered_msg_ids = ?2, delivery_trusted = MIN(delivery_trusted, ?3)
+                         WHERE id = ?1",
+                        params![sid, new_ids_json, new_trusted],
+                    )?;
+                }
+            }
+        }
+        if !recorded_primary {
             tx.execute(
-                "UPDATE spawned_sessions
-                 SET delivered_msg_ids = ?2, delivery_trusted = MIN(delivery_trusted, ?3)
-                 WHERE id = ?1",
-                params![session_id, new_ids_json, new_trusted],
+                "INSERT OR REPLACE INTO message_delivery_rearms (msg_id, session_id, rearmed_at, rearmed_at_ns)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![msg_id, session_id, now_iso, now_ns],
             )?;
-            (tp, ck_opt.unwrap_or_default())
-        } else {
-            (String::new(), String::new())
-        };
+        }
         tx.execute(
             "DELETE FROM message_deliveries WHERE msg_id = ?1",
             params![msg_id],
+        )?;
+        // H41-03: Restore retry eligibility transactionally while preserving original `created_at`
+        // AND preventing any pre-rearm historical reply (`rowid <= max_rowid`) from re-acking it!
+        let max_msg_rowid: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM agent_messages",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE agent_messages
+             SET status = 'unread', rearmed_at_ns = ?2, rearm_after_rowid = ?3
+             WHERE id = ?1",
+            params![msg_id, now_ns, max_msg_rowid],
         )?;
         tx.commit()?;
         Ok(Some((target_provider, checkout_ck)))
     }
 
-    /// M31-03 + M31-04 + H38-04 + H39-03 + H40-02: Unified session-scoped acknowledgement classifier
-    /// shared by BOTH immediate reply ack AND background sweep!
-    #[cfg(test)]
-    pub fn classify_session_ack_scope(
-        &self,
-        replier: &str,
-        project: &str,
-        thread_id: Option<&str>,
-    ) -> SessionAckScope {
-        self.classify_session_ack_scope_with_checkout(
-            replier, project, None, None, None, None, false, None, thread_id,
-        )
-    }
-
+    /// M31-03 + M31-04 + H38-04 + H39-03 + H40-02 + H41-01 + M41-05 + L41-01: Unified fallible
+    /// session-scoped acknowledgement classifier shared by BOTH immediate reply ack AND sweep!
     #[allow(clippy::too_many_arguments)]
     pub fn classify_session_ack_scope_with_checkout(
         &self,
@@ -4869,9 +5189,9 @@ impl Db {
         reply_execution_verified: bool,
         session_claim_token: Option<&str>,
         thread_id: Option<&str>,
-    ) -> SessionAckScope {
+    ) -> Result<SessionAckScope> {
         let conn = self.conn.lock().unwrap();
-        Self::classify_session_ack_scope_conn(
+        Ok(Self::classify_session_ack_scope_conn(
             &conn,
             replier,
             project,
@@ -4882,7 +5202,7 @@ impl Db {
             reply_execution_verified,
             session_claim_token,
             thread_id,
-        )
+        )?)
     }
 
     fn is_session_shaped_thread_id(tid: &str) -> bool {
@@ -4900,33 +5220,33 @@ impl Db {
         reply_ck_opt: Option<&str>,
         reply_rg_opt: Option<bool>,
         reply_state_opt: Option<&str>,
-        reply_outcome: Option<AgentMessageOutcome>,
+        _reply_outcome: Option<AgentMessageOutcome>,
         reply_execution_verified: bool,
         session_claim_token: Option<&str>,
         thread_id: Option<&str>,
-    ) -> SessionAckScope {
+    ) -> rusqlite::Result<SessionAckScope> {
         let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return SessionAckScope::ProjectFallback;
+            return Ok(SessionAckScope::ProjectFallback);
         };
         #[allow(clippy::type_complexity)]
-        let query_res: rusqlite::Result<
-            Option<(
-                String,
-                String,
-                String,
-                i64,
-                Option<String>,
-                Option<i64>,
-                String,
-                String,
-                Option<String>,
-                i64,
-            )>,
-        > = conn
+        let sess_info_opt: Option<(
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        )> = conn
             .query_row(
                 "SELECT target_provider, repo_path, COALESCE(delivered_msg_ids, '[]'),
                         COALESCE(delivery_trusted, 0), checkout_canon_key, checkout_requires_git,
-                        mode, status, claim_token, COALESCE(legacy_unclaimed, 0)
+                        mode, status, claim_token, COALESCE(legacy_unclaimed, 0),
+                        COALESCE(legacy_unclaimed_verified, 0)
                  FROM spawned_sessions WHERE id = ?1",
                 params![tid],
                 |r| {
@@ -4941,19 +5261,16 @@ impl Db {
                         r.get::<_, String>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
                     ))
                 },
             )
-            .optional();
-        let sess_info = match query_res {
-            Err(_) => return SessionAckScope::SuppressFallback,
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                if Self::is_session_shaped_thread_id(tid) {
-                    return SessionAckScope::SuppressFallback;
-                }
-                return SessionAckScope::ProjectFallback;
+            .optional()?;
+        let Some(sess_info) = sess_info_opt else {
+            if Self::is_session_shaped_thread_id(tid) {
+                return Ok(SessionAckScope::SuppressFallback);
             }
+            return Ok(SessionAckScope::ProjectFallback);
         };
         let (
             target_prov,
@@ -4966,39 +5283,38 @@ impl Db {
             sess_status,
             sess_claim_tok_opt,
             legacy_unclaimed_i,
+            legacy_unclaimed_verified_i,
         ) = sess_info;
         if trusted_flag == 0 {
-            return SessionAckScope::SuppressFallback;
+            return Ok(SessionAckScope::SuppressFallback);
         }
-        // H40-02: Uncollected `queued` Relay sessions MUST NEVER acknowledge source missions, AND
-        // terminal inbox reports (`succeeded` | `failed`) against `antigravity_queue` sessions MUST
-        // prove collector ownership (`execution_verified` or matching `session_claim_token`, or
-        // genuinely migrated `legacy_unclaimed`) BEFORE consuming delivered missions!
+        // H40-02 + H41-01 + M41-05: Uncollected `queued` Relay sessions NEVER acknowledge source
+        // missions, AND EVERY acknowledgment against an `antigravity_queue` delivery — REGARDLESS of
+        // declared `session_outcome` (`None`, `Progress`, `Blocked`, `Succeeded`, `Failed`)! — MUST
+        // prove authenticated collector ownership (`reply_execution_verified`, matching
+        // `session_claim_token`, or verified pre-Cycle-38 `legacy_unclaimed_verified != 0`)!
         if sess_mode == "antigravity_queue" {
             if sess_status == "queued" {
-                return SessionAckScope::SuppressFallback;
+                return Ok(SessionAckScope::SuppressFallback);
             }
-            if matches!(
-                reply_outcome,
-                Some(AgentMessageOutcome::Succeeded | AgentMessageOutcome::Failed)
-            ) {
-                let cur_tok = sess_claim_tok_opt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let provided_tok = session_claim_token
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let auth_ok = if reply_execution_verified {
-                    true
-                } else if let Some(expected) = cur_tok {
-                    provided_tok == Some(expected)
-                } else {
-                    legacy_unclaimed_i != 0 && provided_tok.is_none()
-                };
-                if !auth_ok {
-                    return SessionAckScope::SuppressFallback;
-                }
+            let cur_tok = sess_claim_tok_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let provided_tok = session_claim_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let auth_ok = if reply_execution_verified {
+                true
+            } else if let Some(expected) = cur_tok {
+                provided_tok == Some(expected)
+            } else {
+                legacy_unclaimed_i != 0
+                    && legacy_unclaimed_verified_i != 0
+                    && provided_tok.is_none()
+            };
+            if !auth_ok {
+                return Ok(SessionAckScope::SuppressFallback);
             }
         }
         let req_git_opt = req_git_i.map(|v| v != 0);
@@ -5007,22 +5323,19 @@ impl Db {
             persisted_ck.as_deref(),
             req_git_opt,
         ) {
-            return SessionAckScope::SuppressFallback;
+            return Ok(SessionAckScope::SuppressFallback);
         }
         let expected_sess_canon = persisted_ck.as_deref().unwrap_or("");
         let ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
         let reply_is_path = project.contains('/') || project.contains('\\');
         let validated_reply_pk = if reply_is_path {
-            match Self::resolve_validated_reply_checkout_conn(
+            Self::resolve_validated_reply_checkout_conn(
                 conn,
                 project,
                 reply_ck_opt,
                 reply_rg_opt,
                 reply_state_opt,
-            ) {
-                Ok(pk) => pk,
-                Err(_) => return SessionAckScope::SuppressFallback,
-            }
+            )?
         } else {
             None
         };
@@ -5037,9 +5350,9 @@ impl Db {
         let checkout_matches = !expected_sess_canon.is_empty()
             && validated_reply_pk.as_deref() == Some(expected_path_pk.as_str());
         if target_matches && checkout_matches && !ids.is_empty() {
-            SessionAckScope::DeliveredIds(ids)
+            Ok(SessionAckScope::DeliveredIds(ids))
         } else {
-            SessionAckScope::SuppressFallback
+            Ok(SessionAckScope::SuppressFallback)
         }
     }
 
@@ -5053,14 +5366,16 @@ impl Db {
         self.ack_replied_peer_messages_for_thread(replier, recipient, project, None)
     }
 
-    /// M35-02 + M35-04 + H38-04 + H39-03 + H40-02: Transactionally validates live trusted session
-    /// authority, collector execution ownership for terminal Relay reports, persisted checkout
-    /// identity & `checkout_state` on BOTH reply and target message, AND canonical provider identity!
+    /// M35-02 + M35-04 + H38-04 + H39-03 + H40-02 + H41-01 + H41-03 + L41-01: Transactionally
+    /// validates live trusted session authority, unconditional collector ownership on Relay
+    /// deliveries, reply row existence & `rearm_after_rowid` chronology, persisted checkout identity
+    /// on BOTH reply and target message, AND canonical provider identity!
     #[allow(clippy::too_many_arguments)]
     pub fn ack_message_if_session_still_trusted_atomic(
         &self,
         msg_id: &str,
         session_id: &str,
+        reply_id: &str,
         replier: &str,
         recipient: &str,
         reply_project: &str,
@@ -5085,6 +5400,21 @@ impl Db {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Re-read authoritative reply row metadata (`rowid`, `created_at`, `execution_verified`)
+        // inside the final write transaction!
+        let reply_live: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT rowid, created_at, COALESCE(execution_verified, 0)
+                 FROM agent_messages WHERE id = ?1",
+                params![reply_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((reply_rowid, reply_created_at, db_exec_ver)) = reply_live else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        let effective_exec_verified = reply_execution_verified && db_exec_ver != 0;
         let allowed = match Self::classify_session_ack_scope_conn(
             &tx,
             r_from,
@@ -5093,10 +5423,10 @@ impl Db {
             reply_rg_opt,
             reply_state_opt,
             reply_outcome,
-            reply_execution_verified,
+            effective_exec_verified,
             None,
             Some(session_id),
-        ) {
+        )? {
             SessionAckScope::DeliveredIds(ids) => ids.iter().any(|id| id == msg_id),
             SessionAckScope::SuppressFallback | SessionAckScope::ProjectFallback => false,
         };
@@ -5117,10 +5447,22 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         };
-        let msg_meta: Option<(String, String, String, Option<String>, Option<i64>, Option<String>)> = tx
+        #[allow(clippy::type_complexity)]
+        let msg_meta: Option<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        )> = tx
             .query_row(
-                "SELECT from_provider, to_provider, project, checkout_canon_key,
-                        checkout_requires_git, checkout_state
+                "SELECT from_provider, to_provider, project, created_at,
+                        checkout_canon_key, checkout_requires_git, checkout_state,
+                        rearmed_at_ns, rearm_after_rowid
                  FROM agent_messages
                  WHERE id = ?1 AND status = 'unread'",
                 params![msg_id],
@@ -5132,14 +5474,43 @@ impl Db {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((msg_from, msg_to, msg_proj, msg_ck, msg_rg, msg_cs)) = msg_meta else {
+        let Some((
+            msg_from,
+            msg_to,
+            msg_proj,
+            msg_created_at,
+            msg_ck,
+            msg_rg,
+            msg_cs,
+            msg_rearmed_ns,
+            msg_rearm_after_rowid,
+        )) = msg_meta
+        else {
             tx.rollback()?;
             return Ok(false);
         };
+        let reply_dt = chrono::DateTime::parse_from_rfc3339(&reply_created_at)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        let msg_dt = chrono::DateTime::parse_from_rfc3339(&msg_created_at)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        if !Self::reply_passes_rearm_floor(
+            msg_rearm_after_rowid,
+            msg_rearmed_ns,
+            Some(reply_rowid),
+            reply_dt,
+        ) {
+            tx.rollback()?;
+            return Ok(false);
+        }
         if msg_proj.contains('/') || msg_proj.contains('\\') {
             let expected_pk = format!("path:{expected_sess_ck}");
             if !Self::message_checkout_matches_reply_conn(
@@ -5159,10 +5530,10 @@ impl Db {
             recipient,
             &msg_from,
             &msg_to,
-            None,
-            None,
-            false,
-            None,
+            reply_dt,
+            msg_dt,
+            true,
+            Some(reply_id),
             Some(msg_id),
         ) {
             tx.rollback()?;
@@ -5246,10 +5617,11 @@ impl Db {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // H38-04 + H39-03 + H40-02: Look up persisted checkout identity, `checkout_state`,
-        // `session_outcome`, and `execution_verified` of the authorizing reply!
+        // H38-04 + H39-03 + H40-02 + H41-03: Look up persisted rowid, checkout identity,
+        // `checkout_state`, `session_outcome`, and `execution_verified` of the authorizing reply!
         #[allow(clippy::type_complexity)]
-        let (reply_ck_opt, reply_rg_opt, reply_cs_opt, reply_outcome_opt, reply_exec_verified): (
+        let (reply_rowid_opt, reply_ck_opt, reply_rg_opt, reply_cs_opt, reply_outcome_opt, reply_exec_verified): (
+            Option<i64>,
             Option<String>,
             Option<bool>,
             Option<String>,
@@ -5257,17 +5629,19 @@ impl Db {
             bool,
         ) = if let Some(rid) = reply_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
             tx.query_row(
-                "SELECT checkout_canon_key, checkout_requires_git, checkout_state,
+                "SELECT rowid, checkout_canon_key, checkout_requires_git, checkout_state,
                         session_outcome, COALESCE(execution_verified, 0)
                  FROM agent_messages WHERE id = ?1",
                 params![rid],
                 |r| {
-                    let ck: Option<String> = r.get(0)?;
-                    let rg: Option<i64> = r.get(1)?;
-                    let cs: Option<String> = r.get(2)?;
-                    let so: Option<String> = r.get(3)?;
-                    let ev: i64 = r.get(4)?;
+                    let rowid: i64 = r.get(0)?;
+                    let ck: Option<String> = r.get(1)?;
+                    let rg: Option<i64> = r.get(2)?;
+                    let cs: Option<String> = r.get(3)?;
+                    let so: Option<String> = r.get(4)?;
+                    let ev: i64 = r.get(5)?;
                     Ok((
+                        Some(rowid),
                         ck,
                         rg.map(|v| v != 0),
                         cs,
@@ -5277,9 +5651,9 @@ impl Db {
                 },
             )
             .optional()?
-            .unwrap_or((None, None, None, None, false))
+            .unwrap_or((None, None, None, None, None, false))
         } else {
-            (None, None, None, None, false)
+            (None, None, None, None, None, false)
         };
 
         match Self::classify_session_ack_scope_conn(
@@ -5293,8 +5667,19 @@ impl Db {
             reply_exec_verified,
             session_claim_token,
             thread_id,
-        ) {
+        )? {
             SessionAckScope::DeliveredIds(ids) => {
+                // H41-01: When a collector-authenticated non-terminal reply supplied a valid
+                // `session_claim_token`, persist `execution_verified = 1` on the reply row so
+                // background sweep also treats it as collector-verified!
+                if !reply_exec_verified && session_claim_token.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+                    if let Some(rid) = reply_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        tx.execute(
+                            "UPDATE agent_messages SET execution_verified = 1 WHERE id = ?1",
+                            params![rid],
+                        )?;
+                    }
+                }
                 // L39-01: Propagate SQL errors via `?` instead of `.ok()`!
                 let expected_sess_ck: Option<String> =
                     if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -5311,6 +5696,7 @@ impl Db {
                     };
                 let mut updated = 0usize;
                 for mid in &ids {
+                    #[allow(clippy::type_complexity)]
                     let row_opt: Option<(
                         String,
                         String,
@@ -5319,10 +5705,13 @@ impl Db {
                         Option<String>,
                         Option<i64>,
                         Option<String>,
+                        Option<i64>,
+                        Option<i64>,
                     )> = tx
                         .query_row(
                             "SELECT from_provider, to_provider, project, created_at,
-                                    checkout_canon_key, checkout_requires_git, checkout_state
+                                    checkout_canon_key, checkout_requires_git, checkout_state,
+                                    rearmed_at_ns, rearm_after_rowid
                              FROM agent_messages
                              WHERE id = ?1 AND status = 'unread'",
                             params![mid],
@@ -5335,11 +5724,32 @@ impl Db {
                                     r.get(4)?,
                                     r.get(5)?,
                                     r.get(6)?,
+                                    r.get(7)?,
+                                    r.get(8)?,
                                 ))
                             },
                         )
                         .optional()?;
-                    if let Some((msg_from, msg_to, msg_proj, msg_created_at, msg_ck, msg_rg, msg_cs)) = row_opt {
+                    if let Some((
+                        msg_from,
+                        msg_to,
+                        msg_proj,
+                        msg_created_at,
+                        msg_ck,
+                        msg_rg,
+                        msg_cs,
+                        msg_rearmed_ns,
+                        msg_rearm_after_rowid,
+                    )) = row_opt
+                    {
+                        if !Self::reply_passes_rearm_floor(
+                            msg_rearm_after_rowid,
+                            msg_rearmed_ns,
+                            reply_rowid_opt,
+                            reply_cutoff_dt,
+                        ) {
+                            continue;
+                        }
                         if msg_proj.contains('/') || msg_proj.contains('\\') {
                             let Some(ref exp_ck) = expected_sess_ck else {
                                 continue;
@@ -5398,6 +5808,8 @@ impl Db {
             tx.rollback()?;
             return Ok(0);
         };
+        // H41-02: ProjectFallback MUST NEVER consume messages reserved in `message_deliveries`!
+        #[allow(clippy::type_complexity)]
         let candidates: Vec<(
             String,
             String,
@@ -5408,12 +5820,18 @@ impl Db {
             Option<String>,
             Option<i64>,
             Option<String>,
+            Option<i64>,
+            Option<i64>,
         )> = {
             let mut stmt = tx.prepare(
-                "SELECT id, from_provider, to_provider, project, subject, created_at,
-                        checkout_canon_key, checkout_requires_git, checkout_state
-                 FROM agent_messages
-                 WHERE status = 'unread'",
+                "SELECT m.id, m.from_provider, m.to_provider, m.project, m.subject, m.created_at,
+                        m.checkout_canon_key, m.checkout_requires_git, m.checkout_state,
+                        m.rearmed_at_ns, m.rearm_after_rowid
+                 FROM agent_messages m
+                 WHERE m.status = 'unread'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_deliveries md WHERE md.msg_id = m.id
+                   )",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -5427,6 +5845,8 @@ impl Db {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5434,10 +5854,29 @@ impl Db {
         };
 
         let mut updated = 0usize;
-        for (mid, msg_from, msg_to, msg_proj, msg_subject, msg_created_at, msg_ck, msg_rg, msg_cs) in
-            candidates
+        for (
+            mid,
+            msg_from,
+            msg_to,
+            msg_proj,
+            msg_subject,
+            msg_created_at,
+            msg_ck,
+            msg_rg,
+            msg_cs,
+            msg_rearmed_ns,
+            msg_rearm_after_rowid,
+        ) in candidates
         {
             if crate::master_relay::is_synthetic_dispatch_subject(&msg_subject) {
+                continue;
+            }
+            if !Self::reply_passes_rearm_floor(
+                msg_rearm_after_rowid,
+                msg_rearmed_ns,
+                reply_rowid_opt,
+                reply_cutoff_dt,
+            ) {
                 continue;
             }
             let msg_dt = chrono::DateTime::parse_from_rfc3339(&msg_created_at)
@@ -5465,7 +5904,9 @@ impl Db {
                 &reply_pk,
             )? {
                 updated += tx.execute(
-                    "UPDATE agent_messages SET status = 'read' WHERE id = ?1 AND status = 'unread'",
+                    "UPDATE agent_messages SET status = 'read'
+                     WHERE id = ?1 AND status = 'unread'
+                       AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.msg_id = ?1)",
                     params![mid],
                 )?;
             }
@@ -6212,14 +6653,14 @@ impl Db {
             return Ok(false);
         };
 
-        let Some((cur, cur_claim_tok, persisted_ck, req_git_i, legacy_unclaimed_i)) = tx
+        let Some((cur, cur_claim_tok, persisted_ck, req_git_i, legacy_unclaimed_i, legacy_unclaimed_verified_i)) = tx
             .query_row(
                 "SELECT id, target_provider, requested_by, model, repo_path, project, title, prompt,
                         mode, status, external_session_id, output_summary, error,
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
                         COALESCE(delivery_trusted, 0),
                         claim_token, checkout_canon_key, checkout_requires_git,
-                        COALESCE(legacy_unclaimed, 0)
+                        COALESCE(legacy_unclaimed, 0), COALESCE(legacy_unclaimed_verified, 0)
                  FROM spawned_sessions WHERE id = ?1",
                 params![tid],
                 |r| {
@@ -6228,7 +6669,8 @@ impl Db {
                     let ck: Option<String> = r.get(19)?;
                     let rg: Option<i64> = r.get(20)?;
                     let leg: i64 = r.get(21)?;
-                    Ok((s, tok, ck, rg, leg))
+                    let leg_v: i64 = r.get(22)?;
+                    Ok((s, tok, ck, rg, leg, leg_v))
                 },
             )
             .optional()?
@@ -6244,12 +6686,13 @@ impl Db {
             tx.rollback()?;
             return Ok(false);
         }
-        // H39-04 + M39-06: Enforce verified execution ownership!
+        // H39-04 + M39-06 + M41-05: Enforce verified execution ownership (requiring verified
+        // pre-Cycle-38 provenance for tokenless legacy rows)!
         let cur_tok = cur_claim_tok.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let provided_tok = session_claim_token.map(str::trim).filter(|t| !t.is_empty());
         let ownership_ok = match cur_tok {
             Some(expected) => provided_tok == Some(expected) || db_exec_verified,
-            None => legacy_unclaimed_i != 0 && provided_tok.is_none(),
+            None => legacy_unclaimed_i != 0 && legacy_unclaimed_verified_i != 0 && provided_tok.is_none(),
         };
         if !ownership_ok {
             tx.rollback()?;
@@ -6648,12 +7091,22 @@ impl Db {
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (mut cur, cur_claim_tok, persisted_ck, req_git_i, claim_exp_opt, legacy_unclaimed_i): (
+        #[allow(clippy::type_complexity)]
+        let (
+            mut cur,
+            cur_claim_tok,
+            persisted_ck,
+            req_git_i,
+            claim_exp_opt,
+            legacy_unclaimed_i,
+            legacy_unclaimed_verified_i,
+        ): (
             SpawnedSession,
             Option<String>,
             Option<String>,
             Option<i64>,
             Option<String>,
+            i64,
             i64,
         ) = tx
             .query_row(
@@ -6662,7 +7115,7 @@ impl Db {
                         created_at, started_at, finished_at, COALESCE(delivered_msg_ids, '[]'),
                         COALESCE(delivery_trusted, 0),
                         claim_token, checkout_canon_key, checkout_requires_git, claim_expires_at,
-                        COALESCE(legacy_unclaimed, 0)
+                        COALESCE(legacy_unclaimed, 0), COALESCE(legacy_unclaimed_verified, 0)
                  FROM spawned_sessions WHERE id = ?1",
                 params![id],
                 |r| {
@@ -6672,7 +7125,8 @@ impl Db {
                     let rg: Option<i64> = r.get(20)?;
                     let exp: Option<String> = r.get(21)?;
                     let leg: i64 = r.get(22)?;
-                    Ok((s, tok, ck, rg, exp, leg))
+                    let leg_v: i64 = r.get(23)?;
+                    Ok((s, tok, ck, rg, exp, leg, leg_v))
                 },
             )
             .optional()?
@@ -6763,7 +7217,8 @@ impl Db {
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                 .map(|exp| exp.with_timezone(&Utc) > now_dt)
                 .unwrap_or(false);
-            let is_migrated_legacy = legacy_unclaimed_i != 0 && cur_tok.is_none();
+            let is_migrated_legacy =
+                legacy_unclaimed_i != 0 && legacy_unclaimed_verified_i != 0 && cur_tok.is_none();
 
             if next_status != "failed" {
                 // H37-02 + M39-06: Positive external Relay transitions verify persisted checkout
