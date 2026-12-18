@@ -26,6 +26,7 @@ import {
   DualLaneWatermark,
   endpointsEqualCaseSensitivePath,
   formatInstallJobFeedback,
+  hasEndpointControlChars,
   isLoopbackEndpointUrl,
   qrSvgToDataUri,
   reconcileDualLaneResponse,
@@ -48,6 +49,10 @@ interface Props {
   initialTab: SettingsTab;
   setup: SetupStatus | null;
   dualLaneWatermarkRef?: MutableRefObject<DualLaneWatermark>;
+  getSetupDaemonState?: () => {
+    retiredInstanceIds: ReadonlySet<string>;
+    activeInstanceId: string | null;
+  };
   onClose: () => void;
   onRefresh: () => void;
   onToast: ShowToastFn;
@@ -57,6 +62,7 @@ export function StudioSettingsModal({
   initialTab,
   setup,
   dualLaneWatermarkRef,
+  getSetupDaemonState,
   onClose,
   onRefresh,
   onToast,
@@ -225,6 +231,16 @@ export function StudioSettingsModal({
 
   async function handleSaveDualLane() {
     if (dualMutating) return;
+    // C12-L01: Reject boundary/embedded control characters on raw untrimmed input BEFORE `.trim()`!
+    if (coderBackend !== 'same' && hasEndpointControlChars(coderEndpointInput)) {
+      onToast(
+        t(
+          'Endpoint contém caracteres de controle inválidos (remova tabulações ou quebras de linha).',
+          'Endpoint contains invalid control characters (remove tabs or control bytes).'
+        )
+      );
+      return;
+    }
     const defaultEp = defaultEndpointForBackend(coderBackend);
     const chosenEp = coderEndpointInput.trim() || defaultEp;
     const isRemoteEp = Boolean(chosenEp) && !isLoopbackEndpointUrl(chosenEp);
@@ -247,8 +263,11 @@ export function StudioSettingsModal({
       return;
     }
     setBusy('dual_lane');
-    // C11-M02: Register request sequence in the App-scoped watermark BEFORE awaiting network so
-    // modal remounts and daemon restarts deterministically suppress ALL stale post-response effects!
+    // C11-M02 + C12-M02: Register request sequence in the App-scoped watermark AND capture submit
+    // daemon identity BEFORE awaiting network so modal remounts and independent setup daemon
+    // retirements deterministically suppress ALL stale post-response effects!
+    const submitInst =
+      getSetupDaemonState?.().activeInstanceId ?? watermarkRef.current.instanceId;
     const started = beginDualLaneRequest(watermarkRef.current);
     watermarkRef.current = started.next;
     const reqSeq = started.requestSeq;
@@ -287,7 +306,13 @@ export function StudioSettingsModal({
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        const recMag = reconcileDualLaneResponse(watermarkRef.current, reqSeq, res, 'magnitude');
+        const recMag = reconcileDualLaneResponse(
+          watermarkRef.current,
+          reqSeq,
+          res,
+          'magnitude',
+          getSetupDaemonState?.()
+        );
         watermarkRef.current = recMag.next;
         if (!recMag.applyUiSideEffects) return;
         toastMessage = formatInstallJobFeedback(
@@ -337,7 +362,13 @@ export function StudioSettingsModal({
           `Coder lane configuration saved (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`
         );
       }
-      const reconciled = reconcileDualLaneResponse(watermarkRef.current, reqSeq, res, coderBackend);
+      const reconciled = reconcileDualLaneResponse(
+        watermarkRef.current,
+        reqSeq,
+        res,
+        coderBackend,
+        getSetupDaemonState?.()
+      );
       watermarkRef.current = reconciled.next;
       if (!reconciled.applyUiSideEffects) {
         return;
@@ -353,7 +384,9 @@ export function StudioSettingsModal({
       window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
       onRefresh();
     } catch (err) {
-      if (reqSeq === watermarkRef.current.latestRequestSeq) {
+      const retiredAfterSubmit =
+        Boolean(submitInst) && Boolean(getSetupDaemonState?.().retiredInstanceIds.has(submitInst!));
+      if (!retiredAfterSubmit && reqSeq === watermarkRef.current.latestRequestSeq) {
         onToast(err instanceof Error ? err.message : t('Falha ao salvar Dual-Lane.', 'Failed to save Dual-Lane.'));
       }
     } finally {

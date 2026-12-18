@@ -1405,19 +1405,19 @@ async fn update_local_engine_config(
     }
     new_le.coder_backend = norm_coder_backend.clone();
 
-    // M-03: Normalize empty/whitespace-only `coder_endpoint` BEFORE validating `coder_backend`
-    // so `{"coder_backend": "custom", "coder_endpoint": "   "}` NEVER bypasses the explicit-endpoint check!
-    let trimmed_coder_ep = new_le
+    // M-03 + C12-L01: Preserve RAW untrimmed `coder_endpoint` when non-empty (or when containing
+    // control characters like trailing `\t` / `\u{0085}`!) so pre-trim control-char rejection in
+    // `parse_and_validate_endpoint` is NEVER bypassed by caller `.trim()`!
+    let raw_coder_ep = new_le
         .coder_endpoint
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty() || s.chars().any(|c| c.is_control()))
         .map(str::to_string);
 
-    if let Some(ref t) = trimmed_coder_ep {
+    if let Some(ref raw_ep) = raw_coder_ep {
         let coder_require_loopback = norm_coder_backend.as_deref() != Some("custom");
         let norm = match LocalEngineConfig::parse_and_validate_endpoint(
-            t,
+            raw_ep,
             "external",
             coder_require_loopback,
         ) {

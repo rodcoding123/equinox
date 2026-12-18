@@ -38,6 +38,7 @@ import {
   markSetupRefreshFailed,
   nextAi,
   qrSvgToDataUri,
+  syncDualLaneWatermarkWithSetup,
   SetupSyncState,
 } from './selectors';
 import { useTheme } from './theme';
@@ -267,6 +268,10 @@ export default function App() {
   // `applySetupSnapshot` and `applySetupSseEvent` so cross-daemon SSE events NEVER construct a
   // mixed-instance SetupStatus and duplicate terminal SSE revisions NEVER fire duplicate toasts!
   const loadSeqRef = useRef(0);
+  const overviewSeqRef = useRef(0);
+  const setupLoadSeqRef = useRef(0);
+  const pendingSetupRetryTimerRef = useRef<number | null>(null);
+  const pendingSetupRetryCountRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
   const setupSyncRef = useRef<SetupSyncState<SetupStatus>>(createSetupSyncState<SetupStatus>());
   // C11-M02: Hoist Dual-Lane watermark ABOVE StudioSettingsModal mount so remounting Settings
@@ -277,35 +282,67 @@ export default function App() {
     localeRef.current = locale;
   }, [locale]);
 
+  useEffect(() => {
+    return () => {
+      if (pendingSetupRetryTimerRef.current !== null) {
+        window.clearTimeout(pendingSetupRetryTimerRef.current);
+        pendingSetupRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const loadCore = useCallback(async (force = false) => {
-    const reqLoadSeq = ++loadSeqRef.current;
+    loadSeqRef.current += 1;
+    const reqOvSeq = ++overviewSeqRef.current;
+    const reqSetupSeq = ++setupLoadSeqRef.current;
     const sseSeqAtStart = sseSetupSeqRef.current;
-    try {
-      const [ov, st] = await Promise.all([
-        fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force }),
-        fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force }),
-      ]);
-      // Discard completely if a newer `loadCore()` call already superseded this request!
-      if (reqLoadSeq !== loadSeqRef.current) return;
+    // C12-M11: Reconcile `overview` and `setup:status` independently via `Promise.allSettled`
+    // so a failed overview request NEVER discards a fulfilled replacement daemon setup snapshot!
+    const [ovRes, stRes] = await Promise.allSettled([
+      fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force }),
+      fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force }),
+    ]);
+    if (ovRes.status === 'fulfilled' && reqOvSeq === overviewSeqRef.current) {
+      setOverview(ovRes.value);
+      setNeedsPairing(false);
+    }
+    if (stRes.status === 'fulfilled' && reqSetupSeq === setupLoadSeqRef.current) {
+      if (pendingSetupRetryTimerRef.current !== null) {
+        window.clearTimeout(pendingSetupRetryTimerRef.current);
+        pendingSetupRetryTimerRef.current = null;
+      }
+      pendingSetupRetryCountRef.current = 0;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
-      setOverview(ov);
-      const res = applySetupSnapshot(setupSyncRef.current, st, staleSnapshot);
+      const res = applySetupSnapshot(setupSyncRef.current, stRes.value, staleSnapshot);
       setupSyncRef.current = res.nextState;
+      dualLaneWatermarkRef.current = syncDualLaneWatermarkWithSetup(
+        dualLaneWatermarkRef.current,
+        setupSyncRef.current
+      );
       if (res.accepted) {
         setSetup(res.nextState.setup);
+        setNeedsPairing(false);
       } else if (res.shouldRefetch) {
         invalidateCachedPrefix('setup:');
         setRefreshTick((n) => n + 1);
       }
-      setNeedsPairing(false);
-    } catch (err) {
-      // C10-M08 + C11-M09: Clear in-flight pending-daemon lock on error, AND if an invalidation
-      // superseded the sole in-flight fetch while a foreign-daemon job is still pending adoption,
-      // deterministically schedule a replacement refresh!
-      if (reqLoadSeq === loadSeqRef.current) {
-        setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
-        if (isStaleError(err) && setupSyncRef.current.pendingSseJob !== null) {
+    } else if (stRes.status === 'rejected' && reqSetupSeq === setupLoadSeqRef.current) {
+      // C10-M08 + C11-M09 + C12-M11: Clear in-flight pending-daemon lock on error, and retry
+      // unresolved foreign-daemon adoption on BOTH stale invalidation AND transient fetch errors!
+      setupSyncRef.current = markSetupRefreshFailed(setupSyncRef.current);
+      if (setupSyncRef.current.pendingSseJob !== null) {
+        if (isStaleError(stRes.reason)) {
           setRefreshTick((n) => n + 1);
+        } else if (pendingSetupRetryCountRef.current < 4) {
+          pendingSetupRetryCountRef.current += 1;
+          if (pendingSetupRetryTimerRef.current !== null) {
+            window.clearTimeout(pendingSetupRetryTimerRef.current);
+          }
+          pendingSetupRetryTimerRef.current = window.setTimeout(() => {
+            pendingSetupRetryTimerRef.current = null;
+            invalidateCachedPrefix('setup:');
+            setRefreshTick((n) => n + 1);
+          }, 1500);
         }
       }
       // handled by auth-required event if remote 401
@@ -397,12 +434,14 @@ export default function App() {
       try {
         const msg = JSON.parse(ev.data) as { type?: string; data?: unknown };
         if (msg.type === 'arena_progress' || msg.type === 'arena_finished' || msg.type === 'arena_updated') {
-          window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
-          window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
+          // C12-M12: Single invalidation owner — invalidate BEFORE dispatching `equinox:arena` so
+          // ArenaPanel's replacement `loadArena(true)` is never invalidated by its own dispatcher!
           if (msg.type === 'arena_finished' || msg.type === 'arena_updated') {
             invalidateCachedPrefix('arena');
             invalidateCachedPrefix('topology');
           }
+          window.dispatchEvent(new CustomEvent('equinox:arena', { detail: msg }));
+          window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
           return;
         }
         if (msg.type === 'economics_updated' || msg.type === 'adaptive_updated') {
@@ -426,6 +465,10 @@ export default function App() {
             }
             const prevSetup = setupSyncRef.current.setup;
             setupSyncRef.current = sseRes.nextState;
+            dualLaneWatermarkRef.current = syncDualLaneWatermarkWithSetup(
+              dualLaneWatermarkRef.current,
+              setupSyncRef.current
+            );
             if (sseRes.nextState.setup !== prevSetup) {
               setSetup(sseRes.nextState.setup);
             }
@@ -832,6 +875,13 @@ export default function App() {
             initialTab={settingsTab}
             setup={setup}
             dualLaneWatermarkRef={dualLaneWatermarkRef}
+            getSetupDaemonState={() => ({
+              retiredInstanceIds: setupSyncRef.current.retiredInstanceIds,
+              activeInstanceId:
+                setupSyncRef.current.pendingSseJob?.instance_id ??
+                setupSyncRef.current.setup?.install_job?.instance_id ??
+                null,
+            })}
             onClose={() => setSettingsTab(null)}
             onRefresh={() => setRefreshTick((n) => n + 1)}
             onToast={showToast}

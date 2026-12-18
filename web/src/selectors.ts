@@ -1103,6 +1103,13 @@ export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
  *   and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`.
  */
 const RAW_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\uFEFF]/;
+
+/**
+ * C12-L01: Pre-trim raw control-character check (1:1 parity with Rust `char::is_control()` + BOM).
+ */
+export function hasEndpointControlChars(raw: string): boolean {
+  return RAW_CONTROL_CHAR_RE.test(raw);
+}
 const INVALID_ENDPOINT_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\uFEFF\s]/;
 
 export function isLoopbackEndpointUrl(raw: string): boolean {
@@ -1527,11 +1534,50 @@ export function beginDualLaneRequest(watermark: DualLaneWatermark): {
   };
 }
 
+/**
+ * C12-M02: Synchronizes hoisted `DualLaneWatermark` with `SetupSyncState` daemon identity and
+ * retirement history so saves submitted to daemon A before an independent setup daemon switch to B
+ * are deterministically suppressed even after Settings unmounts!
+ */
+export function syncDualLaneWatermarkWithSetup<T extends { install_job: InstallJobState }>(
+  watermark: DualLaneWatermark,
+  setupSync: Pick<SetupSyncState<T>, 'setup' | 'pendingSseJob' | 'retiredInstanceIds'>
+): DualLaneWatermark {
+  const mergedRetired = new Set(watermark.retiredInstanceIds);
+  for (const id of setupSync.retiredInstanceIds) {
+    const t = id.trim();
+    if (t) mergedRetired.add(t);
+  }
+  const activeInst =
+    (setupSync.pendingSseJob?.instance_id || setupSync.setup?.install_job?.instance_id || '').trim() || null;
+  const oldInstRetired = Boolean(watermark.instanceId && mergedRetired.has(watermark.instanceId));
+  const instanceSwitched = Boolean(
+    activeInst && watermark.instanceId && activeInst !== watermark.instanceId && oldInstRetired
+  );
+  if (
+    mergedRetired.size === watermark.retiredInstanceIds.size &&
+    !instanceSwitched &&
+    (watermark.instanceId !== null || activeInst === null)
+  ) {
+    return watermark;
+  }
+  return {
+    instanceId: instanceSwitched ? activeInst : watermark.instanceId ?? activeInst,
+    maxGeneration: instanceSwitched ? 0 : watermark.maxGeneration,
+    retiredInstanceIds: mergedRetired,
+    latestRequestSeq: watermark.latestRequestSeq,
+  };
+}
+
 export function reconcileDualLaneResponse(
   watermark: DualLaneWatermark,
   requestSeq: number,
   res: DualLaneResponseShape,
-  backend: string
+  backend: string,
+  externalDaemon?: {
+    retiredInstanceIds?: ReadonlySet<string>;
+    activeInstanceId?: string | null;
+  }
 ): {
   next: DualLaneWatermark;
   outcome: DualLaneModalOutcome;
@@ -1539,26 +1585,45 @@ export function reconcileDualLaneResponse(
 } {
   const respInst = (res.instance_id || '').trim() || null;
   const respGen = typeof res.activation_generation === 'number' ? res.activation_generation : null;
+  const mergedRetired = new Set(watermark.retiredInstanceIds);
+  if (externalDaemon?.retiredInstanceIds) {
+    for (const id of externalDaemon.retiredInstanceIds) {
+      const t = id.trim();
+      if (t) mergedRetired.add(t);
+    }
+  }
+  const externalActive = (externalDaemon?.activeInstanceId || '').trim() || null;
 
-  // 1) Delayed response from a retired daemon instance -> strictly superseded!
-  if (respInst && watermark.retiredInstanceIds.has(respInst)) {
-    return { next: watermark, outcome: 'superseded', applyUiSideEffects: false };
+  // 1) Delayed response from a retired daemon instance (local OR setup-observed) -> strictly superseded!
+  if (respInst && mergedRetired.has(respInst)) {
+    return {
+      next: {
+        ...watermark,
+        instanceId: externalActive || watermark.instanceId,
+        retiredInstanceIds: mergedRetired,
+      },
+      outcome: 'superseded',
+      applyUiSideEffects: false,
+    };
   }
 
   // 2) Stale client submission from an earlier modal/click after a newer request was dispatched!
   if (requestSeq < watermark.latestRequestSeq) {
-    return { next: watermark, outcome: 'superseded', applyUiSideEffects: false };
+    return {
+      next: { ...watermark, retiredInstanceIds: mergedRetired },
+      outcome: 'superseded',
+      applyUiSideEffects: false,
+    };
   }
 
   // 3) Daemon restarted (`instance_id` changed to a brand-new non-retired daemon):
   //    Retire old instance and reset `maxGeneration` so generation `1` on the new daemon succeeds!
   if (respInst && watermark.instanceId && respInst !== watermark.instanceId) {
-    const retired = new Set(watermark.retiredInstanceIds);
-    retired.add(watermark.instanceId);
+    mergedRetired.add(watermark.instanceId);
     const nextWatermark: DualLaneWatermark = {
       instanceId: respInst,
       maxGeneration: respGen ?? 0,
-      retiredInstanceIds: retired,
+      retiredInstanceIds: mergedRetired,
       latestRequestSeq: watermark.latestRequestSeq,
     };
     const outcome = evaluateDualLaneModalOutcome(res, backend, 0);
@@ -1572,9 +1637,9 @@ export function reconcileDualLaneResponse(
   // 4) Same daemon instance (or first observed response): enforce monotonic generation watermark!
   const outcome = evaluateDualLaneModalOutcome(res, backend, watermark.maxGeneration);
   const nextWatermark: DualLaneWatermark = {
-    instanceId: respInst ?? watermark.instanceId,
+    instanceId: respInst ?? externalActive ?? watermark.instanceId,
     maxGeneration: respGen !== null ? Math.max(watermark.maxGeneration, respGen) : watermark.maxGeneration,
-    retiredInstanceIds: watermark.retiredInstanceIds,
+    retiredInstanceIds: mergedRetired,
     latestRequestSeq: watermark.latestRequestSeq,
   };
   return {
@@ -1738,15 +1803,22 @@ export function toggleArenaLocalSelection(
   model: string,
   currentOverviewEndpoint?: string | null
 ): ArenaSelectionState {
-  const nextLocal = state.localModels.includes(model)
-    ? state.localModels.filter((m) => m !== model)
-    : [...state.localModels, model];
+  // C12-M07: NEVER carry existing local selections onto a different case-sensitive endpoint!
+  const nextEp = currentOverviewEndpoint?.trim() || null;
+  const epChanged =
+    nextEp !== null &&
+    state.boundOllamaEndpoint !== null &&
+    !endpointsEqualCaseSensitivePath(state.boundOllamaEndpoint, nextEp);
+  const baseLocal = epChanged ? [] : state.localModels;
+  const nextLocal = baseLocal.includes(model)
+    ? baseLocal.filter((m) => m !== model)
+    : [...baseLocal, model];
   return {
     ...state,
     initialized: true,
-    boundOllamaEndpoint: currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint,
+    boundOllamaEndpoint: nextEp ?? state.boundOllamaEndpoint,
     localModels: nextLocal,
-    endpointChangedNotice: false,
+    endpointChangedNotice: epChanged,
   };
 }
 
@@ -1755,10 +1827,11 @@ export function setArenaLocalSelection(
   models: string[],
   currentOverviewEndpoint?: string | null
 ): ArenaSelectionState {
+  const nextEp = currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint;
   return {
     ...state,
     initialized: true,
-    boundOllamaEndpoint: currentOverviewEndpoint?.trim() || state.boundOllamaEndpoint,
+    boundOllamaEndpoint: nextEp,
     localModels: [...models],
     endpointChangedNotice: false,
   };
@@ -1821,15 +1894,17 @@ export function buildArenaRunPayload(
 }
 
 /**
- * C11-M08: Typed Arena Blind A/B vote tally & AI Judge lookup helpers that strictly key by
- * canonical `arenaModelHistoryKey`, falling back to legacy bare model names ONLY when unambiguous
- * within `run.results` (so local `codex/gpt-5:high` and cloud `codex/gpt-5:high` NEVER share votes or scores!).
+ * C11-M08 + C12-M08 + C12-M09: Typed Arena Blind A/B vote tally & AI Judge lookup helpers that
+ * strictly key by canonical `arenaModelHistoryKey` with case-sensitive URL paths (`/Team/v1` !== `/team/v1`),
+ * validate blind-vote `task_id` membership when task rows are present, and fall back to legacy
+ * bare model names ONLY when unambiguous within `run.results`!
  */
 type ArenaTargetLike = {
   model: string;
   provider_kind?: string | null;
   endpoint_base?: string | null;
   origin_inferred_legacy?: boolean;
+  tasks?: Array<{ task_id: string }> | null;
 };
 
 type ArenaRunLike = {
@@ -1837,6 +1912,54 @@ type ArenaRunLike = {
   results: ArenaTargetLike[];
   blind_votes?: Record<string, string> | null;
 };
+
+function splitLocalTypedKey(rest: string): [string, string] | null {
+  const lower = rest.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    const v1Idx = lower.indexOf('/v1:');
+    if (v1Idx !== -1) {
+      return [rest.slice(0, v1Idx + 3), rest.slice(v1Idx + 4)];
+    }
+    const afterScheme = rest.indexOf('://') + 3;
+    const slashIdx = rest.indexOf('/', afterScheme);
+    const searchFrom = slashIdx !== -1 ? slashIdx : afterScheme;
+    const sep = rest.indexOf(':', searchFrom);
+    if (sep !== -1) {
+      return [rest.slice(0, sep), rest.slice(sep + 1)];
+    }
+  }
+  return null;
+}
+
+export function arenaTypedKeysEqual(a: string, b: string): boolean {
+  const ta = a.trim();
+  const tb = b.trim();
+  if (!ta || !tb) return false;
+  const la = ta.toLowerCase();
+  const lb = tb.toLowerCase();
+  if (la.startsWith('local:') && lb.startsWith('local:')) {
+    const ra = ta.slice(6);
+    const rb = tb.slice(6);
+    const rla = la.slice(6);
+    const rlb = lb.slice(6);
+    if (rla.startsWith('legacy-unknown:') || rlb.startsWith('legacy-unknown:')) {
+      return rla === rlb;
+    }
+    const pa = splitLocalTypedKey(ra);
+    const pb = splitLocalTypedKey(rb);
+    if (pa && pb) {
+      return (
+        endpointsEqualCaseSensitivePath(pa[0], pb[0]) &&
+        pa[1].trim().toLowerCase() === pb[1].trim().toLowerCase()
+      );
+    }
+    return ra === rb;
+  }
+  if (la.startsWith('cloud:') && lb.startsWith('cloud:')) {
+    return la === lb;
+  }
+  return ta === tb;
+}
 
 function countModelNames(results: ArenaTargetLike[]): Map<string, number> {
   const m = new Map<string, number>();
@@ -1859,13 +1982,14 @@ export function resolveArenaBlindVoteKeyForRun(
     mr,
     key: arenaModelHistoryKey(mr, run.ollama_base),
   }));
-  const exact = keys.find((x) => x.key.toLowerCase() === trimmed.toLowerCase());
+  const exact = keys.find((x) => arenaTypedKeysEqual(x.key, trimmed));
   if (exact) return exact.key;
-  if (trimmed.startsWith('local:') || trimmed.startsWith('cloud:')) {
+  const lowerTrimmed = trimmed.toLowerCase();
+  if (lowerTrimmed.startsWith('local:') || lowerTrimmed.startsWith('cloud:')) {
     return null;
   }
   const bareMatches = keys.filter(
-    (x) => x.mr.model.trim().toLowerCase() === trimmed.toLowerCase()
+    (x) => x.mr.model.trim().toLowerCase() === lowerTrimmed
   );
   return bareMatches.length === 1 ? bareMatches[0].key : null;
 }
@@ -1877,7 +2001,7 @@ export function resolveArenaBlindVoteMatchesTarget(
 ): boolean {
   const resolved = resolveArenaBlindVoteKeyForRun(rawVote, run);
   if (!resolved || resolved === 'tie' || !run) return false;
-  return resolved === arenaModelHistoryKey(mr, run.ollama_base);
+  return arenaTypedKeysEqual(resolved, arenaModelHistoryKey(mr, run.ollama_base));
 }
 
 export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
@@ -1887,15 +2011,40 @@ export function computeArenaBlindTally(run: ArenaRunLike | null | undefined): {
 } {
   if (!run) return { totalVotes: 0, counts: {}, ties: 0 };
   const votes = run.blind_votes || {};
+  const hasTaskMetadata = run.results.some((r) => Array.isArray(r.tasks));
+  const validTaskIds = new Set<string>();
+  const taskIdsByTarget = new Map<string, Set<string>>();
+  if (hasTaskMetadata) {
+    for (const r of run.results) {
+      const k = arenaModelHistoryKey(r, run.ollama_base);
+      const tset = new Set<string>();
+      for (const t of r.tasks || []) {
+        const tid = (t.task_id || '').trim();
+        if (tid) {
+          validTaskIds.add(tid);
+          tset.add(tid);
+        }
+      }
+      taskIdsByTarget.set(k, tset);
+    }
+  }
   const counts: Record<string, number> = {};
   let ties = 0;
   let totalVotes = 0;
-  for (const raw of Object.values(votes)) {
+  for (const [taskId, raw] of Object.entries(votes)) {
+    const tid = taskId.trim();
     if (!raw || !raw.trim()) continue;
-    totalVotes += 1;
+    // C12-M09: Filter out historical or fabricated votes whose task_id does not exist on the run!
+    if (hasTaskMetadata && !validTaskIds.has(tid)) continue;
     const resolved = resolveArenaBlindVoteKeyForRun(raw, run);
-    if (resolved === 'tie') ties += 1;
-    else if (resolved) counts[resolved] = (counts[resolved] || 0) + 1;
+    if (resolved === 'tie') {
+      totalVotes += 1;
+      ties += 1;
+    } else if (resolved) {
+      if (hasTaskMetadata && !taskIdsByTarget.get(resolved)?.has(tid)) continue;
+      totalVotes += 1;
+      counts[resolved] = (counts[resolved] || 0) + 1;
+    }
   }
   return { totalVotes, counts, ties };
 }
@@ -1910,9 +2059,8 @@ export function resolveArenaJudgeEntry<V>(
   if (Object.prototype.hasOwnProperty.call(map, targetKey)) {
     return map[targetKey];
   }
-  const targetLower = targetKey.toLowerCase();
   for (const [k, v] of Object.entries(map)) {
-    if (k.trim().toLowerCase() === targetLower) return v;
+    if (arenaTypedKeysEqual(k, targetKey)) return v;
   }
   // Legacy bare model fallback ONLY when unambiguous within this run!
   const counts = countModelNames(run.results);
@@ -1920,7 +2068,8 @@ export function resolveArenaJudgeEntry<V>(
   if ((counts.get(bareLower) || 0) !== 1) return undefined;
   for (const [k, v] of Object.entries(map)) {
     const t = k.trim();
-    if (!t.startsWith('local:') && !t.startsWith('cloud:') && t.toLowerCase() === bareLower) {
+    const tl = t.toLowerCase();
+    if (!tl.startsWith('local:') && !tl.startsWith('cloud:') && tl === bareLower) {
       return v;
     }
   }
@@ -2225,4 +2374,103 @@ export function formatInstallJobFeedback(
   return isEn
     ? `Installing/activating ${name || 'model'}…`
     : job.message || `Instalando/ativando ${name || 'modelo'}…`;
+}
+
+/**
+ * C12-H01 + C12-M13: Immutable catalog install/uninstall target identity helpers.
+ * - Binds uninstall confirmation strictly to `(modelId, sourceRef, backend, canonical endpoint)`
+ *   so a background catalog refresh swapping `/Team/v1` -> `/team/v1` clears the armed confirmation
+ *   instead of transferring destructive intent to another Ollama gateway!
+ * - Omits `endpoint` on BOTH install and uninstall for managed Qwen4 (`llama_server_qwen4`) so
+ *   managed filesystem operations never send an extraneous `:8080/v1` hint!
+ */
+export interface CatalogActionTargetLike {
+  id: string;
+  source_ref?: string | null;
+  install_method?: string | null;
+  recommended_backend?: string | null;
+  target_endpoint?: string | null;
+  already_installed?: boolean;
+}
+
+export interface PendingUninstallConfirmation {
+  readonly modelId: string;
+  readonly sourceRef: string;
+  readonly backend: string;
+  readonly endpoint?: string;
+}
+
+function isManagedQwen4Target(m: CatalogActionTargetLike): boolean {
+  const method = (m.install_method || '').trim().toLowerCase();
+  const idLower = m.id.trim().toLowerCase();
+  return method === 'llama_server_qwen4' || idLower === 'qwen4-fable5' || idLower === 'qwen4';
+}
+
+function normalizedCatalogBackend(m: CatalogActionTargetLike): string {
+  if (isManagedQwen4Target(m)) return 'llama-server';
+  const rec = (m.recommended_backend || '').trim().toLowerCase();
+  const inst = (m.install_method || '').trim().toLowerCase();
+  if (inst === 'magnitude' || rec === 'magnitude') return 'magnitude';
+  return rec || inst || 'ollama';
+}
+
+export function buildCatalogInstallOptions(m: CatalogActionTargetLike): {
+  backend?: string;
+  endpoint?: string;
+} {
+  const isManagedQwen4 = isManagedQwen4Target(m);
+  const backend = normalizedCatalogBackend(m);
+  if (isManagedQwen4) {
+    return { backend };
+  }
+  const ep = (m.target_endpoint || '').trim();
+  return ep ? { backend, endpoint: ep } : { backend };
+}
+
+export function createPendingUninstallConfirmation(
+  m: CatalogActionTargetLike
+): PendingUninstallConfirmation {
+  const isManagedQwen4 = isManagedQwen4Target(m);
+  const backend = normalizedCatalogBackend(m);
+  const ep = !isManagedQwen4 ? (m.target_endpoint || '').trim() : '';
+  const tuple: PendingUninstallConfirmation = ep
+    ? {
+        modelId: m.id,
+        sourceRef: (m.source_ref || m.id).trim(),
+        backend,
+        endpoint: ep,
+      }
+    : {
+        modelId: m.id,
+        sourceRef: (m.source_ref || m.id).trim(),
+        backend,
+      };
+  return Object.freeze(tuple);
+}
+
+export function matchesPendingUninstallConfirmation(
+  pending: PendingUninstallConfirmation | null | undefined,
+  m: CatalogActionTargetLike | null | undefined
+): boolean {
+  if (!pending || !m) return false;
+  if (pending.modelId !== m.id) return false;
+  if (pending.sourceRef !== (m.source_ref || m.id).trim()) return false;
+  if (pending.backend !== normalizedCatalogBackend(m)) return false;
+  const targetEp = !isManagedQwen4Target(m) ? (m.target_endpoint || '').trim() : '';
+  const pendingEp = (pending.endpoint || '').trim();
+  if (!pendingEp && !targetEp) return true;
+  if (!pendingEp || !targetEp) return false;
+  return endpointsEqualCaseSensitivePath(pendingEp, targetEp);
+}
+
+export function reconcilePendingUninstallAfterCatalogRefresh(
+  pending: PendingUninstallConfirmation | null,
+  models: CatalogActionTargetLike[] | null | undefined
+): PendingUninstallConfirmation | null {
+  if (!pending) return null;
+  if (!models || models.length === 0) return null;
+  const stillPresent = models.some(
+    (m) => Boolean(m.already_installed) && matchesPendingUninstallConfirmation(pending, m)
+  );
+  return stillPresent ? pending : null;
 }

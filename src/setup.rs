@@ -33,9 +33,10 @@ pub(crate) fn next_activation_generation() -> u64 {
     ACTIVATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// C10-M01 + C11-M01: Centralized write-locked `local_engine` commit helper shared by
+/// C10-M01 + C11-M01 + C12-L02: Centralized write-locked `local_engine` commit helper shared by
 /// `PUT /api/config/local-engine`, setup activation handlers, uninstalls, and CLI onboarding so
-/// EVERY effective local-engine mutation atomically increments persisted `local_engine.config_revision`,
+/// EVERY effective local-engine mutation atomically increments persisted `local_engine.config_revision`
+/// BEFORE running `mutate` (so returned cloned configs reflect the exact committed disk revision!),
 /// persists `config.toml`, AND advances `ACTIVATION_GENERATION` while holding `cfg_lock.write()`!
 pub(crate) fn commit_local_engine_mutation<T, F>(
     cfg: &mut EquinoxConfig,
@@ -45,16 +46,16 @@ where
     F: FnOnce(&mut EquinoxConfig) -> Result<T>,
 {
     let val = cfg.mutate_locked(|c| {
-        let out = mutate(c)?;
         c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
-        Ok(out)
+        mutate(c)
     })?;
     let act_gen = next_activation_generation();
     Ok((val, act_gen))
 }
 
-/// C11-M01: Conditional activation commit enforcing BOTH in-process `ACTIVATION_GENERATION` AND
-/// cross-process persisted `local_engine.config_revision` inside the file-locked config transaction!
+/// C11-M01 + C12-L02: Conditional activation commit enforcing BOTH in-process `ACTIVATION_GENERATION`
+/// AND cross-process persisted `local_engine.config_revision` inside the file-locked config transaction!
+/// Increments `config_revision` BEFORE calling `mutate` so cloned snapshots carry the committed revision.
 /// Returns `Ok(None)` without overwriting disk when either an in-process PUT/activation OR an
 /// independent external CLI process modified `local_engine` after `expected_act_gen / expected_disk_rev`!
 pub(crate) fn commit_local_engine_mutation_if_unmodified<T, F>(
@@ -73,8 +74,8 @@ where
         if c.local_engine.config_revision != expected_disk_rev {
             return Ok(None);
         }
-        let out = mutate(c)?;
         c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+        let out = mutate(c)?;
         Ok(Some(out))
     })?;
     match val_opt {
@@ -104,8 +105,8 @@ where
         if c.local_engine.config_revision != expected_disk_rev {
             return Ok(None);
         }
-        let out = mutate(c)?;
         c.local_engine.config_revision = c.local_engine.config_revision.saturating_add(1);
+        let out = mutate(c)?;
         Ok(Some(out))
     })?;
     match val_opt {
@@ -283,6 +284,28 @@ pub fn validate_backend_endpoint_consistency(backend: &str, endpoint: &str) -> R
     Ok(())
 }
 
+/// C12-L01: Preserves raw endpoint strings whenever they are non-empty OR contain control
+/// characters (including boundary `\t` / NEL `\u{0085}`) so callers NEVER strip controls via
+/// `.trim()` before reaching `validate_local_http_endpoint`!
+fn raw_endpoint_opt(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| !s.trim().is_empty() || s.chars().any(|c| c.is_control()))
+}
+
+/// C12-M13: Validates optional endpoint hint for managed Qwen4 (`llama_server_qwen4`) operations.
+/// Allows omitted endpoint OR the canonical managed llama-server default (`http://127.0.0.1:8080/v1`),
+/// while rejecting control chars, non-loopback URLs, or custom non-managed endpoints!
+fn validate_managed_qwen4_endpoint_hint(endpoint_hint: Option<&str>, action_label: &str) -> Result<()> {
+    if let Some(raw_ep) = raw_endpoint_opt(endpoint_hint) {
+        let norm = validate_local_http_endpoint(raw_ep, true)?;
+        if !config::LocalEngineConfig::endpoints_equal(&norm, "http://127.0.0.1:8080/v1") {
+            return Err(anyhow!(
+                "{action_label} do modelo gerenciado Qwen4 não aceita endpoint personalizado (`{norm}`)."
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_local_http_endpoint(raw: &str, require_loopback: bool) -> Result<String> {
     config::LocalEngineConfig::parse_and_validate_endpoint(raw, "external", require_loopback)
 }
@@ -307,14 +330,13 @@ pub async fn configure_dual_lane(
         }
     }
 
-    // H-01: Local presets strictly require loopback endpoints; remote URLs are allowed ONLY when
-    // `allow_remote_endpoint == true` AND `coder_backend == "custom"`.
-    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // H-01 + C12-L01: Pass raw untrimmed endpoints to validator so boundary controls are rejected!
+    let norm_primary_ep = match raw_endpoint_opt(req.primary_endpoint.as_deref()) {
         Some(ep) => Some(validate_local_http_endpoint(ep, !req.allow_remote_endpoint)?),
         None => None,
     };
     let coder_require_loopback = !(req.allow_remote_endpoint && norm_coder_backend.as_deref() == Some("custom"));
-    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let norm_coder_ep = match raw_endpoint_opt(req.coder_endpoint.as_deref()) {
         Some(ep) => Some(validate_local_http_endpoint(ep, coder_require_loopback)?),
         None => None,
     };
@@ -458,12 +480,12 @@ async fn configure_dual_lane_with_gen(
         }
         None => None,
     };
-    let norm_primary_ep = match req.primary_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let norm_primary_ep = match raw_endpoint_opt(req.primary_endpoint.as_deref()) {
         Some(ep) => Some(validate_local_http_endpoint(ep, !req.allow_remote_endpoint)?),
         None => None,
     };
     let coder_require_loopback = !(req.allow_remote_endpoint && norm_coder_backend.as_deref() == Some("custom"));
-    let norm_coder_ep = match req.coder_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let norm_coder_ep = match raw_endpoint_opt(req.coder_endpoint.as_deref()) {
         Some(ep) => Some(validate_local_http_endpoint(ep, coder_require_loopback)?),
         None => None,
     };
@@ -1273,9 +1295,7 @@ pub async fn install_or_activate_model_with_backend(
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| runtime_model.clone());
-        let target_ep = endpoint_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let target_ep = raw_endpoint_opt(endpoint_hint)
             .map(str::to_string)
             .or_else(|| config::LocalEngineConfig::default_endpoint_for_backend(&bh).map(str::to_string));
 
@@ -1363,10 +1383,101 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06` + `H5` + `F-H02`, strictly loopback!)
+    // C12-M13: Handle managed Qwen4 (`llama_server_qwen4`) BEFORE Ollama-specific endpoint
+    // validation so canonical `:8080/v1` or omitted endpoint succeeds while custom ports/controls fail!
+    if is_qwen4_catalog {
+        validate_managed_qwen4_endpoint_hint(endpoint_hint, "Instalação/ativação")?;
+        if has_qwen4_fable_files() {
+            let cfg_snap = cfg_lock.read().await.clone();
+            if let Some(llama_bin) = find_llama_server_bin(&cfg_snap) {
+                let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
+                let mut model_gguf: Option<String> = None;
+                let mut ple_gguf: Option<String> = None;
+                for e in walkdir::WalkDir::new(&models_dir).into_iter().flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if name.contains("engram") || name.contains("ple") {
+                            ple_gguf = Some(p.to_string_lossy().replace('\\', "/"));
+                        } else {
+                            model_gguf = Some(p.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+                if let Some(mpath) = model_gguf {
+                    let committed_gen = {
+                        let mut cfg = cfg_lock.write().await;
+                        commit_local_engine_mutation_if_unmodified(
+                            &mut cfg,
+                            entry_act_gen,
+                            entry_disk_rev,
+                            |c| {
+                                c.local_engine.set_primary_endpoint(
+                                    "http://127.0.0.1:8080/v1".to_string(),
+                                    Some("managed_llama_server"),
+                                );
+                                c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                                c.local_engine.llama_server_bin =
+                                    Some(llama_bin.to_string_lossy().replace('\\', "/"));
+                                c.local_engine.model_path = Some(mpath);
+                                c.local_engine.ple_path = ple_gguf;
+                                c.local_engine.gpu_layers = -1;
+                                c.local_engine.lazy_mode = "on".to_string();
+                                c.local_engine.extra_args = vec![];
+                                Ok(())
+                            },
+                        )?
+                        .map(|(_, g)| g)
+                    };
+                    let Some(act_gen) = committed_gen else {
+                        crate::warm_cache::evict_local_engine_caches();
+                        return Ok(InstallJobState {
+                            state: "done".to_string(),
+                            percent: 100,
+                            step: "Ativação substituída".to_string(),
+                            message: "Uma configuração mais recente já foi salva; a ativação anterior não sobrescreveu seu motor ativo.".to_string(),
+                            job_id: 0,
+                            instance_id: daemon_instance_id(),
+                            revision: 0,
+                            outcome_code: Some("activation_superseded".to_string()),
+                            model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
+                            backend: Some("llama-server".to_string()),
+                        });
+                    };
+                    crate::warm_cache::evict_local_engine_caches();
+                    let mut done = InstallJobState {
+                        state: "done".to_string(),
+                        percent: 100,
+                        step: "Configurado!".to_string(),
+                        message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda no motor local).".to_string(),
+                        job_id: 0,
+                        instance_id: daemon_instance_id(),
+                        revision: 0,
+                        outcome_code: Some("qwen4_configured".to_string()),
+                        model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
+                        backend: Some("llama-server".to_string()),
+                    };
+                    let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
+                    let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server", 0, 0);
+                    return Ok(done);
+                }
+            }
+        }
+        return start_qwen4_install_with_baseline(
+            cfg_lock,
+            engine,
+            job,
+            db,
+            tx,
+            Some((entry_act_gen, entry_disk_rev)),
+        )
+        .await;
+    }
+
+    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06` + `H5` + `F-H02` + `C12-L01`, strictly loopback!)
     // When `endpoint_hint` is omitted, preserve the exact configured loopback Ollama endpoint rather than
     // silently reverting to hardcoded IPv4 `:11434/v1`!
-    let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
+    let target_ollama_ep = match raw_endpoint_opt(endpoint_hint) {
         Some(ep) => {
             let norm = validate_local_http_endpoint(ep, true)?;
             validate_backend_endpoint_consistency("ollama", &norm)?;
@@ -1517,99 +1628,6 @@ pub async fn install_or_activate_model_with_backend(
             benchmarks: vec![],
         }
     };
-
-    if spec.install_method == "llama_server_qwen4" {
-        // If Qwen4 Fable-5 files + llama-server are ALREADY installed on disk, just switch active config immediately!
-        if has_qwen4_fable_files() {
-            let cfg_snap = cfg_lock.read().await.clone();
-            if let Some(llama_bin) = find_llama_server_bin(&cfg_snap) {
-                let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
-                let mut model_gguf: Option<String> = None;
-                let mut ple_gguf: Option<String> = None;
-                for e in walkdir::WalkDir::new(&models_dir).into_iter().flatten() {
-                    let p = e.path();
-                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gguf") {
-                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                        if name.contains("engram") || name.contains("ple") {
-                            ple_gguf = Some(p.to_string_lossy().replace('\\', "/"));
-                        } else {
-                            model_gguf = Some(p.to_string_lossy().replace('\\', "/"));
-                        }
-                    }
-                }
-                if let Some(mpath) = model_gguf {
-                    let committed_gen = {
-                        let mut cfg = cfg_lock.write().await;
-                        commit_local_engine_mutation_if_unmodified(
-                            &mut cfg,
-                            entry_act_gen,
-                            entry_disk_rev,
-                            |c| {
-                                // H-01: Route managed endpoint change through credential-clearing setter!
-                                c.local_engine.set_primary_endpoint(
-                                    "http://127.0.0.1:8080/v1".to_string(),
-                                    Some("managed_llama_server"),
-                                );
-                                c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
-                                c.local_engine.llama_server_bin =
-                                    Some(llama_bin.to_string_lossy().replace('\\', "/"));
-                                c.local_engine.model_path = Some(mpath);
-                                c.local_engine.ple_path = ple_gguf;
-                                c.local_engine.gpu_layers = -1;
-                                c.local_engine.lazy_mode = "on".to_string();
-                                c.local_engine.extra_args = vec![];
-                                Ok(())
-                            },
-                        )?
-                        .map(|(_, g)| g)
-                    };
-                    let Some(act_gen) = committed_gen else {
-                        crate::warm_cache::evict_local_engine_caches();
-                        return Ok(InstallJobState {
-                            state: "done".to_string(),
-                            percent: 100,
-                            step: "Ativação substituída".to_string(),
-                            message: "Uma configuração mais recente já foi salva; a ativação anterior não sobrescreveu seu motor ativo.".to_string(),
-                            job_id: 0,
-                            instance_id: daemon_instance_id(),
-                            revision: 0,
-                            outcome_code: Some("activation_superseded".to_string()),
-                            model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
-                            backend: Some("llama-server".to_string()),
-                        });
-                    };
-                    crate::warm_cache::evict_local_engine_caches();
-                    let mut done = InstallJobState {
-                        state: "done".to_string(),
-                        percent: 100,
-                        step: "Configurado!".to_string(),
-                        // L5: Hardware-neutral wording since GPU placement is not verified at config time!
-                        message: "Qwen4-35B Coding (Fable-5) agora é sua IA local ativa (carrega sob demanda no motor local).".to_string(),
-                        job_id: 0,
-                        instance_id: daemon_instance_id(),
-                        revision: 0,
-                        // N-L01: Deferred on-demand activation uses `qwen4_configured` (reserve `qwen4_ready` for verified live runtime!).
-                        outcome_code: Some("qwen4_configured".to_string()),
-                        model_name: Some("Qwen4-35B Coding (Fable-5)".to_string()),
-                        backend: Some("llama-server".to_string()),
-                    };
-                    // M-09 + M4: Never overwrite an unrelated active download job or a newer activation!
-                    let _ = publish_instant_activation_result(&job, &tx, &mut done, act_gen).await;
-                    let _ = db.log_event("engine", "local", "Modelo ativo: Qwen4-35B Coding (Fable-5)", "llama-server", 0, 0);
-                    return Ok(done);
-                }
-            }
-        }
-        return start_qwen4_install_with_baseline(
-            cfg_lock,
-            engine,
-            job,
-            db,
-            tx,
-            Some((entry_act_gen, entry_disk_rev)),
-        )
-        .await;
-    }
 
     // Ollama model path (`M-06` + `M7`: authoritative live HTTP inventory at `target_ollama_origin`!)
     let existing = resolve_live_ollama_inventory(
@@ -2111,9 +2129,10 @@ fn parse_ollama_pull_frame(line: &str) -> Result<OllamaPullFrame> {
     })
 }
 
-/// H-01: Credential-safe Magnitude discovery probe used during onboarding (`--local-engine magnitude`).
-/// Uses the origin-aware `set_coder_endpoint` setter and strips unrelated primary credentials so an
-/// existing authenticated coder or primary key from another origin is NEVER disclosed to Magnitude!
+/// H-01 + C12-M03: Credential-safe Magnitude discovery probe used during onboarding (`--local-engine magnitude`).
+/// Uses the origin-aware `set_coder_endpoint` setter, strips unrelated primary credentials, AND
+/// resolves the discovered backend STRICTLY via credential-qualified `find_backend_for_lane` so a
+/// succeeding primary or anonymous probe NEVER masks an unauthorized coder credential!
 pub(crate) async fn probe_magnitude_for_onboarding(
     base_cfg: &config::LocalEngineConfig,
     magnitude_endpoint: &str,
@@ -2127,11 +2146,12 @@ pub(crate) async fn probe_magnitude_for_onboarding(
     if config::LocalEngineConfig::canonical_endpoint_identity(&probe_cfg.endpoint) != mag_id {
         probe_cfg.api_key = None;
     }
+    let coder_lane = probe_cfg.for_coder_role();
     let engine_probe = LocalEngineManager::new(&probe_cfg);
     let backends = engine_probe.probe_backends_loopback(&probe_cfg).await;
-    backends
-        .into_iter()
-        .find(|b| b.online && config::LocalEngineConfig::endpoints_equal(&b.endpoint, magnitude_endpoint))
+    LocalEngineManager::find_backend_for_lane(&backends, &coder_lane, true)
+        .filter(|b| b.online)
+        .cloned()
 }
 
 /// H-06: Reconciles primary + coder config after removing managed Qwen4 files under `models_dir`,
@@ -2327,12 +2347,8 @@ pub async fn uninstall_model_with_backend(
         UninstallTargetBackend::Auto => is_exact_qwen4_record && ollama_spec.is_none(),
     };
 
-    let (removed_label, freed_gb, primary_was_removed, deleted_ollama_target) = if is_qwen4_managed {
-        if endpoint_hint.map(str::trim).filter(|s| !s.is_empty()).is_some() {
-            return Err(anyhow!(
-                "Remoção do modelo gerenciado Qwen4 não aceita endpoint personalizado."
-            ));
-        }
+    let (removed_label, freed_gb, primary_was_removed, post_clear_baseline, deleted_ollama_target) = if is_qwen4_managed {
+        validate_managed_qwen4_endpoint_hint(endpoint_hint, "Remoção")?;
         let models_dir = EquinoxConfig::home_dir().join("models").join("qwen4-fable5");
         // H-06: Atomically check path containment AND unload the managed child (returning its endpoint)!
         let unloaded_managed_ep = engine.unload_managed_if_under_dir(&models_dir).await?;
@@ -2341,29 +2357,31 @@ pub async fn uninstall_model_with_backend(
             std::fs::remove_dir_all(&models_dir)
                 .with_context(|| format!("Não foi possível remover {}", models_dir.display()))?;
         }
-        let primary_cleared = {
+        let (primary_cleared, post_disk_rev, post_act_gen) = {
             let mut cfg = cfg_lock.write().await;
-            let (cleared, _) = commit_local_engine_mutation(&mut cfg, |c| {
-                Ok(reconcile_managed_qwen4_uninstall_config(
+            let ((cleared, disk_rev), act_gen) = commit_local_engine_mutation(&mut cfg, |c| {
+                let cleared = reconcile_managed_qwen4_uninstall_config(
                     &mut c.local_engine,
                     &models_dir,
                     unloaded_managed_ep.as_deref(),
-                ))
+                );
+                Ok((cleared, c.local_engine.config_revision))
             })?;
-            cleared
+            (cleared, disk_rev, act_gen)
         };
         crate::warm_cache::evict_local_engine_caches();
         (
             "Qwen4 35B Coding (Fable-5)".to_string(),
             (bytes as f64 / 1e9 * 10.0).round() / 10.0,
             primary_cleared,
+            (post_act_gen, post_disk_rev),
             None,
         )
     } else {
-        // H-06 + H5 + F-H02 + F-H03: Preserve case-sensitive gateway path prefix via single-strip
-        // `ollama_native_api_base_from_endpoint`, AND reject ambiguous endpoint-less uninstall
-        // whenever multiple Ollama servers OR a non-default Ollama server is configured!
-        let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        // H-06 + H5 + F-H02 + F-H03 + C12-L01: Preserve raw untrimmed controls & case-sensitive
+        // gateway path prefix, AND reject ambiguous endpoint-less uninstall whenever multiple
+        // Ollama servers OR a non-default Ollama server is configured!
+        let target_ollama_ep = match raw_endpoint_opt(endpoint_hint) {
             Some(ep) => {
                 let norm = validate_local_http_endpoint(ep, true)?;
                 let kind = config::LocalEngineConfig::backend_kind_for_endpoint(&norm, "external");
@@ -2484,9 +2502,9 @@ pub async fn uninstall_model_with_backend(
             .map(|s| s.name.clone())
             .unwrap_or_else(|| exact_tag.clone());
 
-        let primary_cleared = {
+        let (primary_cleared, post_disk_rev, post_act_gen) = {
             let mut cfg = cfg_lock.write().await;
-            let (cleared, _) = commit_local_engine_mutation(&mut cfg, |c| {
+            let ((cleared, disk_rev), act_gen) = commit_local_engine_mutation(&mut cfg, |c| {
                 // H-06 + H5 + F-H03: Reconcile primary ONLY if primary's canonical native Ollama base
                 // (preserving case-sensitive gateway prefix!) ACTUALLY matches the deleted Ollama target!
                 let primary_base =
@@ -2526,21 +2544,23 @@ pub async fn uninstall_model_with_backend(
                 if coder_matched {
                     c.local_engine.clear_coder_lane();
                 }
-                Ok(did_clear_primary)
+                Ok((did_clear_primary, c.local_engine.config_revision))
             })?;
-            cleared
+            (cleared, disk_rev, act_gen)
         };
         crate::warm_cache::evict_local_engine_caches();
         (
             friendly,
             (est_gb * 10.0).round() / 10.0,
             primary_cleared,
+            (post_act_gen, post_disk_rev),
             Some((target_ollama_ep, target_ollama_origin)),
         )
     };
 
-    // H-06 + F-H02 + F-M06: Fall back to another installed model ONLY if THIS uninstall actually
-    // removed the primary model, staying on the deleted Ollama endpoint when applicable!
+    // H-06 + F-H02 + F-M06 + C12-M01: Fall back to another installed model ONLY if THIS uninstall
+    // actually removed the primary model AND no concurrent writer modified `local_engine` during
+    // the asynchronous `detect_ollama_models_at` probe (even if that writer intentionally left `model` empty)!
     let next_active = if primary_was_removed {
         let (fallback_ep, fallback_origin) = deleted_ollama_target.unwrap_or_else(|| {
             (
@@ -2548,28 +2568,34 @@ pub async fn uninstall_model_with_backend(
                 "http://127.0.0.1:11434".to_string(),
             )
         });
+        let (expected_fallback_act_gen, expected_fallback_disk_rev) = post_clear_baseline;
         let remaining_ollama = detect_ollama_models_at(&fallback_origin).await;
         let mut cfg = cfg_lock.write().await;
         if cfg.local_engine.model.trim().is_empty() {
-            commit_local_engine_mutation(&mut cfg, |c| {
-                if c.local_engine.model.trim().is_empty() {
-                    if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
-                        c.local_engine.set_primary_endpoint_with_backend(
-                            fallback_ep.clone(),
-                            Some("auto"),
-                            Some("ollama"),
-                        );
-                        c.local_engine.model = best;
-                    } else if has_qwen4_fable_files() {
-                        c.local_engine.set_primary_endpoint(
-                            "http://127.0.0.1:8080/v1".to_string(),
-                            Some("managed_llama_server"),
-                        );
-                        c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+            let _ = commit_local_engine_mutation_if_unmodified(
+                &mut cfg,
+                expected_fallback_act_gen,
+                expected_fallback_disk_rev,
+                |c| {
+                    if c.local_engine.model.trim().is_empty() {
+                        if let Some(best) = select_fallback_model_after_uninstall(&remaining_ollama) {
+                            c.local_engine.set_primary_endpoint_with_backend(
+                                fallback_ep.clone(),
+                                Some("auto"),
+                                Some("ollama"),
+                            );
+                            c.local_engine.model = best;
+                        } else if has_qwen4_fable_files() {
+                            c.local_engine.set_primary_endpoint(
+                                "http://127.0.0.1:8080/v1".to_string(),
+                                Some("managed_llama_server"),
+                            );
+                            c.local_engine.model = "Qwen4-35B-A3B-Fable-5-Coding-Distilled".to_string();
+                        }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
             .context("Modelo removido, mas falhou ao persistir o modelo reserva em config.toml")?;
         }
         cfg.local_engine.model.clone()
@@ -5172,8 +5198,14 @@ pub async fn run_onboard_cli(
     if let Some(pref_raw) = local_engine.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         match pref_raw.as_str() {
             "magnitude" => {
-                // M-12 + H-01: Probe Magnitude via credential-isolated onboarding helper so pre-existing
-                // `api_key` / `coder_api_key` from another origin is NEVER disclosed during discovery!
+                // C12-M01: Capture in-process activation generation AND persisted disk revision
+                // BEFORE asynchronous Magnitude discovery so concurrent Studio/CLI writes are
+                // NEVER overwritten when onboarding discovery finishes!
+                let onboard_entry_act_gen = current_activation_generation();
+                let onboard_entry_disk_rev = cfg.local_engine.config_revision;
+                // M-12 + H-01 + C12-M03: Probe Magnitude via credential-isolated & credential-qualified
+                // onboarding helper so pre-existing keys from another origin are never disclosed AND
+                // an unauthorized coder key is never masked by primary/anonymous probes!
                 let mag_b = probe_magnitude_for_onboarding(
                     &cfg.local_engine,
                     "http://127.0.0.1:10100/inference/v1",
@@ -5217,27 +5249,38 @@ pub async fn run_onboard_cli(
                     .map(|b| b.models.iter().any(|m| m.eq_ignore_ascii_case(&resolved_coder_model)))
                     .unwrap_or(false);
 
-                let _ = commit_local_engine_mutation(cfg, |c| {
-                    c.local_engine.set_coder_endpoint(
-                        Some("http://127.0.0.1:10100/inference/v1".to_string()),
-                        Some("magnitude".to_string()),
-                    );
-                    c.local_engine.coder_model = Some(resolved_coder_model.clone());
-                    Ok(())
-                })?;
-                let status_tag = if mag_online && mag_model_ready {
-                    "online & model ready"
-                } else if mag_online {
-                    "daemon online (model pending pull)"
-                } else if which_binary("magnitude").is_some() {
-                    "CLI installed, daemon offline (`magnitude serve`)"
+                let committed = commit_local_engine_mutation_if_unmodified(
+                    cfg,
+                    onboard_entry_act_gen,
+                    onboard_entry_disk_rev,
+                    |c| {
+                        c.local_engine.set_coder_endpoint(
+                            Some("http://127.0.0.1:10100/inference/v1".to_string()),
+                            Some("magnitude".to_string()),
+                        );
+                        c.local_engine.coder_model = Some(resolved_coder_model.clone());
+                        Ok(())
+                    },
+                )?;
+                if committed.is_some() {
+                    let status_tag = if mag_online && mag_model_ready {
+                        "online & model ready"
+                    } else if mag_online {
+                        "daemon online (model pending pull)"
+                    } else if which_binary("magnitude").is_some() {
+                        "CLI installed, daemon offline (`magnitude serve`)"
+                    } else {
+                        "configured, CLI not installed (https://magnitude.dev)"
+                    };
+                    lines.push(format!(
+                        "  ✓ local-engine: Dual-Lane coder -> Magnitude (`http://127.0.0.1:10100/inference/v1`, model `{resolved_coder_model}`, status: {status_tag})"
+                    ));
+                    lines.push(format!("  ℹ privacy: {}", MAGNITUDE_PRIVACY_NOTE_EN));
                 } else {
-                    "configured, CLI not installed (https://magnitude.dev)"
-                };
-                lines.push(format!(
-                    "  ✓ local-engine: Dual-Lane coder -> Magnitude (`http://127.0.0.1:10100/inference/v1`, model `{resolved_coder_model}`, status: {status_tag})"
-                ));
-                lines.push(format!("  ℹ privacy: {}", MAGNITUDE_PRIVACY_NOTE_EN));
+                    lines.push(
+                        "  ℹ local-engine: skipped Magnitude coder write because a newer local_engine configuration was saved during discovery.".to_string(),
+                    );
+                }
             }
             "ollama" => {
                 // M-12 + C2-H01: Clear stale primary credentials on origin change AND clear coder overrides so 100% offline claim is truthful!
@@ -7798,6 +7841,139 @@ mod tests {
                     "C11-M04: Shared authenticated Magnitude MUST preserve `/models` inventory in get_setup_status!"
                 );
                 mag_srv.abort();
+            }
+
+            // 12) Cycle 13 C12-M03: `probe_magnitude_for_onboarding` MUST match strictly by the
+            //     coder lane's credential fingerprint — when primary succeeds (200) and coder key
+            //     returns 401 on the SAME Magnitude URL, onboarding MUST return `None`!
+            {
+                let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let auth_addr = auth_listener.local_addr().unwrap();
+                let auth_srv = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = auth_listener.accept().await else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req_lower = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                            let resp = if req_lower.contains("authorization: bearer primary-good") {
+                                let body = r#"{"data":[{"id":"qwen3-coder-30b-a3b"}]}"#;
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string()
+                            };
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                let shared_ep = format!("http://{auth_addr}/inference/v1");
+                let mut split_cfg = EquinoxConfig::default().local_engine;
+                split_cfg.mode = "external".into();
+                split_cfg.endpoint = shared_ep.clone();
+                split_cfg.api_key = Some("primary-good".into());
+                split_cfg.coder_endpoint = Some(shared_ep.clone());
+                split_cfg.coder_backend = Some("magnitude".into());
+                split_cfg.coder_api_key = Some("coder-unauthorized".into());
+                let probed = probe_magnitude_for_onboarding(&split_cfg, &shared_ep).await;
+                assert!(
+                    probed.is_none(),
+                    "C12-M03: Unauthorized coder credential MUST NOT inherit primary 200 inventory during onboarding!"
+                );
+                auth_srv.abort();
+            }
+
+            // 13) Cycle 13 C12-L01 + C12-L02 + C12-M01 + C12-M13:
+            //     (a) Returned `LocalEngineConfig.config_revision` matches post-increment disk revision!
+            //     (b) Pre-trim control rejection on `configure_dual_lane_with_status` (`\t`, NEL `\u{0085}`)!
+            //     (c) Managed Qwen4 endpoint hint accepts omitted / canonical `:8080/v1` and rejects custom/controls!
+            //     (d) Stale onboarding/uninstall fallback aborts when concurrent writer bumped revision!
+            {
+                let rev_dir = std::env::temp_dir().join(format!("equinox_c13_rev_{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&rev_dir).unwrap();
+                let rev_path = rev_dir.join("config.toml");
+                let mut rev_cfg = EquinoxConfig::default();
+                rev_cfg.local_engine.config_revision = 8;
+                rev_cfg.save_to(&rev_path).unwrap();
+                let g0 = current_activation_generation();
+                let (cloned_after, _g1) = commit_local_engine_mutation_if_unmodified_at(
+                    &mut rev_cfg,
+                    &rev_path,
+                    g0,
+                    8,
+                    |c| {
+                        c.local_engine.model = "rev-checked:7b".into();
+                        Ok(c.local_engine.clone())
+                    },
+                )
+                .unwrap()
+                .expect("C12-L02: expected revision 8 commit to succeed");
+                assert_eq!(
+                    cloned_after.config_revision, 9,
+                    "C12-L02: Returned config MUST carry the committed post-increment revision 9 (not stale 8)!"
+                );
+                let reloaded = EquinoxConfig::load_from(&rev_path).unwrap();
+                assert_eq!(reloaded.local_engine.config_revision, 9);
+
+                let ctl_lock = Arc::new(RwLock::new(EquinoxConfig::default()));
+                let ctl_eng = LocalEngineManager::new_for_test(&EquinoxConfig::default().local_engine, Some(16_384), None);
+                for bad_ep in [
+                    "http://127.0.0.1:10100/inference/v1\t",
+                    "http://127.0.0.1:10100/inference/v1\u{0085}",
+                ] {
+                    let err = configure_dual_lane_with_status(
+                        &ctl_lock,
+                        &ctl_eng,
+                        &tx,
+                        DualLaneConfigReq {
+                            primary_endpoint: None,
+                            primary_model: None,
+                            coder_model: Some("qwen3-coder-30b-a3b".into()),
+                            coder_endpoint: Some(bad_ep.to_string()),
+                            coder_backend: Some("magnitude".into()),
+                            clear_coder_lane: false,
+                            allow_remote_endpoint: false,
+                        },
+                    )
+                    .await
+                    .expect_err("C12-L01: Boundary control chars MUST be rejected before trimming!");
+                    assert!(
+                        err.to_string().contains("controle") || err.to_string().contains("inválid"),
+                        "Unexpected error for bad_ep {bad_ep:?}: {err}"
+                    );
+                }
+
+                assert!(validate_managed_qwen4_endpoint_hint(None, "Instalação").is_ok());
+                assert!(validate_managed_qwen4_endpoint_hint(Some("http://127.0.0.1:8080/v1"), "Instalação").is_ok());
+                assert!(validate_managed_qwen4_endpoint_hint(Some("http://127.0.0.1:8080/v1"), "Remoção").is_ok());
+                assert!(validate_managed_qwen4_endpoint_hint(Some("http://127.0.0.1:18080/v1"), "Remoção").is_err());
+                assert!(validate_managed_qwen4_endpoint_hint(Some("http://127.0.0.1:8080/v1\t"), "Instalação").is_err());
+
+                let mut concurrent = EquinoxConfig::load_from(&rev_path).unwrap();
+                concurrent.local_engine.model.clear();
+                concurrent.local_engine.config_revision = 10;
+                concurrent.save_to(&rev_path).unwrap();
+                let g_cur = current_activation_generation();
+                let stale_commit = commit_local_engine_mutation_if_unmodified_at(
+                    &mut rev_cfg,
+                    &rev_path,
+                    g_cur,
+                    9,
+                    |c| {
+                        c.local_engine.model = "stale-fallback:7b".into();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(
+                    stale_commit.is_none(),
+                    "C12-M01: Stale onboarding/fallback commit MUST NOT overwrite newer revision 10!"
+                );
+                let final_disk = EquinoxConfig::load_from(&rev_path).unwrap();
+                assert!(
+                    final_disk.local_engine.model.is_empty() && final_disk.local_engine.config_revision == 10,
+                    "C12-M01: Concurrent writer's intentionally empty model at rev 10 MUST be preserved!"
+                );
+                let _ = std::fs::remove_dir_all(&rev_dir);
             }
 
             pull_srv.abort();

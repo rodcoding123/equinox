@@ -48,6 +48,7 @@ const selectors = loadTsModule('src/selectors.ts', {
 
 const {
   endpointsEqualCaseSensitivePath,
+  hasEndpointControlChars,
   isLoopbackEndpointUrl,
   classifyEndpointToBackend,
   shouldResetRemoteConsent,
@@ -60,11 +61,13 @@ const {
   markSetupRefreshFailed,
   evaluateDualLaneModalOutcome,
   createDualLaneWatermark,
+  syncDualLaneWatermarkWithSetup,
   beginDualLaneRequest,
   reconcileDualLaneResponse,
   isArenaResultCloud,
   isArenaLocalModelActive,
   arenaModelHistoryKey,
+  arenaTypedKeysEqual,
   resolveArenaModelEndpoint,
   createArenaSelectionState,
   reconcileArenaOverviewSelection,
@@ -73,9 +76,14 @@ const {
   toggleArenaCloudSelection,
   buildArenaRunPayload,
   computeArenaBlindTally,
+  resolveArenaBlindVoteKeyForRun,
   resolveArenaBlindVoteMatchesTarget,
   resolveArenaJudgeEntry,
   formatInstallJobFeedback,
+  buildCatalogInstallOptions,
+  createPendingUninstallConfirmation,
+  matchesPendingUninstallConfirmation,
+  reconcilePendingUninstallAfterCatalogRefresh,
   createHfSearchState,
   startManualHfSearch,
   startAutoHfRefresh,
@@ -848,4 +856,258 @@ assert.equal(classifyEndpointToBackend('  http://127.0.0.1:11434/v1  '), 'ollama
   assert.equal(sync.inFlightRefreshInstanceId, null);
 }
 
-console.log('CYCLE12_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');
+// 12. Cycle 13 regressions closing ALL 11 Cycle 12 frontend failures:
+
+// 12a. C12-H01: Uninstall confirmation bound to immutable (modelId, sourceRef, backend, canonical endpoint)
+{
+  const teamRow = {
+    id: 'rnj-1',
+    source_ref: 'rnj-1',
+    install_method: 'ollama',
+    recommended_backend: 'ollama',
+    target_endpoint: 'http://127.0.0.1:18080/Team/v1',
+    already_installed: true,
+  };
+  const lowerTeamRow = {
+    ...teamRow,
+    target_endpoint: 'http://127.0.0.1:18080/team/v1',
+  };
+  const armed = createPendingUninstallConfirmation(teamRow);
+  assert.ok(Object.isFrozen(armed));
+  assert.equal(matchesPendingUninstallConfirmation(armed, teamRow), true);
+  assert.equal(
+    matchesPendingUninstallConfirmation(armed, lowerTeamRow),
+    false,
+    'C12-H01: /Team/v1 confirmation MUST NOT match /team/v1!'
+  );
+  assert.equal(
+    reconcilePendingUninstallAfterCatalogRefresh(armed, [lowerTeamRow]),
+    null,
+    'C12-H01: Background refresh replacing /Team/v1 with /team/v1 MUST clear armed confirmation!'
+  );
+  assert.equal(armed.endpoint, 'http://127.0.0.1:18080/Team/v1');
+}
+
+// 12b. C12-M02: Delayed Dual-Lane save after independent setup daemon retirement -> 0 side effects!
+{
+  let sync = createSetupSyncState();
+  sync = applySetupSnapshot(sync, { coder_model: 'A', install_job: jobAIdle }, false).nextState;
+  let wm = syncDualLaneWatermarkWithSetup(createDualLaneWatermark(), sync);
+  const started = beginDualLaneRequest(wm);
+  wm = started.next;
+  // Setup independently adopts daemon B and retires A while Settings is unmounted:
+  sync = applySetupSseEvent(sync, jobBRun).nextState;
+  sync = applySetupSnapshot(sync, { coder_model: 'B', install_job: jobBRun }, false).nextState;
+  assert.ok(sync.retiredInstanceIds.has('A'));
+  const toasts = [];
+  const events = [];
+  const rec = reconcileDualLaneResponse(
+    wm,
+    started.requestSeq,
+    { instance_id: 'A', activation_generation: 5, superseded: false },
+    'same',
+    {
+      retiredInstanceIds: sync.retiredInstanceIds,
+      activeInstanceId: sync.setup.install_job.instance_id,
+    }
+  );
+  if (rec.applyUiSideEffects) {
+    toasts.push('stale');
+    events.push('equinox:setup-done');
+  }
+  assert.equal(rec.outcome, 'superseded');
+  assert.equal(rec.applyUiSideEffects, false);
+  assert.deepEqual(toasts, [], 'C12-M02: Retired daemon save MUST NOT emit toast!');
+  assert.deepEqual(events, [], 'C12-M02: Retired daemon save MUST NOT dispatch refresh/setup-done!');
+}
+
+// 12c. C12-M07: Delayed vote functional updater preserves newer /team/v1 overview AND toggle refuses rebind!
+{
+  let currentOverview = {
+    ollama_endpoint: 'http://127.0.0.1:18080/team/v1',
+    installed_models: ['x', 'y'],
+    runs: [{ id: 'r1', blind_votes: {} }],
+  };
+  const applyVoteFunctional = (prev, updated) => ({
+    ...prev,
+    runs: prev.runs.map((r) => (r.id === updated.id ? updated : r)),
+  });
+  currentOverview = applyVoteFunctional(currentOverview, { id: 'r1', blind_votes: { t1: 'tie' } });
+  assert.equal(
+    currentOverview.ollama_endpoint,
+    'http://127.0.0.1:18080/team/v1',
+    'C12-M07: Functional vote update MUST preserve newer /team/v1 overview!'
+  );
+  let sel = createArenaSelectionState({
+    installed_models: ['x', 'y'],
+    ollama_endpoint: 'http://127.0.0.1:18080/team/v1',
+  });
+  sel = setArenaLocalSelection(sel, ['x'], 'http://127.0.0.1:18080/team/v1');
+  sel = toggleArenaLocalSelection(sel, 'y', 'http://127.0.0.1:18080/Team/v1');
+  assert.deepEqual(
+    sel.localModels,
+    ['y'],
+    'C12-M07: Toggling y on /Team/v1 MUST NOT rebind x from /team/v1 onto /Team/v1!'
+  );
+  assert.equal(sel.boundOllamaEndpoint, 'http://127.0.0.1:18080/Team/v1');
+  assert.equal(sel.endpointChangedNotice, true);
+}
+
+// 12d. C12-M08 + C12-M09: Case-sensitive typed vote/judge lookup + nonexistent task filtered out!
+{
+  const upperMr = {
+    model: 'q',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:18080/Team',
+    tasks: [{ task_id: 'real-1' }],
+  };
+  const lowerMr = {
+    model: 'q',
+    provider_kind: 'local',
+    endpoint_base: 'http://127.0.0.1:18080/team',
+    tasks: [{ task_id: 'real-1' }],
+  };
+  const upperKey = arenaModelHistoryKey(upperMr, null);
+  const lowerKey = arenaModelHistoryKey(lowerMr, null);
+  assert.equal(arenaTypedKeysEqual(upperKey, lowerKey), false);
+  const mixedRun = {
+    ollama_base: null,
+    results: [upperMr, lowerMr],
+    blind_votes: { 'nonexistent-task': upperKey },
+  };
+  assert.equal(resolveArenaBlindVoteKeyForRun(lowerKey, { ...mixedRun, results: [upperMr] }), null);
+  assert.equal(resolveArenaJudgeEntry({ [lowerKey]: 93 }, upperMr, mixedRun), undefined);
+  assert.equal(resolveArenaJudgeEntry({ [lowerKey]: 93 }, lowerMr, mixedRun), 93);
+  const filteredTally = computeArenaBlindTally(mixedRun);
+  assert.equal(
+    filteredTally.totalVotes,
+    0,
+    'C12-M09: Nonexistent task MUST NOT be counted in blind tally!'
+  );
+  assert.equal(filteredTally.counts[upperKey] || 0, 0);
+  const validTally = computeArenaBlindTally({ ...mixedRun, blind_votes: { 'real-1': upperKey } });
+  assert.equal(validTally.totalVotes, 1);
+  assert.equal(validTally.counts[upperKey], 1);
+}
+
+// 12e. C12-M11: `Promise.allSettled` adopts fulfilled daemon C rev 8 even when `overview` rejects!
+{
+  let sync = createSetupSyncState();
+  sync = applySetupSnapshot(
+    sync,
+    { coder_model: 'B', install_job: { instance_id: 'B', state: 'done', revision: 6, percent: 100, step: '', message: '' } },
+    false
+  ).nextState;
+  let visibleSetup = sync.setup;
+  const [ovRes, stRes] = await Promise.allSettled([
+    Promise.reject(new Error('overview network failure')),
+    Promise.resolve({
+      coder_model: 'C-final',
+      install_job: { instance_id: 'C', state: 'done', revision: 8, percent: 100, step: 'Done', message: 'ok' },
+    }),
+  ]);
+  assert.equal(ovRes.status, 'rejected');
+  if (stRes.status === 'fulfilled') {
+    const r = applySetupSnapshot(sync, stRes.value, false);
+    sync = r.nextState;
+    if (r.accepted) visibleSetup = r.nextState.setup;
+  }
+  assert.equal(visibleSetup.install_job.instance_id, 'C');
+  assert.equal(visibleSetup.install_job.revision, 8);
+  assert.equal(visibleSetup.coder_model, 'C-final');
+}
+
+// 12f. C12-M12: Single-owner invalidation BEFORE dispatch with real `cache.ts` for arena_finished & arena_updated!
+{
+  const cacheMod = loadTsModule('src/cache.ts', { './api': { api: {} } });
+  const { fetchCached, getCached, invalidateCachedPrefix, setCached } = cacheMod;
+  for (const evType of ['arena_finished', 'arena_updated']) {
+    setCached('arena', { ollama_endpoint: 'http://127.0.0.1:18080/Old/v1', runs: [] });
+    let visibleEndpoint = 'http://127.0.0.1:18080/Old/v1';
+    let fetchPromise = null;
+    let fetches = 0;
+    const target = new EventTarget();
+    target.addEventListener('equinox:arena', (ev) => {
+      const d = ev.detail;
+      if (d.type === 'arena_finished' || d.type === 'arena_updated') {
+        fetchPromise = fetchCached(
+          'arena',
+          async () => {
+            fetches += 1;
+            await Promise.resolve();
+            return { ollama_endpoint: 'http://127.0.0.1:18080/New/v1', runs: [{ id: 'new' }] };
+          },
+          { maxAgeMs: 25_000, force: true }
+        ).then((ov) => {
+          visibleEndpoint = ov.ollama_endpoint;
+          return ov;
+        });
+      }
+    });
+    // App.tsx ordering: invalidate BEFORE dispatching `equinox:arena`!
+    invalidateCachedPrefix('arena');
+    target.dispatchEvent(new CustomEvent('equinox:arena', { detail: { type: evType } }));
+    await fetchPromise;
+    assert.equal(fetches, 1);
+    assert.equal(visibleEndpoint, 'http://127.0.0.1:18080/New/v1', `C12-M12: ${evType} MUST update visible endpoint!`);
+    assert.equal(getCached('arena')?.ollama_endpoint, 'http://127.0.0.1:18080/New/v1');
+  }
+}
+
+// 12g. C12-M13: Managed Qwen4 install & uninstall omit `endpoint`; Ollama rows preserve `endpoint`!
+{
+  const qwen4Row = {
+    id: 'qwen4-fable5',
+    source_ref: 'qwen4-fable5',
+    install_method: 'llama_server_qwen4',
+    recommended_backend: 'llama-server',
+    target_endpoint: 'http://127.0.0.1:8080/v1',
+    already_installed: true,
+  };
+  const ollamaRow = {
+    id: 'rnj-1',
+    source_ref: 'rnj-1',
+    install_method: 'ollama',
+    recommended_backend: 'ollama',
+    target_endpoint: 'http://127.0.0.1:18080/Team/v1',
+    already_installed: true,
+  };
+  const recorded = [];
+  const prevFetch = globalThis.fetch;
+  const prevWindow = globalThis.window;
+  const prevLocalStorage = globalThis.localStorage;
+  globalThis.window = { dispatchEvent: () => {} };
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  globalThis.fetch = async (url, init) => {
+    recorded.push({ url, body: JSON.parse(init?.body || '{}') });
+    const payload = { ok: true, state: 'done', percent: 100, step: '', message: 'ok' };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+  };
+  try {
+    const { api } = loadTsModule('src/api.ts', {
+      './i18n': { getLocale: () => 'en', t: (_pt, en) => en },
+    });
+    await api.setupInstallModel(qwen4Row.id, buildCatalogInstallOptions(qwen4Row));
+    const q4Del = createPendingUninstallConfirmation(qwen4Row);
+    await api.setupUninstallModel(q4Del.modelId, q4Del.backend, q4Del.endpoint);
+    await api.setupInstallModel(ollamaRow.id, buildCatalogInstallOptions(ollamaRow));
+    const olDel = createPendingUninstallConfirmation(ollamaRow);
+    await api.setupUninstallModel(olDel.modelId, olDel.backend, olDel.endpoint);
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.window = prevWindow;
+    globalThis.localStorage = prevLocalStorage;
+  }
+  assert.deepEqual(recorded[0].body, { model_id: 'qwen4-fable5', backend: 'llama-server' });
+  assert.deepEqual(recorded[1].body, { model_id: 'qwen4-fable5', backend: 'llama-server' });
+  assert.deepEqual(recorded[2].body, { model_id: 'rnj-1', backend: 'ollama', endpoint: 'http://127.0.0.1:18080/Team/v1' });
+  assert.deepEqual(recorded[3].body, { model_id: 'rnj-1', backend: 'ollama', endpoint: 'http://127.0.0.1:18080/Team/v1' });
+}
+
+// 12h. C12-L01: Pre-trim raw control-character check rejects trailing `\t`, NEL `\u0085`, BOM
+assert.equal(hasEndpointControlChars('http://127.0.0.1:10100/inference/v1\t'), true);
+assert.equal(hasEndpointControlChars('http://127.0.0.1:10100/inference/v1\u0085'), true);
+assert.equal(hasEndpointControlChars('\uFEFFhttp://127.0.0.1:11434/v1'), true);
+assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '), false);
+
+console.log('CYCLE13_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

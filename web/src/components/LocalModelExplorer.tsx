@@ -33,10 +33,15 @@ import {
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
+  buildCatalogInstallOptions,
   clearHfSearchState,
   createHfSearchState,
+  createPendingUninstallConfirmation,
   formatInstallJobFeedback,
   HfSearchState,
+  matchesPendingUninstallConfirmation,
+  PendingUninstallConfirmation,
+  reconcilePendingUninstallAfterCatalogRefresh,
   settleAutoHfRefresh,
   settleManualHfSearch,
   startAutoHfRefresh,
@@ -158,8 +163,12 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     () => getCached<{ latest_autoresearch: AutoResearchResult | null }>('kaizen')?.latest_autoresearch ?? null
   );
   const [busy, setBusy] = useState<string | null>(null);
-  // H-05: Two-click confirmation state before permanent disk removal of local models
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // H-05 + C12-H01: Immutable two-click confirmation tuple bound to (modelId, sourceRef, backend, endpoint)
+  const [confirmDelete, setConfirmDelete] = useState<PendingUninstallConfirmation | null>(null);
+
+  useEffect(() => {
+    setConfirmDelete((prev) => reconcilePendingUninstallAfterCatalogRefresh(prev, catalog?.models));
+  }, [catalog]);
 
   // Clean Profile Editor Modal state (hidden at rest!)
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -196,6 +205,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
         { maxAgeMs: 90_000, force: forceRefresh }
       );
       setCatalog(res);
+      setConfirmDelete((prev) => reconcilePendingUninstallAfterCatalogRefresh(prev, res.models));
       if (forceRefresh) {
         onToast(
           t(
@@ -362,7 +372,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
           'Magnitude models are not deleted via Ollama; clear the Coder lane in Settings or use the Magnitude CLI.'
         )
       );
-      setConfirmDeleteId(null);
+      setConfirmDelete(null);
       return;
     }
     setBusy(`del_${id}`);
@@ -375,7 +385,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
       onToast(r.message);
-      setConfirmDeleteId(null);
+      setConfirmDelete(null);
       onRefresh();
       await Promise.all([loadCatalog(useCase, true), refreshActiveHfSearch()]);
     } catch (err) {
@@ -977,10 +987,15 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             className={`eq-btn sm ${i === 0 ? 'primary' : 'soft'}`}
                             disabled={busy === `inst_${pick.id}` || job?.state === 'running'}
                             onClick={() =>
-                              handleInstall(pick.id, pick.name, {
-                                backend: pick.backend || undefined,
-                                endpoint: pick.target_endpoint || undefined,
-                              })
+                              handleInstall(
+                                pick.id,
+                                pick.name,
+                                buildCatalogInstallOptions({
+                                  id: pick.id,
+                                  recommended_backend: pick.backend,
+                                  target_endpoint: pick.target_endpoint,
+                                })
+                              )
                             }
                           >
                             <Download size={11} />{' '}
@@ -1190,10 +1205,11 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                     className={`eq-btn sm ${m.recommended ? 'primary' : 'soft'}`}
                                     disabled={busy === `inst_${m.id}` || job?.state === 'running'}
                                     onClick={() =>
-                                      handleInstall(m.id, m.name, {
-                                        backend: isMagRow ? 'magnitude' : m.recommended_backend || undefined,
-                                        endpoint: m.target_endpoint || undefined,
-                                      })
+                                      handleInstall(
+                                        m.id,
+                                        m.name,
+                                        buildCatalogInstallOptions(m)
+                                      )
                                     }
                                   >
                                     <Download size={12} />{' '}
@@ -1205,37 +1221,41 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                   </button>
                                 )}
                                 {canDeleteDisk &&
-                                  (confirmDeleteId === m.id ? (
+                                  (matchesPendingUninstallConfirmation(confirmDelete, m) && confirmDelete ? (
                                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                       <button
                                         type="button"
                                         className="eq-btn danger sm"
                                         title={
-                                          m.target_endpoint
+                                          confirmDelete.endpoint
                                             ? t(
-                                                `Remover de ${m.target_endpoint}`,
-                                                `Remove from ${m.target_endpoint}`
+                                                `Remover de ${confirmDelete.endpoint}`,
+                                                `Remove from ${confirmDelete.endpoint}`
                                               )
                                             : undefined
                                         }
-                                        disabled={busy === `del_${m.id}`}
-                                        onClick={() =>
+                                        disabled={busy === `del_${confirmDelete.modelId}`}
+                                        onClick={() => {
+                                          if (!matchesPendingUninstallConfirmation(confirmDelete, m)) {
+                                            setConfirmDelete(null);
+                                            return;
+                                          }
                                           handleUninstall(
-                                            m.id,
-                                            m.recommended_backend || m.install_method,
-                                            m.target_endpoint
-                                          )
-                                        }
+                                            confirmDelete.modelId,
+                                            confirmDelete.backend,
+                                            confirmDelete.endpoint
+                                          );
+                                        }}
                                       >
-                                        {busy === `del_${m.id}`
+                                        {busy === `del_${confirmDelete.modelId}`
                                           ? t('Removendo…', 'Removing…')
                                           : t('Confirmar', 'Confirm')}
                                       </button>
                                       <button
                                         type="button"
                                         className="eq-btn ghost sm"
-                                        disabled={busy === `del_${m.id}`}
-                                        onClick={() => setConfirmDeleteId(null)}
+                                        disabled={busy === `del_${confirmDelete.modelId}`}
+                                        onClick={() => setConfirmDelete(null)}
                                       >
                                         {t('Cancelar', 'Cancel')}
                                       </button>
@@ -1247,7 +1267,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                       title={t('Remover modelo do disco', 'Remove model from disk')}
                                       aria-label={t('Remover modelo do disco', 'Remove model from disk')}
                                       disabled={busy === `del_${m.id}`}
-                                      onClick={() => setConfirmDeleteId(m.id)}
+                                      onClick={() => setConfirmDelete(createPendingUninstallConfirmation(m))}
                                     >
                                       <Trash2 size={13} />
                                     </button>

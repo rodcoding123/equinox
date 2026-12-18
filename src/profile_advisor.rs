@@ -240,31 +240,55 @@ fn sniff_repo_stacks(repo_path: &str, stacks: &mut Vec<String>, seen: &mut HashS
 }
 
 /// Extracts real LOCAL Arena performance + Blind A/B votes + AI Judge scores from SQLite runs.
-/// C11-M08: Strictly filters out cloud targets and matches typed Arena target keys first (falling
-/// back to legacy bare model names ONLY when unambiguous within the run!) so cloud and local
-/// results with identical names never bleed into local hardware recommendations!
+/// Backward-compatible wrapper scoped to the canonical default IPv4 Ollama base.
+#[cfg(test)]
 pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
+    collect_arena_evidence_for_origin(db, "http://127.0.0.1:11434")
+}
+
+/// C11-M08 + C12-M08 + C12-M09: Extracts real LOCAL Arena performance strictly scoped to
+/// `target_ollama_base` (with case-sensitive path identity!), filtering out cloud targets,
+/// separating different Ollama gateways (e.g. `/Team` vs `/team`), matching typed keys with
+/// case-sensitive paths, and discarding invalid blind votes for nonexistent task IDs!
+pub fn collect_arena_evidence_for_origin(
+    db: &Db,
+    target_ollama_base: &str,
+) -> HashMap<String, ArenaModelEvidence> {
     let mut map: HashMap<String, ArenaModelEvidence> = HashMap::new();
     let Ok(rows) = db.list_arena_runs(25) else {
         return map;
     };
+    let canonical_target_base =
+        crate::config::LocalEngineConfig::canonicalize_native_ollama_base(target_ollama_base)
+            .unwrap_or_else(|| target_ollama_base.trim().trim_end_matches('/').to_string());
     for payload in rows {
         let Ok(run) = serde_json::from_str::<ArenaRunResult>(&payload) else {
             continue;
         };
         let mut model_name_counts: HashMap<String, usize> = HashMap::new();
+        let mut valid_task_ids: HashSet<String> = HashSet::new();
         for r in &run.results {
             *model_name_counts.entry(norm_key(&r.model)).or_insert(0) += 1;
+            for t in &r.tasks {
+                if !t.task_id.trim().is_empty() {
+                    valid_task_ids.insert(t.task_id.trim().to_string());
+                }
+            }
         }
-        let mut typed_blind_counts: HashMap<String, u32> = HashMap::new();
+        let enforce_task_membership = !valid_task_ids.is_empty();
+        // Keep exact case-sensitive typed vote strings so `/Team/v1` vs `/team/v1` NEVER collide!
+        let mut typed_votes: Vec<String> = Vec::new();
         let mut legacy_blind_counts: HashMap<String, u32> = HashMap::new();
-        for winner in run.blind_votes.values() {
+        for (task_id, winner) in &run.blind_votes {
+            if enforce_task_membership && !valid_task_ids.contains(task_id.trim()) {
+                continue;
+            }
             let trimmed = winner.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("tie") {
                 continue;
             }
             if trimmed.starts_with("local:") || trimmed.starts_with("cloud:") {
-                *typed_blind_counts.entry(trimmed.to_ascii_lowercase()).or_insert(0) += 1;
+                typed_votes.push(trimmed.to_string());
             } else {
                 *legacy_blind_counts.entry(norm_key(trimmed)).or_insert(0) += 1;
             }
@@ -276,18 +300,39 @@ pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
             if !is_local {
                 continue;
             }
+            // C12-M08: Scope evidence strictly to `canonical_target_base` (case-sensitive path!).
+            // Unknown-origin legacy records are eligible ONLY on canonical `http://127.0.0.1:11434`.
+            let explicit_origin = if mr.origin_inferred_legacy {
+                None
+            } else {
+                mr.endpoint_base.as_deref().or(run.ollama_base.as_deref())
+            };
+            match explicit_origin {
+                Some(orig) => {
+                    let canon_orig =
+                        crate::config::LocalEngineConfig::canonicalize_native_ollama_base(orig)
+                            .unwrap_or_else(|| orig.trim().trim_end_matches('/').to_string());
+                    if canon_orig != canonical_target_base {
+                        continue;
+                    }
+                }
+                None => {
+                    if canonical_target_base != "http://127.0.0.1:11434" {
+                        continue;
+                    }
+                }
+            }
             let k = norm_key(&mr.model);
             if k.is_empty() {
                 continue;
             }
-            let typed_key_lower =
-                crate::arena::arena_model_result_key(mr, run.ollama_base.as_deref())
-                    .to_ascii_lowercase();
+            let typed_key =
+                crate::arena::arena_model_result_key(mr, run.ollama_base.as_deref());
             let is_unambiguous_bare = model_name_counts.get(&k).copied().unwrap_or(0) == 1;
             let judge_sc = run.judge_verdict.as_ref().and_then(|jv| {
                 jv.model_scores
                     .iter()
-                    .find(|(jm, _)| jm.trim().to_ascii_lowercase() == typed_key_lower)
+                    .find(|(jm, _)| crate::arena::arena_typed_keys_equal(jm, &typed_key))
                     .map(|(_, v)| *v)
                     .or_else(|| {
                         if !is_unambiguous_bare {
@@ -304,10 +349,11 @@ pub fn collect_arena_evidence(db: &Db) -> HashMap<String, ArenaModelEvidence> {
                             .map(|(_, v)| *v)
                     })
             });
-            let bwins = typed_blind_counts
-                .get(&typed_key_lower)
-                .copied()
-                .unwrap_or(0)
+            let typed_bwins = typed_votes
+                .iter()
+                .filter(|v| crate::arena::arena_typed_keys_equal(v, &typed_key))
+                .count() as u32;
+            let bwins = typed_bwins
                 + if is_unambiguous_bare {
                     legacy_blind_counts.get(&k).copied().unwrap_or(0)
                 } else {
@@ -564,8 +610,9 @@ pub fn resolve_user_profile_inner(
         "pt".to_string()
     };
 
-    // 6. Arena real evidence + Applied Adaptive Trajectory Net ROI
-    let arena_evidence = collect_arena_evidence(db);
+    // 6. Arena real evidence (strictly scoped to configured loopback Ollama origin!) + Applied Adaptive Trajectory Net ROI
+    let active_ollama_base = crate::setup::resolve_configured_ollama_native_base(&cfg.local_engine);
+    let arena_evidence = collect_arena_evidence_for_origin(db, &active_ollama_base);
     let arena_tested_count = arena_evidence.len();
     let real_world_roi = crate::adaptive::collect_model_real_world_roi(db);
 
@@ -657,11 +704,17 @@ pub fn apply_profile_to_models(
         .any(|t| t.category == "tests" && t.share_pct >= 25);
 
     for m in models.iter_mut() {
-        let mut cands = vec![m.source_ref.clone(), m.id.clone(), m.name.clone()];
-        if let Some(ref repo) = m.hf_repo {
-            cands.push(repo.clone());
-        }
-        let arena_ev = find_arena_evidence(&profile.arena_evidence, &cands);
+        // C12-M08: Attach local Ollama Arena evidence strictly to Ollama catalog entries (NEVER
+        // bleeding Ollama benchmark scores into Magnitude or managed llama-server models!).
+        let arena_ev = if m.install_method.eq_ignore_ascii_case("ollama") {
+            let mut cands = vec![m.source_ref.clone(), m.id.clone(), m.name.clone()];
+            if let Some(ref repo) = m.hf_repo {
+                cands.push(repo.clone());
+            }
+            find_arena_evidence(&profile.arena_evidence, &cands)
+        } else {
+            None
+        };
         m.arena_perf = arena_ev.clone();
 
         // 1. Role & Priority weighted base capability (0..100)
@@ -1798,6 +1851,93 @@ mod tests {
         assert!((ev.best_score - 80.0).abs() < 0.1, "C11-M08: Cloud score (99) MUST NOT bleed into local best_score (80)! got {}", ev.best_score);
         assert_eq!(ev.blind_wins, 1, "C11-M08: Cloud blind win MUST NOT be credited to local competitor!");
         assert_eq!(ev.judge_score, Some(82.0), "C11-M08: Cloud judge score (99) MUST NOT override local judge score (82)!");
+
+        // C12-M08 + C12-M09: Separate case-sensitive Ollama origins (`/Team` vs `/team`) AND filter
+        // out blind votes pointing at nonexistent task IDs!
+        let team_upper_key = "local:http://127.0.0.1:18080/Team/v1:qwen3.5:9b";
+        let team_lower_key = "local:http://127.0.0.1:18080/team/v1:qwen3.5:9b";
+        let real_task = crate::arena::ArenaTaskOutcome {
+            task_id: "real_t1".into(),
+            task_title: "Real".into(),
+            category: "coding".into(),
+            weight: 1,
+            quality_score: 90,
+            speed_score: 90,
+            total_score: 90,
+            passed_checks: 1,
+            total_checks: 1,
+            checks: vec![],
+            duration_ms: 500,
+            tokens_per_sec: 50.0,
+            output_tokens: 40,
+            output_preview: "ok".into(),
+            error: None,
+            correctness_score: 90,
+            compliance_score: 90,
+            resilience_score: 90,
+            efficiency_score: 90,
+            strict_passed: true,
+            verified_by: "static_rubric".into(),
+        };
+        let mut mr_upper = mk("local", 93.0, Some("http://127.0.0.1:18080/Team".into()));
+        mr_upper.model = "qwen3.5:9b".into();
+        mr_upper.tasks = vec![real_task.clone()];
+        let mut votes_upper = HashMap::new();
+        votes_upper.insert("real_t1".into(), team_upper_key.into());
+        votes_upper.insert("nonexistent-task".into(), team_upper_key.into());
+        votes_upper.insert("real_t1_wrong_case".into(), team_lower_key.into());
+        let mut scores_upper = HashMap::new();
+        scores_upper.insert(team_lower_key.into(), 44.0f32);
+        scores_upper.insert(team_upper_key.into(), 91.0f32);
+        let run_upper = ArenaRunResult {
+            id: "arn_pa_upper".into(),
+            suite: "codigo_tools".into(),
+            suite_label_pt: "Código & Tools".into(),
+            suite_label_en: "Code & Tools".into(),
+            models_tested: vec!["qwen3.5:9b".into()],
+            tasks_count: 1,
+            winner_model: Some("qwen3.5:9b".into()),
+            summary_pt: "ok".into(),
+            summary_en: "ok".into(),
+            duration_secs: 1.0,
+            cancelled: false,
+            results: vec![mr_upper],
+            blind_votes: votes_upper,
+            judge_verdict: Some(crate::arena::ArenaJudgeVerdict {
+                judge_provider: "local".into(),
+                judged_at: chrono::Utc::now().to_rfc3339(),
+                summary_pt: "ok".into(),
+                model_scores: scores_upper,
+                model_notes: HashMap::new(),
+            }),
+            tasks_fingerprint: "fp_u".into(),
+            ollama_base: Some("http://127.0.0.1:18080/Team".into()),
+            system_context: None,
+            fresh_models_count: 1,
+            reused_models_count: 0,
+            rubric_version: "v2".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.insert_arena_run(
+            &run_upper.id,
+            &run_upper.suite,
+            run_upper.winner_model.as_deref(),
+            &run_upper.summary_pt,
+            &serde_json::to_string(&run_upper).unwrap(),
+            &run_upper.created_at,
+        )
+        .unwrap();
+
+        let ev_upper = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/Team");
+        let q_up = ev_upper.get(&norm_key("qwen3.5:9b")).expect("Team evidence exists");
+        assert_eq!(q_up.blind_wins, 1, "C12-M09: Nonexistent task votes MUST be filtered out!");
+        assert_eq!(q_up.judge_score, Some(91.0), "C12-M08: Case-sensitive `/Team` judge score MUST NOT match `/team`!");
+
+        let ev_lower = collect_arena_evidence_for_origin(&db, "http://127.0.0.1:18080/team");
+        assert!(
+            ev_lower.get(&norm_key("qwen3.5:9b")).is_none(),
+            "C12-M08: Evidence from `/Team` MUST NOT bleed into `/team`!"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

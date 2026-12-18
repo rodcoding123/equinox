@@ -32,7 +32,7 @@ import {
   CatalogResponse,
   fmtTime,
 } from '../api';
-import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
+import { fetchCached, getCached, invalidateCachedPrefix, isStaleError, setCached } from '../cache';
 import {
   addArenaCloudSelection,
   arenaModelHistoryKey,
@@ -273,6 +273,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         setCoArchitect(ov.available_architects[0]);
       }
     } catch (err) {
+      if (isStaleError(err)) return;
       onToast(err instanceof Error ? err.message : tr('Erro ao carregar Arena local.', 'Failed to load local Arena.'));
     }
   }
@@ -301,11 +302,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
         }));
         setActiveRunId(finished.id);
         setInspectedCell(null);
-        invalidateCachedPrefix('arena');
+        // C12-M12: App.tsx owns `invalidateCachedPrefix('arena')` BEFORE dispatching `equinox:arena`.
         loadArena(true);
         onToast(finishedSummary);
       } else if (detail.type === 'arena_updated') {
-        invalidateCachedPrefix('arena');
         loadArena(true);
       }
     };
@@ -441,15 +441,17 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     try {
       const updated = await api.arenaJudgeRun(activeRun.id, provider);
       setJudgePickerOpen(false);
-      if (data) {
+      // C12-M07: Functional updater prevents a delayed judge response from restoring a stale
+      // overview (e.g. old `/Team/v1` gateway) over a newer `/team/v1` overview!
+      setData((prev) => {
+        if (!prev) return prev;
         const next: ArenaOverview = {
-          ...data,
-          runs: data.runs.map((r) => (r.id === updated.id ? updated : r)),
+          ...prev,
+          runs: prev.runs.map((r) => (r.id === updated.id ? updated : r)),
         };
-        setData(next);
         setCached('arena', next);
-      }
-      invalidateCachedPrefix('arena');
+        return next;
+      });
       onToast(
         tr(
           `Avaliação semântica concluída por ${architectLabel(provider, isEn)}!`,
@@ -468,15 +470,16 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     setBusy(`vote_${taskId}`);
     try {
       const updated = await api.arenaBlindVote(activeRun.id, taskId, winnerModel);
-      if (data) {
+      // C12-M07: Functional updater prevents a delayed blind vote from restoring a stale overview!
+      setData((prev) => {
+        if (!prev) return prev;
         const next: ArenaOverview = {
-          ...data,
-          runs: data.runs.map((r) => (r.id === updated.id ? updated : r)),
+          ...prev,
+          runs: prev.runs.map((r) => (r.id === updated.id ? updated : r)),
         };
-        setData(next);
         setCached('arena', next);
-      }
-      invalidateCachedPrefix('arena');
+        return next;
+      });
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao registrar voto cego.', 'Failed to record blind vote.'));
     } finally {

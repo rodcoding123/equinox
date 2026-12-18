@@ -1212,6 +1212,19 @@ Rules:
     let mut nudged_verify_repair_count: u8 = 0;
     let mut tool_errors_count: i64 = 0;
     let coder_engine_cfg = cfg.local_engine.for_coder_role();
+    // C12-M15: When a coder lane or explicit external engine is configured, pin execution strictly
+    // to the requested model so runtime dispatch agrees with `coder_model_present` / `coder_ready`
+    // and NEVER silently executes an unrelated advertised model!
+    let pin_coder_lane = cfg
+        .local_engine
+        .coder_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || cfg.local_engine.coder_endpoint.is_some()
+        || cfg.local_engine.coder_backend.is_some()
+        || coder_engine_cfg.mode == "external";
     if wo.local_model.trim().is_empty() {
         wo.local_model = coder_engine_cfg.model.clone();
     }
@@ -1286,7 +1299,14 @@ Rules:
         };
         let resp = match tokio::time::timeout(
             step_timeout,
-            engine.chat(&coder_engine_cfg, &messages, Some(&tools), step_temp, 3072),
+            engine.chat_for_coder_lane(
+                &coder_engine_cfg,
+                pin_coder_lane,
+                &messages,
+                Some(&tools),
+                step_temp,
+                3072,
+            ),
         )
         .await
         {

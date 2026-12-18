@@ -9707,13 +9707,30 @@ impl Db {
         .map_err(Into::into)
     }
 
-    pub fn update_arena_run_payload(&self, id: &str, payload_json: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
+    /// C12-M10: Atomic SQLite `BEGIN IMMEDIATE` read-modify-write for `arena_runs.payload_json`
+    /// so concurrent blind votes and judge verdicts merge strictly onto the latest persisted row
+    /// instead of clobbering each other with stale pre-inference snapshots!
+    pub fn update_arena_run_payload_txn<T, F>(&self, id: &str, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&str) -> Result<(String, T)>,
+    {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_raw: String = tx
+            .query_row(
+                "SELECT payload_json FROM arena_runs WHERE id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Execução Arena `{id}` não encontrada."))?;
+        let (next_json, output) = mutate(&current_raw)?;
+        tx.execute(
             "UPDATE arena_runs SET payload_json = ?1 WHERE id = ?2",
-            params![payload_json, id],
+            params![next_json, id],
         )?;
-        Ok(changed > 0)
+        tx.commit()?;
+        Ok(output)
     }
 
     pub fn list_arena_runs(&self, limit: usize) -> Result<Vec<String>> {

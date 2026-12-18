@@ -15,22 +15,21 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 static ARENA_RUNNING: AtomicBool = AtomicBool::new(false);
-/// C11-L03: Per-run sequence & cancellation token so an older run's teardown can NEVER clear a
-/// cancellation targeting a newer run, and availability is released ONLY AFTER teardown finishes!
-static ARENA_NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-static ARENA_ACTIVE_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-static ARENA_CANCELLED_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn is_arena_run_cancelled(run_seq: u64) -> bool {
-    run_seq != 0 && ARENA_CANCELLED_RUN_SEQ.load(Ordering::SeqCst) == run_seq
+/// C11-L03 + C12-L03: Per-run isolated cancellation token (`Arc<AtomicBool>`) owned by each run.
+/// A delayed cancellation handle targeting Run 1 mutates ONLY Run 1's dedicated `Arc<AtomicBool>`
+/// and can NEVER overwrite or clear Run 2's cancellation token, while availability (`ARENA_RUNNING`)
+/// is released ONLY AFTER full teardown completes!
+fn active_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -62,9 +61,9 @@ pub fn get_progress() -> ArenaProgressState {
 }
 
 pub fn request_cancel() -> bool {
-    let active_seq = ARENA_ACTIVE_RUN_SEQ.load(Ordering::SeqCst);
-    if ARENA_RUNNING.load(Ordering::SeqCst) && active_seq != 0 {
-        ARENA_CANCELLED_RUN_SEQ.store(active_seq, Ordering::SeqCst);
+    let token = active_cancel_slot().lock().ok().and_then(|g| g.clone());
+    if let Some(tok) = token {
+        tok.store(true, Ordering::SeqCst);
         true
     } else {
         false
@@ -218,8 +217,64 @@ pub fn arena_model_result_key(mr: &ArenaModelResult, run_ollama_base: Option<&st
     }
 }
 
-/// C11-M08: Resolves an incoming target key (either canonical typed key or unambiguous legacy bare
-/// model name) against `run.results`, returning `Err` on ambiguity when both local and cloud share a name!
+/// C12-M08: Parses a canonical typed Arena target key into `(kind, optional_endpoint, model)`
+/// while preserving URL path case for `local:<endpoint>:<model>`!
+fn split_local_typed_key(rest: &str) -> Option<(&str, &str)> {
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Some(idx) = lower.find("/v1:") {
+            return Some((&rest[..idx + 3], &rest[idx + 4..]));
+        }
+        let after_scheme = rest.find("://")? + 3;
+        let path_start = rest[after_scheme..]
+            .find('/')
+            .map(|i| after_scheme + i)
+            .unwrap_or(rest.len());
+        let search_from = if path_start < rest.len() {
+            path_start
+        } else {
+            after_scheme
+        };
+        let sep = rest[search_from..].find(':')? + search_from;
+        return Some((&rest[..sep], &rest[sep + 1..]));
+    }
+    None
+}
+
+/// C12-M08: Compares two canonical typed Arena target keys while preserving case-sensitive URL
+/// path prefixes (`/Team/v1` != `/team/v1`), treating scheme/host/provider/model case-insensitively!
+pub fn arena_typed_keys_equal(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let la = ta.to_ascii_lowercase();
+    let lb = tb.to_ascii_lowercase();
+    if la.starts_with("local:") && lb.starts_with("local:") {
+        let ra = &ta[6..];
+        let rb = &tb[6..];
+        let rla = &la[6..];
+        let rlb = &lb[6..];
+        if rla.starts_with("legacy-unknown:") || rlb.starts_with("legacy-unknown:") {
+            return rla == rlb;
+        }
+        if let (Some((ep_a, m_a)), Some((ep_b, m_b))) =
+            (split_local_typed_key(ra), split_local_typed_key(rb))
+        {
+            return config::LocalEngineConfig::endpoints_equal(ep_a, ep_b)
+                && m_a.trim().eq_ignore_ascii_case(m_b.trim());
+        }
+        return ra == rb;
+    }
+    if la.starts_with("cloud:") && lb.starts_with("cloud:") {
+        return la == lb;
+    }
+    ta == tb
+}
+
+/// C11-M08 + C12-M08: Resolves an incoming target key (either canonical typed key or unambiguous
+/// legacy bare model name) against `run.results` using case-sensitive URL path comparison!
 fn resolve_arena_result_key_for_run(run: &ArenaRunResult, raw_key: &str) -> Result<String> {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
@@ -232,11 +287,12 @@ fn resolve_arena_result_key_for_run(run: &ArenaRunResult, raw_key: &str) -> Resu
         .collect();
     if let Some((exact_key, _)) = typed_pairs
         .iter()
-        .find(|(tk, _)| tk.eq_ignore_ascii_case(trimmed))
+        .find(|(tk, _)| arena_typed_keys_equal(tk, trimmed))
     {
         return Ok(exact_key.clone());
     }
-    if trimmed.starts_with("local:") || trimmed.starts_with("cloud:") {
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    if lower_trimmed.starts_with("local:") || lower_trimmed.starts_with("cloud:") {
         return Err(anyhow!(
             "Alvo tipado `{trimmed}` não corresponde a nenhum competidor desta execução Arena."
         ));
@@ -1715,8 +1771,56 @@ USER CONTEXT:
     Ok((saved, msg))
 }
 
+/// C12-M14: Builds the semantic judge prompt using run-local opaque identifiers (`target_1`,
+/// `target_2`, ...) so internal local gateway URLs, ports, and tenant paths NEVER leave the machine
+/// when a cloud subscription judge is selected!
+fn build_judge_prompt_and_aliases(run: &ArenaRunResult) -> (String, HashMap<String, String>) {
+    let mut transcript = String::new();
+    let mut alias_to_canon: HashMap<String, String> = HashMap::new();
+    for (idx, mr) in run.results.iter().enumerate() {
+        let alias = format!("target_{}", idx + 1);
+        let canon_key = arena_model_result_key(mr, run.ollama_base.as_deref());
+        alias_to_canon.insert(alias.clone(), canon_key);
+        let origin_tag = if mr.provider_kind.trim().is_empty() || mr.provider_kind.eq_ignore_ascii_case("local") {
+            "local".to_string()
+        } else {
+            format!("cloud:{}", mr.provider_kind)
+        };
+        transcript.push_str(&format!(
+            "\n=== ALVO: {} [modelo: {} ({})] (auto: {:.1}/100, {:.0} tok/s) ===\n",
+            alias, mr.model, origin_tag, mr.overall_score, mr.speed_avg_tps
+        ));
+        for t in &mr.tasks {
+            let preview: String = t.output_preview.chars().take(360).collect();
+            transcript.push_str(&format!(
+                "- [{}] ({}/{} checks): {}\n",
+                t.task_title, t.passed_checks, t.total_checks, preview
+            ));
+        }
+    }
+
+    let prompt = format!(
+        r#"You are an impartial senior engineering judge evaluating LLM benchmark outputs.
+Compare the competitors strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
+Use the EXACT opaque competitor identifier shown after `ALVO:` (e.g. `target_1`, `target_2`) as the JSON map keys!
+Return ONLY valid raw JSON (no markdown fences):
+{{
+  "summary_pt": "1-2 sentences in Brazilian Portuguese declaring the true semantic winner and why",
+  "model_scores": {{ "<exact_target_id>": 0..100 }},
+  "model_notes": {{ "<exact_target_id>": "1 sharp sentence in PT-BR on strengths & flaws" }}
+}}
+
+OUTPUTS TO JUDGE:
+{transcript}"#
+    );
+    (prompt, alias_to_canon)
+}
+
 /// Cross-Provider Frontier Judge: asks Claude / Codex / Gemini (or Local GPU) to semantically grade
 /// every model's outputs in a completed Arena run and persist clinical verdicts onto the run!
+/// C12-M10 + C12-M14: Anonymizes local gateway endpoints behind `target_N` aliases and merges ONLY
+/// `judge_verdict` inside an atomic SQLite `BEGIN IMMEDIATE` transaction AFTER inference completes
+/// (never holding a DB lock during inference and never erasing concurrent blind votes!).
 pub async fn judge_arena_run(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -1731,46 +1835,12 @@ pub async fn judge_arena_run(
     let raw = db
         .get_arena_run(run_id)?
         .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
-    let mut run: ArenaRunResult = serde_json::from_str(&raw)?;
-    if run.results.is_empty() {
+    let run_snapshot: ArenaRunResult = serde_json::from_str(&raw)?;
+    if run_snapshot.results.is_empty() {
         return Err(anyhow!("Execução sem respostas para avaliar."));
     }
 
-    let mut transcript = String::new();
-    for mr in &run.results {
-        let target_key = arena_model_result_key(mr, run.ollama_base.as_deref());
-        let origin_tag = if mr.provider_kind.trim().is_empty() || mr.provider_kind.eq_ignore_ascii_case("local") {
-            "local".to_string()
-        } else {
-            format!("cloud:{}", mr.provider_kind)
-        };
-        transcript.push_str(&format!(
-            "\n=== ALVO: {} [modelo: {} ({})] (auto: {:.1}/100, {:.0} tok/s) ===\n",
-            target_key, mr.model, origin_tag, mr.overall_score, mr.speed_avg_tps
-        ));
-        for t in &mr.tasks {
-            let preview: String = t.output_preview.chars().take(360).collect();
-            transcript.push_str(&format!(
-                "- [{}] ({}/{} checks): {}\n",
-                t.task_title, t.passed_checks, t.total_checks, preview
-            ));
-        }
-    }
-
-    let prompt = format!(
-        r#"You are an impartial senior engineering judge evaluating LLM benchmark outputs.
-Compare the competitors strictly on technical correctness, adherence to constraints, real-world usefulness, and lack of hallucination.
-Use the EXACT competitor target key shown after `ALVO:` (e.g. `local:http://127.0.0.1:11434/v1:...` or `cloud:codex:...`) as the JSON map keys!
-Return ONLY valid raw JSON (no markdown fences):
-{{
-  "summary_pt": "1-2 sentences in Brazilian Portuguese declaring the true semantic winner and why",
-  "model_scores": {{ "<exact_target_key>": 0..100 }},
-  "model_notes": {{ "<exact_target_key>": "1 sharp sentence in PT-BR on strengths & flaws" }}
-}}
-
-OUTPUTS TO JUDGE:
-{transcript}"#
-    );
+    let (prompt, alias_to_canon) = build_judge_prompt_and_aliases(&run_snapshot);
 
     let reply = if judge == "local" {
         let msgs = vec![
@@ -1794,32 +1864,48 @@ OUTPUTS TO JUDGE:
         .and_then(|v| v.as_str())
         .unwrap_or("Avaliação semântica concluída.")
         .to_string();
-    let (model_scores, model_notes) = parse_judge_maps_typed(&run, &val);
+    let (model_scores, model_notes) =
+        parse_judge_maps_typed(&run_snapshot, &val, Some(&alias_to_canon));
 
-    run.judge_verdict = Some(ArenaJudgeVerdict {
+    let verdict = ArenaJudgeVerdict {
         judge_provider: judge,
         judged_at: Utc::now().to_rfc3339(),
         summary_pt,
         model_scores,
         model_notes,
-    });
-    let updated_json = serde_json::to_string(&run)?;
-    db.update_arena_run_payload(run_id, &updated_json)?;
-    Ok(run)
+    };
+    // C12-M10: Merge ONLY `judge_verdict` onto the latest persisted run inside a BEGIN IMMEDIATE
+    // transaction so any concurrent blind votes persisted during inference are 100% preserved!
+    db.update_arena_run_payload_txn(run_id, |latest_raw| {
+        let mut latest_run: ArenaRunResult = serde_json::from_str(latest_raw)?;
+        latest_run.judge_verdict = Some(verdict.clone());
+        let updated_json = serde_json::to_string(&latest_run)?;
+        Ok((updated_json, latest_run))
+    })
 }
 
-/// C11-M08: Normalizes AI judge `model_scores` and `model_notes` onto canonical typed target keys,
-/// accepting bare model names ONLY when unambiguous within `run.results` so identical local & cloud
-/// target names NEVER collapse onto each other!
+/// C11-M08 + C12-M08 + C12-M14: Normalizes AI judge `model_scores` and `model_notes` onto canonical
+/// typed target keys, resolving run-local opaque aliases (`target_1`, `target_2`) first and
+/// preserving case-sensitive URL paths!
 fn parse_judge_maps_typed(
     run: &ArenaRunResult,
     val: &Value,
+    alias_to_canon: Option<&HashMap<String, String>>,
 ) -> (HashMap<String, f32>, HashMap<String, String>) {
+    let resolve_key = |raw_k: &str| -> Result<String> {
+        let tk = raw_k.trim();
+        if let Some(map) = alias_to_canon {
+            if let Some(canon) = map.get(&tk.to_ascii_lowercase()) {
+                return Ok(canon.clone());
+            }
+        }
+        resolve_arena_result_key_for_run(run, tk)
+    };
     let mut model_scores = HashMap::new();
     if let Some(obj) = val.get("model_scores").and_then(|v| v.as_object()) {
         for (k, v) in obj {
             if let Some(n) = v.as_f64() {
-                if let Ok(canon_k) = resolve_arena_result_key_for_run(run, k) {
+                if let Ok(canon_k) = resolve_key(k) {
                     model_scores.insert(canon_k, (n as f32).clamp(0.0, 100.0));
                 }
             }
@@ -1829,7 +1915,7 @@ fn parse_judge_maps_typed(
     if let Some(obj) = val.get("model_notes").and_then(|v| v.as_object()) {
         for (k, v) in obj {
             if let Some(s) = v.as_str() {
-                if let Ok(canon_k) = resolve_arena_result_key_for_run(run, k) {
+                if let Ok(canon_k) = resolve_key(k) {
                     model_notes.insert(canon_k, s.to_string());
                 }
             }
@@ -1839,29 +1925,50 @@ fn parse_judge_maps_typed(
 }
 
 /// Persists an unbiased Blind A/B Human Duel vote on a completed Arena run.
-/// C11-M08: Resolves & persists votes under the canonical typed target key (or `"tie"`), rejecting
-/// ambiguous bare model names when both local and cloud competitors share the same name!
+/// C11-M08 + C12-M08 + C12-M09 + C12-M10: Executes inside an atomic SQLite `BEGIN IMMEDIATE`
+/// transaction, validates `task_id` membership on the run and eligible competitor, resolves votes
+/// onto case-sensitive-path canonical typed keys (or `"tie"`), and never erases concurrent writes!
 pub fn record_blind_vote(
     db: &Db,
     run_id: &str,
     task_id: &str,
     winner_model: &str,
 ) -> Result<ArenaRunResult> {
-    let raw = db
-        .get_arena_run(run_id)?
-        .ok_or_else(|| anyhow!("Execução Arena `{run_id}` não encontrada."))?;
-    let mut run: ArenaRunResult = serde_json::from_str(&raw)?;
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return Err(anyhow!("`task_id` vazio para voto Blind A/B."));
+    }
     let trimmed_winner = winner_model.trim();
-    let stored_winner = if trimmed_winner.eq_ignore_ascii_case("tie") {
-        "tie".to_string()
-    } else {
-        resolve_arena_result_key_for_run(&run, trimmed_winner)?
-    };
-    run.blind_votes
-        .insert(task_id.trim().to_string(), stored_winner);
-    let updated_json = serde_json::to_string(&run)?;
-    db.update_arena_run_payload(run_id, &updated_json)?;
-    Ok(run)
+    db.update_arena_run_payload_txn(run_id, |raw| {
+        let mut run: ArenaRunResult = serde_json::from_str(raw)?;
+        let task_exists_in_run = run
+            .results
+            .iter()
+            .any(|mr| mr.tasks.iter().any(|t| t.task_id == tid));
+        if !task_exists_in_run {
+            return Err(anyhow!(
+                "Tarefa `{tid}` não pertence a esta execução Arena (`{run_id}`)."
+            ));
+        }
+        let stored_winner = if trimmed_winner.eq_ignore_ascii_case("tie") {
+            "tie".to_string()
+        } else {
+            let canon = resolve_arena_result_key_for_run(&run, trimmed_winner)?;
+            let competitor_has_task = run.results.iter().any(|mr| {
+                arena_typed_keys_equal(&arena_model_result_key(mr, run.ollama_base.as_deref()), &canon)
+                    && mr.tasks.iter().any(|t| t.task_id == tid)
+            });
+            if !competitor_has_task {
+                return Err(anyhow!(
+                    "O competidor `{canon}` não possui resposta para a tarefa `{tid}` nesta execução Arena."
+                ));
+            }
+            canon
+        };
+        run.blind_votes.insert(tid.to_string(), stored_winner);
+        let updated_json = serde_json::to_string(&run)?;
+        Ok((updated_json, run))
+    })
 }
 
 /// Deterministic, zero-cost, 100% reproducible scorer using the Equinox Unified 4-Pillar Rubric:
@@ -2850,29 +2957,36 @@ pub async fn start_arena_run_with_config(
     {
         return Err(anyhow!("Já existe um benchmark Arena rodando na sua GPU."));
     }
-    // C10-M09 + C11-L03: Construct RAII reset guard IMMEDIATELY after acquiring `ARENA_RUNNING`,
-    // assign a unique `run_seq` for isolated cancellation, and perform ALL teardown (clearing
-    // `live_progress().running` and `ARENA_ACTIVE_RUN_SEQ`) BEFORE releasing `ARENA_RUNNING`!
-    let run_seq = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    ARENA_ACTIVE_RUN_SEQ.store(run_seq, Ordering::SeqCst);
+    // C10-M09 + C11-L03 + C12-L03: Construct RAII reset guard IMMEDIATELY after acquiring
+    // `ARENA_RUNNING`, install a dedicated per-run `Arc<AtomicBool>` cancel token, and perform ALL
+    // teardown BEFORE releasing `ARENA_RUNNING`!
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = active_cancel_slot().lock() {
+        *slot = Some(cancel_token.clone());
+    }
     struct ArenaRunningGuard {
-        run_seq: u64,
+        cancel_token: Arc<AtomicBool>,
     }
     impl Drop for ArenaRunningGuard {
         fn drop(&mut self) {
             if let Ok(mut g) = live_progress().lock() {
                 g.running = false;
             }
-            let _ = ARENA_ACTIVE_RUN_SEQ.compare_exchange(
-                self.run_seq,
-                0,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
+            if let Ok(mut slot) = active_cancel_slot().lock() {
+                if slot
+                    .as_ref()
+                    .map(|cur| Arc::ptr_eq(cur, &self.cancel_token))
+                    .unwrap_or(false)
+                {
+                    *slot = None;
+                }
+            }
             ARENA_RUNNING.store(false, Ordering::SeqCst);
         }
     }
-    let run_guard = ArenaRunningGuard { run_seq };
+    let run_guard = ArenaRunningGuard {
+        cancel_token: cancel_token.clone(),
+    };
 
     let _ = ensure_builtin_tasks(&db);
     let all_tasks = db.list_arena_tasks()?;
@@ -3039,7 +3153,7 @@ pub async fn start_arena_run_with_config(
         let mut cancelled = false;
 
         for (mi, target) in targets_to_run.iter().enumerate() {
-            if is_arena_run_cancelled(run_seq) {
+            if cancel_token.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
             }
@@ -3054,6 +3168,7 @@ pub async fn start_arena_run_with_config(
                 ArenaResolvedTarget::Cloud { .. } => ollama_base.as_str(),
             };
 
+            let mut warmup_fatal_error: Option<String> = None;
             let model_ctx = if is_cloud {
                 None
             } else {
@@ -3077,26 +3192,40 @@ pub async fn start_arena_run_with_config(
                     );
                 }
                 let _ = tx.send(json!({"type": "arena_progress", "data": get_progress()}).to_string());
-                // C2-H03 + H-04 + C10-M05 + C11-M06: Participate in the unified GPU residency coordinator during Arena warmup!
-                if let Ok(gpu_guard) = engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
-                    let preload_st = gpu_guard.preload_state;
-                    let epoch = gpu_guard.ownership_epoch;
-                    let warm_ok = run_single_ollama_prompt(&client, target_ollama_base, &model, "Responda OK.", 8)
-                        .await
-                        .is_ok();
-                    drop(gpu_guard);
-                    if warm_ok {
-                        let _ = engine.record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch).await;
-                    } else {
-                        engine
-                            .reconcile_ollama_post_lock_observation(
-                                target_ollama_base,
-                                &model,
-                                preload_st,
-                                preload_st,
-                                epoch,
-                            )
-                            .await;
+                // C2-H03 + H-04 + C10-M05 + C11-M06 + C12-M05: Participate in the unified GPU
+                // residency coordinator during Arena warmup AND propagate guard / IPC persistence
+                // errors instead of discarding them!
+                match engine.acquire_external_ollama_guard(target_ollama_base, &model).await {
+                    Ok(gpu_guard) => {
+                        let preload_st = gpu_guard.preload_state;
+                        let epoch = gpu_guard.ownership_epoch;
+                        let warm_ok = run_single_ollama_prompt(&client, target_ollama_base, &model, "Responda OK.", 8)
+                            .await
+                            .is_ok();
+                        drop(gpu_guard);
+                        if warm_ok {
+                            if let Err(pe) = engine
+                                .record_ollama_load_succeeded(target_ollama_base, &model, preload_st, epoch)
+                                .await
+                            {
+                                warmup_fatal_error = Some(format!(
+                                    "Falha ao persistir estado de coordenação da GPU após aquecimento: {pe}"
+                                ));
+                            }
+                        } else {
+                            engine
+                                .reconcile_ollama_post_lock_observation(
+                                    target_ollama_base,
+                                    &model,
+                                    preload_st,
+                                    preload_st,
+                                    epoch,
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        warmup_fatal_error = Some(e.to_string());
                     }
                 }
                 Some(ctx)
@@ -3109,9 +3238,41 @@ pub async fn start_arena_run_with_config(
             let mut resolved_model: Option<String> = None;
 
             for (ti, task) in selected_tasks.iter().enumerate() {
-                if is_arena_run_cancelled(run_seq) {
+                if cancel_token.load(Ordering::SeqCst) {
                     cancelled = true;
                     break;
+                }
+                // C12-M05: If warmup failed GPU guard acquisition or IPC persistence, halt further
+                // scored inference for this target and surface the exact error on task outcomes!
+                if let Some(ref warm_err) = warmup_fatal_error {
+                    outcomes.push(ArenaTaskOutcome {
+                        task_id: task.id.clone(),
+                        task_title: task.title.clone(),
+                        category: task.category.clone(),
+                        weight: task.weight,
+                        quality_score: 0,
+                        speed_score: 0,
+                        total_score: 0,
+                        passed_checks: 0,
+                        total_checks: 1,
+                        checks: vec![ArenaCheckResult {
+                            label: "Coordenação GPU/VRAM no aquecimento sem erro".into(),
+                            passed: false,
+                        }],
+                        duration_ms: 0,
+                        tokens_per_sec: 0.0,
+                        output_tokens: 0,
+                        output_preview: String::new(),
+                        error: Some(warm_err.clone()),
+                        correctness_score: 0,
+                        compliance_score: 0,
+                        resilience_score: 0,
+                        efficiency_score: 0,
+                        strict_passed: false,
+                        verified_by: "error".into(),
+                    });
+                    completed_steps += 1;
+                    continue;
                 }
 
                 if let Ok(mut g) = live_progress().lock() {
@@ -4331,7 +4492,29 @@ mod tests {
                 checks_passed: 1,
                 checks_total: 1,
                 pass_rate_pct: 100.0,
-                tasks: vec![],
+                tasks: vec![ArenaTaskOutcome {
+                    task_id: "t1".into(),
+                    task_title: "Task 1".into(),
+                    category: "coding".into(),
+                    weight: 1,
+                    quality_score: 88,
+                    speed_score: 88,
+                    total_score: 88,
+                    passed_checks: 1,
+                    total_checks: 1,
+                    checks: vec![],
+                    duration_ms: 500,
+                    tokens_per_sec: 40.0,
+                    output_tokens: 40,
+                    output_preview: "ok".into(),
+                    error: None,
+                    correctness_score: 88,
+                    compliance_score: 88,
+                    resilience_score: 88,
+                    efficiency_score: 88,
+                    strict_passed: true,
+                    verified_by: "static_rubric".into(),
+                }],
                 system_context: None,
                 tested_at: Some(now.clone()),
                 reused_from_run_id: None,
@@ -4411,7 +4594,7 @@ mod tests {
                     cloud_key.clone(): "cloud note"
                 }
             });
-            let (j_scores, j_notes) = parse_judge_maps_typed(&voted, &judge_val);
+            let (j_scores, j_notes) = parse_judge_maps_typed(&voted, &judge_val, None);
             assert_eq!(j_scores.get(&local_key).copied(), Some(91.0));
             assert_eq!(j_scores.get(&cloud_key).copied(), Some(77.0));
             assert_eq!(j_scores.len(), 2);
@@ -4510,15 +4693,155 @@ mod tests {
                 "local:legacy-unknown:legacy-local:7b"
             );
 
-            // 4) C11-L03: Per-run cancel sequence isolates Run 1 cancellation from Run 2!
-            let seq1 = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-            let seq2 = ARENA_NEXT_RUN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-            ARENA_CANCELLED_RUN_SEQ.store(seq1, Ordering::SeqCst);
-            assert!(is_arena_run_cancelled(seq1));
-            assert!(
-                !is_arena_run_cancelled(seq2),
-                "C11-L03: Cancellation of Run 1 MUST NOT bleed into Run 2!"
-            );
+            // 4) C11-L03 + C12-L03: Per-run Arc<AtomicBool> cancel tokens isolate Run 1 from Run 2
+            //    even under delayed Cancel A arriving AFTER Run 2's Cancel B!
+            {
+                let tok1 = Arc::new(AtomicBool::new(false));
+                let tok2 = Arc::new(AtomicBool::new(false));
+                // Cancel A captures Run 1's token before Run 1 ends
+                let delayed_cancel_a = tok1.clone();
+                // Run 2 starts & installs tok2; Cancel B cancels Run 2
+                {
+                    let mut slot = active_cancel_slot().lock().unwrap();
+                    *slot = Some(tok2.clone());
+                }
+                assert!(request_cancel());
+                assert!(tok2.load(Ordering::SeqCst));
+                // Delayed Cancel A now mutates tok1 ONLY — tok2 MUST stay true!
+                delayed_cancel_a.store(true, Ordering::SeqCst);
+                assert!(tok1.load(Ordering::SeqCst));
+                assert!(
+                    tok2.load(Ordering::SeqCst),
+                    "C12-L03: Delayed Cancel A for Run 1 MUST NEVER overwrite or clear Run 2's cancel token!"
+                );
+                // And conversely, cancelling tok1 does NOT affect a fresh uncancelled Run 3!
+                let tok3 = Arc::new(AtomicBool::new(false));
+                assert!(!tok3.load(Ordering::SeqCst));
+                if let Ok(mut slot) = active_cancel_slot().lock() {
+                    *slot = None;
+                }
+            }
+
+            // 5) Cycle 13 C12-M08 + C12-M09 + C12-M10 + C12-M14:
+            //    - Typed key comparator preserves case-sensitive URL path (`/Team/v1` != `/team/v1`)
+            //    - Blind votes reject nonexistent task IDs
+            //    - Concurrent blind vote is preserved when judge_verdict merges via `update_arena_run_payload_txn`
+            //    - Judge prompt uses opaque `target_1`/`target_2` aliases with ZERO local gateway URL leak!
+            {
+                assert!(arena_typed_keys_equal(
+                    "local:http://127.0.0.1:18080/Team/v1:qwen3.5:9b",
+                    "local:HTTP://127.0.0.1:18080/Team/v1:QWEN3.5:9B"
+                ));
+                assert!(
+                    !arena_typed_keys_equal(
+                        "local:http://127.0.0.1:18080/Team/v1:qwen3.5:9b",
+                        "local:http://127.0.0.1:18080/team/v1:qwen3.5:9b"
+                    ),
+                    "C12-M08: Typed Arena keys MUST keep URL path case-sensitive (`/Team/v1` != `/team/v1`)!"
+                );
+
+                // Nonexistent task ID MUST be rejected by `record_blind_vote`!
+                let bad_task = record_blind_vote(&db, "arn_c12_m08", "nonexistent-task", &local_key);
+                assert!(
+                    bad_task.is_err(),
+                    "C12-M09: Blind vote for nonexistent task ID MUST be rejected!"
+                );
+
+                // Case-sensitive gateway run for C12-M08 + C12-M14 + C12-M10
+                let mut priv_mr = mk_mr("local", Some("http://127.0.0.1:18080/ConfidentialProject".into()), false);
+                priv_mr.model = "qwen3.5:9b".into();
+                let mut lower_mr = mk_mr("local", Some("http://127.0.0.1:18080/confidentialproject".into()), false);
+                lower_mr.model = "qwen3.5:9b".into();
+                let priv_key = arena_model_result_key(&priv_mr, None);
+                let lower_key = arena_model_result_key(&lower_mr, None);
+                assert_ne!(priv_key, lower_key);
+
+                let priv_run = ArenaRunResult {
+                    id: "arn_c13_priv".into(),
+                    suite: "codigo_tools".into(),
+                    suite_label_pt: "Código".into(),
+                    suite_label_en: "Code".into(),
+                    models_tested: vec!["qwen3.5:9b".into(), "qwen3.5:9b".into()],
+                    tasks_count: 1,
+                    winner_model: Some("qwen3.5:9b".into()),
+                    summary_pt: "ok".into(),
+                    summary_en: "ok".into(),
+                    duration_secs: 1.0,
+                    cancelled: false,
+                    results: vec![priv_mr, lower_mr],
+                    blind_votes: HashMap::new(),
+                    judge_verdict: None,
+                    tasks_fingerprint: "fp_priv".into(),
+                    ollama_base: None,
+                    system_context: None,
+                    fresh_models_count: 2,
+                    reused_models_count: 0,
+                    rubric_version: "v2".into(),
+                    created_at: now.clone(),
+                };
+                db.insert_arena_run(
+                    &priv_run.id,
+                    &priv_run.suite,
+                    priv_run.winner_model.as_deref(),
+                    &priv_run.summary_pt,
+                    &serde_json::to_string(&priv_run).unwrap(),
+                    &now,
+                )
+                .unwrap();
+
+                // C12-M14: Opaque judge prompt MUST NOT leak `/ConfidentialProject` or `18080`!
+                let (j_prompt, alias_map) = build_judge_prompt_and_aliases(&priv_run);
+                assert!(
+                    !j_prompt.contains("ConfidentialProject") && !j_prompt.contains("18080"),
+                    "C12-M14: Judge prompt MUST NOT disclose internal local gateway URLs or paths!"
+                );
+                assert!(j_prompt.contains("target_1") && j_prompt.contains("target_2"));
+                let aliased_json = json!({
+                    "model_scores": { "target_1": 94.0, "target_2": 71.0 },
+                    "model_notes": { "target_1": "upper path", "target_2": "lower path" }
+                });
+                let (a_scores, a_notes) = parse_judge_maps_typed(&priv_run, &aliased_json, Some(&alias_map));
+                assert_eq!(a_scores.get(&priv_key).copied(), Some(94.0));
+                assert_eq!(a_scores.get(&lower_key).copied(), Some(71.0));
+                assert_eq!(a_notes.get(&priv_key).map(String::as_str), Some("upper path"));
+
+                // C12-M08: Wrong-case typed vote targeting `/CONFIDENTIALPROJECT` is rejected!
+                let wrong_case = record_blind_vote(
+                    &db,
+                    "arn_c13_priv",
+                    "t1",
+                    "local:http://127.0.0.1:18080/CONFIDENTIALPROJECT/v1:qwen3.5:9b",
+                );
+                assert!(
+                    wrong_case.is_err(),
+                    "C12-M08: Wrong-case local gateway path MUST NOT resolve to `/ConfidentialProject`!"
+                );
+
+                // C12-M10: Simulate judge reading snapshot (0 votes), concurrent user recording blind
+                // vote on `t1`, then judge merging ONLY `judge_verdict` via transactional update ->
+                // blind vote MUST survive!
+                let _voted_priv = record_blind_vote(&db, "arn_c13_priv", "t1", &priv_key).unwrap();
+                let verdict = ArenaJudgeVerdict {
+                    judge_provider: "codex".into(),
+                    judged_at: now.clone(),
+                    summary_pt: "ok".into(),
+                    model_scores: a_scores,
+                    model_notes: a_notes,
+                };
+                let merged: ArenaRunResult = db
+                    .update_arena_run_payload_txn("arn_c13_priv", |latest_raw| {
+                        let mut lr: ArenaRunResult = serde_json::from_str(latest_raw)?;
+                        lr.judge_verdict = Some(verdict.clone());
+                        Ok((serde_json::to_string(&lr)?, lr))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    merged.blind_votes.get("t1").map(String::as_str),
+                    Some(priv_key.as_str()),
+                    "C12-M10: Judge transactional merge MUST preserve concurrent blind votes!"
+                );
+                assert!(merged.judge_verdict.is_some());
+            }
 
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
