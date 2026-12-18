@@ -27,7 +27,13 @@ import { fetchCached, getCached, invalidateCachedPrefix, prefetchAllViews, prefe
 import { Overlay } from './components/Overlay';
 import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
-import { buildNeeds, nextAi, qrSvgToDataUri } from './selectors';
+import {
+  buildNeeds,
+  formatInstallJobFeedback,
+  mergeInstallJobState,
+  nextAi,
+  qrSvgToDataUri,
+} from './selectors';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
 import type { HealthDrawer } from './views/HealthView';
@@ -251,14 +257,35 @@ export default function App() {
     }, action ? 6500 : 3800);
   }, []);
 
+  // M-08 + L-04: Track monotonic load + SSE setup generations & latest locale ref so
+  // superseded `loadCore()` responses NEVER overwrite newer state or regress terminal SSE jobs!
+  const loadSeqRef = useRef(0);
+  const sseSetupSeqRef = useRef(0);
+  const localeRef = useRef(locale);
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
+
   const loadCore = useCallback(async (force = false) => {
+    const reqLoadSeq = ++loadSeqRef.current;
+    const sseSeqAtStart = sseSetupSeqRef.current;
     try {
       const [ov, st] = await Promise.all([
         fetchCached('overview', () => api.overview(), { maxAgeMs: 12_000, force }),
         fetchCached('setup:status', () => api.setupStatus(), { maxAgeMs: 12_000, force }),
       ]);
+      // Discard completely if a newer `loadCore()` call already superseded this request!
+      if (reqLoadSeq !== loadSeqRef.current) return;
+      const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
       setOverview(ov);
-      setSetup(st);
+      setSetup((prev) =>
+        prev
+          ? {
+              ...st,
+              install_job: mergeInstallJobState(prev.install_job, st.install_job, { staleSnapshot }),
+            }
+          : st
+      );
       setNeedsPairing(false);
     } catch {
       // handled by auth-required event if remote 401
@@ -369,9 +396,12 @@ export default function App() {
           window.dispatchEvent(new CustomEvent('equinox:flow', { detail: msg }));
         }
         if (msg.type === 'setup_updated') {
+          sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            setSetup((prev) => (prev ? { ...prev, install_job: job } : prev));
+            setSetup((prev) =>
+              prev ? { ...prev, install_job: mergeInstallJobState(prev.install_job, job) } : prev
+            );
             if (job.state === 'running') return;
             if (job.state === 'done' || job.state === 'error') {
               invalidateCachedPrefix('setup:');
@@ -380,7 +410,8 @@ export default function App() {
               invalidateCachedPrefix('profile:');
               invalidateCachedPrefix('topology');
               window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: job }));
-              if (job.message) showToast(job.message);
+              const feedback = formatInstallJobFeedback(job, localeRef.current);
+              if (feedback) showToast(feedback);
               setRefreshTick((n) => n + 1);
               return;
             }

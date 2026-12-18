@@ -34,6 +34,7 @@ export interface EngineRuntimeStatus {
   mode: string;
   active_endpoint: string;
   active_model: string;
+  coder_ready?: boolean;
   managed_pid: number | null;
   idle_seconds: number | null;
   idle_unload_secs: number;
@@ -1074,6 +1075,10 @@ export interface InstallJobState {
   percent: number;
   step: string;
   message: string;
+  job_id?: number;
+  outcome_code?: string;
+  model_name?: string;
+  backend?: string;
 }
 
 export interface ChatMessage {
@@ -1120,6 +1125,7 @@ export interface SetupStatus {
   privacy_note_magnitude_pt?: string;
   privacy_note_magnitude_en?: string;
   local_ready: boolean;
+  coder_ready?: boolean;
   active_local_model: string;
   active_local_endpoint: string;
   configured_local_endpoint?: string;

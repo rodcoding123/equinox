@@ -823,6 +823,50 @@ impl LocalEngineConfig {
         }
     }
 
+    /// M-04: Single canonical `llama-server` executable resolver shared by `llm.rs`, `setup.rs`,
+    /// and `hooks.rs` so readiness checks and managed startup NEVER disagree!
+    pub fn resolve_llama_server_bin(&self) -> Option<PathBuf> {
+        let local_default_bin = EquinoxConfig::home_dir()
+            .join("bin")
+            .join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            });
+        if let Some(configured) = self
+            .llama_server_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !configured.eq_ignore_ascii_case("llama-server")
+                && !configured.eq_ignore_ascii_case("llama-server.exe")
+            {
+                return which_binary(configured);
+            }
+        }
+        if local_default_bin.is_file() {
+            return Some(local_default_bin);
+        }
+        which_binary("llama-server")
+    }
+
+    /// H-07: Validates persisted primary and coder endpoints (rejecting non-loopback plaintext
+    /// `http://`, embedded userinfo, query/fragment, or malformed URLs loaded from disk TOML!).
+    pub fn validate_persisted_endpoints(&self) -> Result<()> {
+        if !self.endpoint.trim().is_empty() {
+            Self::parse_and_validate_endpoint(&self.endpoint, &self.mode, false)
+                .with_context(|| format!("local_engine.endpoint inválido (`{}`)", self.endpoint))?;
+        }
+        if let Some(ref cep) = self.coder_endpoint {
+            if !cep.trim().is_empty() {
+                Self::parse_and_validate_endpoint(cep, "external", false)
+                    .with_context(|| format!("local_engine.coder_endpoint inválido (`{cep}`)"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// C2-M04 + C2-M07: Single mutually exclusive canonical backend classification.
     /// Explicit known backend ports ALWAYS win over inherited `mode == "managed_llama_server"` so
     /// Ollama (`:11434`), Magnitude (`:10100`), and LM Studio (`:1234`) are never misclassified!
@@ -972,6 +1016,29 @@ impl LocalEngineConfig {
         }
         if Self::is_magnitude_endpoint(&c.endpoint) && c.mode == "managed_llama_server" {
             c.mode = "external".to_string();
+        }
+
+        // M-06: Recompute `primary_backend` whenever the coder lane overrides backend or endpoint so
+        // an Ollama primary NEVER contaminates an LM Studio / Magnitude / Custom coder lane (`/api/chat`)!
+        let has_explicit_coder_ep = self
+            .coder_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if let Some(ref b) = backend_l {
+            c.primary_backend = if b == "custom" {
+                None
+            } else {
+                Some(b.clone())
+            };
+        } else if has_explicit_coder_ep {
+            let inferred = Self::backend_kind_for_endpoint(&c.endpoint, &c.mode);
+            c.primary_backend = if inferred == "custom" {
+                None
+            } else {
+                Some(inferred.to_string())
+            };
         }
 
         // H-01 Origin-scoped credential isolation:
@@ -1199,6 +1266,9 @@ impl EquinoxConfig {
             .with_context(|| format!("Failed to read config {}", path.display()))?;
         let cfg: EquinoxConfig = toml::from_str(&raw)
             .with_context(|| format!("Invalid TOML in {}", path.display()))?;
+        cfg.local_engine
+            .validate_persisted_endpoints()
+            .with_context(|| format!("Invalid local_engine endpoint in {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -1292,14 +1362,18 @@ impl EquinoxConfig {
         self.save_to(&path)
     }
 
+    /// H-07: Strict endpoint normalizer returning `Err` on invalid or non-HTTPS remote URLs.
+    pub fn try_normalize_local_endpoint(endpoint: &str, mode: &str) -> Result<String> {
+        LocalEngineConfig::parse_and_validate_endpoint(endpoint, mode, false)
+    }
+
     /// Normalizes local engine endpoints using parsed URL components so standard Ollama (`:11434`)
     /// and Magnitude (`:10100`) base URLs (HTTP or HTTPS, any loopback host including `127.0.0.2`,
     /// `[::1]`, and `localhost`) resolve consistently to `/v1` and `/inference/v1` (`M-06`).
+    /// H-07: Fails CLOSED (returns empty string) on invalid or plaintext non-loopback endpoints
+    /// rather than silently restoring the raw unvalidated URL!
     pub fn normalize_local_endpoint(endpoint: &str, mode: &str) -> String {
-        if let Ok(normalized) = LocalEngineConfig::parse_and_validate_endpoint(endpoint, mode, false) {
-            return normalized;
-        }
-        endpoint.trim().trim_end_matches('/').to_string()
+        Self::try_normalize_local_endpoint(endpoint, mode).unwrap_or_default()
     }
 
     /// M16-02 + M17-01: Synchronized monotonic generation counter guarding RAM & disk quota/dashboard
@@ -1511,7 +1585,11 @@ impl EquinoxConfig {
                 }
             }
             if weights_bytes == 0 {
-                return 0;
+                // H-05: Never return 0 spill blindly when managed weights are unmeasured — fall back to
+                // footprint estimation (or conservative floor) so cold-load RAM admission stays safe!
+                return Self::estimate_external_model_footprint_mb(&le.model)
+                    .map(|est| est.saturating_sub(usable_vram_mb))
+                    .unwrap_or(6144);
             }
             let weights_mb = weights_bytes / (1024 * 1024);
             return weights_mb.saturating_sub(usable_vram_mb);
@@ -4613,5 +4691,82 @@ mod tests {
         let s_b = canonical_repo_scope("D:/CompanyB/Equinox");
         assert_ne!(s_a, s_b, "C2-H02: Same-basename repos MUST NOT share a memory scope!");
         assert!(s_a.starts_with("repo:") && s_b.starts_with("repo:"));
+
+        // H-07 (Cycle 6): `load_from` MUST reject persisted TOML plaintext remote `http://` endpoints,
+        // and `normalize_local_endpoint` MUST fail closed (empty string, NEVER original invalid URL)!
+        assert_eq!(
+            EquinoxConfig::normalize_local_endpoint("http://198.51.100.10:8080/v1", "external"),
+            "",
+            "H-07: normalize_local_endpoint MUST fail closed on plaintext non-loopback HTTP!"
+        );
+        let tmp_bad_toml = std::env::temp_dir().join(format!(
+            "equinox_h07_bad_endpoint_{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &tmp_bad_toml,
+            "[local_engine]\nmode = \"external\"\nendpoint = \"http://198.51.100.10:8080/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert!(
+            EquinoxConfig::load_from(&tmp_bad_toml).is_err(),
+            "H-07: load_from MUST reject persisted plaintext remote primary endpoint!"
+        );
+        std::fs::write(
+            &tmp_bad_toml,
+            "[local_engine]\nmode = \"auto\"\nendpoint = \"http://127.0.0.1:11434/v1\"\ncoder_endpoint = \"http://198.51.100.10:8080/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert!(
+            EquinoxConfig::load_from(&tmp_bad_toml).is_err(),
+            "H-07: load_from MUST reject persisted plaintext remote coder_endpoint!"
+        );
+        let _ = std::fs::remove_file(&tmp_bad_toml);
+
+        // M-04 (Cycle 6): Shared canonical `resolve_llama_server_bin` rejects broken explicit path
+        // identically across hooks/setup/llm, and 16 GiB VRAM placement-aware RAM threshold for
+        // `qwen3.5:9b` stays 3 GiB (NOT ~9.7 GiB 0-VRAM fallback)!
+        let mut broken_bin = EquinoxConfig::default().local_engine;
+        broken_bin.llama_server_bin = Some("Z:/nonexistent_equinox_dir/llama-server-missing.exe".into());
+        assert!(
+            broken_bin.resolve_llama_server_bin().is_none(),
+            "M-04: Broken explicit llama_server_bin MUST NOT silently fall back to bundled binary!"
+        );
+        let mut q9 = EquinoxConfig::default();
+        q9.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        q9.local_engine.model = "qwen3.5:9b".into();
+        assert_eq!(
+            q9.effective_min_free_ram_mb(Some(16_384)),
+            3072,
+            "M-04: Online Ollama qwen3.5:9b on 16 GiB VRAM MUST use 3 GiB floor, NOT 0-VRAM ~9.7 GiB!"
+        );
+
+        // M-06 (Cycle 6): `for_coder_role()` MUST recompute `primary_backend` so Ollama primary NEVER
+        // leaks into LM Studio / Custom / Magnitude coder lanes!
+        let mut ol_to_lm = EquinoxConfig::default().local_engine;
+        ol_to_lm.set_primary_endpoint_with_backend(
+            "http://127.0.0.1:11434/v1".into(),
+            Some("auto"),
+            Some("ollama"),
+        );
+        ol_to_lm.set_coder_endpoint(
+            Some("http://127.0.0.1:1234/v1".into()),
+            Some("lm-studio".into()),
+        );
+        let derived_lm = ol_to_lm.for_coder_role();
+        assert_eq!(
+            derived_lm.primary_backend.as_deref(),
+            Some("lm-studio"),
+            "M-06: Coder LM Studio MUST NOT inherit primary_backend = ollama!"
+        );
+        ol_to_lm.set_coder_endpoint(
+            Some("https://vllm.example.com/v1".into()),
+            Some("custom".into()),
+        );
+        assert_eq!(
+            ol_to_lm.for_coder_role().primary_backend,
+            None,
+            "M-06: Coder custom MUST clear inherited primary_backend = ollama!"
+        );
     }
 }

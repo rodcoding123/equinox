@@ -759,32 +759,25 @@ fn probe_hook_env(
     // M-07 + C2-M05 + M-04: STRICT model-aware HTTP(S) `/models` readiness for the ACTUAL CODER LANE
     // (`for_coder_role`) — ZERO TCP-only fallback that a random listener or broken HTTPS server could spoof!
     let coder_cfg = cfg.local_engine.for_coder_role();
-    let coder_is_magnitude = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);
     let local_endpoint_online = is_coder_endpoint_model_ready(&coder_cfg);
     // M-04: Managed cold-start readiness requires `managed_llama_server` mode, a valid GGUF header
-    // (`b"GGUF"` magic bytes + > 1 MiB) on `model_path`, AND a resolved `llama-server` executable
-    // consistent with startup (`find_llama_server_bin`)!
+    // (`b"GGUF"` magic bytes + > 1 MiB) on `model_path`, AND the SINGLE canonical `resolve_llama_server_bin`
+    // shared with `llm.rs` and `setup.rs`!
     let local_model_on_disk = coder_cfg.mode == "managed_llama_server"
         && coder_cfg
             .model_path
             .as_deref()
             .map(is_valid_gguf_file)
             .unwrap_or(false)
-        && crate::setup::find_llama_server_bin(cfg).is_some();
+        && coder_cfg.resolve_llama_server_bin().is_some();
 
-    // C2-M05: Always evaluate RAM admission when endpoint is offline OR coder is Magnitude/unconfirmed-resident!
+    // C2-M05 + M-04: Share the EXACT same placement-aware VRAM/RAM admission calculation as engine
+    // runtime so online Ollama on a 16 GiB GPU NEVER falls back to 0-VRAM (~9.7 GiB) thresholds!
     let (available_ram_mb, required_free_ram_mb) = {
         let mut sys = System::new();
         sys.refresh_memory();
         let avail = sys.available_memory() / (1024 * 1024);
-        let vram_total = if (local_model_on_disk && coder_cfg.mode == "managed_llama_server")
-            || coder_is_magnitude
-            || !local_endpoint_online
-        {
-            crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb)
-        } else {
-            None
-        };
+        let vram_total = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
         (avail, cfg.effective_min_free_ram_mb(vram_total))
     };
 
@@ -852,6 +845,10 @@ fn is_coder_endpoint_model_ready(coder_cfg: &crate::config::LocalEngineConfig) -
         return false;
     };
     let is_loopback = crate::config::LocalEngineConfig::is_loopback_url(&url);
+    // H-07: Never send hook discovery probes to plaintext non-loopback `http://` endpoints!
+    if !is_loopback && !url.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
     let models_url = format!("{}/models", coder_cfg.endpoint.trim_end_matches('/'));
     let want = coder_cfg.model.trim().to_string();
     let is_mag = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint);

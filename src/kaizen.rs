@@ -1038,6 +1038,12 @@ fn build_isolated_shootout_candidate_cfg(
         model_cfg.model_path = None;
         model_cfg.ple_path = None;
     }
+    // M-06: Recompute `primary_backend` explicitly for each shootout candidate so an Ollama primary
+    // NEVER leaks `/api/chat` protocol onto LM Studio, Magnitude, llama-server, or Custom candidates!
+    model_cfg.primary_backend = match backend_kind {
+        "ollama" | "magnitude" | "lm-studio" | "llama-server" => Some(backend_kind.to_string()),
+        _ => None,
+    };
     if backend_kind == "magnitude" || backend_kind == "lm-studio" || backend_kind == "custom" {
         model_cfg.mode = "external".into();
     } else if backend_kind == "ollama" {

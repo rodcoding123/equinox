@@ -3,6 +3,7 @@ import {
   AgoraBlocker,
   AgoraSnapshot,
   EconomicsReport,
+  InstallJobState,
   LiveTopologySnapshot,
   ProjectPulse,
   ProviderLanePulse,
@@ -1067,4 +1068,163 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
     actionTarget: sendTarget,
     strength,
   };
+}
+
+/**
+ * M-07: Case-sensitive HTTP path comparison (scheme + hostname normalized per RFC 3986,
+ * pathname & query compared strictly case-sensitively so `/Team/v1` !== `/team/v1`).
+ */
+export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
+  const ta = a.trim();
+  const tb = b.trim();
+  if (!ta || !tb) return ta === tb;
+  try {
+    const ua = new URL(ta);
+    const ub = new URL(tb);
+    const normPath = (p: string) => p.replace(/\/+$/, '');
+    return (
+      ua.protocol === ub.protocol &&
+      ua.hostname === ub.hostname &&
+      ua.port === ub.port &&
+      normPath(ua.pathname) === normPath(ub.pathname) &&
+      ua.search === ub.search
+    );
+  } catch {
+    return ta.replace(/\/+$/, '') === tb.replace(/\/+$/, '');
+  }
+}
+
+function isTerminalInstallState(state: string | undefined): boolean {
+  return state === 'done' || state === 'error';
+}
+
+/**
+ * M-08: Monotonic installation-job merger preventing stale `loadCore()` / `Promise.all`
+ * responses from regressing a terminal SSE state (`done`/`error`) back to `running`!
+ */
+export function mergeInstallJobState(
+  prev: InstallJobState | undefined,
+  incoming: InstallJobState,
+  opts?: { staleSnapshot?: boolean }
+): InstallJobState {
+  if (!prev) return incoming;
+  const prevId = prev.job_id ?? 0;
+  const inId = incoming.job_id ?? 0;
+
+  if (prevId > 0 && inId > 0) {
+    if (inId < prevId) return prev;
+    if (inId === prevId) {
+      if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+        return prev;
+      }
+      if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
+        return prev;
+      }
+    }
+  }
+
+  if (opts?.staleSnapshot) {
+    if (isTerminalInstallState(prev.state) && !isTerminalInstallState(incoming.state)) {
+      return prev;
+    }
+    if (prevId > 0 && inId === 0) {
+      return prev;
+    }
+    if (prev.state === 'running' && incoming.state === 'running' && incoming.percent < prev.percent) {
+      return prev;
+    }
+  }
+
+  return incoming;
+}
+
+/**
+ * L-04: Consistent PT/EN feedback formatter driven by structured backend `outcome_code`
+ * across BOTH HTTP activation responses (`LocalModelExplorer`) AND SSE events (`App`).
+ */
+export function formatInstallJobFeedback(
+  job: InstallJobState,
+  locale: Locale,
+  fallbackDisplayName?: string,
+  fallbackBackend?: string
+): string {
+  const isEn = locale === 'en';
+  const name = job.model_name || fallbackDisplayName || '';
+  const bk = job.backend || fallbackBackend || '';
+  const code = job.outcome_code;
+
+  switch (code) {
+    case 'magnitude_ready':
+      return isEn
+        ? `Coder lane configuration saved (Magnitude · ${name || 'model'} · ready).`
+        : `Configuração da faixa Coder salva (Magnitude · ${name || 'modelo'} · pronto).`;
+    case 'magnitude_model_missing':
+      return isEn
+        ? `Magnitude is online, but ${name || 'the selected model'} is missing from /models. Run \`magnitude pull ${name || '<model>'}\`.`
+        : `Magnitude está online, mas ${name || 'o modelo'} não consta em /models. Rode \`magnitude pull ${name || '<modelo>'}\`.`;
+    case 'magnitude_offline':
+      return isEn
+        ? `Coder lane configuration saved (Magnitude · ${name || 'model'} — daemon offline; start with \`magnitude serve\`).`
+        : `Configuração da faixa Coder salva (Magnitude · ${name || 'modelo'} — daemon offline; inicie com \`magnitude serve\`).`;
+    case 'coder_ready':
+      return isEn
+        ? `Coder lane (${bk || 'local'}) ready with ${name || 'model'}.`
+        : `Faixa Coder (${bk || 'local'}) pronta com ${name || 'modelo'}.`;
+    case 'coder_configured':
+      return isEn
+        ? `Coder lane (${bk || 'local'}) saved with ${name || 'model'}. Verify your local server is online with the model loaded.`
+        : `Faixa Coder (${bk || 'local'}) salva com ${name || 'modelo'}. Verifique se o servidor local está online com o modelo carregado.`;
+    case 'ollama_activated':
+      return isEn
+        ? `Local model activated: ${name || 'model'}.`
+        : `Modelo local ativado: ${name || 'modelo'}.`;
+    case 'ollama_downloaded':
+      return isEn
+        ? `${name || 'Local model'} downloaded and activated as your free local AI.`
+        : `${name || 'Modelo local'} instalado e ativado como sua IA local gratuita.`;
+    case 'qwen4_ready':
+      return isEn
+        ? `${name || 'Qwen4-35B Coding (Fable-5)'} is ready on your GPU.`
+        : `${name || 'Qwen4-35B Coding (Fable-5)'} está pronto na sua GPU.`;
+    case 'install_error':
+      if (!isEn) return job.message || 'Erro na instalação do modelo.';
+      return job.message
+        ? `Model installation failed${name ? ` (${name})` : ''}: ${job.message}`
+        : `Model installation failed${name ? ` (${name})` : ''}.`;
+    default:
+      break;
+  }
+
+  // Fallback for legacy payloads without `outcome_code`: distinguish pending model vs offline daemon!
+  const stepL = (job.step || '').toLowerCase();
+  const msgL = (job.message || '').toLowerCase();
+  const isMag = bk === 'magnitude' || stepL.includes('magnitude');
+  if (isMag) {
+    if (stepL.includes('pronta') || stepL.includes('ready')) {
+      return isEn
+        ? `Coder lane configuration saved (Magnitude · ${name || 'model'} · ready).`
+        : job.message || `Configuração da faixa Coder salva (Magnitude · ${name || 'modelo'} · pronto).`;
+    }
+    if (stepL.includes('pendente') || stepL.includes('missing') || msgL.includes('magnitude pull')) {
+      return isEn
+        ? `Magnitude is online, but ${name || 'the selected model'} is missing from /models. Run \`magnitude pull ${name || '<model>'}\`.`
+        : job.message || `Magnitude online, mas modelo pendente em /models.`;
+    }
+    return isEn
+      ? `Coder lane configuration saved (Magnitude · ${name || 'model'} — daemon offline; start with \`magnitude serve\`).`
+      : job.message || `Configuração da faixa Coder salva (Magnitude · ${name || 'modelo'} — offline até rodar magnitude serve).`;
+  }
+  if (job.state === 'error') {
+    return isEn
+      ? `Model installation failed${job.message ? `: ${job.message}` : '.'}`
+      : job.message || 'Erro na instalação do modelo.';
+  }
+  if (job.state === 'done') {
+    return isEn
+      ? `Local model activated${name ? `: ${name}` : ''}.`
+      : job.message || `Modelo local ativado${name ? `: ${name}` : ''}.`;
+  }
+  return isEn
+    ? `Installing/activating ${name || 'model'}…`
+    : job.message || `Instalando/ativando ${name || 'modelo'}…`;
 }

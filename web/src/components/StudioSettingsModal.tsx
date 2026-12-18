@@ -19,7 +19,11 @@ import { api, MemoryItem, ModelPlacement, RemoteStatus, SetupStatus, SsotRule } 
 import type { ShowToastFn } from '../App';
 import { invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
-import { qrSvgToDataUri } from '../selectors';
+import {
+  endpointsEqualCaseSensitivePath,
+  formatInstallJobFeedback,
+  qrSvgToDataUri,
+} from '../selectors';
 import { Overlay } from './Overlay';
 
 const LocalModelExplorer = lazy(() =>
@@ -43,7 +47,7 @@ export function StudioSettingsModal({
   onRefresh,
   onToast,
 }: Props) {
-  const { t, tn } = useLocale();
+  const { t, tn, locale } = useLocale();
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -258,15 +262,16 @@ export function StudioSettingsModal({
       const keptInheritedRouting =
         isOriginallyInherited &&
         coderBackend === deriveBackendFromSetup(setup!) &&
-        chosenEp.toLowerCase() === configuredPrimaryEp.toLowerCase();
+        endpointsEqualCaseSensitivePath(chosenEp, configuredPrimaryEp);
       if (coderBackend === 'same') {
         await api.setupDualLane({ clear_coder_lane: true });
         onToast(t('Faixa única restaurada (mesmo modelo para tudo).', 'Single-lane restored (same model for all roles).'));
       } else if (keptInheritedRouting) {
-        // M-07: Submit ONLY the edited model so inherited primary routing is preserved without pinning a fallback endpoint!
+        // M-07: Submit explicit `coder_model` (including `""` when clearing!) so inherited primary
+        // routing is preserved AND clearing the model override is honored by the backend!
         const chosenModel = coderModelInput.trim();
         await api.setupDualLane({
-          coder_model: chosenModel || undefined,
+          coder_model: chosenModel,
         });
         onToast(
           t(
@@ -279,29 +284,37 @@ export function StudioSettingsModal({
           coderModelInput.trim() ||
           setup?.magnitude_models?.[0] ||
           'qwen3-coder-30b-a3b';
-        // C2-M09 + L-04: Preserve loaded/edited endpoint & derive live readiness from the returned status!
+        // C2-M09 + L-04: Preserve loaded/edited endpoint & distinguish ready / missing model / offline!
         const res = await api.setupDualLane({
           coder_backend: 'magnitude',
           coder_endpoint: chosenEp,
           coder_model: chosenModel,
         });
-        const savedEp = (res.local_engine.coder_endpoint || chosenEp).toLowerCase();
-        const isOnlineNow = (res.status?.discovered_backends ?? []).some(
-          (b) => b.online && b.endpoint.toLowerCase() === savedEp
+        const savedEp = res.local_engine.coder_endpoint || chosenEp;
+        const matchedMag = (res.status?.discovered_backends ?? []).find(
+          (b) => b.online && endpointsEqualCaseSensitivePath(b.endpoint, savedEp)
         );
+        const magOutcome = matchedMag
+          ? matchedMag.models.some((m) => m.toLowerCase() === chosenModel.toLowerCase())
+            ? 'magnitude_ready'
+            : 'magnitude_model_missing'
+          : 'magnitude_offline';
         onToast(
-          isOnlineNow
-            ? t(
-                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} · online · proteção WDDM ativa).`,
-                `Coder lane configuration saved (Magnitude · ${chosenModel} · online · WDDM protection enabled).`
-              )
-            : t(
-                `Configuração da faixa Coder salva (Magnitude · ${chosenModel} — offline até rodar magnitude serve).`,
-                `Coder lane configuration saved (Magnitude · ${chosenModel} — offline until you run magnitude serve).`
-              )
+          formatInstallJobFeedback(
+            {
+              state: 'done',
+              percent: 100,
+              step: '',
+              message: '',
+              outcome_code: magOutcome,
+              model_name: chosenModel,
+              backend: 'magnitude',
+            },
+            locale
+          )
         );
       } else if (coderBackend === 'ollama') {
-        const chosenModel = coderModelInput.trim() || setup?.ollama_models?.[0] || '';
+        const chosenModel = coderModelInput.trim();
         await api.setupDualLane({
           coder_backend: 'ollama',
           coder_endpoint: chosenEp,
@@ -314,16 +327,17 @@ export function StudioSettingsModal({
           )
         );
       } else {
+        const chosenModel = coderModelInput.trim();
         await api.setupDualLane({
           coder_backend: coderBackend,
           coder_endpoint: chosenEp || undefined,
-          coder_model: coderModelInput.trim() || undefined,
+          coder_model: chosenModel,
           allow_remote_endpoint: coderBackend === 'custom' && isRemoteEp && allowRemoteEndpoint,
         });
         onToast(
           t(
-            `Configuração da faixa Coder salva (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`,
-            `Coder lane configuration saved (${coderBackend}${coderModelInput.trim() ? ` · ${coderModelInput.trim()}` : ''}).`
+            `Configuração da faixa Coder salva (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`,
+            `Coder lane configuration saved (${coderBackend}${chosenModel ? ` · ${chosenModel}` : ''}).`
           )
         );
       }

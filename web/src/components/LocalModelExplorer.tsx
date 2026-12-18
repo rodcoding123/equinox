@@ -32,6 +32,7 @@ import {
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
+import { formatInstallJobFeedback } from '../selectors';
 import { ArenaPanel } from './ArenaPanel';
 
 type UseCaseTab = 'for_you' | 'coding' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
@@ -293,21 +294,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('arena');
       invalidateCachedPrefix('topology');
-      const isMagBackend = opts?.backend === 'magnitude';
-      const fallbackDoneMsg = isMagBackend
-        ? res.step?.toLowerCase().includes('pronta')
-          ? t(
-              `Configuração da faixa Coder salva (Magnitude · ${displayName} · pronto).`,
-              `Coder lane configuration saved (Magnitude · ${displayName} · ready).`
-            )
-          : t(
-              `Configuração da faixa Coder salva (Magnitude · ${displayName} — offline até rodar magnitude serve).`,
-              `Coder lane configuration saved (Magnitude · ${displayName} — offline until you run magnitude serve).`
-            )
-        : res.state === 'done'
-          ? t(`Modelo local ativado: ${displayName}.`, `Local model activated: ${displayName}.`)
-          : t(`Instalando/ativando ${displayName}…`, `Installing/activating ${displayName}…`);
-      onToast(locale === 'en' ? fallbackDoneMsg : res.message || fallbackDoneMsg);
+      const feedback = formatInstallJobFeedback(res, locale, displayName, opts?.backend);
+      onToast(feedback);
       onRefresh();
       await loadCatalog(useCase, true);
     } catch (err) {
@@ -529,7 +517,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               <div style={{ minWidth: 0 }}>
                 <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <Cpu size={14} />
-                  <span>Ativo: {setup?.active_local_model || 'Nenhum'}</span>
+                  <span>{t('Ativo', 'Active')}: {setup?.active_local_model || t('Nenhum', 'None')}</span>
                   {catalog && (
                     <span className="eq-pill green">
                       {catalog.usable_vram_gb > 0

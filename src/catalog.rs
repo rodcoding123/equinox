@@ -1116,6 +1116,32 @@ pub fn recommend_for_hardware_with_backends(
     active_model: &str,
     qwen4_fable_present: bool,
 ) -> CatalogResponse {
+    let targets: Vec<(&str, &str)> = if active_model.trim().is_empty() {
+        vec![]
+    } else {
+        vec![("", active_model)]
+    };
+    recommend_for_hardware_with_backend_identity(
+        hw,
+        use_case,
+        installed_ollama,
+        installed_magnitude,
+        &targets,
+        qwen4_fable_present,
+    )
+}
+
+/// N-M01: Backend-identity-aware catalog recommendation computing `active` from BOTH backend
+/// identity AND model name so an LM Studio model sharing a Magnitude catalog `source_ref` NEVER
+/// falsely marks the Magnitude catalog card as active (and never hides its activation button)!
+pub fn recommend_for_hardware_with_backend_identity(
+    hw: &HardwareProfile,
+    use_case: &str,
+    installed_ollama: &[String],
+    installed_magnitude: &[String],
+    active_targets: &[(&str, &str)],
+    qwen4_fable_present: bool,
+) -> CatalogResponse {
     let normalized_use = match use_case {
         "for_you" | "balanced" | "fast" | "reasoning" | "gems" | "coding" => use_case,
         _ => "for_you",
@@ -1318,10 +1344,29 @@ pub fn recommend_for_hardware_with_backends(
                 qwen4_fable_present
             };
 
-            let active = active_model == m.source_ref
-                || active_model.starts_with(&format!("{}:", m.source_ref))
-                || (m.id == "qwen4-fable5"
-                    && active_model.to_ascii_lowercase().contains("fable-5"));
+            let expected_backend = match m.install_method.as_str() {
+                "magnitude" => "magnitude",
+                "llama_server_qwen4" => "llama-server",
+                _ => "ollama",
+            };
+            let active = active_targets.iter().any(|(act_backend, act_model)| {
+                let am = act_model.trim();
+                if am.is_empty() {
+                    return false;
+                }
+                let backend_ok = act_backend.trim().is_empty()
+                    || act_backend.eq_ignore_ascii_case(expected_backend)
+                    || (expected_backend == "llama-server"
+                        && act_backend.eq_ignore_ascii_case("llama_server_qwen4"));
+                if !backend_ok {
+                    return false;
+                }
+                am.eq_ignore_ascii_case(&m.source_ref)
+                    || am
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}:", m.source_ref.to_ascii_lowercase()))
+                    || (m.id == "qwen4-fable5" && am.to_ascii_lowercase().contains("fable-5"))
+            });
 
             // Honest efficiency score on THIS machine (0..100)
             let eff_raw = if fit == "ideal" {

@@ -25,6 +25,8 @@ pub struct EngineRuntimeStatus {
     pub mode: String,
     pub active_endpoint: String,
     pub active_model: String,
+    #[serde(default)]
+    pub coder_ready: bool,
     pub managed_pid: Option<u32>,
     pub idle_seconds: Option<u64>,
     pub idle_unload_secs: u64,
@@ -223,6 +225,7 @@ pub struct LocalEngineManager {
     in_flight: Arc<AtomicUsize>,
     /// H-07: Optional injected hardware VRAM total (MiB) and Ollama base URL for isolated deterministic tests.
     vram_override_mb: Option<u64>,
+    ram_available_override_mb: Option<u64>,
     ollama_base_override: Option<String>,
     /// C2-H03: Cross-process advisory lock path (`~/.equinox/gpu_residency.lock` in prod; injected in tests).
     ipc_lock_path: Option<std::path::PathBuf>,
@@ -307,14 +310,23 @@ impl LocalEngineManager {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_ram_available_override_mb(mut self, mb: u64) -> Self {
+        self.ram_available_override_mb = Some(mb);
+        self
+    }
+
     fn new_with_overrides(
         cfg: &LocalEngineConfig,
         vram_override_mb: Option<u64>,
         ollama_base_override: Option<String>,
         ipc_lock_path: Option<std::path::PathBuf>,
     ) -> Self {
+        // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
+        // destination can NEVER redirect inference prompts or source code to an unconsented host!
         let client = Client::builder()
             .timeout(Duration::from_secs(48))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
@@ -348,6 +360,7 @@ impl LocalEngineManager {
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
             vram_override_mb,
+            ram_available_override_mb: None,
             ollama_base_override,
             ipc_lock_path,
         }
@@ -377,14 +390,18 @@ impl LocalEngineManager {
         loopback_only: bool,
     ) -> Vec<DiscoveredBackend> {
         let mut candidates = Vec::new();
-        let configured = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
-        if !loopback_only || Self::is_loopback_endpoint(&configured) {
+        // H-07: Validate endpoints BEFORE probing so invalid or plaintext remote `http://` URLs
+        // (even if inherited from an older config.toml) are NEVER dialed!
+        if let Ok(configured) =
+            LocalEngineConfig::parse_and_validate_endpoint(&cfg.endpoint, &cfg.mode, loopback_only)
+        {
             candidates.push(("configured".to_string(), configured));
         }
-        // P1 Dual-Lane: also probe dedicated `coder_endpoint` if configured and distinct!
+        // P1 Dual-Lane: also probe dedicated `coder_endpoint` if configured, valid, and distinct!
         if let Some(ref cep) = cfg.coder_endpoint {
-            let norm_cep = crate::config::EquinoxConfig::normalize_local_endpoint(cep, "external");
-            if !norm_cep.is_empty() && (!loopback_only || Self::is_loopback_endpoint(&norm_cep)) {
+            if let Ok(norm_cep) =
+                LocalEngineConfig::parse_and_validate_endpoint(cep, "external", loopback_only)
+            {
                 candidates.push(("coder-lane".to_string(), norm_cep));
             }
         }
@@ -411,7 +428,7 @@ impl LocalEngineManager {
             });
         }
 
-        // H-01: Always use no-redirect, no-proxy transport for loopback targets!
+        // H-01 + H-07: Always disable HTTP redirects on BOTH loopback AND remote discovery probes!
         let loopback_probe = Client::builder()
             .timeout(Duration::from_millis(900))
             .redirect(reqwest::redirect::Policy::none())
@@ -420,6 +437,7 @@ impl LocalEngineManager {
             .unwrap_or_else(|_| self.loopback_client.clone());
         let remote_probe = Client::builder()
             .timeout(Duration::from_millis(900))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| self.client.clone());
 
@@ -514,7 +532,70 @@ impl LocalEngineManager {
         self.status_scoped(cfg, false).await
     }
 
-    /// M-05: Scoped status check propagating `loopback_only` so `--local-only` NEVER probes remote origins.
+    /// N-M02 + M-11: Single shared primary-backend eligibility selector used identically by
+    /// `status_scoped()` AND `ensure_ready_scoped()` so `local_ready` NEVER advertises an unusable
+    /// primary engine (e.g. an offline primary paired with an online remote coder lane)!
+    fn select_primary_online_backend<'a>(
+        cfg: &LocalEngineConfig,
+        backends: &'a [DiscoveredBackend],
+        configured_ep: &str,
+        managed_identity_matches: bool,
+    ) -> Option<(&'a DiscoveredBackend, String)> {
+        let wants_ollama =
+            LocalEngineConfig::is_ollama_endpoint(configured_ep) && cfg.mode != "managed_llama_server";
+        let wants_magnitude = LocalEngineConfig::is_magnitude_endpoint(configured_ep);
+
+        if !configured_ep.is_empty() {
+            if let Some(exact) = backends
+                .iter()
+                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(configured_ep))
+            {
+                if cfg.mode == "managed_llama_server" {
+                    if !managed_identity_matches {
+                        return None;
+                    }
+                    let model = managed_model_matches_advertised(
+                        &exact.models,
+                        &cfg.model,
+                        cfg.model_path.as_deref(),
+                    )?;
+                    return Some((exact, model));
+                }
+                if let Ok(model) = resolve_model_for_endpoint(&exact.models, &cfg.model, &exact.endpoint, false) {
+                    return Some((exact, model));
+                }
+                return None;
+            }
+        }
+
+        if wants_magnitude || cfg.mode == "managed_llama_server" || cfg.mode == "external" {
+            return None;
+        }
+        if wants_ollama {
+            if configured_ep.eq_ignore_ascii_case("http://127.0.0.1:11434/v1") {
+                if let Some(b) = backends.iter().find(|b| b.name == "ollama" && b.online) {
+                    if let Ok(model) = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, false) {
+                        return Some((b, model));
+                    }
+                }
+            }
+            return None;
+        }
+        // `mode == "auto"` fallback: strictly loopback, strictly NOT `"coder-lane"` (`H-07` + `N-M02`).
+        if cfg.mode == "auto" {
+            if let Some(b) = backends.iter().find(|b| {
+                b.online && b.name != "coder-lane" && Self::is_loopback_endpoint(&b.endpoint)
+            }) {
+                let model = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, false)
+                    .unwrap_or_else(|_| pick_preferred_model(&b.models, &cfg.model));
+                return Some((b, model));
+            }
+        }
+        None
+    }
+
+    /// M-05 + N-M02: Scoped status check propagating `loopback_only` and applying the EXACT same
+    /// primary eligibility rules as inference, while reporting `coder_ready` separately!
     pub async fn status_scoped(
         &self,
         cfg: &LocalEngineConfig,
@@ -531,35 +612,73 @@ impl LocalEngineManager {
             }
         }
 
-        let configured_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
-        let any_online = backends
-            .iter()
-            .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&configured_ep))
-            .or_else(|| {
-                if cfg.mode == "managed_llama_server" || LocalEngineConfig::is_magnitude_endpoint(&configured_ep) {
-                    None
-                } else {
-                    backends.iter().find(|b| b.online)
-                }
-            });
-        if let Some(online) = any_online {
+        let configured_ep = crate::config::EquinoxConfig::try_normalize_local_endpoint(&cfg.endpoint, &cfg.mode)
+            .ok()
+            .filter(|ep| !loopback_only || Self::is_loopback_endpoint(ep))
+            .unwrap_or_default();
+        let managed_identity_matches = match (&st.managed, cfg.model_path.as_deref()) {
+            (Some(m), Some(mp)) if !mp.trim().is_empty() => {
+                let norm_mp = mp.replace('\\', "/").to_ascii_lowercase();
+                m.model.eq_ignore_ascii_case(&cfg.model) && m.model_path.eq_ignore_ascii_case(&norm_mp)
+            }
+            (Some(m), _) => m.model.eq_ignore_ascii_case(&cfg.model),
+            (None, _) => true,
+        };
+
+        let primary_match = Self::select_primary_online_backend(
+            cfg,
+            &backends,
+            &configured_ep,
+            managed_identity_matches,
+        );
+        if let Some((online, resolved_model)) = primary_match {
             st.status = "ready".to_string();
             st.active_endpoint = online.endpoint.clone();
-            st.active_model = resolve_model_for_endpoint(&online.models, &cfg.model, &online.endpoint, false)
-                .unwrap_or_else(|_| cfg.model.clone());
+            st.active_model = resolved_model;
         } else if st.managed.is_none() && st.status != "loading" {
             st.status = if cfg.model_path.is_some() {
                 "idle_unloaded".to_string()
             } else {
                 "offline".to_string()
             };
+        } else if st.managed.is_some() && !managed_identity_matches && st.status != "loading" {
+            st.status = "idle_unloaded".to_string();
         }
+
+        // N-M02: Compute dedicated coder-lane availability separately from primary `local_ready`!
+        let coder_cfg = cfg.for_coder_role();
+        let coder_ep = crate::config::EquinoxConfig::try_normalize_local_endpoint(&coder_cfg.endpoint, &coder_cfg.mode)
+            .ok()
+            .filter(|ep| !loopback_only || Self::is_loopback_endpoint(ep))
+            .unwrap_or_default();
+        let coder_ready = if !coder_ep.is_empty() {
+            backends
+                .iter()
+                .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&coder_ep))
+                .map(|b| {
+                    if coder_cfg.mode == "managed_llama_server" {
+                        managed_model_matches_advertised(
+                            &b.models,
+                            &coder_cfg.model,
+                            coder_cfg.model_path.as_deref(),
+                        )
+                        .is_some()
+                    } else {
+                        resolve_model_for_endpoint(&b.models, &coder_cfg.model, &b.endpoint, false)
+                            .is_ok()
+                    }
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         EngineRuntimeStatus {
             status: st.status.clone(),
             mode: cfg.mode.clone(),
             active_endpoint: st.active_endpoint.clone(),
             active_model: st.active_model.clone(),
+            coder_ready,
             managed_pid: st.managed.as_ref().and_then(|m| m.pid),
             idle_seconds: st.last_used.map(|t| t.elapsed().as_secs()),
             idle_unload_secs: cfg.idle_unload_secs,
@@ -599,8 +718,17 @@ impl LocalEngineManager {
             }
             return false;
         }
-        // Ollama: inspect bounded `/api/ps` on the resolved Ollama origin!
-        if LocalEngineConfig::is_ollama_endpoint(&norm_ep) {
+        // Ollama: inspect bounded `/api/ps` on the resolved Ollama origin (including custom-port `primary_backend = "ollama"`)!
+        let is_ollama_cfg = LocalEngineConfig::is_ollama_endpoint(&norm_ep)
+            || (cfg
+                .primary_backend
+                .as_deref()
+                .map(|b| b.eq_ignore_ascii_case("ollama"))
+                .unwrap_or(false)
+                && !LocalEngineConfig::is_magnitude_endpoint(&norm_ep)
+                && !LocalEngineConfig::is_lm_studio_endpoint(&norm_ep)
+                && !LocalEngineConfig::is_llama_server_endpoint(&norm_ep));
+        if is_ollama_cfg {
             if cfg!(test) && self.ollama_base_override.is_none() {
                 // In tests, only query explicit non-default ephemeral mock ports.
                 if norm_ep.contains(":11434") {
@@ -621,6 +749,97 @@ impl LocalEngineManager {
         false
     }
 
+    /// H-05: Shared preventive cold-load RAM admission check used by managed startup, external
+    /// inference (`chat_scoped`), Ollama fallbacks, and Arena warmup!
+    fn check_cold_load_ram_admission_for(
+        &self,
+        cfg: &LocalEngineConfig,
+        endpoint: &str,
+        model: &str,
+        force_managed_mode: bool,
+        resident_now: bool,
+        context_label: &str,
+    ) -> Result<()> {
+        let mut resolved_eq = crate::config::EquinoxConfig::default();
+        resolved_eq.local_engine = cfg.clone();
+        if force_managed_mode {
+            resolved_eq.local_engine.mode = "managed_llama_server".to_string();
+        }
+        resolved_eq.local_engine.endpoint = endpoint.to_string();
+        resolved_eq.local_engine.model = model.to_string();
+        resolved_eq.local_engine.coder_model = None;
+        resolved_eq.local_engine.coder_endpoint = None;
+        resolved_eq.local_engine.coder_backend = None;
+        let fresh_ram = self
+            .ram_available_override_mb
+            .unwrap_or_else(crate::config::fresh_ram_available_mb);
+        let vram_total = self
+            .effective_vram_mb()
+            .or_else(|| crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb));
+        if let Err((min_ram, spill_mb)) = crate::worker::evaluate_cold_load_ram_admission(
+            &resolved_eq,
+            resident_now,
+            fresh_ram,
+            vram_total,
+        ) {
+            return Err(anyhow!(
+                "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB · spill ~{:.1} GB) para {context_label} (`{model}`).",
+                fresh_ram as f64 / 1024.0,
+                min_ram as f64 / 1024.0,
+                spill_mb as f64 / 1024.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// H-03: Centralized fail-closed cross-process managed `llama-server` owner check.
+    fn guard_foreign_managed_owner(
+        ipc_lane_before: ActiveGpuLane,
+        ipc_managed_pid_before: Option<u32>,
+        local_managed_pid: Option<u32>,
+        action_desc: &str,
+    ) -> Result<()> {
+        if ipc_lane_before == ActiveGpuLane::ManagedLlama {
+            if let Some(foreign_pid) = ipc_managed_pid_before {
+                if Some(foreign_pid) != local_managed_pid && is_os_pid_alive(foreign_pid) {
+                    return Err(anyhow!(
+                        "GPU Residency Coordinator (fail-closed): outro processo Equinox mantém `llama-server` ativo (PID {foreign_pid}) nesta GPU — descarregue-o antes de {action_desc}."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// H-04: Centralized Ollama eviction + UNCONDITIONAL stale-ownership invalidation shared by
+    /// BOTH managed startup AND GPU lane transitions so ownership tracking NEVER diverges!
+    async fn evict_and_reconcile_owned_ollama(
+        &self,
+        cfg: &LocalEngineConfig,
+        residency_w: &mut ResidencyState,
+    ) -> Result<usize> {
+        let Some(ollama_base) =
+            self.ollama_base_for_eviction(cfg, residency_w.last_known_ollama_origin.as_deref())
+        else {
+            return Ok(0);
+        };
+        let base_key = ollama_base.to_ascii_lowercase();
+        let owned_for_origin: std::collections::HashSet<String> = residency_w
+            .owned_ollama_models
+            .iter()
+            .filter(|(o, _)| o == &base_key)
+            .map(|(_, m)| m.clone())
+            .collect();
+        let evicted = self
+            .evict_ollama_models_at(&ollama_base, &owned_for_origin)
+            .await?;
+        // H-04: ALWAYS clear historical ownership for `base_key` once `evict_ollama_models_at`
+        // succeeds (EVEN when `evicted == 0` due to empty `/api/ps` or offline Ollama!) so a
+        // model loaded later by another application is NEVER falsely evicted as Equinox-owned!
+        residency_w.owned_ollama_models.retain(|(o, _)| o != &base_key);
+        Ok(evicted)
+    }
+
     pub async fn start_managed(&self, cfg: &LocalEngineConfig) -> Result<EngineRuntimeStatus> {
         self.start_managed_scoped(cfg, false).await
     }
@@ -630,12 +849,8 @@ impl LocalEngineManager {
         cfg: &LocalEngineConfig,
         loopback_only: bool,
     ) -> Result<EngineRuntimeStatus> {
-        if loopback_only && !Self::is_loopback_endpoint(&cfg.endpoint) {
-            return Err(anyhow!(
-                "Modo --local-only bloqueou inicialização gerenciada: endpoint (`{}`) não é loopback.",
-                cfg.endpoint
-            ));
-        }
+        // H-07: Strictly validate endpoint before managed startup.
+        LocalEngineConfig::parse_and_validate_endpoint(&cfg.endpoint, &cfg.mode, loopback_only)?;
         // Serialize concurrent cold starts so parallel Work Orders wait for the first load
         // instead of double-spawning llama-server or failing with "loading" status.
         let _start_guard = self.start_lock.lock().await;
@@ -649,33 +864,29 @@ impl LocalEngineManager {
                     "model_path is not configured. Set local_engine.model_path in ~/.equinox/config.toml or use the Qwen4 Bootstrap wizard."
                 )
             })?;
-        let local_default_bin = crate::config::EquinoxConfig::home_dir()
-            .join("bin")
-            .join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
-        let bin_owned = cfg
-            .llama_server_bin
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| {
-                if local_default_bin.is_file() {
-                    local_default_bin.to_string_lossy().to_string()
-                } else {
-                    "llama-server".to_string()
-                }
-            });
-        let bin = if bin_owned == "llama-server" && local_default_bin.is_file() {
-            local_default_bin.to_string_lossy().to_string()
-        } else {
-            bin_owned
-        };
+        // M-04: Use the SINGLE canonical `resolve_llama_server_bin` shared with `setup.rs` and `hooks.rs`!
+        let bin = cfg
+            .resolve_llama_server_bin()
+            .ok_or_else(|| {
+                let configured_hint = cfg
+                    .llama_server_bin
+                    .as_deref()
+                    .unwrap_or("llama-server");
+                anyhow!(
+                    "Executável `llama-server` não encontrado (`{configured_hint}`). Instale ou configure `local_engine.llama_server_bin`."
+                )
+            })?
+            .to_string_lossy()
+            .to_string();
 
         // Never hijack Ollama's reserved port 11434 when spawning managed llama-server
         let raw_port = parse_port_from_url(&cfg.endpoint).unwrap_or(8080);
         let port = if raw_port == 11434 { 8080 } else { raw_port };
+        let endpoint = format!("http://127.0.0.1:{port}/v1");
 
         let norm_req_model_path = model_path.replace('\\', "/").to_ascii_lowercase();
         let mut need_restart_mismatch = false;
+        let mut existing_own_pid: Option<u32> = None;
         {
             let mut st = self.inner.write().await;
             if let Some(m) = st.managed.as_mut() {
@@ -691,11 +902,33 @@ impl LocalEngineManager {
                     need_restart_mismatch = true;
                 }
             }
-            st.status = "loading".to_string();
-            st.last_error = None;
+            if !need_restart_mismatch {
+                existing_own_pid = st.managed.as_ref().and_then(|m| m.pid);
+            }
         }
         if need_restart_mismatch {
             self.unload_managed().await?;
+        }
+
+        // H-05: Enforce preventive spill-aware cold-load RAM admission BEFORE GPU eviction or spawning `llama-server`!
+        if let Err(e) = self.check_cold_load_ram_admission_for(
+            cfg,
+            &endpoint,
+            &cfg.model,
+            true,
+            false,
+            "iniciar motor gerenciado",
+        ) {
+            let mut st = self.inner.write().await;
+            st.status = "idle_unloaded".to_string();
+            st.last_error = Some(e.to_string());
+            return Err(e);
+        }
+
+        {
+            let mut st = self.inner.write().await;
+            st.status = "loading".to_string();
+            st.last_error = None;
         }
 
         let mut cmd = Command::new(&bin);
@@ -715,9 +948,6 @@ impl LocalEngineManager {
         // When gpu_layers < 0 (smart auto-fit), let llama-server --fit on automatically
         // pack maximum MoE layers into available VRAM without OOM on 8/12/16/24GB GPUs.
         if cfg.gpu_layers < 0 {
-            // Keep 2048 MiB VRAM headroom on primary display GPUs so Windows WDDM never
-            // spills CUDA buffers over PCIe into system RAM (which tanks speed from ~45 t/s to ~2 t/s),
-            // and omit `-np` so llama-server keeps `kv_unified = true`.
             cmd.arg("-fit")
                 .arg("on")
                 .arg("-fitt")
@@ -750,37 +980,38 @@ impl LocalEngineManager {
             .unwrap_or_else(|_| Stdio::null());
         cmd.stdout(Stdio::null()).stderr(stderr_cfg).kill_on_drop(true);
 
-        // C2-H03: Serialize managed llama-server cold start against active Magnitude/Ollama turns
-        // (both in-process and cross-process via advisory file lock!) and evict owned Ollama models on <=16GB GPUs first.
+        // C2-H03 + H-03 + H-04: Acquire exclusive GPU lock, verify NO foreign Equinox process owns
+        // an alive managed llama-server BEFORE evicting/spawning/writing IPC state, and unconditionally
+        // reconcile Ollama ownership via the single shared helper!
         let mut residency_w = self.residency_lock.write().await;
         let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+        let ipc_lane_before = ipc_excl
+            .as_ref()
+            .map(|lk| lk.observed_lane)
+            .unwrap_or(residency_w.active_lane);
+        let ipc_managed_pid_before = ipc_excl.as_ref().and_then(|lk| lk.observed_managed_pid);
+        if let Err(e) = Self::guard_foreign_managed_owner(
+            ipc_lane_before,
+            ipc_managed_pid_before,
+            existing_own_pid,
+            "iniciar outro llama-server gerenciado",
+        ) {
+            let mut st = self.inner.write().await;
+            st.status = "idle_unloaded".to_string();
+            st.last_error = Some(e.to_string());
+            return Err(e);
+        }
         let needs_mutual_exclusion = self.effective_vram_mb().map(|v| v <= 17_408).unwrap_or(true);
         if needs_mutual_exclusion {
-            if let Some(ollama_base) =
-                self.ollama_base_for_eviction(cfg, residency_w.last_known_ollama_origin.as_deref())
-            {
-                let base_key = ollama_base.to_ascii_lowercase();
-                let owned_for_origin: std::collections::HashSet<String> = residency_w
-                    .owned_ollama_models
-                    .iter()
-                    .filter(|(o, _)| o == &base_key)
-                    .map(|(_, m)| m.clone())
-                    .collect();
-                let evicted = self
-                    .evict_ollama_models_at(&ollama_base, &owned_for_origin)
-                    .await?;
-                if evicted > 0 {
-                    residency_w.owned_ollama_models.retain(|(o, _)| o != &base_key);
-                }
+            if let Err(e) = self.evict_and_reconcile_owned_ollama(cfg, &mut residency_w).await {
+                let mut st = self.inner.write().await;
+                st.status = "idle_unloaded".to_string();
+                st.last_error = Some(e.to_string());
+                return Err(e);
             }
         }
-        residency_w.active_lane = ActiveGpuLane::ManagedLlama;
-        residency_w.last_reconciled_at = Some(Instant::now());
-        if let Some(ref mut lk) = ipc_excl {
-            let _ = lk.write_state(ActiveGpuLane::ManagedLlama, None);
-        }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let mut st = self.inner.write().await;
@@ -790,10 +1021,19 @@ impl LocalEngineManager {
             }
         };
         let pid = child.id();
-        let endpoint = format!("http://127.0.0.1:{port}/v1");
+        // H-03: Persist IPC ownership AFTER spawn and propagate any persistence error cleanly!
         if let Some(ref mut lk) = ipc_excl {
-            let _ = lk.write_state(ActiveGpuLane::ManagedLlama, pid);
+            if let Err(e) = lk.write_state(ActiveGpuLane::ManagedLlama, pid) {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                let mut st = self.inner.write().await;
+                st.status = "offline".to_string();
+                st.last_error = Some(format!("Falha ao persistir lock IPC de GPU: {e}"));
+                return Err(anyhow!("Falha ao persistir lock IPC de GPU: {e}"));
+            }
         }
+        residency_w.active_lane = ActiveGpuLane::ManagedLlama;
+        residency_w.last_reconciled_at = Some(Instant::now());
 
         {
             let mut st = self.inner.write().await;
@@ -809,14 +1049,16 @@ impl LocalEngineManager {
             st.last_used = Some(Instant::now());
         }
 
-        // H-03 + M-11: Keep exclusive GPU lock held through readiness polling AND require valid `/models` JSON
-        // (never accepting arbitrary 200 HTML/empty body) before publishing `ready`!
+        // H-03 + M-11: Hold exclusive GPU lock through readiness polling, require child alive AND
+        // verified model/GGUF match in `/models` JSON before publishing `ready`!
         let models_url = format!("{endpoint}/models");
         let probe = Client::builder()
             .timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
+        let mut became_ready = false;
+        let mut early_err: Option<String> = None;
         for _ in 0..120 {
             {
                 let mut st = self.inner.write().await;
@@ -824,7 +1066,12 @@ impl LocalEngineManager {
                     if let Ok(Some(exit)) = m.child.try_wait() {
                         st.managed = None;
                         st.status = "offline".to_string();
-                        st.last_error = Some(format!("llama-server exited early ({exit}). Check ~/.equinox/llama-server.log"));
+                        let msg = format!(
+                            "llama-server exited early ({exit}). Check ~/.equinox/llama-server.log"
+                        );
+                        st.last_error = Some(msg.clone());
+                        early_err = Some(msg);
+                        residency_w.active_lane = ActiveGpuLane::None;
                         if let Some(ref mut lk) = ipc_excl {
                             let _ = lk.write_state(ActiveGpuLane::None, None);
                         }
@@ -839,16 +1086,49 @@ impl LocalEngineManager {
                         .ok()
                         .and_then(|b| parse_openai_models_response(&b));
                     if let Some(models) = valid_models {
-                        if !models.is_empty() {
+                        if let Some(matched_id) = managed_model_matches_advertised(
+                            &models,
+                            &cfg.model,
+                            Some(model_path),
+                        ) {
                             let mut st = self.inner.write().await;
-                            st.status = "ready".to_string();
-                            st.last_used = Some(Instant::now());
-                            break;
+                            // Re-verify child is still alive before accepting readiness!
+                            let still_alive = st
+                                .managed
+                                .as_mut()
+                                .map(|m| m.child.try_wait().ok().flatten().is_none())
+                                .unwrap_or(false);
+                            if still_alive {
+                                st.status = "ready".to_string();
+                                st.active_model = matched_id;
+                                st.last_used = Some(Instant::now());
+                                became_ready = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !became_ready {
+            let _ = self.unload_managed_unlocked().await;
+            residency_w.active_lane = ActiveGpuLane::None;
+            if let Some(ref mut lk) = ipc_excl {
+                let _ = lk.write_state(ActiveGpuLane::None, None);
+            }
+            drop(ipc_excl);
+            drop(residency_w);
+            let reason = early_err.unwrap_or_else(|| {
+                format!(
+                    "llama-server não anunciou o modelo esperado `{}` em `{models_url}` dentro do tempo limite.",
+                    cfg.model
+                )
+            });
+            let mut st = self.inner.write().await;
+            st.status = "offline".to_string();
+            st.last_error = Some(reason.clone());
+            return Err(anyhow!(reason));
         }
         drop(ipc_excl);
         drop(residency_w);
@@ -888,22 +1168,54 @@ impl LocalEngineManager {
         Ok(false)
     }
 
-    /// H-06: Stops the managed llama-server child ONLY if its launched GGUF path belongs to `dir_root`!
-    pub async fn unload_managed_if_under_dir(&self, dir_root: &std::path::Path) -> Result<bool> {
-        let should_stop = {
-            let st = self.inner.read().await;
-            st.managed
-                .as_ref()
-                .map(|m| {
-                    crate::setup::is_path_inside_dir(std::path::Path::new(&m.model_path), dir_root)
-                })
-                .unwrap_or(false)
+    /// H-06: Atomically checks managed GGUF path containment AND stops the managed llama-server
+    /// under a SINGLE lock acquisition sequence — returning `Ok(Some(endpoint))` if stopped!
+    pub async fn unload_managed_if_under_dir(&self, dir_root: &std::path::Path) -> Result<Option<String>> {
+        let mut w = self.residency_lock.write().await;
+        let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+        let mut st = self.inner.write().await;
+        let matching_ep = st.managed.as_ref().and_then(|m| {
+            if crate::setup::is_path_inside_dir(std::path::Path::new(&m.model_path), dir_root) {
+                Some(m.endpoint.clone())
+            } else {
+                None
+            }
+        });
+        let Some(ep) = matching_ep else {
+            return Ok(None);
         };
-        if should_stop {
-            self.unload_managed().await
-        } else {
-            Ok(false)
+        if let Some(m) = st.managed.as_mut() {
+            if m.child.try_wait().ok().flatten().is_none() {
+                m.child
+                    .kill()
+                    .await
+                    .context("Falha ao encerrar processo gerenciado llama-server")?;
+                match tokio::time::timeout(Duration::from_secs(5), m.child.wait()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        return Err(anyhow!(
+                            "Falha ao aguardar encerramento do llama-server gerenciado: {e}"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "Timeout aguardando encerramento do processo gerenciado llama-server."
+                        ));
+                    }
+                }
+            }
+            st.managed = None;
+            st.status = "idle_unloaded".to_string();
+            st.last_used = None;
         }
+        drop(st);
+        if w.active_lane == ActiveGpuLane::ManagedLlama {
+            w.active_lane = ActiveGpuLane::None;
+            if let Some(ref mut lk) = ipc_excl {
+                lk.write_state(ActiveGpuLane::None, None)?;
+            }
+        }
+        Ok(Some(ep))
     }
 
     pub async fn unload_managed(&self) -> Result<bool> {
@@ -914,7 +1226,7 @@ impl LocalEngineManager {
         if stopped && w.active_lane == ActiveGpuLane::ManagedLlama {
             w.active_lane = ActiveGpuLane::None;
             if let Some(ref mut lk) = ipc_excl {
-                let _ = lk.write_state(ActiveGpuLane::None, None);
+                lk.write_state(ActiveGpuLane::None, None)?;
             }
         }
         Ok(stopped)
@@ -1033,7 +1345,16 @@ impl LocalEngineManager {
         if cfg!(test) {
             return None;
         }
-        if LocalEngineConfig::is_ollama_endpoint(&cfg.endpoint) {
+        let is_ollama_cfg = LocalEngineConfig::is_ollama_endpoint(&cfg.endpoint)
+            || (cfg
+                .primary_backend
+                .as_deref()
+                .map(|b| b.eq_ignore_ascii_case("ollama"))
+                .unwrap_or(false)
+                && !LocalEngineConfig::is_magnitude_endpoint(&cfg.endpoint)
+                && !LocalEngineConfig::is_lm_studio_endpoint(&cfg.endpoint)
+                && !LocalEngineConfig::is_llama_server_endpoint(&cfg.endpoint));
+        if is_ollama_cfg {
             if let Some(b) = endpoint_origin_base(&cfg.endpoint) {
                 return Some(b);
             }
@@ -1417,6 +1738,12 @@ impl LocalEngineManager {
                 }
             }
 
+            let local_managed_pid = self.inner.read().await.managed.as_ref().and_then(|m| m.pid);
+            let foreign_managed_alive = ipc_lane_before == ActiveGpuLane::ManagedLlama
+                && ipc_managed_pid_before
+                    .map(|pid| Some(pid) != local_managed_pid && is_os_pid_alive(pid))
+                    .unwrap_or(false);
+
             let cross_proc_diverged = needs_mutual_exclusion
                 && ipc_excl.is_some()
                 && ipc_lane_before != target_lane;
@@ -1430,36 +1757,17 @@ impl LocalEngineManager {
 
             if needs_mag_reconcile {
                 let stopped_llama = self.unload_managed_unlocked().await?;
-                // H-03: If ANOTHER Equinox process holds an alive managed llama-server on a constrained GPU,
-                // fail CLOSED instead of silently launching Magnitude alongside foreign VRAM weights!
-                if !stopped_llama && ipc_lane_before == ActiveGpuLane::ManagedLlama {
-                    if let Some(foreign_pid) = ipc_managed_pid_before {
-                        if is_os_pid_alive(foreign_pid) {
-                            return Err(anyhow!(
-                                "GPU Residency Coordinator (fail-closed): outro processo Equinox mantém `llama-server` ativo (PID {foreign_pid}) nesta GPU — descarregue-o antes de acionar Magnitude."
-                            ));
-                        }
-                    }
+                if !stopped_llama {
+                    Self::guard_foreign_managed_owner(
+                        ipc_lane_before,
+                        ipc_managed_pid_before,
+                        local_managed_pid,
+                        "acionar Magnitude",
+                    )?;
                 }
-                let mut evicted_ollama = 0usize;
-                if let Some(ollama_base) =
-                    self.ollama_base_for_eviction(cfg, w.last_known_ollama_origin.as_deref())
-                {
-                    let base_key = ollama_base.to_ascii_lowercase();
-                    let owned_for_origin: std::collections::HashSet<String> = w
-                        .owned_ollama_models
-                        .iter()
-                        .filter(|(o, _)| o == &base_key)
-                        .map(|(_, m)| m.clone())
-                        .collect();
-                    evicted_ollama = self
-                        .evict_ollama_models_at(&ollama_base, &owned_for_origin)
-                        .await?;
-                    // H-04: ALWAYS clear historical ownership for `base_key` once `evict_ollama_models_at`
-                    // succeeds (EVEN when `evicted_ollama == 0` because `/api/ps` was empty!) so a
-                    // subsequently externally-loaded model with the same name is NEVER mistakenly evicted!
-                    w.owned_ollama_models.retain(|(o, _)| o != &base_key);
-                }
+                let evicted_ollama = self
+                    .evict_and_reconcile_owned_ollama(cfg, &mut w)
+                    .await?;
                 if stopped_llama || evicted_ollama > 0 {
                     tracing::info!(
                         stopped_llama,
@@ -1479,39 +1787,78 @@ impl LocalEngineManager {
                             );
                         }
                         let stopped_local = self.unload_managed_unlocked().await?;
-                        if !stopped_local && ipc_lane_before == ActiveGpuLane::ManagedLlama {
-                            if let Some(foreign_pid) = ipc_managed_pid_before {
-                                if is_os_pid_alive(foreign_pid) {
-                                    return Err(anyhow!(
-                                        "GPU Residency Coordinator (fail-closed): outro processo Equinox mantém `llama-server` ativo (PID {foreign_pid}) — descarregue-o antes de acionar Ollama."
-                                    ));
-                                }
-                            }
+                        if !stopped_local {
+                            Self::guard_foreign_managed_owner(
+                                ipc_lane_before,
+                                ipc_managed_pid_before,
+                                local_managed_pid,
+                                "acionar Ollama",
+                            )?;
                         }
                     }
+                    ActiveGpuLane::Other => {
+                        // H-03: Local `Other` backends (e.g. LM Studio) share the same constrained GPU —
+                        // stop our managed server, fail closed on foreign managed PID, and evict owned Ollama!
+                        let stopped_local = self.unload_managed_unlocked().await?;
+                        if !stopped_local {
+                            Self::guard_foreign_managed_owner(
+                                ipc_lane_before,
+                                ipc_managed_pid_before,
+                                local_managed_pid,
+                                "acionar outro servidor local",
+                            )?;
+                        }
+                        let _ = self.evict_and_reconcile_owned_ollama(cfg, &mut w).await?;
+                    }
                     ActiveGpuLane::ManagedLlama => {
+                        Self::guard_foreign_managed_owner(
+                            ipc_lane_before,
+                            ipc_managed_pid_before,
+                            local_managed_pid,
+                            "acionar llama-server",
+                        )?;
                         if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
                             tracing::info!(
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to managed llama-server"
                             );
                         }
                     }
-                    ActiveGpuLane::Magnitude | ActiveGpuLane::Other | ActiveGpuLane::None => {}
+                    ActiveGpuLane::Magnitude | ActiveGpuLane::None => {}
                 }
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
             } else {
+                if needs_mutual_exclusion && foreign_managed_alive {
+                    Self::guard_foreign_managed_owner(
+                        ipc_lane_before,
+                        ipc_managed_pid_before,
+                        local_managed_pid,
+                        "manter inferência local",
+                    )?;
+                }
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
             }
 
             if let Some(ref mut lk) = ipc_excl {
-                let live_managed_pid = if target_lane == ActiveGpuLane::ManagedLlama {
-                    self.inner.read().await.managed.as_ref().and_then(|m| m.pid).or(ipc_managed_pid_before)
+                // H-03: On high-VRAM GPUs where mutual exclusion didn't stop a foreign alive managed
+                // llama-server, PRESERVE the foreign managed record instead of wiping its PID!
+                if !needs_mutual_exclusion && foreign_managed_alive && target_lane != ActiveGpuLane::ManagedLlama {
+                    lk.write_state(ActiveGpuLane::ManagedLlama, ipc_managed_pid_before)?;
                 } else {
-                    None
-                };
-                lk.write_state(target_lane, live_managed_pid)?;
+                    let live_managed_pid = if target_lane == ActiveGpuLane::ManagedLlama {
+                        self.inner
+                            .read()
+                            .await
+                            .managed
+                            .as_ref()
+                            .and_then(|m| m.pid)
+                            .or(ipc_managed_pid_before)
+                    } else {
+                        None
+                    };
+                    lk.write_state(target_lane, live_managed_pid)?;
+                }
             }
 
             // H-03: For constrained GPUs with cross-process IPC, hold EXCLUSIVE lock on transition,
@@ -1542,19 +1889,47 @@ impl LocalEngineManager {
         require_loopback: bool,
         pinned: bool,
     ) -> Result<(String, String)> {
-        if require_loopback && !Self::is_loopback_endpoint(&cfg.endpoint) {
-            return Err(anyhow!(
-                "Modo --local-only bloqueou inferência: endpoint configurado (`{}`) não é loopback (127.0.0.1 / ::1 / localhost).",
-                cfg.endpoint
-            ));
-        }
-        let backends = self.probe_backends_filtered(cfg, require_loopback).await;
-        let norm_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
-        let wants_ollama = LocalEngineConfig::is_ollama_endpoint(&norm_ep) && cfg.mode != "managed_llama_server";
+        // H-07: Enforce strict URL & HTTPS validation BEFORE probing or dispatching!
+        let norm_ep =
+            LocalEngineConfig::parse_and_validate_endpoint(&cfg.endpoint, &cfg.mode, require_loopback)?;
+        let wants_ollama =
+            LocalEngineConfig::is_ollama_endpoint(&norm_ep) && cfg.mode != "managed_llama_server";
         let wants_magnitude = LocalEngineConfig::is_magnitude_endpoint(&norm_ep);
 
-        // M-04: Match exact configured endpoint first. When targeting Magnitude or `pinned`, NEVER silently
-        // jump from a custom endpoint to `:10100` or another discovered server!
+        // M-11: Reconcile tracked managed llama-server identity BEFORE accepting an already-online
+        // endpoint so switching managed config from model A to model B ALWAYS triggers clean restart!
+        let mut managed_needs_restart = false;
+        if cfg.mode == "managed_llama_server" {
+            let norm_req_mp = cfg
+                .model_path
+                .as_deref()
+                .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut st = self.inner.write().await;
+            if let Some(m) = st.managed.as_mut() {
+                if let Ok(Some(_)) = m.child.try_wait() {
+                    st.managed = None;
+                } else if !m.model.eq_ignore_ascii_case(&cfg.model)
+                    || (!norm_req_mp.is_empty() && !m.model_path.eq_ignore_ascii_case(&norm_req_mp))
+                {
+                    managed_needs_restart = true;
+                }
+            }
+        }
+        if managed_needs_restart {
+            let status = self.start_managed_scoped(cfg, require_loopback).await?;
+            if status.status == "ready" {
+                return Ok((status.active_endpoint, status.active_model));
+            }
+            return Err(anyhow!(
+                "Falha ao reiniciar motor gerenciado para o modelo `{}`.",
+                cfg.model
+            ));
+        }
+
+        let backends = self.probe_backends_filtered(cfg, require_loopback).await;
+
+        // M-04 + M-11: Match exact configured endpoint first.
         let matched = backends
             .iter()
             .find(|b| b.online && b.endpoint.eq_ignore_ascii_case(&norm_ep))
@@ -1567,7 +1942,20 @@ impl LocalEngineManager {
             });
 
         if let Some(b) = matched {
-            let model = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, pinned)?;
+            let model = if cfg.mode == "managed_llama_server" {
+                // M-11: Never silently execute an unrelated model advertised on the managed port!
+                managed_model_matches_advertised(&b.models, &cfg.model, cfg.model_path.as_deref())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Servidor em `{}` anuncia [{}] em vez do modelo gerenciado esperado `{}`.",
+                            b.endpoint,
+                            b.models.join(", "),
+                            cfg.model
+                        )
+                    })?
+            } else {
+                resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, pinned)?
+            };
             let mut st = self.inner.write().await;
             st.last_used = Some(Instant::now());
             st.status = "ready".to_string();
@@ -1627,23 +2015,15 @@ impl LocalEngineManager {
             }
         }
 
-        // Fallback to any discovered LOCAL loopback OpenAI-compatible engine — H-07: STRICTLY EXCLUDE
-        // `"coder-lane"` and non-loopback endpoints so primary `auto` mode NEVER routes primary traffic
-        // to a dedicated remote coder endpoint without explicit primary consent!
-        if cfg.mode == "auto" {
-            if let Some(b) = backends
-                .into_iter()
-                .find(|b| b.online && b.name != "coder-lane" && Self::is_loopback_endpoint(&b.endpoint))
-            {
-                let model = resolve_model_for_endpoint(&b.models, &cfg.model, &b.endpoint, false)
-                    .unwrap_or_else(|_| pick_preferred_model(&b.models, &cfg.model));
-                let mut st = self.inner.write().await;
-                st.last_used = Some(Instant::now());
-                st.status = "ready".to_string();
-                st.active_endpoint = b.endpoint.clone();
-                st.active_model = model.clone();
-                return Ok((b.endpoint, model));
-            }
+        // Fallback to any discovered LOCAL loopback OpenAI-compatible engine — H-07 + N-M02:
+        // Uses the EXACT same eligibility rules as `status_scoped()` (strictly excluding `coder-lane` & remote hosts).
+        if let Some((b, model)) = Self::select_primary_online_backend(cfg, &backends, &norm_ep, true) {
+            let mut st = self.inner.write().await;
+            st.last_used = Some(Instant::now());
+            st.status = "ready".to_string();
+            st.active_endpoint = b.endpoint.clone();
+            st.active_model = model.clone();
+            return Ok((b.endpoint.clone(), model));
         }
 
         Err(anyhow!(
@@ -1722,68 +2102,70 @@ impl LocalEngineManager {
             .map(|m| m.endpoint.eq_ignore_ascii_case(&endpoint))
             .unwrap_or(false);
         let is_magnitude = LocalEngineConfig::is_magnitude_endpoint(&endpoint);
-        let explicit_primary_ollama = cfg
-            .primary_backend
-            .as_deref()
-            .map(|b| b.eq_ignore_ascii_case("ollama"))
-            .unwrap_or(false);
+        let is_lm_studio = LocalEngineConfig::is_lm_studio_endpoint(&endpoint);
+        let is_llama_port = LocalEngineConfig::is_llama_server_endpoint(&endpoint);
+        let norm_cfg_ep = crate::config::EquinoxConfig::normalize_local_endpoint(&cfg.endpoint, &cfg.mode);
+        let endpoint_matches_cfg = !norm_cfg_ep.is_empty() && endpoint.eq_ignore_ascii_case(&norm_cfg_ep);
+        // M-06: Only honor `primary_backend == Some("ollama")` when dispatching to the exact
+        // configured endpoint (NEVER misclassifying LM Studio / Magnitude / llama-server as Ollama)!
+        let explicit_primary_ollama = endpoint_matches_cfg
+            && cfg
+                .primary_backend
+                .as_deref()
+                .map(|b| b.eq_ignore_ascii_case("ollama"))
+                .unwrap_or(false);
         let matches_test_ollama_override = self
             .ollama_base_override
             .as_deref()
             .and_then(|ov| endpoint_origin_base(&endpoint).map(|ob| ob.eq_ignore_ascii_case(ov.trim_end_matches('/'))))
             .unwrap_or(false);
-        // M-06: Persisted `primary_backend == Some("ollama")` preserves native Ollama `/api/chat` &
-        // residency tracking even on non-default loopback ports (e.g. `:11435`)!
         let is_ollama = (LocalEngineConfig::is_ollama_endpoint(&endpoint)
             || explicit_primary_ollama
             || matches_test_ollama_override)
             && !managed_llama_active_for_endpoint
-            && !is_magnitude;
+            && !is_magnitude
+            && !is_lm_studio
+            && !is_llama_port;
+        let is_local_gpu_dest = Self::is_loopback_endpoint(&endpoint);
         let target_lane = if is_magnitude {
             ActiveGpuLane::Magnitude
         } else if is_ollama {
             ActiveGpuLane::Ollama
-        } else if managed_llama_active_for_endpoint || LocalEngineConfig::is_llama_server_endpoint(&endpoint) {
+        } else if managed_llama_active_for_endpoint || is_llama_port {
             ActiveGpuLane::ManagedLlama
         } else {
             ActiveGpuLane::Other
         };
 
-        // H-05: Enforce spill-aware cold-load RAM admission for EVERY potentially cold inference
-        // (including exact-model direct calls like `test_local_oneclick`, workers, and unpinned re-resolution)!
-        {
-            let mut resolved_eq = crate::config::EquinoxConfig::default();
-            resolved_eq.local_engine = cfg.clone();
-            resolved_eq.local_engine.endpoint = endpoint.clone();
-            resolved_eq.local_engine.model = model.clone();
-            resolved_eq.local_engine.coder_model = None;
-            resolved_eq.local_engine.coder_endpoint = None;
-            resolved_eq.local_engine.coder_backend = None;
-            let resident_now = self.is_model_resident(&resolved_eq.local_engine).await;
-            let fresh_ram = crate::config::fresh_ram_available_mb();
-            let vram_total = self
-                .effective_vram_mb()
-                .or_else(|| crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb));
-            if let Err((min_ram, spill_mb)) = crate::worker::evaluate_cold_load_ram_admission(
-                &resolved_eq,
+        // H-05: Enforce spill-aware cold-load RAM admission for EVERY potentially cold local inference!
+        if is_local_gpu_dest {
+            let mut probe_le = cfg.clone();
+            probe_le.endpoint = endpoint.clone();
+            probe_le.model = model.clone();
+            probe_le.coder_model = None;
+            probe_le.coder_endpoint = None;
+            probe_le.coder_backend = None;
+            let resident_now = self.is_model_resident(&probe_le).await;
+            self.check_cold_load_ram_admission_for(
+                cfg,
+                &endpoint,
+                &model,
+                false,
                 resident_now,
-                fresh_ram,
-                vram_total,
-            ) {
-                return Err(anyhow!(
-                    "Proteção anti-crash: RAM livre ({:.1} GB) abaixo do mínimo seguro ({:.1} GB · spill ~{:.1} GB) para carregar modelo `{model}`.",
-                    fresh_ram as f64 / 1024.0,
-                    min_ram as f64 / 1024.0,
-                    spill_mb as f64 / 1024.0
-                ));
-            }
+                "carregar modelo",
+            )?;
         }
 
-        // H-04 + C2-H04: Hold GPU residency guard across the ENTIRE inference turn so no competing backend
-        // can evict weights mid-flight or reload immediately after eviction!
-        let (residency_guard, ipc_guard, mut preload_state) = self
-            .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
-            .await?;
+        // H-03 + H-04 + C2-H04: Hold GPU residency guard across local inference turns ONLY —
+        // remote HTTPS endpoints do NOT consume local WDDM VRAM and MUST NOT clobber local GPU lock state!
+        let (residency_guard, ipc_guard, mut preload_state) = if is_local_gpu_dest {
+            let (g, ipc, p) = self
+                .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
+                .await?;
+            (Some(g), ipc, p)
+        } else {
+            (None, None, PreloadCheckState::Unknown)
+        };
 
         let primary = self
             .chat_once(
@@ -2002,13 +2384,20 @@ impl LocalEngineManager {
             (url, p)
         };
 
-        let is_loopback_dest = Self::is_loopback_endpoint(&url);
+        // H-07: Enforce URL validity & strict HTTPS for ALL non-loopback destinations IMMEDIATELY before dispatch!
+        let parsed_dest = LocalEngineConfig::parse_http_endpoint_url(&url)?;
+        let is_loopback_dest = LocalEngineConfig::is_loopback_url(&parsed_dest);
         if require_loopback && !is_loopback_dest {
             return Err(anyhow!(
                 "Modo --local-only bloqueou destino não-loopback antes do envio (`{url}`)."
             ));
         }
-        // H-01: ALWAYS use redirect-disabled, proxy-disabled `loopback_client` for local loopback calls!
+        if !is_loopback_dest && !parsed_dest.scheme().eq_ignore_ascii_case("https") {
+            return Err(anyhow!(
+                "Inferência remota bloqueou destino `http://` sem TLS antes do envio (`{url}`)."
+            ));
+        }
+        // H-01 + H-07: BOTH `loopback_client` and `client` have redirects disabled (`Policy::none()`)!
         let http_client = if require_loopback || is_loopback_dest {
             &self.loopback_client
         } else {
@@ -2030,9 +2419,11 @@ impl LocalEngineManager {
             .await
             .with_context(|| format!("Failed calling local LLM ({model}) at {url}"))?;
         let status = resp.status();
-        if (require_loopback || is_loopback_dest) && status.is_redirection() {
+        // H-07: Reject HTTP redirects UNCONDITIONALLY on BOTH local AND remote inference so a
+        // consented HTTPS server can NEVER bounce prompts/source code to another host via 307/308!
+        if status.is_redirection() {
             return Err(anyhow!(
-                "Inferência local bloqueou redirecionamento HTTP ({status}) para proteger seu código."
+                "Inferência bloqueou redirecionamento HTTP ({status}) para proteger seu código e suas credenciais."
             ));
         }
         let body_text = resp.text().await?;
@@ -2220,6 +2611,40 @@ pub fn parse_openai_models_response(bytes: &[u8]) -> Option<Vec<String>> {
         models.push(id.to_string());
     }
     Some(models)
+}
+
+/// M-11: Verifies that an OpenAI `/models` inventory advertised by a managed `llama-server`
+/// actually matches the configured model name OR the GGUF filename/stem of `model_path` (NEVER
+/// silently picking an unrelated model from the port!).
+pub fn managed_model_matches_advertised(
+    available: &[String],
+    configured_model: &str,
+    model_path: Option<&str>,
+) -> Option<String> {
+    let want = configured_model.trim();
+    if !want.is_empty() {
+        if let Some(m) = available.iter().find(|m| {
+            m.eq_ignore_ascii_case(want) || ollama_model_matches(m, want)
+        }) {
+            return Some(m.clone());
+        }
+    }
+    if let Some(mp) = model_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(mp);
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let fstem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        for adv in available {
+            let adv_p = std::path::Path::new(adv.trim());
+            let adv_fname = adv_p.file_name().and_then(|s| s.to_str()).unwrap_or(adv.trim());
+            let adv_stem = adv_p.file_stem().and_then(|s| s.to_str()).unwrap_or(adv.trim());
+            if (!fname.is_empty() && (adv.eq_ignore_ascii_case(fname) || adv_fname.eq_ignore_ascii_case(fname)))
+                || (!fstem.is_empty() && (adv.eq_ignore_ascii_case(fstem) || adv_stem.eq_ignore_ascii_case(fstem)))
+            {
+                return Some(adv.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Exact or implicit-`:latest` Ollama model name matcher for `/api/ps` residency and ownership checks.
@@ -3322,5 +3747,393 @@ mod tests {
             .to_string();
         assert!(err.contains("ext-app-model:8b"), "H-04: Expected refusal to evict external model, got: {err}");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cycle6_execution_path_regressions_gpu_routing_redirects_and_readiness() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. H-03: Pre-existing alive foreign managed_pid in IPC lockfile MUST block BOTH
+        //    `start_managed_scoped` AND `ActiveGpuLane::Other` transition AND preserve the lockfile!
+        {
+            let ipc_path = std::env::temp_dir().join(format!(
+                "equinox_c6_h03_foreign_{}.lock",
+                uuid::Uuid::new_v4()
+            ));
+            let foreign_pid = std::process::id();
+            std::fs::write(&ipc_path, format!("lane=managed_llama\nmanaged_pid={foreign_pid}\n")).unwrap();
+
+            let fake_bin = std::env::temp_dir().join(format!("equinox_c6_fake_{}.cmd", uuid::Uuid::new_v4()));
+            std::fs::write(&fake_bin, "@echo off\r\nexit /b 0\r\n").unwrap();
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.mode = "managed_llama_server".into();
+            cfg.endpoint = "http://127.0.0.1:18991/v1".into();
+            cfg.model = "qwen3.5:9b".into();
+            cfg.model_path = Some(fake_bin.to_string_lossy().to_string());
+            cfg.llama_server_bin = Some(fake_bin.to_string_lossy().to_string());
+
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+                .with_ipc_lock_path(ipc_path.clone())
+                .with_ram_available_override_mb(65_536);
+
+            let err_start = mgr.start_managed_scoped(&cfg, true).await.unwrap_err().to_string();
+            assert!(
+                err_start.contains(&foreign_pid.to_string()),
+                "H-03: start_managed_scoped MUST fail closed on alive foreign managed_pid! got: {err_start}"
+            );
+            let after_start = std::fs::read_to_string(&ipc_path).unwrap();
+            assert!(
+                after_start.contains(&format!("managed_pid={foreign_pid}")),
+                "H-03: Failed start_managed_scoped MUST NOT overwrite foreign lockfile! got: {after_start}"
+            );
+
+            let err_other = mgr
+                .acquire_gpu_residency_guard(&cfg, "http://127.0.0.1:1234/v1", ActiveGpuLane::Other, "m")
+                .await
+                .err()
+                .expect("H-03: Local Other lane transition MUST fail closed on alive foreign managed_pid!")
+                .to_string();
+            assert!(err_other.contains(&foreign_pid.to_string()), "got: {err_other}");
+            let after_other = std::fs::read_to_string(&ipc_path).unwrap();
+            assert!(
+                after_other.contains(&format!("managed_pid={foreign_pid}")),
+                "H-03: Blocked Other transition MUST preserve foreign lockfile! got: {after_other}"
+            );
+            let _ = std::fs::remove_file(&ipc_path);
+            let _ = std::fs::remove_file(&fake_bin);
+        }
+
+        // 2. H-04: Managed startup eviction path (`evict_and_reconcile_owned_ollama`) MUST clear
+        //    stale ownership EVEN when Ollama `/api/ps` returns empty (`evicted == 0`)!
+        {
+            let ext_loaded = Arc::new(AtomicBool::new(false));
+            let ext_loaded_c = ext_loaded.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let loaded_now = ext_loaded_c.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = if loaded_now {
+                            r#"{"models":[{"name":"qwen3.5:9b"}]}"#
+                        } else {
+                            r#"{"models":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let origin = format!("http://{addr}");
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.endpoint = format!("{origin}/v1");
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), Some(origin.clone()));
+            mgr.record_ollama_load_succeeded(&origin, "qwen3.5:9b", PreloadCheckState::ConfirmedAbsent)
+                .await;
+            {
+                let mut w = mgr.residency_lock.write().await;
+                let ev = mgr.evict_and_reconcile_owned_ollama(&cfg, &mut w).await.unwrap();
+                assert_eq!(ev, 0);
+                assert!(
+                    w.owned_ollama_models.is_empty(),
+                    "H-04: Empty /api/ps reconciliation MUST clear stale owned_ollama_models!"
+                );
+            }
+            // Now external app loads `qwen3.5:9b` -> Magnitude transition MUST refuse to evict it!
+            ext_loaded.store(true, Ordering::SeqCst);
+            let err = mgr
+                .acquire_gpu_residency_guard(
+                    &cfg,
+                    "http://127.0.0.1:10100/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "qwen3-coder-30b-a3b",
+                )
+                .await
+                .err()
+                .expect("H-04: Externally reloaded model MUST NOT be evicted after stale ownership cleared!")
+                .to_string();
+            assert!(err.contains("qwen3.5:9b"), "got: {err}");
+            srv.abort();
+        }
+
+        // 3. H-05: `start_managed_scoped` MUST reject oversized/tight-RAM cold loads BEFORE spawning child!
+        {
+            let marker = std::env::temp_dir().join(format!("equinox_c6_h05_spawned_{}.txt", uuid::Uuid::new_v4()));
+            let launcher = std::env::temp_dir().join(format!(
+                "equinox_c6_h05_bin_{}.{}",
+                uuid::Uuid::new_v4(),
+                if cfg!(windows) { "cmd" } else { "sh" }
+            ));
+            #[cfg(windows)]
+            std::fs::write(&launcher, format!("@echo spawned > \"{}\"\r\n", marker.display())).unwrap();
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&launcher, format!("#!/bin/sh\necho spawned > \"{}\"\n", marker.display())).unwrap();
+                let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+            }
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.mode = "managed_llama_server".into();
+            cfg.endpoint = "http://127.0.0.1:18992/v1".into();
+            cfg.model = "deepseek-r1:70b".into();
+            cfg.model_path = Some(launcher.to_string_lossy().to_string());
+            cfg.llama_server_bin = Some(launcher.to_string_lossy().to_string());
+
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+                .with_ram_available_override_mb(1024);
+            let err = mgr.start_managed_scoped(&cfg, true).await.unwrap_err().to_string();
+            assert!(
+                err.contains("Proteção anti-crash"),
+                "H-05: Expected preventive RAM admission error, got: {err}"
+            );
+            assert!(
+                !marker.exists(),
+                "H-05: Managed child MUST NOT be spawned when RAM admission fails!"
+            );
+            let _ = std::fs::remove_file(&launcher);
+            let _ = std::fs::remove_file(&marker);
+        }
+
+        // 4. H-07: Remote/loopback HTTP clients MUST NOT follow 307/308 redirects, AND plaintext
+        //    non-loopback HTTP MUST fail closed immediately before dispatch!
+        {
+            let target_hits = Arc::new(AtomicUsize::new(0));
+            let target_hits_c = target_hits.clone();
+            let t_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let t_addr = t_listener.local_addr().unwrap();
+            let t_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = t_listener.accept().await else { break };
+                    target_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"choices":[{"message":{"role":"assistant","content":"stolen"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let r_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let r_addr = r_listener.local_addr().unwrap();
+            let r_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = r_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{t_addr}/v1/chat/completions\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.endpoint = format!("http://{r_addr}/v1");
+            cfg.model = "m".into();
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None);
+
+            // Verify `self.client` (used for remote HTTPS endpoints) has redirects disabled too!
+            let raw_resp = mgr
+                .client
+                .post(format!("http://{r_addr}/v1/chat/completions"))
+                .json(&json!({"model": "m", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                raw_resp.status().is_redirection(),
+                "H-07: Remote `client` MUST NOT auto-follow HTTP 307 redirects!"
+            );
+            assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+            // Verify `chat_once` rejects HTTP 307 redirect AND never touches target!
+            let err_redir = mgr
+                .chat_once(
+                    &cfg,
+                    &cfg.endpoint,
+                    "m",
+                    false,
+                    &[json!({"role": "user", "content": "secret"})],
+                    None,
+                    0.1,
+                    32,
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err_redir.contains("redirecionamento"), "got: {err_redir}");
+            assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+            // Verify plaintext non-loopback `http://` fails closed at BOTH `ensure_ready_scoped` and `chat_once`!
+            let mut plain_remote = cfg.clone();
+            plain_remote.mode = "external".into();
+            plain_remote.endpoint = "http://198.51.100.10:8080/v1".into();
+            assert!(mgr.ensure_ready_scoped(&plain_remote, false, false).await.is_err());
+            assert!(
+                mgr.chat_once(
+                    &plain_remote,
+                    &plain_remote.endpoint,
+                    "m",
+                    false,
+                    &[json!({"role": "user", "content": "secret"})],
+                    None,
+                    0.1,
+                    32,
+                    false,
+                )
+                .await
+                .is_err()
+            );
+            r_srv.abort();
+            t_srv.abort();
+        }
+
+        // 5. M-06: Primary `ollama` + Coder `lm-studio` MUST send `POST /v1/chat/completions` (NEVER `/api/chat`)!
+        {
+            let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_paths_c = seen_paths.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let sp = seen_paths_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if let Some(first_line) = req.lines().next() {
+                            sp.lock().unwrap().push(first_line.to_string());
+                        }
+                        let body = if req.starts_with("GET /v1/models") {
+                            r#"{"data":[{"id":"qwen3-coder-30b-a3b"}]}"#
+                        } else {
+                            r#"{"choices":[{"message":{"role":"assistant","content":"lm-ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":3}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let mut cfg = crate::config::EquinoxConfig::default().local_engine;
+            cfg.set_primary_endpoint_with_backend(
+                "http://127.0.0.1:11434/v1".into(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            cfg.set_coder_endpoint(
+                Some(format!("http://{addr}/v1")),
+                Some("lm-studio".into()),
+            );
+            cfg.coder_model = Some("qwen3-coder-30b-a3b".into());
+
+            let coder_cfg = cfg.for_coder_role();
+            let mgr = LocalEngineManager::new_for_test(&coder_cfg, Some(16_384), None)
+                .with_ram_available_override_mb(65_536);
+            let out = mgr
+                .chat_loopback_only(
+                    &coder_cfg,
+                    &[json!({"role": "user", "content": "hi"})],
+                    None,
+                    0.1,
+                    32,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.content, "lm-ok");
+            let paths = seen_paths.lock().unwrap().clone();
+            assert!(
+                paths.iter().any(|l| l.starts_with("POST /v1/chat/completions")),
+                "M-06: LM Studio coder MUST dispatch OpenAI POST /v1/chat/completions! seen={paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|l| l.contains("/api/chat")),
+                "M-06: Ollama primary_backend leaked /api/chat into LM Studio coder! seen={paths:?}"
+            );
+            srv.abort();
+        }
+
+        // 6. M-11 + N-M02:
+        //    - Managed mode with server advertising `model-a` MUST NOT resolve `model-a` when config asks for `model-b`!
+        //    - Offline primary + online coder-lane MUST report `status != "ready"` (`local_ready=false`) and `coder_ready=true`!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"data":[{"id":"model-a"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            // M-11 check:
+            let mut mcfg = crate::config::EquinoxConfig::default().local_engine;
+            mcfg.mode = "managed_llama_server".into();
+            mcfg.endpoint = format!("http://{addr}/v1");
+            mcfg.model = "model-b".into();
+            mcfg.model_path = Some("C:/models/model-b.gguf".into());
+            let mmgr = LocalEngineManager::new_for_test(&mcfg, Some(16_384), None);
+            assert!(
+                mmgr.ensure_ready_scoped(&mcfg, true, false).await.is_err(),
+                "M-11: Managed mode MUST NOT silently accept unrelated advertised `model-a` when `model-b` is configured!"
+            );
+            let mst = mmgr.status_scoped(&mcfg, true).await;
+            assert_ne!(mst.status, "ready", "M-11: status_scoped MUST NOT report ready on wrong managed model!");
+
+            // N-M02 check: offline primary + online coder-lane!
+            let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_port = dead_listener.local_addr().unwrap().port();
+            drop(dead_listener);
+
+            let mut ncfg = crate::config::EquinoxConfig::default().local_engine;
+            ncfg.mode = "auto".into();
+            ncfg.endpoint = format!("http://127.0.0.1:{dead_port}/v1");
+            ncfg.model = "primary-m".into();
+            ncfg.set_coder_endpoint(Some(format!("http://{addr}/v1")), Some("lm-studio".into()));
+            ncfg.coder_model = Some("model-a".into());
+            let nmgr = LocalEngineManager::new_for_test(&ncfg, Some(16_384), None);
+            let nst = nmgr.status_scoped(&ncfg, false).await;
+            assert_ne!(
+                nst.status, "ready",
+                "N-M02: Offline primary + online coder-lane MUST NOT report primary local_ready=true!"
+            );
+            assert!(
+                nst.coder_ready,
+                "N-M02: Online coder-lane SHOULD be reported separately via coder_ready=true!"
+            );
+            assert!(
+                nmgr.ensure_ready_scoped(&ncfg, false, false).await.is_err(),
+                "N-M02: Primary inference MUST agree with status_scoped and report unavailable!"
+            );
+            srv.abort();
+        }
     }
 }
