@@ -1923,7 +1923,10 @@ fn compute_attention_radar_for_sessions(
     let mut agents = Vec::new();
     let mut by_repo: HashMap<String, Vec<&telemetry::LiveSession>> = HashMap::new();
 
-    let norm_repo_key = crate::config::canonical_repo_key;
+    let norm_repo_key = |rp: &str| match force_case_insensitive {
+        Some(ci) => crate::config::canonical_repo_key_with_case(rp, ci),
+        None => crate::config::canonical_repo_key(rp),
+    };
 
     // M14-10: Restrict read-only heuristic to explicit read-only instructions AND exclude prompts
     // that also request edits/fixes/implementation!
@@ -2178,21 +2181,33 @@ fn compute_attention_radar_for_sessions(
                     .map(|d| (now - d.with_timezone(&Utc)).num_seconds() <= 180)
                     .unwrap_or(false)
             }).count();
+            let any_dirty = group.iter().any(|s| s.dirty_files_count > 0);
             // Flag genuine uncoordinated concurrent editors (dirty checkout OR indeterminate Git state!)
-            if (first.dirty_files_count > 0 || has_unknown_git_state)
+            if (any_dirty || has_unknown_git_state)
                 && (provs.len() >= 2 || very_recent_writers >= 2)
             {
-                let preview = if !first.dirty_files_preview.is_empty() {
-                    first.dirty_files_preview.clone()
-                } else if has_unknown_git_state {
-                    if is_coordinated {
-                        vec!["(git status indisponível — coordenação ativa registrada, mas alterações concorrentes não puderam ser verificadas)".to_string()]
-                    } else {
-                        vec!["(git status indisponível — verifique alterações concorrentes)".to_string()]
+                // L23-01: Aggregate dirty filenames across ALL sessions in the group (independent of
+                // participant order!), and whenever ANY session has unknown Git state, ALWAYS retain
+                // the unavailable-Git + coordination disclosure alongside any known filenames!
+                let mut preview: Vec<String> = Vec::new();
+                for sess in &group {
+                    for f in &sess.dirty_files_preview {
+                        if !preview.contains(f) && preview.len() < 8 {
+                            preview.push(f.clone());
+                        }
                     }
-                } else {
-                    vec![]
-                };
+                }
+                if has_unknown_git_state {
+                    let note = if is_coordinated {
+                        "(git status indisponível — coordenação ativa registrada, mas alterações concorrentes não puderam ser verificadas)"
+                            .to_string()
+                    } else {
+                        "(git status indisponível — verifique alterações concorrentes)".to_string()
+                    };
+                    if !preview.contains(&note) {
+                        preview.push(note);
+                    }
+                }
                 collisions.push(RepoCollisionAlert {
                     project: first.project.clone(),
                     repo_path: first.repo_path.clone().unwrap_or_default(),
@@ -3659,7 +3674,7 @@ mod tests {
         let db = Db::open(&dir.join("ins.db")).unwrap();
         let now = Utc::now();
         let repo_str = dir.to_string_lossy().to_string();
-        let repo_key = crate::config::canonical_repo_key(&repo_str);
+        let repo_key_cs = crate::config::canonical_repo_key_with_case(&repo_str, false);
 
         let make_session = |id: &str, prov: &str, dirty: Vec<&str>, git_err: Option<&str>| telemetry::LiveSession {
             id: id.into(),
@@ -3708,7 +3723,7 @@ mod tests {
             "Active mission MUST NOT suppress collision alert when Git state is unknown!"
         );
         assert!(
-            r_mission.coordinated_repos.contains(&repo_key),
+            r_mission.coordinated_repos.contains(&repo_key_cs),
             "Coordination status must still be preserved separately!"
         );
         assert!(
@@ -3739,7 +3754,7 @@ mod tests {
             1,
             "Participant coordination message MUST NOT suppress collision alert when Git state is unknown!"
         );
-        assert!(r_msg.coordinated_repos.contains(&repo_key));
+        assert!(r_msg.coordinated_repos.contains(&repo_key_cs));
 
         // 3. Known Git state + case-sensitive literal lease `src/A.ts` MUST NOT cover distinct dirty `src/a.ts`!
         let db_case = Db::open(&dir.join("ins_case.db")).unwrap();
@@ -3770,6 +3785,40 @@ mod tests {
         assert!(
             r_ci.collisions.is_empty(),
             "On case-insensitive filesystem, literal lease `src/A.ts` covers `src/a.ts`"
+        );
+
+        // 4. L23-01: Mixed Git discovery results (one known-dirty session + one unknown-Git session)
+        // MUST preserve BOTH dirty filenames AND unavailable-Git warning regardless of session order!
+        let s_known = make_session("sm1", "claude", vec!["src/main.rs"], None);
+        let s_unknown = make_session("sm2", "codex", vec![], Some("git status timed out"));
+        for ordered in [
+            vec![s_known.clone(), s_unknown.clone()],
+            vec![s_unknown.clone(), s_known.clone()],
+        ] {
+            let r_mix = compute_attention_radar_for_sessions(&db, &ordered, now, Some(false));
+            assert_eq!(r_mix.collisions.len(), 1);
+            let prev = &r_mix.collisions[0].dirty_files_preview;
+            assert!(
+                prev.iter().any(|p| p == "src/main.rs"),
+                "Mixed-state collision must include known dirty filename! got: {prev:?}"
+            );
+            assert!(
+                prev.iter().any(|p| p.contains("git status indisponível")),
+                "Mixed-state collision must preserve unavailable-Git disclosure in BOTH orders! got: {prev:?}"
+            );
+        }
+
+        // 5. L23-02: Distinct case-differentiated checkout roots on a case-sensitive filesystem
+        // MUST NOT collide into the same collision group!
+        let mut s_upper = make_session("su1", "claude", vec!["src/x.rs"], None);
+        s_upper.repo_path = Some("/projects/Example".into());
+        let mut s_lower = make_session("sl1", "codex", vec!["src/x.rs"], None);
+        s_lower.repo_path = Some("/projects/example".into());
+        let r_sep_case =
+            compute_attention_radar_for_sessions(&db_case, &[s_upper, s_lower], now, Some(false));
+        assert!(
+            r_sep_case.collisions.is_empty(),
+            "Case-sensitive checkouts `/projects/Example` and `/projects/example` must stay separate!"
         );
 
         drop(db);

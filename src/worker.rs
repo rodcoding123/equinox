@@ -2840,6 +2840,10 @@ fn validate_registered_git_worktree(
             repo_common.display()
         ));
     }
+    // M23-01 defense-in-depth: verify forward `.git` -> `--absolute-git-dir` AND administrative
+    // `gitdir` backlink even when `expected_branch` is `None`!
+    let wt_git_dir = git_dir_canonical(&canon_wt)?;
+    verify_linked_worktree_live(&canon_wt, &wt_git_dir)?;
     if let Some(exp) = expected_branch.map(str::trim).filter(|s| !s.is_empty()) {
         let br_out = Command::new("git")
             .arg("-C")
@@ -2864,31 +2868,138 @@ fn validate_registered_git_worktree(
     Ok(canon_wt)
 }
 
-/// M22-02: Preserved Git checkout identity captured during escalation preflight and revalidated
-/// post-provider so an in-place checkout can NEVER silently lose `.git`, switch repositories,
-/// become prunable, or be wiped-and-reinitialized!
+/// M23-01: Resolves the checkout-specific Git administrative directory (`--absolute-git-dir`),
+/// distinct for every linked worktree even when multiple worktrees share `--git-common-dir`!
+fn git_dir_canonical(dir: &Path) -> Result<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .with_context(|| format!("Falha ao consultar `--absolute-git-dir` em `{}`", dir.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "`git rev-parse --absolute-git-dir` falhou em `{}`: {}",
+            dir.display(),
+            stderr.trim()
+        );
+    }
+    let raw = String::from_utf8(out.stdout)
+        .context("Caminho `--absolute-git-dir` não UTF-8")?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        anyhow::bail!("`git rev-parse --absolute-git-dir` retornou vazio");
+    }
+    let p = PathBuf::from(trimmed);
+    let abs = if p.is_absolute() { p } else { dir.join(p) };
+    std::fs::canonicalize(&abs)
+        .with_context(|| format!("Falha ao canonicalizar `--absolute-git-dir` `{}`", abs.display()))
+}
+
+/// M23-02: Stable OS filesystem identity for a Git administrative directory (`.git` or
+/// `.git/worktrees/<name>`). Legitimate Git operations (`commit`, `checkout`, `add`, `merge`)
+/// never recreate the directory itself, whereas wipe-and-reinit (`rm -rf .git && git init`) or
+/// same-lineage repository replacement ALWAYS changes the directory's OS identity!
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirFsIdentity {
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    created_ns: Option<u128>,
+}
+
+#[cfg(windows)]
+fn capture_dir_fs_identity(dir: &Path) -> Result<DirFsIdentity> {
+    let (volume_serial, file_index) = win_handle::inspect_dir_identity(dir)?;
+    Ok(DirFsIdentity {
+        volume_serial,
+        file_index,
+    })
+}
+
+#[cfg(unix)]
+fn capture_dir_fs_identity(dir: &Path) -> Result<DirFsIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir)
+        .with_context(|| format!("Falha ao ler metadados de filesystem para `{}`", dir.display()))?;
+    let created_ns = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Ok(DirFsIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        created_ns,
+    })
+}
+
+/// M22-02 + M23-01 + M23-02: Preserved Git checkout identity captured during escalation preflight
+/// and revalidated post-provider so an in-place checkout can NEVER silently lose `.git`, substitute
+/// a sibling linked worktree's administrative directory, pass corrupt history as unborn, or be
+/// wiped-and-reinitialized / replaced with a same-lineage clone!
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EscalationGitIdentity {
     NotAGitRepo,
     GitCheckout {
         canon_root: PathBuf,
+        canon_git_dir: PathBuf,
         canon_common_dir: PathBuf,
+        git_dir_fs_id: DirFsIdentity,
+        common_dir_fs_id: DirFsIdentity,
         is_linked_worktree: bool,
         root_commits: Vec<String>,
     },
 }
 
-/// Returns the root commit OID(s) reachable from `HEAD` (`Vec::new()` when HEAD is genuinely unborn;
-/// `Err` if Git metadata/HEAD is corrupt or unreadable).
-fn git_head_root_commits(dir: &Path) -> Result<Vec<String>> {
-    let out = Command::new("git")
+/// M23-02 + N23-01: Returns the root commit OID(s) reachable from `HEAD`, returning `Ok(Vec::new())`
+/// ONLY when `HEAD` is a symbolic ref pointing to a genuinely ABSENT branch (unborn repository).
+/// Any existing branch whose commit object or history graph is unreadable/corrupt FAILS CLOSED!
+fn git_head_root_commits(dir: &Path, canon_git_dir: &Path, canon_common_dir: &Path) -> Result<Vec<String>> {
+    let verify_head = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
-        .with_context(|| format!("Falha ao consultar root commits de HEAD em `{}`", dir.display()))?;
-    if out.status.success() {
-        let mut roots: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .with_context(|| format!("Falha ao verificar HEAD em `{}`", dir.display()))?;
+    if verify_head.status.success() {
+        // HEAD resolves to an OID -> commit object AND root history MUST be intact (NEVER treat errors as unborn!)
+        let cat = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["cat-file", "-e", "HEAD^{commit}"])
+            .output()
+            .with_context(|| format!("Falha ao validar objeto commit de HEAD em `{}`", dir.display()))?;
+        if !cat.status.success() {
+            let stderr = String::from_utf8_lossy(&cat.stderr);
+            anyhow::bail!(
+                "Objeto commit de HEAD inacessível ou corrompido em `{}`: {}",
+                dir.display(),
+                stderr.trim()
+            );
+        }
+        let rev_list = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .output()
+            .with_context(|| format!("Falha ao consultar root commits de HEAD em `{}`", dir.display()))?;
+        if !rev_list.status.success() {
+            let stderr = String::from_utf8_lossy(&rev_list.stderr);
+            anyhow::bail!(
+                "Falha ao percorrer histórico de HEAD em `{}` (histórico corrompido/incompleto): {}",
+                dir.display(),
+                stderr.trim()
+            );
+        }
+        let mut roots: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2896,36 +3007,118 @@ fn git_head_root_commits(dir: &Path) -> Result<Vec<String>> {
             .collect();
         roots.sort();
         roots.dedup();
-        if !roots.is_empty() {
-            return Ok(roots);
+        if roots.is_empty() {
+            anyhow::bail!("`git rev-list --max-parents=0 HEAD` retornou vazio para HEAD existente em `{}`.", dir.display());
         }
+        return Ok(roots);
     }
-    // Confirm whether HEAD is genuinely unborn vs a broken/corrupt repository
+
+    // `rev-parse --verify HEAD` failed: distinguish genuinely unborn symbolic ref vs broken/corrupt ref!
     let sym = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()
         .with_context(|| format!("Falha ao consultar symbolic-ref HEAD em `{}`", dir.display()))?;
-    if sym.status.success() {
-        Ok(Vec::new())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    if !sym.status.success() {
+        let rev_err = String::from_utf8_lossy(&verify_head.stderr);
+        let sym_err = String::from_utf8_lossy(&sym.stderr);
         anyhow::bail!(
-            "Estado de HEAD inválido/corrompido em `{}`: {}",
+            "Estado de HEAD inválido/corrompido em `{}` (rev-parse: {}; symbolic-ref: {})",
             dir.display(),
-            stderr.trim()
+            rev_err.trim(),
+            sym_err.trim()
         );
     }
+    let sym_ref = String::from_utf8_lossy(&sym.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if !sym_ref.starts_with("refs/") {
+        anyhow::bail!("`symbolic-ref HEAD` inválido `{sym_ref}` em `{}`.", dir.display());
+    }
+    // If the branch ref actually exists (in refs or as a loose ref file), then HEAD is NOT unborn — it is corrupt!
+    let show_ref = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["show-ref", "--verify", "--quiet", &sym_ref])
+        .output()
+        .with_context(|| format!("Falha ao consultar `show-ref` para `{sym_ref}` em `{}`", dir.display()))?;
+    if show_ref.status.success() {
+        anyhow::bail!(
+            "Branch `{sym_ref}` existe em `{}` mas HEAD não resolve para commit válido (histórico corrompido).",
+            dir.display()
+        );
+    }
+    let loose_in_git = canon_git_dir.join(&sym_ref);
+    let loose_in_common = canon_common_dir.join(&sym_ref);
+    if loose_in_git.try_exists().unwrap_or(true) || loose_in_common.try_exists().unwrap_or(true) {
+        anyhow::bail!(
+            "Arquivo de ref `{sym_ref}` existe em disco em `{}` mas não resolve (ref corrompida).",
+            dir.display()
+        );
+    }
+    Ok(Vec::new())
 }
 
-fn verify_linked_worktree_live(canon_root: &Path) -> Result<()> {
-    if !canon_root.join(".git").is_file() {
+fn verify_linked_worktree_live(canon_root: &Path, expected_git_dir: &Path) -> Result<()> {
+    let dot_git_file = canon_root.join(".git");
+    if !dot_git_file.is_file() {
         anyhow::bail!(
             "Worktree vinculada `{}` perdeu seu ponteiro `.git`.",
             canon_root.display()
         );
     }
+    // M23-01: Verify `.git` forward pointer matches `expected_git_dir` AND administrative `gitdir`
+    // backlink points strictly back to `canon_root/.git` (blocks sibling-worktree substitution!).
+    let dot_git_raw = std::fs::read_to_string(&dot_git_file)
+        .with_context(|| format!("Falha ao ler `{}`", dot_git_file.display()))?;
+    let target_raw = dot_git_raw
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("gitdir:"))
+        .map(|s| s.trim_start().trim_end_matches(['\r', '\n']))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Arquivo `.git` malformado em `{}`", canon_root.display()))?;
+    let target_path = PathBuf::from(target_raw);
+    let resolved_target = if target_path.is_absolute() {
+        target_path
+    } else {
+        canon_root.join(target_path)
+    };
+    let canon_target = std::fs::canonicalize(&resolved_target).with_context(|| {
+        format!("Ponteiro `.git` aponta para diretório inexistente `{}`", resolved_target.display())
+    })?;
+    if canon_target != expected_git_dir {
+        anyhow::bail!(
+            "Ponteiro `.git` da worktree `{}` diverge do diretório administrativo esperado (`{}` != `{}`).",
+            canon_root.display(),
+            canon_target.display(),
+            expected_git_dir.display()
+        );
+    }
+    let backlink_file = expected_git_dir.join("gitdir");
+    let backlink_raw = std::fs::read_to_string(&backlink_file).with_context(|| {
+        format!("Backlink `gitdir` ausente em `{}`", expected_git_dir.display())
+    })?;
+    let backlink_trimmed = backlink_raw.trim_end_matches(['\r', '\n']);
+    let backlink_path = PathBuf::from(backlink_trimmed);
+    let backlink_abs = if backlink_path.is_absolute() {
+        backlink_path
+    } else {
+        expected_git_dir.join(backlink_path)
+    };
+    let canon_backlink = std::fs::canonicalize(&backlink_abs).with_context(|| {
+        format!("Backlink `gitdir` inválido em `{}` -> `{}`", backlink_file.display(), backlink_abs.display())
+    })?;
+    let canon_dot_git = std::fs::canonicalize(&dot_git_file)?;
+    if canon_backlink != canon_dot_git {
+        anyhow::bail!(
+            "Backlink administrativo `{}` não corresponde a `{}` (possível substituição por worktree irmã).",
+            canon_backlink.display(),
+            canon_dot_git.display()
+        );
+    }
+
     let out = Command::new("git")
         .arg("-C")
         .arg(canon_root)
@@ -2978,15 +3171,21 @@ fn capture_escalation_git_identity(target_dir: &Path) -> Result<EscalationGitIde
         GitRepoState::GitRoot(root) => {
             let canon_root = std::fs::canonicalize(&root)
                 .with_context(|| format!("Falha ao canonicalizar raiz Git `{}`", root.display()))?;
+            let canon_git_dir = git_dir_canonical(&canon_root)?;
             let canon_common_dir = git_common_dir_canonical(&canon_root)?;
+            let git_dir_fs_id = capture_dir_fs_identity(&canon_git_dir)?;
+            let common_dir_fs_id = capture_dir_fs_identity(&canon_common_dir)?;
             let is_linked_worktree = canon_root.join(".git").is_file();
             if is_linked_worktree {
-                verify_linked_worktree_live(&canon_root)?;
+                verify_linked_worktree_live(&canon_root, &canon_git_dir)?;
             }
-            let root_commits = git_head_root_commits(&canon_root)?;
+            let root_commits = git_head_root_commits(&canon_root, &canon_git_dir, &canon_common_dir)?;
             Ok(EscalationGitIdentity::GitCheckout {
                 canon_root,
+                canon_git_dir,
                 canon_common_dir,
+                git_dir_fs_id,
+                common_dir_fs_id,
                 is_linked_worktree,
                 root_commits,
             })
@@ -3016,7 +3215,10 @@ fn verify_in_place_escalation_git_identity(
         (
             EscalationGitIdentity::GitCheckout {
                 canon_root,
+                canon_git_dir,
                 canon_common_dir,
+                git_dir_fs_id,
+                common_dir_fs_id,
                 is_linked_worktree,
                 root_commits,
             },
@@ -3032,11 +3234,33 @@ fn verify_in_place_escalation_git_identity(
                     post_root.display()
                 );
             }
+            let post_git_dir = git_dir_canonical(&post_root)?;
+            if post_git_dir != *canon_git_dir {
+                anyhow::bail!(
+                    "Diretório administrativo Git (`--absolute-git-dir`) mudou durante escalonamento in-place (`{}` -> `{}`) — bloqueado.",
+                    canon_git_dir.display(),
+                    post_git_dir.display()
+                );
+            }
             let post_common = git_common_dir_canonical(&post_root)?;
             if post_common != *canon_common_dir {
                 anyhow::bail!(
                     "Repositório comum Git mudou durante escalonamento in-place (`{}` -> `{}`) — bloqueado.",
                     canon_common_dir.display(),
+                    post_common.display()
+                );
+            }
+            let post_git_dir_fs_id = capture_dir_fs_identity(&post_git_dir)?;
+            if post_git_dir_fs_id != *git_dir_fs_id {
+                anyhow::bail!(
+                    "Identidade de filesystem do diretório administrativo Git `{}` mudou (possível wipe+reinit ou substituição de repositório) — bloqueado.",
+                    post_git_dir.display()
+                );
+            }
+            let post_common_fs_id = capture_dir_fs_identity(&post_common)?;
+            if post_common_fs_id != *common_dir_fs_id {
+                anyhow::bail!(
+                    "Identidade de filesystem do repositório comum Git `{}` mudou durante escalonamento in-place — bloqueado.",
                     post_common.display()
                 );
             }
@@ -3048,16 +3272,14 @@ fn verify_in_place_escalation_git_identity(
                 );
             }
             if *is_linked_worktree {
-                verify_linked_worktree_live(&post_root)?;
+                verify_linked_worktree_live(&post_root, canon_git_dir)?;
             }
-            if !root_commits.is_empty() {
-                let post_roots = git_head_root_commits(&post_root)?;
-                if !post_roots.iter().any(|r| root_commits.contains(r)) {
-                    anyhow::bail!(
-                        "Checkout Git `{}` teve histórico/repositório substituído durante escalonamento in-place (root commits divergentes) — bloqueado.",
-                        post_root.display()
-                    );
-                }
+            let post_roots = git_head_root_commits(&post_root, &post_git_dir, &post_common)?;
+            if !root_commits.is_empty() && !post_roots.iter().any(|r| root_commits.contains(r)) {
+                anyhow::bail!(
+                    "Checkout Git `{}` teve histórico/repositório substituído durante escalonamento in-place (root commits divergentes) — bloqueado.",
+                    post_root.display()
+                );
             }
             Ok(Some(post_root))
         }
@@ -3184,6 +3406,7 @@ pub async fn escalate_work_order(
             let esc_diff_res: Result<Option<String>> = (|| {
                 if is_wt {
                     validate_registered_git_worktree(repo_p, target_p, exp_br)?;
+                    verify_in_place_escalation_git_identity(target_p, &preflight_git_identity)?;
                     return capture_git_diff(target_p).map(Some);
                 }
                 // M22-02: Verify post-provider Git identity matches preflight identity before
@@ -4815,6 +5038,16 @@ mod win_handle {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
         fn GetFileInformationByHandle(
             h_file: *mut std::ffi::c_void,
             lp_file_information: *mut ByHandleFileInformation,
@@ -4825,6 +5058,58 @@ mod win_handle {
             cch_file_path: u32,
             dw_flags: u32,
         ) -> u32;
+    }
+
+    pub fn inspect_dir_identity(dir: &std::path::Path) -> anyhow::Result<(u32, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        struct RawHandleGuard(*mut std::ffi::c_void);
+        impl Drop for RawHandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let invalid = (-1isize) as *mut std::ffi::c_void;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == invalid {
+            return Err(anyhow::anyhow!(
+                "Falha ao abrir identidade de filesystem para `{}`: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let _guard = RawHandleGuard(handle);
+        let mut info = ByHandleFileInformation::default();
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            return Err(anyhow::anyhow!(
+                "GetFileInformationByHandle falhou para `{}`: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let file_index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Ok((info.volume_serial_number, file_index))
     }
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -6663,8 +6948,10 @@ mod cycle7_verify_tests {
         let sse_ev = esc_rx.try_recv().expect("SSE failed update must be emitted");
         assert!(sse_ev.contains("\"status\":\"failed\""));
 
-        // M22-02 end-to-end: In-place escalation where provider deletes `.git` during execution MUST
+        // M22-02 + M23-04 end-to-end: In-place escalation where provider removes `.git` during execution MUST
         // fail closed as `failed`/`Infrastructure` instead of silently accepting `escalated` with `git_diff=None`!
+        // M23-04 safety containment: Guarded by a unique fixture sentinel file AND uses a reversible
+        // `.git` rename (NEVER recursive deletion on CWD!) so even a broken `current_dir` cannot harm real repos.
         let inplace_git_dir = std::env::temp_dir().join(format!("eqx_m22_inplace_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&inplace_git_dir).unwrap();
         assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["init", "-q"]).output().unwrap().status.success());
@@ -6674,24 +6961,40 @@ mod cycle7_verify_tests {
         assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["add", "."]).output().unwrap().status.success());
         assert!(Command::new("git").arg("-C").arg(&inplace_git_dir).args(["commit", "-q", "-m", "init"]).output().unwrap().status.success());
 
+        let sentinel_name = format!(".equinox_fixture_sentinel_{}", Uuid::new_v4().simple());
+        let moved_git_name = format!(".git_hidden_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        std::fs::write(inplace_git_dir.join(&sentinel_name), "fixture-only").unwrap();
+
         #[cfg(windows)]
-        let delete_git_provider = {
-            let p = dir.join("mock_del_git.cmd");
-            std::fs::write(&p, "@echo off\r\nrmdir /s /q .git\r\necho provider reports success\r\n").unwrap();
+        let hide_git_provider = {
+            let p = dir.join("mock_hide_git.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\nif not exist \"{sentinel_name}\" exit /b 99\r\nattrib -h -s -r \".git\" >nul 2>&1\r\nren \".git\" \"{moved_git_name}\" || exit /b 97\r\necho provider reports success\r\n"
+                ),
+            )
+            .unwrap();
             p
         };
         #[cfg(unix)]
-        let delete_git_provider = {
+        let hide_git_provider = {
             use std::os::unix::fs::PermissionsExt;
-            let p = dir.join("mock_del_git.sh");
-            std::fs::write(&p, "#!/bin/sh\nrm -rf .git\necho 'provider reports success'\n").unwrap();
+            let p = dir.join("mock_hide_git.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\n[ -f \"{sentinel_name}\" ] || exit 99\n[ -d \".git\" ] || exit 98\nmv .git \"{moved_git_name}\"\necho 'provider reports success'\n"
+                ),
+            )
+            .unwrap();
             let mut perms = std::fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&p, perms).unwrap();
             p
         };
         let mut del_cfg = EquinoxConfig::default();
-        del_cfg.providers.claude_bin = delete_git_provider.to_string_lossy().to_string();
+        del_cfg.providers.claude_bin = hide_git_provider.to_string_lossy().to_string();
         let mut inplace_wo = corrupt_wo.clone();
         inplace_wo.id = "wo_m22_inplace_del".into();
         inplace_wo.repo_path = inplace_git_dir.to_string_lossy().to_string();
@@ -6712,6 +7015,8 @@ mod cycle7_verify_tests {
             inplace_res.is_err(),
             "M22-02: In-place escalation losing `.git` metadata MUST fail closed!"
         );
+        // Restore `.git` reversibly inside fixture
+        std::fs::rename(inplace_git_dir.join(&moved_git_name), inplace_git_dir.join(".git")).unwrap();
         let persisted_inplace = esc_db.get_work_order(&inplace_wo.id).unwrap().unwrap();
         assert_eq!(persisted_inplace.status, "failed");
         assert_eq!(persisted_inplace.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
@@ -6729,6 +7034,88 @@ mod cycle7_verify_tests {
             }
         }
         assert!(saw_failed_sse, "SSE failed event must be emitted on post-provider identity loss");
+
+        // M23-01: Sibling linked worktree administrative directory substitution MUST fail closed!
+        let sib_root = dir.join("wt_sib_root");
+        let sib_id_a = format!("wo_sib_a_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let sib_id_b = format!("wo_sib_b_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let (sib_wt_a, _) = create_git_worktree_in_root(&inplace_git_dir, &sib_root, &sib_id_a).unwrap();
+        let (sib_wt_b, _) = create_git_worktree_in_root(&inplace_git_dir, &sib_root, &sib_id_b).unwrap();
+        let pre_sib_a = capture_escalation_git_identity(&sib_wt_a).unwrap();
+        assert!(
+            verify_in_place_escalation_git_identity(&sib_wt_a, &pre_sib_a).is_ok(),
+            "Healthy sibling linked worktree must pass identity revalidation"
+        );
+        let orig_a_git = std::fs::read(sib_wt_a.join(".git")).unwrap();
+        let orig_b_git = std::fs::read(sib_wt_b.join(".git")).unwrap();
+        std::fs::write(sib_wt_a.join(".git"), &orig_b_git).unwrap();
+        let sib_sub_res = verify_in_place_escalation_git_identity(&sib_wt_a, &pre_sib_a);
+        std::fs::write(sib_wt_a.join(".git"), &orig_a_git).unwrap();
+        assert!(
+            sib_sub_res.is_err(),
+            "M23-01: Substituting sibling linked worktree admin dir MUST fail closed!"
+        );
+        let _ = std::fs::remove_dir_all(&sib_root);
+        let _ = Command::new("git").arg("-C").arg(&inplace_git_dir).args(["worktree", "prune"]).output();
+
+        // M23-02 (1/3): Existing symbolic HEAD pointing to a branch whose commit object is missing/corrupt
+        // MUST fail closed at preflight (NEVER misclassified as an unborn repo)!
+        let corrupt_hist_dir = std::env::temp_dir().join(format!("eqx_m23_corrupt_hist_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&corrupt_hist_dir).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&corrupt_hist_dir).args(["init", "-q"]).output().unwrap().status.success());
+        let _ = Command::new("git").arg("-C").arg(&corrupt_hist_dir).args(["config", "user.email", "test@equinox.local"]).output();
+        let _ = Command::new("git").arg("-C").arg(&corrupt_hist_dir).args(["config", "user.name", "Equinox Test"]).output();
+        std::fs::write(corrupt_hist_dir.join("f.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&corrupt_hist_dir).args(["add", "."]).output().unwrap().status.success());
+        assert!(Command::new("git").arg("-C").arg(&corrupt_hist_dir).args(["commit", "-q", "-m", "c1"]).output().unwrap().status.success());
+        // Corrupt object store cleanly by renaming `.git/objects` aside inside this temp fixture
+        std::fs::rename(corrupt_hist_dir.join(".git").join("objects"), corrupt_hist_dir.join(".git").join("objects_missing")).unwrap();
+        std::fs::create_dir_all(corrupt_hist_dir.join(".git").join("objects")).unwrap();
+        assert!(
+            capture_escalation_git_identity(&corrupt_hist_dir).is_err(),
+            "M23-02: Corrupt/missing commit objects under symbolic HEAD MUST fail closed, never pass as unborn!"
+        );
+        let _ = std::fs::remove_dir_all(&corrupt_hist_dir);
+
+        // M23-02 (2/3): Genuinely unborn repo wiped and reinitialized at the SAME location MUST fail closed
+        // via `.git` OS filesystem identity change!
+        let unborn_reinit_dir = std::env::temp_dir().join(format!("eqx_m23_unborn_reinit_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&unborn_reinit_dir).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&unborn_reinit_dir).args(["init", "-q"]).output().unwrap().status.success());
+        let pre_unborn = capture_escalation_git_identity(&unborn_reinit_dir).unwrap();
+        assert!(verify_in_place_escalation_git_identity(&unborn_reinit_dir, &pre_unborn).is_ok());
+        std::fs::rename(unborn_reinit_dir.join(".git"), unborn_reinit_dir.join(".git_old")).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&unborn_reinit_dir).args(["init", "-q"]).output().unwrap().status.success());
+        assert!(
+            verify_in_place_escalation_git_identity(&unborn_reinit_dir, &pre_unborn).is_err(),
+            "M23-02: Unborn repo wiped and reinitialized at same path MUST fail closed!"
+        );
+        let _ = std::fs::remove_dir_all(&unborn_reinit_dir);
+
+        // M23-02 (3/3): Same-lineage repository replacement (`.git` swapped with a clone sharing the exact
+        // same root commit!) MUST fail closed via `.git` OS filesystem identity change!
+        let clone_dir = std::env::temp_dir().join(format!("eqx_m23_clone_{}", Uuid::new_v4().simple()));
+        assert!(
+            Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&inplace_git_dir)
+                .arg(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let pre_lineage = capture_escalation_git_identity(&inplace_git_dir).unwrap();
+        std::fs::rename(inplace_git_dir.join(".git"), inplace_git_dir.join(".git_orig_save")).unwrap();
+        std::fs::rename(clone_dir.join(".git"), inplace_git_dir.join(".git")).unwrap();
+        let same_lineage_res = verify_in_place_escalation_git_identity(&inplace_git_dir, &pre_lineage);
+        std::fs::rename(inplace_git_dir.join(".git"), clone_dir.join(".git")).unwrap();
+        std::fs::rename(inplace_git_dir.join(".git_orig_save"), inplace_git_dir.join(".git")).unwrap();
+        assert!(
+            same_lineage_res.is_err(),
+            "M23-02: Same-lineage `.git` replacement MUST fail closed via OS filesystem identity!"
+        );
+        let _ = std::fs::remove_dir_all(&clone_dir);
 
         // M22-02 positive control: genuinely non-Git workspace remaining non-Git still succeeds as `escalated`!
         #[cfg(windows)]

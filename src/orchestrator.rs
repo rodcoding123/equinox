@@ -100,31 +100,14 @@ pub struct CreateMissionReq {
 // ============================================================================
 
 fn normalize_repo_key(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    crate::config::canonical_repo_key(raw)
 }
 
-/// L22-02: Probes whether `repo_path` lives on a case-insensitive filesystem (zero disk writes).
-/// Checks `.git` vs `.GIT` canonical identity when available (handles case-sensitive APFS on macOS
-/// and per-directory case-sensitive NTFS on Windows!), falling back to OS default otherwise.
+/// L22-02 + L23-02: Probes whether `repo_path` lives on a case-insensitive filesystem (zero disk writes).
 pub(crate) fn repo_is_case_insensitive(repo_path: Option<&Path>) -> bool {
-    if let Some(dir) = repo_path.filter(|p| p.is_dir()) {
-        let root = crate::config::resolve_git_toplevel_path(dir).unwrap_or_else(|| dir.to_path_buf());
-        let dot_git = root.join(".git");
-        if dot_git.exists() {
-            let upper = root.join(".GIT");
-            if !upper.exists() {
-                return false;
-            }
-            if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&dot_git), std::fs::canonicalize(&upper)) {
-                return c1 == c2;
-            }
-        }
-    }
-    cfg!(any(windows, target_os = "macos"))
+    repo_path
+        .map(crate::config::path_is_case_insensitive)
+        .unwrap_or(cfg!(any(windows, target_os = "macos")))
 }
 
 /// M19-04 + L22-02: Preserves leading/trailing whitespace verbatim (so `" a.ts"` never collides with `"a.ts"`),

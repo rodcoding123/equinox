@@ -1206,10 +1206,74 @@ pub fn resolve_git_toplevel_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// H16-04 + H17-05: Single canonical checkout identity shared across collision radar (`insights.rs`),
-/// Agora (`agora.rs`), and session telemetry (`telemetry.rs`). Subdirectories of a Git checkout
-/// resolve to their canonical Git toplevel root.
-pub fn canonical_repo_key(raw: &str) -> String {
+fn toggle_ascii_case(s: &str) -> Option<String> {
+    let mut has_ascii_alpha = false;
+    let toggled: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                has_ascii_alpha = true;
+                c.to_ascii_uppercase()
+            } else if c.is_ascii_uppercase() {
+                has_ascii_alpha = true;
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    if has_ascii_alpha { Some(toggled) } else { None }
+}
+
+/// L22-02 + L23-02: Zero-write probe checking whether `path` resides on a case-insensitive
+/// filesystem. Probes `.git` vs `.GIT` first, then the directory's own toggled-case basename
+/// inside its parent (handles case-sensitive APFS on macOS and per-dir case-sensitive NTFS on
+/// Windows!), falling back to OS default (`Windows`/`macOS` => true, Unix => false).
+pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
+    let mut cur = if path.is_file() {
+        path.parent().unwrap_or(path).to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    for _ in 0..8 {
+        if cur.is_dir() {
+            break;
+        }
+        if !cur.pop() {
+            return cfg!(any(windows, target_os = "macos"));
+        }
+    }
+    if !cur.is_dir() {
+        return cfg!(any(windows, target_os = "macos"));
+    }
+    let root = resolve_git_toplevel_path(&cur).unwrap_or_else(|| cur.clone());
+    let dot_git = root.join(".git");
+    if dot_git.exists() {
+        let upper = root.join(".GIT");
+        if !upper.exists() {
+            return false;
+        }
+        if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&dot_git), std::fs::canonicalize(&upper)) {
+            return c1 == c2;
+        }
+    }
+    if let (Some(parent), Some(fname)) = (cur.parent(), cur.file_name().and_then(|s| s.to_str())) {
+        if let Some(alt_name) = toggle_ascii_case(fname) {
+            let alt_path = parent.join(&alt_name);
+            if !alt_path.exists() {
+                return false;
+            }
+            if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(&cur), std::fs::canonicalize(&alt_path)) {
+                return c1 == c2;
+            }
+        }
+    }
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// H16-04 + H17-05 + L23-02: Canonical checkout identity preserving exact case on case-sensitive
+/// filesystems while folding ASCII case on case-insensitive filesystems.
+pub fn canonical_repo_key_with_case(raw: &str, case_insensitive: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1220,10 +1284,31 @@ pub fn canonical_repo_key(raw: &str) -> String {
         .unwrap_or(canon_path);
     let resolved = checkout_root.to_string_lossy().into_owned();
     let stripped = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-    stripped
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    let normalized = stripped.replace('\\', "/");
+    let clean = normalized.trim_start_matches("./").trim_end_matches('/');
+    if case_insensitive {
+        clean.to_ascii_lowercase()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// H16-04 + H17-05 + L23-02: Single canonical checkout identity shared across collision radar
+/// (`insights.rs`), orchestrator (`orchestrator.rs`), Agora (`agora.rs`), and telemetry.
+/// Subdirectories of a Git checkout resolve to their canonical Git toplevel root, preserving
+/// exact case whenever the underlying filesystem is case-sensitive.
+pub fn canonical_repo_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    let ci = if p.exists() {
+        path_is_case_insensitive(p)
+    } else {
+        cfg!(any(windows, target_os = "macos"))
+    };
+    canonical_repo_key_with_case(trimmed, ci)
 }
 
 /// M20-03 + M21-02 + L22-01: Authoritative Git porcelain v1 XY status code validator matching the
@@ -1690,6 +1775,19 @@ mod tests {
         let k_b = canonical_repo_key(&sub_b.to_string_lossy());
         assert_eq!(k_root, k_a);
         assert_eq!(k_root, k_b);
+
+        // L23-02: Case-sensitive checkout keys preserve exact case (`/projects/Example` != `/projects/example`),
+        // while case-insensitive keys fold ASCII case consistently.
+        assert_ne!(
+            canonical_repo_key_with_case("/projects/Example", false),
+            canonical_repo_key_with_case("/projects/example", false),
+            "Case-sensitive checkout keys MUST NOT collide across case-differentiated roots!"
+        );
+        assert_eq!(
+            canonical_repo_key_with_case("/projects/Example", true),
+            canonical_repo_key_with_case("/projects/example", true),
+            "Case-insensitive checkout keys must unify differing ASCII case"
+        );
 
         // H18-03 + L18-02: Real 2-OS-process competing lock contention + thread Barrier contention
         // + concurrent `mutate_locked_at` revision preservation!

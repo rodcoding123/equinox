@@ -1184,19 +1184,20 @@ mod tests {
         );
         assert_ne!(args[c_idx + 1], plain_dir.to_string_lossy().to_string());
 
-        // L22-03: Also execute `run_subscription_cli` end-to-end against a mock CLI binary and
-        // observe the spawned child process's ACTUAL OS working directory!
+        // L22-03 + M23-03: Execute `run_subscription_cli` end-to-end against a mock CLI binary and
+        // observe the spawned child process's ACTUAL OS working directory inside explicit non-whitespace
+        // delimiters (`[CWD:...]`) so outer stdout `.trim()` NEVER strips Unix trailing spaces!
         #[cfg(windows)]
         let mock_bin = {
             let p = base.join("mock_cwd_provider.cmd");
-            std::fs::write(&p, "@echo off\r\ncd\r\n").unwrap();
+            std::fs::write(&p, "@echo off\r\necho [CWD:%CD%]\r\n").unwrap();
             p
         };
         #[cfg(unix)]
         let mock_bin = {
             use std::os::unix::fs::PermissionsExt;
             let p = base.join("mock_cwd_provider.sh");
-            std::fs::write(&p, "#!/bin/sh\npwd -P\n").unwrap();
+            std::fs::write(&p, "#!/bin/sh\nprintf '[CWD:%s]\\n' \"$(pwd -P)\"\n").unwrap();
             let mut perms = std::fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&p, perms).unwrap();
@@ -1218,12 +1219,18 @@ mod tests {
             let out = rt
                 .block_on(run_subscription_cli(&cfg, prov, "verify cwd", Some(&spaced_str)))
                 .unwrap_or_else(|e| panic!("mock {prov} run failed: {e}"));
-            let observed_line = out
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .expect("mock CLI must print observed OS cwd");
-            let observed_canon = std::fs::canonicalize(observed_line.trim_end_matches(['\r', '\n']))
-                .unwrap_or_else(|e| panic!("failed to canonicalize observed cwd `{observed_line}`: {e}"));
+            let start = out
+                .find("[CWD:")
+                .unwrap_or_else(|| panic!("mock {prov} must emit [CWD:...] marker, got: {out:?}"))
+                + 5;
+            let tail = &out[start..];
+            let end = tail
+                .find(']')
+                .unwrap_or_else(|| panic!("mock {prov} missing closing `]` delimiter, got: {out:?}"));
+            // Extract inner path verbatim WITHOUT trimming leading/trailing spaces!
+            let observed_raw = &tail[..end];
+            let observed_canon = std::fs::canonicalize(observed_raw)
+                .unwrap_or_else(|e| panic!("failed to canonicalize observed cwd `{observed_raw:?}`: {e}"));
             assert_eq!(
                 observed_canon, canon_spaced,
                 "Spawned `{prov}` process MUST execute in verbatim whitespace-bearing dir!"
