@@ -1146,6 +1146,11 @@ impl LocalEngineConfig {
         c.coder_api_key = None;
         c
     }
+
+    /// N-M02: Returns the trimmed non-empty bearer token active on this lane (`self` or `for_coder_role()`).
+    pub fn effective_api_key(&self) -> Option<&str> {
+        self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1722,9 +1727,11 @@ impl EquinoxConfig {
             let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
             return layer_offload_mb.min(usable_vram_mb);
         }
-        // F-M08: Unknown GGUF layer count — conservative 128-layer ceiling, never assuming 100% offload!
-        const CONSERVATIVE_UNKNOWN_UPPER_LAYERS: f64 = 128.0;
-        let frac = ((req_layers as f64) / CONSERVATIVE_UNKNOWN_UPPER_LAYERS).min(0.80);
+        // F-M08 + N-M01: Unknown GGUF layer count — use the parser's full supported upper bound
+        // (512 blocks) capped at 50% offload credit so unreadable metadata NEVER produces a less
+        // conservative RAM floor than ANY verified architecture (e.g. 160-block / gpu_layers=104)!
+        const CONSERVATIVE_UNKNOWN_UPPER_LAYERS: f64 = 512.0;
+        let frac = ((req_layers as f64) / CONSERVATIVE_UNKNOWN_UPPER_LAYERS).min(0.50);
         let layer_offload_mb = ((weights_mb as f64) * frac).floor() as u64;
         layer_offload_mb.min(usable_vram_mb)
     }
@@ -5172,6 +5179,22 @@ mod tests {
             LocalEngineConfig::backend_kind_for_endpoint("http://127.0.0.1:18080/inference/v1", "external"),
             "magnitude"
         );
+        // F-L03 Cycle 10 parity: empty `?` / `#` delimiters & embedded whitespace MUST be rejected identically in Rust & TS!
+        for bad_ep in [
+            "http://127.0.0.1:11434/v1?",
+            "http://127.0.0.1:11434/v1#",
+            "http://localhost:11434/has space",
+        ] {
+            assert!(
+                LocalEngineConfig::parse_http_endpoint_url(bad_ep).is_err(),
+                "F-L03: Malformed endpoint `{bad_ep}` MUST be rejected by Rust parser!"
+            );
+            assert_eq!(
+                LocalEngineConfig::backend_kind_for_endpoint(bad_ep, "external"),
+                "custom",
+                "F-L03: Malformed endpoint `{bad_ep}` MUST classify as `custom`!"
+            );
+        }
         assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.1:11434/v1"));
         assert!(LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://localhost:11434/v1"));
         assert!(!LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint("http://127.0.0.2:11434/v1"));
@@ -5221,8 +5244,27 @@ mod tests {
                 Some(&tmp_unknown.to_string_lossy()),
             );
             assert!(
-                12_288u64.saturating_sub(max_vram_999_unk) >= 2000,
-                "F-M08: Unknown GGUF metadata MUST NEVER infer complete 0-spill offload!"
+                12_288u64.saturating_sub(max_vram_999_unk) >= 6000,
+                "F-M08 + N-M01: Unknown GGUF metadata MUST NEVER grant >50% offload credit!"
+            );
+            // N-M01 exact counterexample: 12,288 MiB GGUF with 160 blocks & `gpu_layers = 104`
+            // (verified spill = 4,351 MiB, min RAM with 3,072 reserve > 5,000 MiB) — unknown metadata
+            // MUST be AT LEAST as conservative (spill >= 4,351 MiB, rejecting 5,000 MiB available RAM)!
+            let max_vram_104_unk = EquinoxConfig::managed_max_vram_weights_mb(
+                104,
+                16_384u64.saturating_sub(1536),
+                12_288,
+                Some(&tmp_unknown.to_string_lossy()),
+            );
+            let spill_104_unk = 12_288u64.saturating_sub(max_vram_104_unk);
+            assert!(
+                spill_104_unk >= 4351,
+                "N-M01: Unknown-metadata 12 GiB model at gpu_layers=104 MUST stay >= verified 160-block spill (4351 MiB)! got={spill_104_unk}"
+            );
+            let eff_min_ram_104 = 3072u64.max(spill_104_unk.saturating_add(2048));
+            assert!(
+                eff_min_ram_104 > 5000,
+                "N-M01: Unknown-metadata 12 GiB model at gpu_layers=104 MUST reject 5000 MiB available RAM! min={eff_min_ram_104}"
             );
             let mut m9_unk = EquinoxConfig::default();
             m9_unk.local_engine.mode = "managed_llama_server".into();

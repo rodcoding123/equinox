@@ -1380,6 +1380,11 @@ mod tests {
             !ran,
             "F-H01: Shadow Copilot MUST NOT dispatch private git diffs to a remote HTTPS primary!"
         );
+        assert_eq!(
+            engine.outbound_request_count(),
+            0,
+            "F-H01: Shadow Copilot MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

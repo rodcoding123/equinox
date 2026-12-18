@@ -1096,12 +1096,15 @@ export function endpointsEqualCaseSensitivePath(a: string, b: string): boolean {
 
 /**
  * F-L03: Strict loopback HTTP(S) endpoint validator with 1:1 parity to Rust's
- * `LocalEngineConfig::is_loopback_url` (rejects `https://127.example.test/v1`, userinfo,
- * query/fragment, and non-HTTP schemes; accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
+ * `LocalEngineConfig::parse_http_endpoint_url` + `is_loopback_url` (rejects embedded whitespace,
+ * empty `?` / `#` delimiters, `https://127.example.test/v1`, userinfo, and non-HTTP schemes;
+ * accepts `localhost`, `127.0.0.0/8`, and `[::1]`).
  */
 export function isLoopbackEndpointUrl(raw: string): boolean {
   const tRaw = raw.trim();
   if (!tRaw) return false;
+  // F-L03 Cycle 10: Reject embedded whitespace and raw `?` / `#` BEFORE WHATWG URL normalization!
+  if (/\s/.test(tRaw) || tRaw.includes('?') || tRaw.includes('#')) return false;
   try {
     const u = new URL(tRaw);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
@@ -1126,6 +1129,7 @@ export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-
 /**
  * F-L03: Canonical endpoint-to-backend classifier with 1:1 parity to Rust's
  * `LocalEngineConfig::backend_kind_for_endpoint` and `is_magnitude_endpoint`:
+ * - Rejects embedded whitespace and raw `?`/`#` delimiters before URL normalization (returns `custom`)
  * - Reserved ports `:11434` (ollama), `:8080` (llama-server), `:1234` (lm-studio), `:10100` (magnitude)
  * - Exact path `/inference/v1` (NOT suffix `/Team/inference/v1`!) on non-reserved ports -> `magnitude`
  * - Everything else -> `custom`.
@@ -1133,6 +1137,7 @@ export type EndpointBackendKind = 'ollama' | 'magnitude' | 'llama-server' | 'lm-
 export function classifyEndpointToBackend(epRaw?: string | null): EndpointBackendKind | null {
   const ep = epRaw?.trim() ?? '';
   if (!ep) return null;
+  if (/\s/.test(ep) || ep.includes('?') || ep.includes('#')) return 'custom';
   try {
     const u = new URL(ep);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'custom';
@@ -1235,6 +1240,275 @@ export function reconcileSseInstallJob(
   const retiredInstanceId =
     accepted && prevInst && nextInst && prevInst !== nextInst ? prevInst : null;
   return { merged, accepted, retiredInstanceId };
+}
+
+/**
+ * F-M02 Cycle 10: Atomic cross-daemon SetupStatus + SSE state machine used directly by `App.tsx`.
+ * - NEVER mixes daemon A settings (`coder_model`) with daemon B's `install_job` when a cross-instance
+ *   SSE event arrives: buffers B's job in `pendingSseJob`, retires A, and waits for B's full snapshot!
+ * - Deduplicates terminal SSE notifications/toasts by `(instance_id, revision, state, outcome_code)`!
+ */
+export interface SetupSyncState<T extends { install_job: InstallJobState } = SetupStatus> {
+  setup: T | null;
+  pendingSseJob: InstallJobState | null;
+  retiredInstanceIds: ReadonlySet<string>;
+  handledTerminalKeys: ReadonlySet<string>;
+}
+
+export function createSetupSyncState<T extends { install_job: InstallJobState } = SetupStatus>(): SetupSyncState<T> {
+  return {
+    setup: null,
+    pendingSseJob: null,
+    retiredInstanceIds: new Set<string>(),
+    handledTerminalKeys: new Set<string>(),
+  };
+}
+
+function terminalSseKey(job: InstallJobState): string | null {
+  const isTerminal =
+    job.state === 'done' ||
+    job.state === 'error' ||
+    job.outcome_code === 'activation_superseded';
+  if (!isTerminal) return null;
+  return `${(job.instance_id || '').trim()}:${job.revision ?? 0}:${job.state}:${job.outcome_code || ''}`;
+}
+
+export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
+  state: SetupSyncState<T>,
+  incoming: T,
+  staleSnapshot: boolean
+): {
+  nextState: SetupSyncState<T>;
+  accepted: boolean;
+  shouldRefetch: boolean;
+} {
+  // Always compare against buffered newer-daemon SSE job FIRST when present!
+  const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
+  const baseInst = (baselineJob?.instance_id || '').trim();
+  const inInst = (incoming.install_job?.instance_id || '').trim();
+  const mergedJob = mergeInstallJobState(baselineJob, incoming.install_job, {
+    staleSnapshot,
+    retiredInstanceIds: state.retiredInstanceIds,
+  });
+
+  if (baseInst && inInst && baseInst !== inInst) {
+    if (mergedJob === baselineJob) {
+      return { nextState: state, accepted: false, shouldRefetch: true };
+    }
+    const retired = new Set(state.retiredInstanceIds);
+    retired.add(baseInst);
+    return {
+      nextState: {
+        setup: { ...incoming, install_job: mergedJob },
+        pendingSseJob: null,
+        retiredInstanceIds: retired,
+        handledTerminalKeys: state.handledTerminalKeys,
+      },
+      accepted: true,
+      shouldRefetch: false,
+    };
+  }
+
+  return {
+    nextState: {
+      setup: { ...incoming, install_job: mergedJob },
+      pendingSseJob: null,
+      retiredInstanceIds: state.retiredInstanceIds,
+      handledTerminalKeys: state.handledTerminalKeys,
+    },
+    accepted: true,
+    shouldRefetch: false,
+  };
+}
+
+export function applySetupSseEvent<T extends { install_job: InstallJobState }>(
+  state: SetupSyncState<T>,
+  incomingJob: InstallJobState
+): {
+  nextState: SetupSyncState<T>;
+  accepted: boolean;
+  emitTerminalEffects: boolean;
+  shouldRefetch: boolean;
+} {
+  const baselineJob = state.pendingSseJob ?? state.setup?.install_job ?? undefined;
+  const rec = reconcileSseInstallJob(baselineJob, incomingJob, state.retiredInstanceIds);
+  if (!rec.accepted) {
+    return {
+      nextState: state,
+      accepted: false,
+      emitTerminalEffects: false,
+      shouldRefetch: false,
+    };
+  }
+
+  const tKey = terminalSseKey(rec.merged);
+  if (tKey && state.handledTerminalKeys.has(tKey)) {
+    // F-M02: Exact duplicate terminal SSE replay — drop without firing duplicate event or toast!
+    return {
+      nextState: state,
+      accepted: false,
+      emitTerminalEffects: false,
+      shouldRefetch: false,
+    };
+  }
+
+  const retired = new Set(state.retiredInstanceIds);
+  if (rec.retiredInstanceId) {
+    retired.add(rec.retiredInstanceId);
+  }
+  const handled = tKey ? new Set([...state.handledTerminalKeys, tKey]) : state.handledTerminalKeys;
+
+  const curSetup = state.setup;
+  const setupInst = (curSetup?.install_job?.instance_id || '').trim();
+  const nextInst = (rec.merged.instance_id || '').trim();
+
+  if (curSetup && setupInst && nextInst && setupInst !== nextInst) {
+    // F-M02: New daemon instance detected via SSE — retire previous daemon and buffer the new
+    // daemon's job in `pendingSseJob` WITHOUT mutating `curSetup` into a mixed-instance object!
+    retired.add(setupInst);
+    return {
+      nextState: {
+        setup: curSetup,
+        pendingSseJob: rec.merged,
+        retiredInstanceIds: retired,
+        handledTerminalKeys: handled,
+      },
+      accepted: true,
+      emitTerminalEffects: Boolean(tKey),
+      shouldRefetch: true,
+    };
+  }
+
+  if (!curSetup) {
+    return {
+      nextState: {
+        setup: null,
+        pendingSseJob: rec.merged,
+        retiredInstanceIds: retired,
+        handledTerminalKeys: handled,
+      },
+      accepted: true,
+      emitTerminalEffects: Boolean(tKey),
+      shouldRefetch: Boolean(tKey),
+    };
+  }
+
+  return {
+    nextState: {
+      setup: { ...curSetup, install_job: rec.merged },
+      pendingSseJob: null,
+      retiredInstanceIds: retired,
+      handledTerminalKeys: handled,
+    },
+    accepted: true,
+    emitTerminalEffects: Boolean(tKey),
+    shouldRefetch: Boolean(tKey),
+  };
+}
+
+/**
+ * F-H02: Canonical Ollama endpoint resolver for Arena winner / rival actions.
+ */
+export function resolveArenaModelEndpoint(
+  modelEndpointBase?: string | null,
+  runOllamaBase?: string | null,
+  overviewOllamaEndpoint?: string | null
+): string | undefined {
+  const fromBase = (b?: string | null) => {
+    const t = b?.trim().replace(/\/+$/, '');
+    return t ? `${t}/v1` : undefined;
+  };
+  return (
+    fromBase(modelEndpointBase) ||
+    fromBase(runOllamaBase) ||
+    overviewOllamaEndpoint?.trim() ||
+    undefined
+  );
+}
+
+/**
+ * N-L01: Pure Hugging Face search & background-refresh coordinator keeping manual-search
+ * loading ownership (`manualSeq`) strictly separate from result ordering (`resultSeq`) so
+ * an automatic `equinox:setup-done` refresh can NEVER strand the Search button disabled!
+ */
+export interface HfSearchState<G = unknown> {
+  query: string;
+  results: G[] | null;
+  searching: boolean;
+  resultSeq: number;
+  manualSeq: number;
+}
+
+export function createHfSearchState<G = unknown>(): HfSearchState<G> {
+  return { query: '', results: null, searching: false, resultSeq: 0, manualSeq: 0 };
+}
+
+export function startManualHfSearch<G>(
+  state: HfSearchState<G>,
+  rawQuery: string
+): { next: HfSearchState<G>; query: string; resultSeq: number; manualSeq: number } | null {
+  const q = rawQuery.trim();
+  if (!q) return null;
+  const resultSeq = state.resultSeq + 1;
+  const manualSeq = state.manualSeq + 1;
+  return {
+    next: { ...state, query: q, searching: true, resultSeq, manualSeq },
+    query: q,
+    resultSeq,
+    manualSeq,
+  };
+}
+
+export function startAutoHfRefresh<G>(
+  state: HfSearchState<G>
+): { next: HfSearchState<G>; query: string; resultSeq: number } | null {
+  const q = state.query.trim();
+  if (state.results === null || !q) return null;
+  const resultSeq = state.resultSeq + 1;
+  return {
+    next: { ...state, resultSeq },
+    query: q,
+    resultSeq,
+  };
+}
+
+export function settleManualHfSearch<G>(
+  state: HfSearchState<G>,
+  query: string,
+  resultSeq: number,
+  manualSeq: number,
+  gems: G[] | null
+): HfSearchState<G> {
+  const acceptResults =
+    gems !== null && state.resultSeq === resultSeq && state.query.trim() === query;
+  const clearLoading = state.manualSeq === manualSeq;
+  return {
+    ...state,
+    results: acceptResults ? gems : state.results,
+    searching: clearLoading ? false : state.searching,
+  };
+}
+
+export function settleAutoHfRefresh<G>(
+  state: HfSearchState<G>,
+  query: string,
+  resultSeq: number,
+  gems: G[] | null
+): HfSearchState<G> {
+  if (state.resultSeq !== resultSeq || state.results === null || state.query.trim() !== query) {
+    return state;
+  }
+  return { ...state, results: gems };
+}
+
+export function clearHfSearchState<G>(state: HfSearchState<G>): HfSearchState<G> {
+  return {
+    query: '',
+    results: null,
+    searching: false,
+    resultSeq: state.resultSeq + 1,
+    manualSeq: state.manualSeq + 1,
+  };
 }
 
 function isTerminalInstallState(state: string | undefined): boolean {

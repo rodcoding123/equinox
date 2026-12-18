@@ -344,11 +344,12 @@ pub async fn ask_peer(
             .await?;
         let local_tok = resp.prompt_tokens + resp.completion_tokens;
         let saved_tok = local_tok + 2500;
+        // N-M03: Never log raw local-peer prompt text into the global cross-provider transit event bus!
         let _ = db.log_event(
-            "handoff",
+            "local_private",
             "local",
             &format!("Peer ask: {caller_provider} -> local"),
-            &prompt.chars().take(180).collect::<String>(),
+            "local_peer_query (redacted for local privacy)",
             local_tok,
             saved_tok,
         );

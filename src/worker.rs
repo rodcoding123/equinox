@@ -777,6 +777,7 @@ pub async fn compress_context(
     let frontier_tokens_saved = est_raw_tokens.saturating_sub(est_summary_tokens);
     let duration_ms = t0.elapsed().as_millis() as u64;
 
+    // N-M03: Never persist raw private compression questions into the global cross-provider transit event bus!
     let _ = db.log_event(
         "context_compress",
         &req.caller_provider,
@@ -785,7 +786,7 @@ pub async fn compress_context(
             frontier_tokens_saved,
             files_read.len()
         ),
-        &truncate(&req.question, 160),
+        &format!("{} chars -> {} chars (local-only, redacted)", raw_chars, summary_chars),
         resp.prompt_tokens + resp.completion_tokens,
         frontier_tokens_saved,
     );
@@ -4085,15 +4086,16 @@ Unified Diff:
 
     let t0 = Instant::now();
     let raw_reply = if reviewer_clean == "local" {
+        let _ = must_stay_local;
+        // F-H01: Local GPU work-order audit is explicitly local — ALWAYS enforce strict loopback-only
+        // execution so private work-order specs and diffs NEVER leave the machine!
         let msgs = vec![
             json!({"role": "system", "content": "Responda estritamente em JSON válido, sem markdown fora do JSON."}),
             json!({"role": "user", "content": prompt}),
         ];
-        let resp = if must_stay_local {
-            engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400).await?
-        } else {
-            engine.chat(&cfg.local_engine, &msgs, None, 0.1, 1400).await?
-        };
+        let resp = engine
+            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400)
+            .await?;
         resp.content
     } else {
         providers::run_subscription_cli(cfg, &reviewer_clean, &prompt, Some(&wo.repo_path)).await?
@@ -7736,6 +7738,11 @@ mod cycle7_verify_tests {
                 || msg.contains("--local-only")
                 || msg.contains("remoto"),
             "F-H01: Context Compressor MUST block remote HTTPS primary! got: {msg}"
+        );
+        assert_eq!(
+            engine.outbound_request_count(),
+            0,
+            "F-H01: Context Compressor MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

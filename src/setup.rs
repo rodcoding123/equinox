@@ -203,6 +203,7 @@ fn validate_local_http_endpoint(raw: &str, require_loopback: bool) -> Result<Str
     config::LocalEngineConfig::parse_and_validate_endpoint(raw, "external", require_loopback)
 }
 
+#[cfg(test)]
 pub async fn configure_dual_lane(
     cfg_lock: &Arc<RwLock<EquinoxConfig>>,
     engine: &LocalEngineManager,
@@ -250,6 +251,19 @@ pub async fn configure_dual_lane(
         let _ = tx.send(json!({"type": "setup_updated", "data": {"dual_lane_active": saved.is_dual_lane_active()}}).to_string());
     }
     Ok(saved)
+}
+
+/// F-M03: Dual-lane configuration entrypoint returning `(saved_config, superseded)` so HTTP callers
+/// (`POST /api/setup/dual-lane`) can suppress stale success toasts when a newer activation won!
+pub async fn configure_dual_lane_with_status(
+    cfg_lock: &Arc<RwLock<EquinoxConfig>>,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    req: DualLaneConfigReq,
+) -> Result<(config::LocalEngineConfig, bool)> {
+    let (saved, act_gen) = configure_dual_lane_with_gen(cfg_lock, engine, tx, req).await?;
+    let superseded = current_activation_generation() != act_gen;
+    Ok((saved, superseded))
 }
 
 async fn configure_dual_lane_inner(
@@ -608,42 +622,48 @@ pub async fn connect_provider(
     Ok(msg)
 }
 
-/// Instant 1-click local AI activation using already-installed Ollama (starts daemon if needed).
+/// Instant 1-click local AI activation using the configured loopback Ollama server
+/// (probing live HTTP first without CLI gating, and auto-starting `ollama serve` with bound
+/// `OLLAMA_HOST` ONLY on confirmed refusal for the canonical default installation!).
 pub async fn activate_ollama_quick(
     cfg_lock: &Arc<RwLock<EquinoxConfig>>,
     engine: &LocalEngineManager,
     db: &Db,
     tx: &broadcast::Sender<String>,
 ) -> Result<Value> {
-    let bin = which_binary("ollama")
-        .ok_or_else(|| anyhow!("Ollama não está instalado neste computador."))?;
+    let cfg_snap = cfg_lock.read().await.clone();
+    let target_ep = resolve_configured_ollama_endpoint(&cfg_snap.local_engine);
+    let target_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&target_ep)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let is_default_inst = is_default_ollama_installation_origin(&target_base);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let tags_url = "http://127.0.0.1:11434/api/tags";
-
-    // Start `ollama serve` detached if not already responding
-    if client.get(tags_url).send().await.is_err() {
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.arg("serve")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = cmd.spawn();
-        for _ in 0..16 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if client.get(tags_url).send().await.is_ok() {
-                break;
-            }
+    // F-M06: Reuse typed probe FIRST so live custom/IPv6 servers never require CLI and HTTP 401/500
+    // errors never spawn `ollama serve`!
+    let models = match detect_ollama_models_probe(&target_base).await {
+        OllamaTagsProbe::Ready(live) => live,
+        OllamaTagsProbe::Error(e) => {
+            return Err(anyhow!(
+                "Erro ao consultar inventário Ollama em `{target_base}/api/tags`: {e}"
+            ));
         }
-    }
+        OllamaTagsProbe::ConfirmedOffline if is_default_inst => {
+            let bin = which_binary("ollama")
+                .ok_or_else(|| anyhow!("Ollama não está instalado neste computador."))?;
+            ensure_ollama_running_at(&bin, &target_base).await?;
+            detect_ollama_models_live_http(&target_base).await?
+        }
+        OllamaTagsProbe::ConfirmedOffline => {
+            return Err(anyhow!(
+                "Servidor Ollama configurado ({target_base}) está offline (conexão recusada em /api/tags)."
+            ));
+        }
+    };
 
-    let models = detect_ollama_models().await;
     let chosen_model = models
         .first()
         .cloned()
         .ok_or_else(|| {
-            anyhow!("Ollama iniciou, mas ainda não há nenhum modelo baixado nele. Rode `ollama pull qwen2.5:7b` ou instale o Qwen4.")
+            anyhow!("Ollama está online em {target_base}, mas ainda não há nenhum modelo baixado nele. Rode `ollama pull qwen2.5:7b` ou instale o Qwen4.")
         })?;
 
     let act_gen = {
@@ -651,7 +671,7 @@ pub async fn activate_ollama_quick(
         cfg.mutate_locked(|c| {
             // C2-H01: Use centralized setter so changing primary origin clears stale primary api_key!
             c.local_engine.set_primary_endpoint_with_backend(
-                "http://127.0.0.1:11434/v1".to_string(),
+                target_ep.clone(),
                 Some("auto"),
                 Some("ollama"),
             );
@@ -683,7 +703,7 @@ pub async fn activate_ollama_quick(
     Ok(json!({
         "ok": true,
         "model": chosen_model,
-        "endpoint": "http://127.0.0.1:11434/v1",
+        "endpoint": target_ep,
         "status": st.status,
         "superseded": superseded,
     }))
@@ -1197,14 +1217,19 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06` + `H5`, strictly loopback!)
+    // Validate optional explicit Ollama endpoint override (`C2-M08` + `M-06` + `H5` + `F-H02`, strictly loopback!)
+    // When `endpoint_hint` is omitted, preserve the exact configured loopback Ollama endpoint rather than
+    // silently reverting to hardcoded IPv4 `:11434/v1`!
     let target_ollama_ep = match endpoint_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => {
             let norm = validate_local_http_endpoint(ep, true)?;
             validate_backend_endpoint_consistency("ollama", &norm)?;
             norm
         }
-        None => "http://127.0.0.1:11434/v1".to_string(),
+        None => {
+            let cfg_snap = cfg_lock.read().await.clone();
+            resolve_configured_ollama_endpoint(&cfg_snap.local_engine)
+        }
     };
     let target_ollama_origin =
         config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&target_ollama_ep)
@@ -1435,13 +1460,16 @@ pub async fn install_or_activate_model_with_backend(
         return Ok(done);
     }
 
-    // C2-M11 + M-09 + M4: Reserve installation state & monotonic `revision` atomically INSIDE the job write lock!
-    let (my_job_id, initial) = {
+    // C2-M11 + M-09 + M4 + F-M03: Reserve installation state, monotonic `revision`, AND baseline
+    // `reserved_act_gen` atomically INSIDE the job write lock so a newer activation committing
+    // while this download runs is NEVER overwritten when the download completes!
+    let (my_job_id, reserved_act_gen, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
         let jid = next_install_job_id();
+        let base_gen = current_activation_generation();
         let st = InstallJobState {
             state: "running".to_string(),
             percent: 2,
@@ -1455,7 +1483,7 @@ pub async fn install_or_activate_model_with_backend(
             backend: Some("ollama".to_string()),
         };
         *cur = st.clone();
-        (jid, st)
+        (jid, base_gen, st)
     };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
@@ -1735,9 +1763,24 @@ pub async fn install_or_activate_model_with_backend(
             return;
         };
 
-        // Activate freshly pulled model on the EXACT winning origin & persist `primary_backend = "ollama"` (`M-06` + `F-M03`)!
+        // Activate freshly pulled model on the EXACT winning origin ONLY IF no newer activation
+        // committed while the download was running (`M-06` + `F-M03`)!
         let act_gen = {
             let mut cfg = cfg_lock.write().await;
+            if current_activation_generation() != reserved_act_gen {
+                drop(cfg);
+                mark_job_superseded_owned(&job, &tx, my_job_id).await;
+                crate::warm_cache::evict_local_engine_caches();
+                let _ = db.log_event(
+                    "engine",
+                    "local",
+                    &format!("{} baixado (ativação preservada)", spec.name),
+                    &final_model_tag,
+                    0,
+                    0,
+                );
+                return;
+            }
             if let Err(e) = cfg.mutate_locked(|c| {
                 c.local_engine.set_primary_endpoint_with_backend(
                     target_ollama_ep.clone(),
@@ -2117,11 +2160,12 @@ pub async fn uninstall_model_with_backend(
                     ));
                 }
                 if let Some(single_ep) = configured_eps.first() {
-                    let single_base = config::LocalEngineConfig::ollama_native_api_base_from_endpoint(single_ep)
-                        .unwrap_or_default();
-                    if !is_default_ollama_installation_origin(&single_base) {
+                    // F-H02 Cycle 10: Permit endpoint-less fallback to `127.0.0.1:11434/v1` ONLY when
+                    // the sole configured Ollama endpoint IS the canonical default IPv4 installation —
+                    // rejecting IPv6 `[::1]:11434/v1`, secondary loopback, custom ports, and gateways!
+                    if !config::LocalEngineConfig::is_canonical_default_ipv4_ollama_endpoint(single_ep) {
                         return Err(anyhow!(
-                            "Desinstalação bloqueada sem `endpoint` explícito para `{trimmed}` porque o Ollama configurado usa um servidor não-padrão ({single_ep}). Informe `endpoint` para confirmar qual instalação remover."
+                            "Desinstalação bloqueada sem `endpoint` explícito para `{trimmed}` porque o Ollama configurado ({single_ep}) difere do padrão IPv4 127.0.0.1:11434. Informe `endpoint` para confirmar qual instalação remover."
                         ));
                     }
                 }
@@ -2358,43 +2402,33 @@ fn select_fallback_model_after_uninstall(ollama_models: &[String]) -> Option<Str
 }
 
 async fn ensure_ollama_running_at(bin: &PathBuf, ollama_base: &str) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()?;
-    let tags_url = format!("{}/api/tags", ollama_base.trim_end_matches('/'));
-    if client
-        .get(&tags_url)
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
-    {
-        return Ok(());
+    let base = ollama_base.trim_end_matches('/');
+    // F-M06: Reuse typed probe FIRST so HTTP 401/500 or malformed JSON NEVER triggers `ollama serve`!
+    match detect_ollama_models_probe(base).await {
+        OllamaTagsProbe::Ready(_) => return Ok(()),
+        OllamaTagsProbe::Error(e) => {
+            return Err(anyhow!(
+                "Servidor Ollama em `{base}/api/tags` respondeu com erro (não será reiniciado automaticamente): {e}"
+            ));
+        }
+        OllamaTagsProbe::ConfirmedOffline => {}
     }
     let mut cmd = std::process::Command::new(bin);
     // F-H02: Bind `OLLAMA_HOST` explicitly to the verified loopback `ollama_base`!
-    cmd.env("OLLAMA_HOST", ollama_base)
+    cmd.env("OLLAMA_HOST", base)
         .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _ = cmd.spawn();
     for _ in 0..16 {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if client
-            .get(&tags_url)
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-        {
+        if matches!(detect_ollama_models_probe(base).await, OllamaTagsProbe::Ready(_)) {
             return Ok(());
         }
     }
     // F-M06: Never report success after exhausting startup retries!
     Err(anyhow!(
-        "Timeout aguardando o daemon Ollama responder em `{tags_url}` após iniciar `ollama serve`."
+        "Timeout aguardando o daemon Ollama responder em `{base}/api/tags` após iniciar `ollama serve`."
     ))
 }
 
@@ -2412,13 +2446,15 @@ pub async fn start_qwen4_install(
         anyhow!("Não encontrei `uvx` nem `hf` para baixar do Hugging Face. Instale `uv` ou escolha Qwen 4 via Ollama.")
     })?;
 
-    // M-09 + M4: Reserve installation job & monotonic revision atomically INSIDE the job write lock!
-    let (my_job_id, initial) = {
+    // M-09 + M4 + F-M03: Reserve installation job, monotonic revision, AND baseline activation
+    // generation atomically INSIDE the job write lock so a newer activation won't be clobbered!
+    let (my_job_id, reserved_act_gen, initial) = {
         let mut cur = job.write().await;
         if cur.state == "running" {
             return Ok(cur.clone());
         }
         let jid = next_install_job_id();
+        let base_gen = current_activation_generation();
         let st = InstallJobState {
             state: "running".to_string(),
             percent: 5,
@@ -2432,7 +2468,7 @@ pub async fn start_qwen4_install(
             backend: Some("llama-server".to_string()),
         };
         *cur = st.clone();
-        (jid, st)
+        (jid, base_gen, st)
     };
     let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
 
@@ -2582,6 +2618,12 @@ pub async fn start_qwen4_install(
         if let Some(mpath) = model_gguf {
             let qwen_act_gen = {
                 let mut cfg = cfg_lock.write().await;
+                if current_activation_generation() != reserved_act_gen {
+                    drop(cfg);
+                    mark_job_superseded_owned(&job, &tx, my_job_id).await;
+                    crate::warm_cache::evict_local_engine_caches();
+                    return;
+                }
                 if let Err(e) = cfg.mutate_locked(|c| {
                     // H-01: Clear stale primary credentials when switching to managed llama-server!
                     c.local_engine.set_primary_endpoint(
@@ -2883,10 +2925,6 @@ pub async fn test_local_engine(
     }))
 }
 
-pub(crate) async fn detect_ollama_models() -> Vec<String> {
-    detect_ollama_models_at("http://127.0.0.1:11434").await
-}
-
 /// N-M05 + H5: Returns `true` ONLY for the verified default local Ollama installation (`http://127.0.0.1:11434`,
 /// `http://localhost:11434`, or `http://[::1]:11434`, with NO custom path prefix!) — NEVER for secondary
 /// loopback aliases like `127.0.0.2:11434` or path-prefixed gateways like `127.0.0.1:11434/Team`!
@@ -2996,11 +3034,22 @@ pub(crate) async fn detect_ollama_models_probe(origin_base: &str) -> OllamaTagsP
     };
     let mut found = Vec::new();
     for m in arr {
-        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-            let s = name.to_string();
-            if !found.contains(&s) {
-                found.push(s);
-            }
+        // F-M06: Validate EVERY entry in `models` — malformed items like `{}` MUST return `Error`,
+        // NEVER silently produce `Ready([])`!
+        let Some(name) = m
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return OllamaTagsProbe::Error(
+                "Resposta /api/tags contém item inválido sem campo `name` não-vazio.".to_string(),
+            );
+        };
+        let s = name.to_string();
+        if !found.contains(&s) {
+            found.push(s);
         }
     }
     found.sort();
@@ -4639,6 +4688,26 @@ async fn set_job_error_owned(
         crate::warm_cache::evict_prefix("setup");
         let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
     }
+}
+
+async fn mark_job_superseded_owned(
+    job: &Arc<RwLock<InstallJobState>>,
+    tx: &broadcast::Sender<String>,
+    owner_job_id: u64,
+) {
+    let mut cur = job.write().await;
+    if cur.job_id != owner_job_id {
+        return;
+    }
+    cur.state = "idle".to_string();
+    cur.revision = next_install_revision();
+    cur.outcome_code = Some("activation_superseded".to_string());
+    cur.step = "Substituído por ativação mais recente".to_string();
+    cur.message = String::new();
+    let snap = cur.clone();
+    drop(cur);
+    crate::warm_cache::evict_prefix("setup");
+    let _ = tx.send(json!({"type": "setup_updated", "data": snap}).to_string());
 }
 
 async fn set_job_done_owned(
@@ -6920,6 +6989,171 @@ mod tests {
                 OllamaTagsProbe::ConfirmedOffline,
                 "F-M06: Closed loopback port MUST classify as ConfirmedOffline!"
             );
+        }
+
+        // Cycle 10 F-H02 (IPv6 endpoint-less uninstall rejected), F-M03 (delayed download NEVER
+        // overwrites newer activation B), & F-M06 (`{"models":[{}]}` rejected + `activate_ollama_quick`
+        // honors configured custom Ollama server without requiring IPv4 `:11434`!):
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // 1) F-H02: IPv6 `[::1]:11434/v1` configured without explicit endpoint_hint MUST be rejected!
+            let mut v6_only_cfg = EquinoxConfig::default();
+            v6_only_cfg.local_engine.set_primary_endpoint_with_backend(
+                "http://[::1]:11434/v1".into(),
+                Some("auto"),
+                Some("ollama"),
+            );
+            v6_only_cfg.local_engine.model = "shared-v6:7b".into();
+            let v6_lock = Arc::new(RwLock::new(v6_only_cfg.clone()));
+            let v6_eng = LocalEngineManager::new_for_test(&v6_only_cfg.local_engine, Some(16_384), None);
+            let v6_uninst_err = uninstall_model_with_backend(
+                "shared-v6:7b",
+                Some("ollama"),
+                None,
+                v6_lock,
+                v6_eng,
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                v6_uninst_err.to_ascii_lowercase().contains("endpoint"),
+                "F-H02: Endpoint-less uninstall when configured with IPv6 [::1]:11434/v1 MUST be rejected! got: {v6_uninst_err}"
+            );
+
+            // 2) F-M06: `{"models":[{}]}` MUST return Error, NEVER Ready([])!
+            let bad_item_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bad_item_addr = bad_item_listener.local_addr().unwrap();
+            let bad_item_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = bad_item_listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"models":[{}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            assert!(
+                matches!(
+                    detect_ollama_models_probe(&format!("http://{bad_item_addr}")).await,
+                    OllamaTagsProbe::Error(_)
+                ),
+                "F-M06: `{{\"models\":[{{}}]}}` MUST classify as Error, NEVER Ready([])!"
+            );
+            bad_item_srv.abort();
+
+            // 3) F-M03: Delayed Ollama pull A finishes AFTER user activates model B mid-download ->
+            //    config MUST preserve model B (NEVER overwritten by A!) AND job MUST mark `activation_superseded`!
+            let pull_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pull_addr = pull_listener.local_addr().unwrap();
+            let pulled_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pulled_a_c = pulled_a.clone();
+            let pull_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = pull_listener.accept().await else { break };
+                    let pa = pulled_a_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /api/tags") {
+                            let body = if pa.load(Ordering::SeqCst) {
+                                r#"{"models":[{"name":"model-b:latest"},{"name":"delayed-a:latest"}]}"#
+                            } else {
+                                r#"{"models":[{"name":"model-b:latest"}]}"#
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("POST /api/pull") {
+                            // Delay pull completion long enough for model-b activation to commit mid-download!
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            pa.store(true, Ordering::SeqCst);
+                            let body = "{\"status\":\"success\"}\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let mut dl_cfg = EquinoxConfig::default();
+            dl_cfg.local_engine.set_primary_endpoint_with_backend(
+                format!("http://{pull_addr}/v1"),
+                Some("auto"),
+                Some("ollama"),
+            );
+            let dl_lock = Arc::new(RwLock::new(dl_cfg.clone()));
+            let dl_eng = LocalEngineManager::new_for_test(&dl_cfg.local_engine, Some(16_384), None);
+            let dl_job = Arc::new(RwLock::new(InstallJobState::default()));
+            let pull_ep = format!("http://{pull_addr}/v1");
+            // Start pulling `delayed-a:latest`:
+            let init_a = install_or_activate_model_with_backend(
+                "delayed-a:latest",
+                Some("ollama"),
+                Some(&pull_ep),
+                dl_lock.clone(),
+                dl_eng.clone(),
+                dl_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(init_a.state, "running");
+            // While `delayed-a:latest` is downloading, user activates already-installed `model-b:latest`!
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let act_b = install_or_activate_model_with_backend(
+                "model-b:latest",
+                Some("ollama"),
+                Some(&pull_ep),
+                dl_lock.clone(),
+                dl_eng.clone(),
+                dl_job.clone(),
+                db.clone(),
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(act_b.outcome_code.as_deref(), Some("ollama_activated"));
+            // Wait for background pull of `delayed-a:latest` to settle:
+            for _ in 0..40 {
+                if dl_job.read().await.state != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(
+                dl_lock.read().await.local_engine.model,
+                "model-b:latest",
+                "F-M03: Delayed download A MUST NOT overwrite newer activation B in config!"
+            );
+            assert_eq!(
+                dl_job.read().await.outcome_code.as_deref(),
+                Some("activation_superseded"),
+                "F-M03: Superseded background download MUST settle with activation_superseded!"
+            );
+
+            // 4) F-M06: `activate_ollama_quick` uses configured custom server directly (not IPv4 :11434)!
+            let quick_res = activate_ollama_quick(&dl_lock, &dl_eng, &db, &tx).await.unwrap();
+            assert_eq!(quick_res["endpoint"].as_str(), Some(pull_ep.as_str()));
+            assert_eq!(quick_res["ok"].as_bool(), Some(true));
+            pull_srv.abort();
         }
 
         drop(db);

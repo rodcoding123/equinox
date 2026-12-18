@@ -1404,6 +1404,11 @@ mod tests {
             "F-H01: Correction Distiller with non-empty private quotes MUST block remote HTTPS primary and stay deterministic! got: {}",
             res.generated_by_model
         );
+        assert_eq!(
+            engine.outbound_request_count(),
+            0,
+            "F-H01: Correction Distiller MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

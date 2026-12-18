@@ -28,12 +28,14 @@ import { Overlay } from './components/Overlay';
 import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
 import {
+  applySetupSnapshot,
+  applySetupSseEvent,
   buildNeeds,
+  createSetupSyncState,
   formatInstallJobFeedback,
   nextAi,
   qrSvgToDataUri,
-  reconcileSetupSnapshot,
-  reconcileSseInstallJob,
+  SetupSyncState,
 } from './selectors';
 import { useTheme } from './theme';
 import { NowView } from './views/NowView';
@@ -258,14 +260,12 @@ export default function App() {
     }, action ? 6500 : 3800);
   }, []);
 
-  // M-08 + M3 + F-M02 + L-04: Track monotonic load + SSE setup generations, retire superseded daemon
-  // `instance_id`s, keep a synchronous `setupRef` so stale cross-instance snapshots are rejected
-  // atomically (never mixing daemon A config with daemon B job!), and gate SSE side effects!
+  // M-08 + M3 + F-M02 + L-04: Single atomic SetupSyncState ref driven exclusively by
+  // `applySetupSnapshot` and `applySetupSseEvent` so cross-daemon SSE events NEVER construct a
+  // mixed-instance SetupStatus and duplicate terminal SSE revisions NEVER fire duplicate toasts!
   const loadSeqRef = useRef(0);
   const sseSetupSeqRef = useRef(0);
-  const setupRef = useRef<SetupStatus | null>(null);
-  const pendingSseJobRef = useRef<SetupStatus['install_job'] | null>(null);
-  const retiredInstanceIdsRef = useRef<Set<string>>(new Set());
+  const setupSyncRef = useRef<SetupSyncState<SetupStatus>>(createSetupSyncState<SetupStatus>());
   const localeRef = useRef(locale);
   useEffect(() => {
     localeRef.current = locale;
@@ -283,23 +283,13 @@ export default function App() {
       if (reqLoadSeq !== loadSeqRef.current) return;
       const staleSnapshot = sseSetupSeqRef.current > sseSeqAtStart;
       setOverview(ov);
-      const rec = reconcileSetupSnapshot(setupRef.current, st, {
-        pendingSseJob: pendingSseJobRef.current,
-        staleSnapshot,
-        retiredInstanceIds: retiredInstanceIdsRef.current,
-      });
-      if (rec.retiredInstanceId) {
-        retiredInstanceIdsRef.current.add(rec.retiredInstanceId);
-      }
-      if (!rec.accepted) {
-        if (rec.shouldRefetch) {
-          invalidateCachedPrefix('setup:');
-          setRefreshTick((n) => n + 1);
-        }
-      } else {
-        pendingSseJobRef.current = null;
-        setupRef.current = rec.next;
-        setSetup(rec.next);
+      const res = applySetupSnapshot(setupSyncRef.current, st, staleSnapshot);
+      setupSyncRef.current = res.nextState;
+      if (res.accepted) {
+        setSetup(res.nextState.setup);
+      } else if (res.shouldRefetch) {
+        invalidateCachedPrefix('setup:');
+        setRefreshTick((n) => n + 1);
       }
       setNeedsPairing(false);
     } catch {
@@ -414,36 +404,17 @@ export default function App() {
           sseSetupSeqRef.current += 1;
           const job = msg.data as SetupStatus['install_job'] | undefined;
           if (job && typeof job === 'object' && typeof job.state === 'string') {
-            const baselineJob = setupRef.current?.install_job ?? pendingSseJobRef.current ?? undefined;
-            const sseRec = reconcileSseInstallJob(baselineJob, job, retiredInstanceIdsRef.current);
-            if (!sseRec.accepted) {
-              // F-M02: Reject stale / retired-instance SSE job BEFORE state mutation, notifications, or toast!
+            const sseRes = applySetupSseEvent(setupSyncRef.current, job);
+            if (!sseRes.accepted) {
+              // F-M02: Reject stale, retired-instance, or duplicate terminal SSE BEFORE any side effect!
               return;
             }
-            if (sseRec.retiredInstanceId) {
-              retiredInstanceIdsRef.current.add(sseRec.retiredInstanceId);
+            const prevSetup = setupSyncRef.current.setup;
+            setupSyncRef.current = sseRes.nextState;
+            if (sseRes.nextState.setup !== prevSetup) {
+              setSetup(sseRes.nextState.setup);
             }
-            const curSetup = setupRef.current;
-            if (!curSetup) {
-              pendingSseJobRef.current = sseRec.merged;
-            } else {
-              const curInst = (curSetup.install_job?.instance_id || '').trim();
-              const nextInst = (sseRec.merged.instance_id || '').trim();
-              const nextSetup = { ...curSetup, install_job: sseRec.merged };
-              setupRef.current = nextSetup;
-              setSetup(nextSetup);
-              if (curInst && nextInst && curInst !== nextInst) {
-                pendingSseJobRef.current = sseRec.merged;
-                invalidateCachedPrefix('setup:');
-                setRefreshTick((n) => n + 1);
-              }
-            }
-            if (job.state === 'running') return;
-            if (
-              job.state === 'done' ||
-              job.state === 'error' ||
-              job.outcome_code === 'activation_superseded'
-            ) {
+            if (sseRes.emitTerminalEffects) {
               invalidateCachedPrefix('setup:');
               invalidateCachedPrefix('models:');
               invalidateCachedPrefix('arena');
@@ -455,6 +426,12 @@ export default function App() {
               setRefreshTick((n) => n + 1);
               return;
             }
+            if (sseRes.shouldRefetch) {
+              invalidateCachedPrefix('setup:');
+              setRefreshTick((n) => n + 1);
+              return;
+            }
+            if (job.state === 'running') return;
           }
           invalidateCachedPrefix('setup:');
           invalidateCachedPrefix('models:');

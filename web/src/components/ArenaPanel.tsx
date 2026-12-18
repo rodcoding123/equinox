@@ -33,6 +33,7 @@ import {
   fmtTime,
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
+import { formatInstallJobFeedback, resolveArenaModelEndpoint } from '../selectors';
 import { useLocale } from '../i18n';
 
 interface Props {
@@ -457,19 +458,22 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleInstallRival(modelId: string, name: string) {
+  async function handleInstallRival(modelId: string, name: string, targetEndpoint?: string) {
     setBusy(`rival_${modelId}`);
     try {
-      await api.setupInstallModel(modelId);
+      const endpoint = targetEndpoint || data?.ollama_endpoint || undefined;
+      const res = await api.setupInstallModel(modelId, { backend: 'ollama', endpoint });
       invalidateCachedPrefix('setup:');
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('arena');
-      onToast(
-        tr(
-          `Baixando rival ${name} em segundo plano — acompanhe na barra superior!`,
-          `Downloading rival ${name} in the background — track progress in the top bar!`
-        )
-      );
+      const fb =
+        res.state === 'running'
+          ? tr(
+              `Baixando rival ${name} em segundo plano — acompanhe na barra superior!`,
+              `Downloading rival ${name} in the background — track progress in the top bar!`
+            )
+          : formatInstallJobFeedback(res, locale, name, 'ollama');
+      if (fb) onToast(fb);
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao iniciar download do rival.', 'Failed to start rival download.'));
@@ -560,13 +564,21 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
     }
   }
 
-  async function handleActivateWinner(model: string) {
+  async function handleActivateWinner(model: string, endpointBase?: string | null) {
     setBusy(`act_${model}`);
     try {
-      await api.setupInstallModel(model);
+      // F-H02 + F-M03: Propagate canonical Arena Ollama endpoint identity AND honor structured
+      // `activation_superseded` suppression instead of blindly announcing success!
+      const endpoint = resolveArenaModelEndpoint(
+        endpointBase,
+        activeRun?.ollama_base,
+        data?.ollama_endpoint
+      );
+      const res = await api.setupInstallModel(model, { backend: 'ollama', endpoint });
       invalidateCachedPrefix('models:');
       invalidateCachedPrefix('setup:');
-      onToast(tr(`${model} ativado como sua IA local principal!`, `${model} set as your primary local AI!`));
+      const fb = formatInstallJobFeedback(res, locale, model, 'ollama');
+      if (fb) onToast(fb);
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : tr('Erro ao ativar modelo.', 'Failed to activate model.'));
@@ -971,7 +983,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                       className="eq-btn soft sm"
                       style={{ padding: '3px 8px', fontSize: 11 }}
                       disabled={busy === `rival_${rv.id}`}
-                      onClick={() => handleInstallRival(rv.id, rv.name)}
+                      onClick={() => handleInstallRival(rv.id, rv.name, rv.target_endpoint)}
                     >
                       <Download size={11} /> {busy === `rival_${rv.id}` ? tr('Baixando…', 'Downloading…') : tr('Baixar', 'Download')}
                     </button>
@@ -1148,7 +1160,10 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                   <button
                     className="eq-btn primary sm"
                     disabled={busy === `act_${activeRun.winner_model}`}
-                    onClick={() => handleActivateWinner(activeRun.winner_model!)}
+                    onClick={() => {
+                      const winRow = activeRun.results.find((r) => r.model === activeRun.winner_model);
+                      void handleActivateWinner(activeRun.winner_model!, winRow?.endpoint_base);
+                    }}
                   >
                     {tr('Ativar vencedor', 'Use winner')}
                   </button>
@@ -1538,7 +1553,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                           <button
                             className="eq-btn soft sm"
                             disabled={busy === `act_${mr.model}`}
-                            onClick={() => handleActivateWinner(mr.model)}
+                            onClick={() => handleActivateWinner(mr.model, mr.endpoint_base)}
                           >
                             {tr('Usar', 'Use')}
                           </button>

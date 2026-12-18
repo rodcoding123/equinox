@@ -32,7 +32,16 @@ import {
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
-import { formatInstallJobFeedback } from '../selectors';
+import {
+  clearHfSearchState,
+  createHfSearchState,
+  formatInstallJobFeedback,
+  HfSearchState,
+  settleAutoHfRefresh,
+  settleManualHfSearch,
+  startAutoHfRefresh,
+  startManualHfSearch,
+} from '../selectors';
 import { ArenaPanel } from './ArenaPanel';
 
 type UseCaseTab = 'for_you' | 'coding' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
@@ -207,46 +216,36 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     }
   }
 
-  const hfQueryRef = useRef(hfQuery);
-  const hfHasResultsRef = useRef(false);
-  const hfSearchSeqRef = useRef(0);
+  const hfStateRef = useRef<HfSearchState<HfDiscoveredGem>>(createHfSearchState<HfDiscoveredGem>());
   useEffect(() => {
-    hfQueryRef.current = hfQuery;
+    hfStateRef.current = { ...hfStateRef.current, query: hfQuery };
   }, [hfQuery]);
-  useEffect(() => {
-    hfHasResultsRef.current = hfSearchResults !== null;
-  }, [hfSearchResults]);
 
-  // L4 + F-L01: Clear Hugging Face results immediately AND increment search sequence so any
-  // in-flight automatic refresh or search cannot resurrect dismissed results!
-  function clearHfSearch() {
-    hfSearchSeqRef.current += 1;
-    hfQueryRef.current = '';
-    hfHasResultsRef.current = false;
-    setHfQuery('');
-    setHfSearchResults(null);
-    setSearchingHf(false);
+  function applyHfState(next: HfSearchState<HfDiscoveredGem>) {
+    hfStateRef.current = next;
+    setHfQuery(next.query);
+    setHfSearchResults(next.results);
+    setSearchingHf(next.searching);
   }
 
-  // L4 + F-L01: Keep active Hugging Face search results synchronized after model activation, install, or uninstall!
+  // L4 + F-L01 + N-L01: Clear Hugging Face results immediately via the shared state machine
+  // (advancing BOTH resultSeq and manualSeq so delayed responses cannot reappear or strand busy!).
+  function clearHfSearch() {
+    applyHfState(clearHfSearchState(hfStateRef.current));
+  }
+
+  // L4 + F-L01 + N-L01: Keep active Hugging Face search results synchronized after model activation,
+  // install, or uninstall WITHOUT interfering with manual search loading ownership (`manualSeq`)!
   async function refreshActiveHfSearch() {
-    if (!hfHasResultsRef.current) return;
-    const q = hfQueryRef.current.trim();
-    if (!q) {
-      setHfSearchResults(null);
-      return;
-    }
-    const seq = ++hfSearchSeqRef.current;
+    const started = startAutoHfRefresh(hfStateRef.current);
+    if (!started) return;
+    hfStateRef.current = started.next;
     try {
-      const r = await api.modelsHfSearch(q);
-      if (seq === hfSearchSeqRef.current && hfHasResultsRef.current && hfQueryRef.current.trim() === q) {
-        setHfSearchResults(r.gems);
-      }
+      const r = await api.modelsHfSearch(started.query);
+      applyHfState(settleAutoHfRefresh(hfStateRef.current, started.query, started.resultSeq, r.gems));
     } catch {
       // If refresh fails, invalidate stale results rather than keeping outdated Active badges
-      if (seq === hfSearchSeqRef.current && hfHasResultsRef.current && hfQueryRef.current.trim() === q) {
-        setHfSearchResults(null);
-      }
+      applyHfState(settleAutoHfRefresh(hfStateRef.current, started.query, started.resultSeq, null));
     }
   }
 
@@ -436,31 +435,40 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
 
   async function handleHfSearch(e: React.FormEvent) {
     e.preventDefault();
-    const q = hfQuery.trim();
-    if (!q) {
+    const started = startManualHfSearch(hfStateRef.current, hfQuery);
+    if (!started) {
       clearHfSearch();
       return;
     }
-    hfQueryRef.current = q;
-    const seq = ++hfSearchSeqRef.current;
-    setSearchingHf(true);
+    applyHfState(started.next);
     try {
-      const r = await api.modelsHfSearch(q);
-      if (seq === hfSearchSeqRef.current && hfQueryRef.current.trim() === q) {
-        hfHasResultsRef.current = true;
-        setHfSearchResults(r.gems);
-      }
+      const r = await api.modelsHfSearch(started.query);
+      applyHfState(
+        settleManualHfSearch(
+          hfStateRef.current,
+          started.query,
+          started.resultSeq,
+          started.manualSeq,
+          r.gems
+        )
+      );
     } catch (err) {
-      if (seq === hfSearchSeqRef.current) {
+      const isLatestManual = hfStateRef.current.manualSeq === started.manualSeq;
+      applyHfState(
+        settleManualHfSearch(
+          hfStateRef.current,
+          started.query,
+          started.resultSeq,
+          started.manualSeq,
+          null
+        )
+      );
+      if (isLatestManual) {
         onToast(
           err instanceof Error
             ? err.message
             : t('Erro ao buscar no Hugging Face.', 'Failed to search Hugging Face.')
         );
-      }
-    } finally {
-      if (seq === hfSearchSeqRef.current) {
-        setSearchingHf(false);
       }
     }
   }
@@ -971,6 +979,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             onClick={() =>
                               handleInstall(pick.id, pick.name, {
                                 backend: pick.backend || undefined,
+                                endpoint: pick.target_endpoint || undefined,
                               })
                             }
                           >

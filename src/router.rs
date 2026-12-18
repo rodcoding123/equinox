@@ -36,16 +36,30 @@ pub async fn hub_chat(
     }
 
     let history = db.list_chat_messages(6).unwrap_or_default();
-    let user_msg = db.insert_chat_message("user", mode, "user", "", trimmed, 0, 0)?;
 
     let digest = brain::build_compact_digest(db, scope, mode, 2000)
         .map(|d| d.markdown)
         .unwrap_or_default();
 
-    let history_block = if history.is_empty() {
-        String::new()
-    } else {
-        let lines: Vec<String> = history
+    // N-M03: Build separate history blocks so local-only chat turns are NEVER forwarded across
+    // external frontier provider boundaries (`claude` / `codex` / `gemini`), while local chat
+    // can still see recent local context!
+    let build_history_block = |for_local: bool| -> String {
+        let filtered: Vec<&ChatMessage> = history
+            .iter()
+            .filter(|m| {
+                if for_local {
+                    true
+                } else {
+                    !m.mode_requested.eq_ignore_ascii_case("local")
+                        && !m.provider_used.eq_ignore_ascii_case("local")
+                }
+            })
+            .collect();
+        if filtered.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = filtered
             .iter()
             .map(|m| {
                 let who = if m.role == "user" { "Usuário" } else { &m.provider_used };
@@ -55,12 +69,14 @@ pub async fn hub_chat(
             .collect();
         format!("\n## Conversa recente\n{}\n", lines.join("\n"))
     };
+    let local_history_block = build_history_block(true);
+    let frontier_history_block = build_history_block(false);
 
     let frontier_fallback = cfg.routing.default_escalate_provider.clone();
 
     let (provider_used, route_reason, reply, local_tok, saved_tok) = match mode {
         "local" => {
-            let (text, ltok) = call_local_chat(cfg, engine, &digest, &history_block, trimmed, false).await?;
+            let (text, ltok) = call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, false).await?;
             let saved = ltok + 2500;
             (
                 "local".to_string(),
@@ -71,7 +87,7 @@ pub async fn hub_chat(
             )
         }
         "claude" | "codex" | "gemini" => {
-            let full = format!("{digest}{history_block}\n---\nPedido do usuário:\n{trimmed}");
+            let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
             let text = providers::run_subscription_cli(cfg, mode, &full, None).await?;
             (
                 mode.to_string(),
@@ -84,7 +100,7 @@ pub async fn hub_chat(
         _ => {
             // "auto" smart router
             if should_prefer_frontier_upfront(trimmed) {
-                let full = format!("{digest}{history_block}\n---\nPedido do usuário:\n{trimmed}");
+                let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
                 match providers::run_subscription_cli(cfg, &frontier_fallback, &full, None).await {
                     Ok(text) => (
                         frontier_fallback.clone(),
@@ -96,7 +112,7 @@ pub async fn hub_chat(
                     Err(_) => {
                         // Fallback to local if subscription CLI failed
                         let (text, ltok) =
-                            call_local_chat(cfg, engine, &digest, &history_block, trimmed, false).await?;
+                            call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, false).await?;
                         (
                             "local".to_string(),
                             "Assinatura indisponível — respondido grátis no PC".to_string(),
@@ -108,7 +124,7 @@ pub async fn hub_chat(
                 }
             } else {
                 // Try free local silicon first!
-                match call_local_chat(cfg, engine, &digest, &history_block, trimmed, true).await {
+                match call_local_chat(cfg, engine, &digest, &local_history_block, trimmed, true).await {
                     Ok((text, ltok)) if !text.trim_start().starts_with("ESCALATE:") => {
                         let saved = ltok + 3000;
                         (
@@ -125,7 +141,7 @@ pub async fn hub_chat(
                             Err(e) => format!("IA local indisponível: {e}"),
                         };
                         let full = format!(
-                            "{digest}{history_block}\n---\nNota da triagem local: {note}\n\nPedido do usuário:\n{trimmed}"
+                            "{digest}{frontier_history_block}\n---\nNota da triagem local: {note}\n\nPedido do usuário:\n{trimmed}"
                         );
                         let text =
                             providers::run_subscription_cli(cfg, &frontier_fallback, &full, None)
@@ -148,6 +164,9 @@ pub async fn hub_chat(
         }
     };
 
+    // N-M03: Persist the user prompt ONLY AFTER execution succeeds (so a rejected local-only prompt
+    // is NEVER persisted into shared history!) and redact local-private prompts from global transit events!
+    let user_msg = db.insert_chat_message("user", mode, &provider_used, "", trimmed, 0, 0)?;
     let assistant_msg = db.insert_chat_message(
         "assistant",
         mode,
@@ -158,11 +177,16 @@ pub async fn hub_chat(
         saved_tok,
     )?;
 
+    let event_detail = if provider_used == "local" || mode == "local" {
+        "local_chat_turn (redacted for local privacy)".to_string()
+    } else {
+        trimmed.chars().take(160).collect::<String>()
+    };
     let _ = db.log_event(
-        if provider_used == "local" { "offload" } else { "handoff" },
+        if provider_used == "local" { "local_private" } else { "handoff" },
         &provider_used,
         &format!("Chat ({mode} -> {provider_used})"),
-        &trimmed.chars().take(160).collect::<String>(),
+        &event_detail,
         local_tok,
         saved_tok,
     );
@@ -472,5 +496,74 @@ mod tests {
         assert!(should_prefer_frontier_upfront(
             "Faça uma auditoria de segurança completa com masterplan"
         ));
+    }
+
+    #[tokio::test]
+    async fn n_m03_rejected_local_chat_and_private_events_do_not_leak_to_frontier() {
+        let dir = std::env::temp_dir().join(format!("equinox_nm03_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("nm03.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-chat".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+        let (tx, _) = broadcast::channel::<String>(8);
+
+        // 1) Local chat against remote HTTPS primary MUST reject with 0 outbound attempts AND NOT
+        //    persist the rejected private prompt into `chat_messages`!
+        let err = hub_chat(
+            &db,
+            &cfg,
+            &engine,
+            &tx,
+            "local",
+            "LOCAL_PRIVATE_PROMPT_SECRET_9941",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("loopback")
+                || err.contains("--local-only")
+                || err.contains("remoto"),
+            "N-M03: Local chat MUST fail closed against remote primary! got: {err}"
+        );
+        assert_eq!(engine.outbound_request_count(), 0);
+        let persisted = db.list_chat_messages(10).unwrap();
+        assert!(
+            persisted.iter().all(|m| !m.content.contains("LOCAL_PRIVATE_PROMPT_SECRET_9941")),
+            "N-M03: Rejected local prompt MUST NOT be persisted into shared chat history!"
+        );
+
+        // 2) Local-provider & context_compress events MUST NOT appear in external frontier digests!
+        let _ = db.log_event(
+            "local_private",
+            "local",
+            "Local ask",
+            "SUPER_SECRET_LOCAL_EVENT_DETAIL",
+            10,
+            100,
+        );
+        let _ = db.log_event(
+            "context_compress",
+            "claude",
+            "Compressor",
+            "SUPER_SECRET_COMPRESS_QUESTION",
+            10,
+            100,
+        );
+        let frontier_digest = brain::build_compact_digest(&db, None, "claude", 4000).unwrap();
+        assert!(
+            !frontier_digest.markdown.contains("SUPER_SECRET_LOCAL_EVENT_DETAIL"),
+            "N-M03: Local-private events MUST NOT leak into frontier digest!"
+        );
+        assert!(
+            !frontier_digest.markdown.contains("SUPER_SECRET_COMPRESS_QUESTION"),
+            "N-M03: context_compress events MUST NOT leak into frontier digest!"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

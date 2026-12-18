@@ -1253,6 +1253,7 @@ export interface LocalDuoPick {
   placement?: ModelPlacement;
   verified_score?: number | null;
   source_ref?: string;
+  target_endpoint?: string;
 }
 
 export interface LocalDuoRecommendation {
@@ -2174,6 +2175,7 @@ export interface ArenaModelResult {
   total_input_tokens?: number;
   total_output_tokens?: number;
   est_cost_usd?: number;
+  endpoint_base?: string;
 }
 
 export interface ArenaJudgeVerdict {
@@ -2200,6 +2202,7 @@ export interface ArenaRunResult {
   blind_votes: Record<string, string>;
   judge_verdict: ArenaJudgeVerdict | null;
   tasks_fingerprint?: string;
+  ollama_base?: string;
   system_context?: ArenaSystemContext | null;
   fresh_models_count?: number;
   reused_models_count?: number;
@@ -2224,6 +2227,7 @@ export interface SuggestedRival {
   fit_label: string;
   tier: string;
   tagline: string;
+  target_endpoint?: string;
 }
 
 export interface DetectedRepo {
@@ -2260,6 +2264,7 @@ export interface ArenaOverview {
   node_runtime_available?: boolean;
   rubric_version?: string;
   connected_cloud_models?: CloudBenchmarkTarget[];
+  ollama_endpoint?: string;
 }
 
 const REMOTE_TOKEN_KEY = 'equinox_remote_token';
@@ -2496,6 +2501,7 @@ export const api = {
   }) =>
     req<{
       ok: boolean;
+      superseded?: boolean;
       local_engine: LocalEngineConfig;
       status: EngineRuntimeStatus;
       dual_lane_active: boolean;

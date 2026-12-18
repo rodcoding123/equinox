@@ -1483,14 +1483,15 @@ async fn configure_dual_lane_api(
     State(state): State<AppState>,
     Json(req): Json<setup::DualLaneConfigReq>,
 ) -> impl IntoResponse {
-    match setup::configure_dual_lane(&state.cfg, &state.engine, &state.tx, req).await {
-        Ok(saved_le) => {
+    match setup::configure_dual_lane_with_status(&state.cfg, &state.engine, &state.tx, req).await {
+        Ok((saved_le, superseded)) => {
             warm_cache::evict_local_engine_caches();
             let st = state.engine.status(&saved_le).await;
             (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
+                    "superseded": superseded,
                     "local_engine": saved_le.redacted_for_api(),
                     "status": st,
                     "dual_lane_active": saved_le.is_dual_lane_active()

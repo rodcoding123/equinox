@@ -62,12 +62,23 @@ pub fn build_compact_digest_for_repo(
         .unwrap_or("global");
 
     let memories: Vec<MemoryItem> = db.list_memories(Some(effective_scope), None, 24)?;
-    // H-02: Global transit bus events contain unscoped cross-repo lease patterns and mail excerpts —
-    // NEVER include them when building a repository-scoped digest!
+    // H-02 + N-M03: Global transit bus events contain unscoped cross-repo lease patterns and
+    // local-private operational details — NEVER include them for repo-scoped digests, AND when
+    // assembling context for external frontier providers (`caller != "local"`), exclude `local`
+    // and `context_compress` events so local prompts/queries never leak across provider boundaries!
     let events: Vec<TransitEvent> = if repo_filter.map(str::trim).filter(|s| !s.is_empty()).is_some() {
         Vec::new()
     } else {
+        let is_local_caller = caller_provider.eq_ignore_ascii_case("local");
         db.list_events(12)?
+            .into_iter()
+            .filter(|e| {
+                is_local_caller
+                    || (!e.provider.eq_ignore_ascii_case("local")
+                        && !e.kind.eq_ignore_ascii_case("context_compress")
+                        && !e.kind.eq_ignore_ascii_case("local_private"))
+            })
+            .collect()
     };
 
     let mut md = String::new();

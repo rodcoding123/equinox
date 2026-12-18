@@ -73,6 +73,9 @@ pub struct LocalDuoPick {
     pub verified_score: Option<u8>,
     #[serde(default)]
     pub source_ref: String,
+    /// F-H02: Canonical target endpoint identity bound to this tier recommendation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1027,6 +1030,7 @@ pub fn build_local_duo(
         placement: daily.placement,
         verified_score: verified_of(daily),
         source_ref: daily.source_ref.clone(),
+        target_endpoint: daily.target_endpoint.clone(),
     };
 
     let heavy_pick = heavy.map(|h| LocalDuoPick {
@@ -1048,6 +1052,7 @@ pub fn build_local_duo(
         placement: h.placement,
         verified_score: verified_of(h),
         source_ref: h.source_ref.clone(),
+        target_endpoint: h.target_endpoint.clone(),
     });
 
     let max_capacity_pick = max_cap.map(|mc| LocalDuoPick {
@@ -1069,6 +1074,7 @@ pub fn build_local_duo(
         placement: mc.placement,
         verified_score: verified_of(mc),
         source_ref: mc.source_ref.clone(),
+        target_endpoint: mc.target_endpoint.clone(),
     });
 
     let fast_placement_note = if daily_is_pure_vram {

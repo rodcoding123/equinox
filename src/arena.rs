@@ -236,6 +236,9 @@ pub struct SuggestedRival {
     pub fit_label: String,
     pub tier: String,
     pub tagline: String,
+    /// F-H02: Canonical loopback Ollama endpoint bound to this Arena rival suggestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +269,9 @@ pub struct ArenaOverview {
     pub rubric_version: String,
     #[serde(default)]
     pub connected_cloud_models: Vec<providers::CloudBenchmarkTarget>,
+    /// F-H02: Canonical loopback Ollama `/v1` endpoint used by Arena discovery & execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2121,10 +2127,16 @@ pub fn find_reusable_model_results(
             let is_cloud = providers::parse_cloud_target(&mr.model).is_some()
                 || !mr.provider_kind.eq_ignore_ascii_case("local");
             if !is_cloud {
-                let mr_canon_base = mr
-                    .endpoint_base
-                    .as_deref()
-                    .or(run.ollama_base.as_deref())
+                let explicit_origin = mr.endpoint_base.as_deref().or(run.ollama_base.as_deref());
+                // F-M04 Cycle 10: Legacy ID-only fallback (empty `tasks_fingerprint`) is permitted
+                // EXCLUSIVELY for genuinely legacy default-origin records (`explicit_origin.is_none()`)
+                // when querying the canonical default `http://127.0.0.1:11434` base — NEVER on custom endpoints!
+                if is_legacy_unfingerprinted
+                    && (canonical_target_base != "http://127.0.0.1:11434" || explicit_origin.is_some())
+                {
+                    continue;
+                }
+                let mr_canon_base = explicit_origin
                     .and_then(config::LocalEngineConfig::canonicalize_native_ollama_base)
                     .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
                 if mr_canon_base != canonical_target_base {
@@ -2161,6 +2173,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
     // M5 (residual H-07A): Discover Arena picker models from the EXACT same configured loopback
     // Ollama origin used by Arena execution!
     let ollama_base = resolve_arena_local_ollama_base(&cfg.local_engine);
+    let ollama_endpoint = format!("{}/v1", ollama_base.trim_end_matches('/'));
     let installed_models = setup::detect_ollama_models_at(&ollama_base).await;
     let detected_repos = discover_active_repos(db);
 
@@ -2192,6 +2205,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
             fit_label: m.fit_label,
             tier: m.tier,
             tagline: m.tagline,
+            target_endpoint: Some(ollama_endpoint.clone()),
         })
         .collect();
 
@@ -2333,6 +2347,7 @@ pub async fn get_arena_overview(db: &Db, cfg: &EquinoxConfig) -> ArenaOverview {
         node_runtime_available: crate::arena_verifier::node_available(),
         rubric_version: "v2_unified_50_25_15_10".into(),
         connected_cloud_models,
+        ollama_endpoint: Some(ollama_endpoint),
     }
 }
 
@@ -3340,7 +3355,24 @@ mod tests {
         );
 
         // F-M04: Genuinely legacy run (`tasks_fingerprint == ""`, `ollama_base == None`) still reuses
-        // on matching task IDs strictly for the default `:11434` origin (never on a custom origin!).
+        // on matching task IDs strictly for the default `:11434` origin (never on a custom origin!),
+        // AND a custom-origin `/Team` record with empty `tasks_fingerprint` MUST NEVER reuse via ID fallback!
+        let mut custom_empty_fp = run.clone();
+        custom_empty_fp.tasks_fingerprint.clear();
+        custom_empty_fp.ollama_base = Some("http://127.0.0.1:18080/Team".into());
+        custom_empty_fp.results[0].endpoint_base = Some("http://127.0.0.1:18080/Team".into());
+        assert!(
+            !find_reusable_model_results(
+                &[custom_empty_fp],
+                "codigo_tools",
+                &[t1.clone()],
+                &fp_edited_prompt,
+                "http://127.0.0.1:18080/Team",
+            )
+            .contains_key("qwen3.5:9b"),
+            "F-M04: Empty-fingerprint record on custom `/Team` endpoint MUST NEVER reuse via legacy ID fallback!"
+        );
+
         let mut legacy_run = run;
         legacy_run.tasks_fingerprint.clear();
         legacy_run.ollama_base = None;

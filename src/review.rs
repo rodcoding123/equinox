@@ -1370,21 +1370,17 @@ Diff (segredos redatados):
     );
 
     let ai_res: Result<String> = if reviewer == "local" {
+        let _ = require_loopback;
+        // F-H01: Local GPU review is explicitly advertised as local — ALWAYS enforce strict
+        // loopback-only inference so private repository diffs NEVER leave the machine to a remote HTTPS primary!
         let msgs = vec![
             json!({"role": "system", "content": "Responda apenas JSON estrito em português natural e objetivo."}),
             json!({"role": "user", "content": prompt}),
         ];
-        if require_loopback {
-            engine
-                .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 450)
-                .await
-                .map(|r| r.content)
-        } else {
-            engine
-                .chat(&cfg.local_engine, &msgs, None, 0.15, 450)
-                .await
-                .map(|r| r.content)
-        }
+        engine
+            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 450)
+            .await
+            .map(|r| r.content)
     } else {
         providers::run_readonly_review_cli(cfg, reviewer, &prompt, None, 75).await
     };
@@ -3828,5 +3824,43 @@ mod tests {
         let (_, rs_unv) = enrich_diff_with_out_of_hunk_secret_decls(tmp_rs.to_str().unwrap(), rs_hunk, false);
         let _ = std::fs::remove_dir_all(&tmp_rs);
         assert!(!rs_unv, "Rust &'static lifetime above hunk must not trigger false unverified context");
+    }
+
+    #[tokio::test]
+    async fn f_h01_local_review_never_dispatches_to_remote_https_primary() {
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.mode = "external".into();
+        cfg.local_engine.endpoint = "https://remote-gateway.example/v1".into();
+        cfg.local_engine.model = "remote-reviewer".into();
+        let engine = LocalEngineManager::new_for_test(&cfg.local_engine, Some(16_384), None);
+
+        // Ordinary proprietary diff with NO detected secrets and `require_loopback = false` (UI default):
+        let vote = run_single_peer_vote(
+            &cfg,
+            &engine,
+            "local",
+            "ProprietaryApp",
+            "src/pricing.rs | 2 +-",
+            "diff --git a/src/pricing.rs b/src/pricing.rs\n@@ -1 +1 @@\n-fn margin() -> f64 { 0.25 }\n+fn margin() -> f64 { 0.42 }\n",
+            100,
+            1,
+            1,
+            &[],
+            false,
+        )
+        .await;
+        assert_eq!(vote.verdict, "incomplete");
+        let err_msg = vote.error.unwrap_or_default();
+        assert!(
+            err_msg.to_ascii_lowercase().contains("loopback")
+                || err_msg.contains("--local-only")
+                || err_msg.contains("remoto"),
+            "F-H01: Local GPU review MUST fail closed against remote HTTPS primary even without secret markers! got: {err_msg}"
+        );
+        assert_eq!(
+            engine.outbound_request_count(),
+            0,
+            "F-H01: Local GPU review MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
+        );
     }
 }
