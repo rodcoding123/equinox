@@ -74,7 +74,7 @@ equinox doctor            # Verifies GPU/VRAM, Ollama/llama-server, and MCP clie
 Requirements: Rust stable (`edition = "2024"`) and Node.js 24 (matching CI).
 
 ```bash
-git clone https://github.com/outfight-studio/equinox.git
+git clone https://github.com/rodcoding123/equinox.git
 cd equinox
 npm --prefix web ci
 npm --prefix web run build

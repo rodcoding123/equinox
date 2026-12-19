@@ -4221,6 +4221,307 @@ pub fn canonical_repo_key(raw: &str) -> String {
     canonical_repo_key_with_case(raw, ci)
 }
 
+fn is_iso_date_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        return b[..4].iter().all(|c| c.is_ascii_digit())
+            && b[5..7].iter().all(|c| c.is_ascii_digit())
+            && b[8..10].iter().all(|c| c.is_ascii_digit());
+    }
+    if b.len() == 8 {
+        return b.iter().all(|c| c.is_ascii_digit())
+            && (seg.starts_with("19") || seg.starts_with("20"));
+    }
+    false
+}
+
+fn canonical_ai_tool_segment(seg: &str) -> Option<&'static str> {
+    match seg.trim().to_ascii_lowercase().as_str() {
+        "codex" => Some("Codex"),
+        "claude" => Some("Claude"),
+        "antigravity" => Some("Antigravity"),
+        "gemini" => Some("Gemini"),
+        "cursor" => Some("Cursor"),
+        _ => None,
+    }
+}
+
+fn is_generic_subfolder(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "web" | "frontend" | "backend" | "client" | "server" | "app" | "src"
+    )
+}
+
+fn is_skip_ancestor_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return true;
+    }
+    // Skip Windows drive roots like "C:" or "D:"
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return true;
+    }
+    if is_iso_date_segment(trimmed) {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "users"
+            | "home"
+            | "documents"
+            | "desktop"
+            | "downloads"
+            | "dev"
+            | "projects"
+            | "repos"
+            | "code"
+            | "work"
+            | "workspace"
+            | "scratch"
+            | "tmp"
+            | "temp"
+            | "ai-storage"
+            | "outfight"
+    )
+}
+
+/// Returns true when a raw project label is empty, overly short/cryptic (e.g. "v"),
+/// an ISO date, a temporary smoke folder, or a generic container directory name.
+pub fn is_cryptic_or_generic_project_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() <= 2 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "global"
+            | "sessões gerais"
+            | "sessoes gerais"
+            | "general sessions"
+            | "web"
+            | "frontend"
+            | "backend"
+            | "client"
+            | "server"
+            | "app"
+            | "src"
+            | "work"
+            | "workspace"
+            | "repo"
+            | "project"
+            | "tmp"
+            | "temp"
+            | "scratch"
+            | "test"
+            | "tests"
+            | "dev"
+            | "code"
+            | "main"
+            | "master"
+            | "dist"
+            | "build"
+            | "out"
+            | "outputs"
+            | "new"
+    ) {
+        return true;
+    }
+    if is_iso_date_segment(trimmed) {
+        return true;
+    }
+    lower.starts_with("eq_smoke_") || lower.starts_with("tmp_") || lower.starts_with("temp_")
+}
+
+fn parse_toml_name_value(content: &str, section: Option<&str>) -> Option<String> {
+    let mut in_section = section.is_none();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if let Some(target) = section {
+                in_section = line.eq_ignore_ascii_case(target);
+            } else {
+                in_section = false;
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim_start();
+            if let Some(val_part) = rest.strip_prefix('=') {
+                let val_part = val_part.trim();
+                let quote = val_part.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &val_part[1..];
+                    let end = inner.find(quote)?;
+                    let candidate = inner[..end].trim();
+                    if !candidate.is_empty() {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn manifest_project_name(dir: &Path) -> Option<String> {
+    // 1. Cargo.toml ([package] name = "...")
+    if let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+        if let Some(name) = parse_toml_name_value(&text, Some("[package]")) {
+            if !is_cryptic_or_generic_project_name(&name) {
+                return Some(name);
+            }
+        }
+    }
+    // 2. package.json ("name": "...", stripping @scope/)
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(raw) = val.get("name").and_then(|v| v.as_str()) {
+                let stripped = raw
+                    .trim()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(raw.trim())
+                    .trim();
+                if !is_cryptic_or_generic_project_name(stripped) {
+                    return Some(stripped.to_string());
+                }
+            }
+        }
+    }
+    // 3. pyproject.toml (name = "..." under [project] or [tool.poetry])
+    if let Ok(text) = std::fs::read_to_string(dir.join("pyproject.toml")) {
+        for sec in ["[project]", "[tool.poetry]"] {
+            if let Some(name) = parse_toml_name_value(&text, Some(sec)) {
+                if !is_cryptic_or_generic_project_name(&name) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    // 4. project.godot (config/name="...")
+    if let Ok(text) = std::fs::read_to_string(dir.join("project.godot")) {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("config/name=") {
+                let trimmed = rest.trim().trim_matches('"').trim();
+                if !is_cryptic_or_generic_project_name(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    // 5. .git/config (url = .../<repo>(.git)?)
+    if let Ok(text) = std::fs::read_to_string(dir.join(".git").join("config")) {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("url") {
+                let rest = rest.trim_start();
+                if let Some(url) = rest.strip_prefix('=') {
+                    let u = url.trim().trim_end_matches('/').trim_end_matches(".git");
+                    if let Some(repo) = u.rsplit(['/', ':']).next() {
+                        let repo = repo.trim();
+                        if !is_cryptic_or_generic_project_name(repo) {
+                            return Some(repo.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a human-readable project label from a raw name and optional repo path.
+/// Avoids cryptic single-letter labels (e.g. "v"), generic subfolder names ("web"),
+/// and smoke-test directory hashes while performing only O(1) manifest lookups.
+pub fn human_project_name(raw: &str, repo_path: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !is_cryptic_or_generic_project_name(trimmed) {
+        return trimmed.to_string();
+    }
+
+    if let Some(rp) = repo_path {
+        let cleaned_rp = rp.trim().trim_end_matches(['/', '\\']);
+        let parts: Vec<&str> = cleaned_rp
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if let Some(&leaf) = parts.last() {
+            if leaf.to_ascii_lowercase().starts_with("eq_smoke_") {
+                return "Scratch · Smoke test".to_string();
+            }
+
+            if !is_generic_subfolder(leaf) {
+                let p = Path::new(rp);
+                if p.is_dir() {
+                    if let Some(found) = manifest_project_name(p) {
+                        return found;
+                    }
+                }
+            }
+
+            // Date-bucketed AI workspace pattern: [..., tool, YYYY-MM-DD, leaf]
+            if parts.len() >= 3 {
+                let date_seg = parts[parts.len() - 2];
+                let tool_seg = parts[parts.len() - 3];
+                if is_iso_date_segment(date_seg) {
+                    if let Some(tool) = canonical_ai_tool_segment(tool_seg) {
+                        return format!("{tool} · {date_seg} ({leaf})");
+                    }
+                }
+            }
+
+            // Walk backwards through ancestors skipping OS/root/generic container names
+            // and the username immediately after Users/home.
+            let mut ancestor: Option<&str> = None;
+            for idx in (0..parts.len().saturating_sub(1)).rev() {
+                let seg = parts[idx];
+                if idx > 0 {
+                    let prev = parts[idx - 1].to_ascii_lowercase();
+                    if prev == "users" || prev == "home" {
+                        continue;
+                    }
+                }
+                if is_skip_ancestor_segment(seg) {
+                    continue;
+                }
+                ancestor = Some(seg);
+                break;
+            }
+
+            if let Some(anc) = ancestor {
+                if is_generic_subfolder(leaf) {
+                    return anc.to_string();
+                }
+                if leaf.chars().count() <= 2 {
+                    return format!("{anc} ({leaf})");
+                }
+                if !is_cryptic_or_generic_project_name(leaf) {
+                    return leaf.to_string();
+                }
+                return anc.to_string();
+            }
+
+            if !is_cryptic_or_generic_project_name(leaf) {
+                return leaf.to_string();
+            }
+        }
+    }
+
+    "Sessões gerais".to_string()
+}
+
 /// M20-03 + M21-02 + L22-01: Authoritative Git porcelain v1 XY status code validator matching the
 /// documented `git-status(1)` Short Format table (exactly 36 valid combinations, 65,500 rejected).
 pub(crate) fn is_valid_porcelain_v1_xy(x: u8, y: u8) -> bool {
@@ -5912,5 +6213,33 @@ mod tests {
         assert_eq!(parsed_recs[1].speculative_method.as_deref(), Some("MTP"));
         assert!(parsed_recs[1].is_moe);
         assert_eq!(parsed_recs[1].residency_tag.as_deref(), Some("Streamed"));
+    }
+
+    #[test]
+    fn test_human_project_name_cases() {
+        assert_eq!(
+            human_project_name("v", Some(r"C:\Users\Alice\Documents\Codex\2026-12-18\v")),
+            "Codex · 2026-12-18 (v)"
+        );
+        assert_eq!(
+            human_project_name(
+                "eq_smoke_20261219_154016",
+                Some(r"D:\Dev\ai-storage\scratch\eq_smoke_20261219_154016")
+            ),
+            "Scratch · Smoke test"
+        );
+        assert_eq!(
+            human_project_name("web", Some(r"D:\Dev\outfight\Equinox\web")),
+            "Equinox"
+        );
+        assert_eq!(
+            human_project_name("Hearthbar", Some("D:/Dev/games/Hearthbar")),
+            "Hearthbar"
+        );
+        assert_eq!(human_project_name("", None), "Sessões gerais");
+        assert_eq!(
+            human_project_name("x", Some(r"C:\Users\Alice\Projects\MyApp\x")),
+            "MyApp (x)"
+        );
     }
 }

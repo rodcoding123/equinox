@@ -1349,7 +1349,7 @@ export function NowView({
                     }
                   }}
                 >
-                  <div className="eq-matrix-proj">
+                  <div className="eq-matrix-proj" title={p.repo_path || projName}>
                     <div className="eq-matrix-proj-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span>{projName}</span>
                       {p.coordinated_by_equinox && !p.has_collision && (

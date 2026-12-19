@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 description = "Universal lean AI orchestration hub & local Harness² offload daemon (Claude/Codex/Gemini <-> Local LLM)"
 homepage = "https://equinox.outfight.studio"
-repository = "https://github.com/outfight-studio/equinox"
+repository = "https://github.com/rodcoding123/equinox"
 keywords = ["ai", "mcp", "orchestration", "local-llm", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 

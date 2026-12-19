@@ -225,7 +225,7 @@
       note: 'Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, immutable .equinox.orig.bak backups.',
     },
     source: {
-      cmd: 'git clone https://github.com/outfight-studio/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard',
+      cmd: 'git clone https://github.com/rodcoding123/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard',
       btn: 'Copy Command',
       note: '100% MIT source compile followed by a read-only dry-run preview (`equinox onboard`). Run `--apply` only after inspecting the planned edits.',
     },

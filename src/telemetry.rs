@@ -1989,19 +1989,9 @@ fn infer_repo_from_text(line: &str) -> Option<String> {
 
 fn infer_project_name(repo_path: Option<&str>, fallback_slug: Option<&str>) -> String {
     if let Some(rp) = repo_path {
-        let p = Path::new(rp);
-        let name = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        if name.eq_ignore_ascii_case("web") || name.eq_ignore_ascii_case("frontend") {
-            if let Some(parent_name) = p.parent().and_then(|pp| pp.file_name()).and_then(|s| s.to_str()) {
-                return parent_name.to_string();
-            }
-        }
-        if !name.is_empty() && name != "." {
-            return name;
+        let label = crate::config::human_project_name("", Some(rp));
+        if label != "Sessões gerais" {
+            return label;
         }
     }
     if let Some(slug) = fallback_slug {

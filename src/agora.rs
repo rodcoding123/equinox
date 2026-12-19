@@ -518,32 +518,48 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
         .collect();
 
         let headline_en = {
-            let proj_en = if b.display_name == "Sessões gerais" {
-                "General sessions"
-            } else {
-                b.display_name.as_str()
-            };
             if b.has_collision {
-                format!("Concurrent edits active on {proj_en}")
+                "Concurrent edits active".to_string()
             } else if has_unresolved_review {
-                format!("Pending adversarial review on {proj_en}")
+                "Pending adversarial review".to_string()
             } else if b.sessions.iter().any(|s| s.state == "needs_attention") {
-                format!("Waiting for your input on {proj_en}")
+                "Waiting for your input".to_string()
             } else if is_working {
-                let active_n = b.sessions.iter().filter(|s| s.state == "working").count().max(1);
-                if active_n == 1 {
-                    format!("1 AI actively working on {proj_en}")
+                let working_sessions: Vec<&AttentionAgentItem> =
+                    b.sessions.iter().filter(|s| s.state == "working").collect();
+                let active_n = working_sessions.len().max(1);
+                let clean_active_title = working_sessions
+                    .first()
+                    .map(|s| s.title.trim())
+                    .filter(|t| !t.is_empty() && !looks_like_raw_prompt(t));
+                if let Some(title) = clean_active_title {
+                    clean_short_line(title, 72)
+                } else if active_n == 1 {
+                    let prov = working_sessions
+                        .first()
+                        .map(|s| provider_label(&s.provider))
+                        .unwrap_or("AI");
+                    format!("{prov} working")
                 } else {
-                    format!("{active_n} AIs working in parallel on {proj_en}")
+                    format!("{active_n} AIs working in parallel")
                 }
             } else if has_handoff {
-                format!("Handoff ready to resume on {proj_en}")
+                "Handoff ready to resume".to_string()
             } else if !b.deliveries.is_empty() {
                 let d_n = b.deliveries.len();
-                format!(
-                    "{d_n} recent local GPU {} on {proj_en}",
-                    if d_n == 1 { "delivery" } else { "deliveries" }
-                )
+                let first_meaningful = b
+                    .deliveries
+                    .first()
+                    .map(|w| w.title.trim())
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("Offloaded Task"));
+                if let Some(title) = first_meaningful {
+                    clean_short_line(title, 72)
+                } else {
+                    format!(
+                        "{d_n} recent local GPU {}",
+                        if d_n == 1 { "delivery" } else { "deliveries" }
+                    )
+                }
             } else {
                 let s_n = b.sessions.len().max(1);
                 format!(
@@ -896,18 +912,7 @@ pub async fn summarize_agora_with_gpu(
 }
 
 fn normalize_project_name(raw: &str, repo: Option<&str>) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
-        if let Some(r) = repo {
-            if let Some(base) = std::path::Path::new(r).file_name().and_then(|s| s.to_str()) {
-                if !base.is_empty() && !base.eq_ignore_ascii_case("web") {
-                    return base.to_string();
-                }
-            }
-        }
-        return "Sessões gerais".to_string();
-    }
-    trimmed.to_string()
+    crate::config::human_project_name(raw, repo)
 }
 
 fn build_raw_project_context(
