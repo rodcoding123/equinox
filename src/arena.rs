@@ -5737,6 +5737,21 @@ mod tests {
                     conflicting_trimmed_task_ids(&same_id_clash).contains("t1"),
                     "C21-M01: Conflicting titles under same canonical task_id MUST be flagged!"
                 );
+
+                // C21-L02: Separate `personal` row keeps sticky `local_only` through delete & recreate.
+                let mut p_orig = mk_task("c21_personal_keep", "personal", "user");
+                p_orig.local_only = true;
+                let saved_p = db.replace_personal_arena_tasks(&[p_orig]).unwrap();
+                assert_eq!(saved_p.len(), 1);
+                assert!(saved_p[0].local_only);
+                let mut p_recreated = mk_task("c21_personal_keep", "personal", "user");
+                p_recreated.local_only = false;
+                let saved_p2 = db.replace_personal_arena_tasks(&[p_recreated]).unwrap();
+                assert_eq!(saved_p2.len(), 1);
+                assert!(
+                    saved_p2[0].local_only,
+                    "C21-L02: Recreated personal task MUST retain sticky local_only=true across replace!"
+                );
             }
 
             drop(db);

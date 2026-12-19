@@ -935,13 +935,16 @@ impl LocalEngineManager {
     ) -> Self {
         // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
         // destination can NEVER redirect inference prompts or source code to an unconsented host!
+        // R5-MAG (wo_e720ca6808): Allow up to 125s on HTTP transport so Magnitude's ~65s CUDA
+        // cold-load (and `worker.rs`'s 110s step-1 cap) are NEVER silently aborted at 48s!
+        // Callers with tighter budgets still enforce stricter `tokio::time::timeout`.
         let client = Client::builder()
-            .timeout(Duration::from_secs(48))
+            .timeout(Duration::from_secs(125))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(48))
+            .timeout(Duration::from_secs(125))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -4090,10 +4093,16 @@ impl LocalEngineManager {
             }
         }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("Failed calling local LLM ({model}) at {url}"))?;
+        let resp = req.send().await.map_err(|e| {
+            let reason = if e.is_timeout() {
+                "HTTP timeout (modelo ainda carregando ou sobrecarregado)"
+            } else if e.is_connect() {
+                "conexão recusada"
+            } else {
+                "erro de transporte"
+            };
+            anyhow!("Failed calling local LLM ({model}) at {url} — {reason}: {e}")
+        })?;
         let status = resp.status();
         // H-07: Reject HTTP redirects UNCONDITIONALLY on BOTH local AND remote inference so a
         // consented HTTPS server can NEVER bounce prompts/source code to another host via 307/308!
