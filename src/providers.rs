@@ -68,6 +68,38 @@ async fn probe_cli_version(bin: &PathBuf) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+// agy 1.6 parses the token following -p as a required prompt. Stream a single
+// JSON-encoded user event instead, keeping long/private prompts out of argv.
+fn agy_args(accept_edits: bool) -> Vec<&'static str> {
+    let mut args = vec!["--input-format", "stream-json", "--output-format", "stream-json"];
+    if accept_edits {
+        args.extend(["--mode", "accept-edits"]);
+    }
+    args
+}
+
+fn agy_input(prompt: &str) -> String {
+    let event = json!({"event":"user","message":{"content":prompt}});
+    format!("{event}\n")
+}
+
+fn agy_response(stream: &str) -> Result<String> {
+    let mut response = None;
+    for line in stream.lines().filter(|s| !s.trim().is_empty()) {
+        let evt: serde_json::Value = serde_json::from_str(line).context("JSONL inválido do Antigravity")?;
+        if evt["event"] != "result" {
+            continue;
+        }
+        let result = &evt["result"];
+        if response.is_some() || result["status"] != "SUCCESS" {
+            return Err(anyhow!("Resultado ambíguo ou falha do Antigravity"));
+        }
+        response = Some(result["response"].as_str().filter(|s| !s.trim().is_empty())
+            .context("Resposta vazia do Antigravity")?.to_owned());
+    }
+    response.context("Antigravity não confirmou o fim do turno")
+}
+
 /// Builds CLI arguments for `run_subscription_cli` WITHOUT embedding the prompt on the command line
 /// (the prompt is ALWAYS piped over `stdin` so Windows `cmd.exe`'s 8,191-char limit is never hit!).
 fn build_subscription_cli_args(
@@ -104,7 +136,7 @@ fn build_subscription_cli_args(
         }
         "gemini" => {
             if is_agy {
-                Ok(vec!["-p".into(), "--mode".into(), "accept-edits".into()])
+                Ok(agy_args(true).into_iter().map(String::from).collect())
             } else {
                 Ok(vec!["-p".into(), String::new()])
             }
@@ -165,7 +197,8 @@ pub async fn run_subscription_cli(
         cmd.current_dir(canon);
     }
 
-    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, prompt, 360)
+    let input = is_agy.then(|| agy_input(prompt));
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, input.as_deref().unwrap_or(prompt), 360)
         .await
         .map_err(|e| anyhow!("Provider `{provider}` falhou: {e}"))?;
 
@@ -176,6 +209,9 @@ pub async fn run_subscription_cli(
         ));
     }
 
+    if is_agy {
+        return agy_response(&stdout);
+    }
     Ok(if !stdout.is_empty() { stdout } else { stderr })
 }
 
@@ -1180,7 +1216,7 @@ async fn run_gemini_arena_prompt(
         ));
     };
 
-    let mut args = if is_agy { vec!["-p"] } else { vec!["-p", ""] };
+    let mut args = if is_agy { agy_args(false) } else { vec!["-p", ""] };
     if !model.is_empty() && model != "default" {
         args.push(if is_agy { "--model" } else { "-m" });
         args.push(model);
@@ -1195,15 +1231,17 @@ async fn run_gemini_arena_prompt(
     let t0 = Instant::now();
     let mut cmd = build_os_command(&bin_path, &args);
     cmd.current_dir(&sandbox_dir);
-    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &full_prompt, 110).await?;
+    let input = if is_agy { agy_input(&full_prompt) } else { full_prompt.clone() };
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &input, 110).await?;
     let wall_ms = t0.elapsed().as_millis().max(1) as u64;
-    if !ok && stdout.is_empty() {
+    if !ok && (is_agy || stdout.is_empty()) {
         return Err(anyhow!(
             "Antigravity/Gemini CLI falhou: {}",
             stderr.chars().take(240).collect::<String>()
         ));
     }
 
+    let stdout = if is_agy { agy_response(&stdout)? } else { stdout };
     let input_tokens = (full_prompt.len() as u64 / 4).max(1);
     let output_tokens = (stdout.len() as u64 / 4).max(1);
     let is_flash = model.to_ascii_lowercase().contains("flash") || model.to_ascii_lowercase().contains("hydrogen");
@@ -1240,6 +1278,7 @@ impl std::fmt::Display for PreLaunchError {
 impl std::error::Error for PreLaunchError {}
 
 pub struct LaunchedAutonomousProcess {
+    agy_stream: bool,
     provider: String,
     child: tokio::process::Child,
     prompt: String,
@@ -1284,6 +1323,7 @@ pub fn launch_autonomous_provider_process(
             })?;
             Ok(LaunchedAutonomousProcess {
                 provider: "claude".into(),
+                agy_stream: false,
                 child,
                 prompt: prompt.to_string(),
                 out_tmp: None,
@@ -1341,6 +1381,7 @@ pub fn launch_autonomous_provider_process(
             })?;
             Ok(LaunchedAutonomousProcess {
                 provider: "codex".into(),
+                agy_stream: false,
                 child,
                 prompt: prompt.to_string(),
                 out_tmp: Some(out_tmp),
@@ -1358,7 +1399,7 @@ pub fn launch_autonomous_provider_process(
                 )));
             };
             let mut args = if is_agy {
-                vec!["-p", "--mode", "accept-edits"]
+                agy_args(true)
             } else {
                 vec!["-p", ""]
             };
@@ -1379,8 +1420,9 @@ pub fn launch_autonomous_provider_process(
             })?;
             Ok(LaunchedAutonomousProcess {
                 provider: "gemini".into(),
+                agy_stream: is_agy,
                 child,
-                prompt: prompt.to_string(),
+                prompt: if is_agy { agy_input(prompt) } else { prompt.to_string() },
                 out_tmp: None,
                 model_clean: String::new(),
             })
@@ -1538,6 +1580,12 @@ pub async fn finish_autonomous_provider_process(
         None
     };
 
+    if proc.agy_stream {
+        if !ok || stdin_err.is_some() {
+            return Err(anyhow!("Falha de transporte AGY (exit={exit_code:?}): {}", stderr.chars().take(240).collect::<String>()));
+        }
+        return Ok((agy_response(&stdout)?, None));
+    }
     classify_autonomous_cli_outcome(
         &proc.provider,
         ok,
@@ -1713,6 +1761,28 @@ mod tests {
         let agy_args = build_subscription_cli_args("gemini", true, None).unwrap();
         assert!(agy_args.contains(&"--mode".to_string()));
         assert!(agy_args.contains(&"accept-edits".to_string()));
+        assert!(!agy_args.contains(&"-p".to_string()));
+        assert_eq!(&agy_args[..4], &["--input-format", "stream-json", "--output-format", "stream-json"]);
+        assert_eq!(build_subscription_cli_args("gemini", false, None).unwrap(), ["-p", ""]);
+    }
+
+    #[test]
+    fn agy_single_turn_preserves_stdin_and_only_accepts_one_complete_result() {
+        let prompt = format!("Olá \"dev\"\n{}", "x".repeat(10_000));
+        let payload = agy_input(&prompt);
+        assert!(payload.ends_with('\n'));
+        assert_eq!(payload.lines().count(), 1);
+        let event: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(event["event"], "user");
+        assert_eq!(event["message"]["content"], prompt);
+        let valid = r#"{"event":"result","result":{"status":"SUCCESS","response":"teste"}} "#;
+        let init = r#"{"event":"init"}"#;
+        assert_eq!(agy_response(&format!("{init}\r\n{valid}\n")).unwrap(), "teste");
+        for bad in [init, "", "not json", r#"{"event":"result","result":{"status":"ERROR","response":"parcial"}}"#,
+                    r#"{"event":"result","result":{"status":"SUCCESS","response":" "}}"#] {
+            assert!(agy_response(bad).is_err());
+        }
+        assert!(agy_response(&format!("{valid}\n{valid}")).is_err());
     }
 
     #[test]
