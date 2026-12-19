@@ -267,6 +267,29 @@ fn compute_gpu_idle_mins(db: &Db) -> u64 {
     }
 }
 
+/// Resolves a human-friendly display label for Economia Ativa whispers/subjects
+/// so raw Hugging Face URIs (`hf:owner/repo/shard.gguf`) never leak into agent prompts.
+pub fn format_offer_model_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(lbl) = crate::config::resolve_magnitude_model_label(trimmed) {
+        return lbl;
+    }
+    if let Some(rest) = trimmed.strip_prefix("hf:") {
+        let mut parts = rest.split('/');
+        let _owner = parts.next();
+        if let Some(repo) = parts.next() {
+            let clean = repo
+                .trim_end_matches("-GGUF")
+                .trim_end_matches("-gguf")
+                .replace("-GSQ-RCO", "");
+            if !clean.is_empty() {
+                return clean.replacen('-', " ", 1);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn provider_label(p: &str) -> &'static str {
     match p {
         "claude" => "Claude",
@@ -412,6 +435,7 @@ pub async fn run_patrol_once(
     } else {
         cfg.local_engine.model.clone()
     };
+    let display_model = format_offer_model_label(&model_name);
     let vram_free_gb = env
         .vram_total_gb
         .zip(env.vram_used_gb)
@@ -438,7 +462,7 @@ pub async fn run_patrol_once(
         };
 
         let whisper_pt = format!(
-            "[Equinox Economia Ativa — GPU Livre] Sua GPU local (`{model_name}`, {vram_free_gb:.1} GB VRAM livre, fila 0 há {idle_str}) está pedindo trabalho enquanto você atua em `{}`{dirty_hint}. Perfil **{}** liberado (até {} arq / ≤{} linhas): delegue 1 fatia agora via `equinox_offload_task(wait=true)` (testes unitários, mocks, i18n, helpers ou refactor focado) ou use `equinox_compress_context` em arquivos grandes para poupar sua cota semanal!",
+            "[Equinox Economia Ativa — GPU Livre] Sua GPU local (`{display_model}`, {vram_free_gb:.1} GB VRAM livre, fila 0 há {idle_str}) está pedindo trabalho enquanto você atua em `{}`{dirty_hint}. Perfil **{}** liberado (até {} arq / ≤{} linhas): delegue 1 fatia agora via `equinox_offload_task(wait=true)` (testes unitários, mocks, i18n, helpers ou refactor focado) ou use `equinox_compress_context` em arquivos grandes para poupar sua cota semanal!",
             target.project,
             allow.spec.code,
             allow.spec.max_files,
@@ -451,7 +475,7 @@ pub async fn run_patrol_once(
             project: target.project.clone(),
             repo_path: target.repo_path.clone(),
             dirty_files: target.dirty_files,
-            gpu_model: model_name.clone(),
+            gpu_model: display_model.clone(),
             vram_free_gb,
             gpu_idle_mins: idle_mins,
             level_code: allow.spec.code.clone(),
@@ -496,7 +520,7 @@ pub async fn run_patrol_once(
                     from_provider: "local_gpu".into(),
                     to_provider: target.provider.clone(),
                     project: target.project.clone(),
-                    subject: format!("GPU Local livre ({model_name}) pedindo 1 fatia {}", allow.spec.code),
+                    subject: format!("GPU Local livre ({display_model}) pedindo 1 fatia {}", allow.spec.code),
                     body: whisper_pt.clone(),
                     thread_id: msg_id,
                     kind: crate::db::AgentMessageKind::Note,
@@ -510,11 +534,16 @@ pub async fn run_patrol_once(
 
     if !disk_offers.is_empty() {
         persist_offers_to_disk(&disk_offers);
+        if force_manual {
+            for offer in &disk_offers {
+                let _ = std::fs::remove_file(whisper_marker_path(&offer.provider));
+            }
+        }
     }
 
     if !solicited_labels.is_empty() {
         solicited_labels.sort();
-        let line = format!("Pediu trabalho p/ {} ({})", solicited_labels.join(", "), model_name);
+        let line = format!("Pediu trabalho p/ {} ({})", solicited_labels.join(", "), display_model);
         {
             let mut g = state().lock().unwrap();
             g.last_solicitation_pt = Some(line.clone());
@@ -1387,5 +1416,14 @@ mod tests {
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_offer_model_label_shortens_hf_uri() {
+        let raw = "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf";
+        let label = format_offer_model_label(raw);
+        assert!(!label.starts_with("hf:"), "expected readable label without hf: prefix, got {label}");
+        assert!(label.contains("Qwen4"), "expected model family name in {label}");
+        assert_eq!(format_offer_model_label("qwen3.5:9b"), "qwen3.5:9b");
     }
 }

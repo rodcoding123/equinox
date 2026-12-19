@@ -9,6 +9,7 @@ use sysinfo::System;
 const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
 const SMALL_EDIT_MAX_LINES_MAXIMUM: usize = 8;
 const SMALL_EDIT_MAX_LINES_BALANCED_TEST: usize = 10;
+const SMALL_EDIT_MAX_LINES_BALANCED_CODE: usize = 25;
 const SMALL_CREATE_MAX_LINES_BALANCED: usize = 35;
 const FAILED_WO_COOLDOWN_SECS: i64 = 600;
 const SMART_HINT_COOLDOWN_SECS: i64 = 180;
@@ -100,6 +101,9 @@ pub fn run_hook_cli(event: &str, provider_raw: &str) -> i32 {
 
     match event.trim().to_ascii_lowercase().as_str() {
         "pre-tool" | "pretooluse" | "pre_tool_use" => handle_pre_tool(&cfg, &provider, &payload),
+        "pre-invocation" | "preinvocation" | "pre_invocation" => {
+            handle_pre_invocation(&cfg, &provider, &payload)
+        }
         "session-start" | "sessionstart" | "session_start" => {
             handle_session_start(&cfg, &provider)
         }
@@ -108,6 +112,33 @@ pub fn run_hook_cli(event: &str, provider_raw: &str) -> i32 {
         }
         _ => emit_allow(&provider, event),
     }
+}
+
+/// Builds strict protojson output for Antigravity `PreInvocation` (no unknown top-level keys!).
+pub fn build_pre_invocation_output(provider: &HookProvider, msg: Option<&str>) -> Value {
+    if matches!(provider, HookProvider::Gemini) {
+        if let Some(text) = msg.map(str::trim).filter(|s| !s.is_empty()) {
+            return json!({
+                "injectSteps": [
+                    { "systemMessage": { "systemMessage": text } }
+                ]
+            });
+        }
+    }
+    json!({})
+}
+
+/// Fast (<1ms, disk-only) `PreInvocation` handler delivering urgent inbox and Economia Ativa whispers
+/// directly into Antigravity's model context without discarding them in `PreToolUse`.
+fn handle_pre_invocation(cfg: &EquinoxConfig, provider: &HookProvider, _payload: &Value) -> i32 {
+    if !cfg.routing.enforce_hooks {
+        println!("{{}}");
+        return 0;
+    }
+    let msg = crate::master_relay::pop_urgent_inbox_whisper(provider.id())
+        .or_else(|| crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()));
+    println!("{}", build_pre_invocation_output(provider, msg.as_deref()));
+    0
 }
 
 fn read_stdin_capped(limit: usize) -> String {
@@ -161,18 +192,21 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
 
     let inspection = parse_tool_inspection(provider, payload);
     if !inspection.is_edit_tool {
-        // 0) Highest priority (<0.2ms): Active Inbox mid-turn injection when a sibling AI (Codex/Claude/Gemini) sent an unread mission or file lock!
-        if let Some(urgent) = crate::master_relay::pop_urgent_inbox_whisper(provider.id()) {
-            return emit_allow_with_whisper(provider, &urgent);
-        }
-        // 1) Contextual non-blocking local-GPU hint on Claude Read (large files >450L) or paid Agent spawns
-        if let Some(hint) = maybe_pop_smart_tool_whisper(cfg, provider, payload) {
-            return emit_allow_with_whisper(provider, &hint);
-        }
-        // 2) Non-blocking Economia Ativa whisper: when local GPU is idle while Claude/Codex are
-        // actively reading/running commands, gently ask for 1 offload slice (rate-limited <=1x/cooldown).
-        if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
-            return emit_allow_with_whisper(provider, &whisper);
+        // Antigravity delivers whispers strictly via `PreInvocation`; never consume/discard them here.
+        if !matches!(provider, HookProvider::Gemini) {
+            // 0) Highest priority (<0.2ms): Active Inbox mid-turn injection when a sibling AI (Codex/Claude/Gemini) sent an unread mission or file lock!
+            if let Some(urgent) = crate::master_relay::pop_urgent_inbox_whisper(provider.id()) {
+                return emit_allow_with_whisper(provider, &urgent);
+            }
+            // 1) Contextual non-blocking local-GPU hint on Claude Read (large files >450L) or paid Agent spawns
+            if let Some(hint) = maybe_pop_smart_tool_whisper(cfg, provider, payload) {
+                return emit_allow_with_whisper(provider, &hint);
+            }
+            // 2) Non-blocking Economia Ativa whisper: when local GPU is idle while Claude/Codex are
+            // actively reading/running commands, gently ask for 1 offload slice (rate-limited <=1x/cooldown).
+            if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
+                return emit_allow_with_whisper(provider, &whisper);
+            }
         }
         return emit_allow(provider, "pre-tool");
     }
@@ -194,8 +228,10 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
                     inspection.changed_lines,
                 );
             }
-            if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
-                return emit_allow_with_whisper(provider, &whisper);
+            if !matches!(provider, HookProvider::Gemini) {
+                if let Some(whisper) = crate::active_economy::pop_hook_whisper_for_provider(cfg, provider.id()) {
+                    return emit_allow_with_whisper(provider, &whisper);
+                }
             }
             emit_allow(provider, "pre-tool")
         }
@@ -653,8 +689,10 @@ pub fn evaluate_pre_tool(
     let should_offload = if mode == "maximum" {
         inspection.changed_lines >= SMALL_EDIT_MAX_LINES_MAXIMUM
     } else {
-        // Balanced mode: enforce on tests (>= 12 lines), large file creations (>= 35 lines), or multi-file batches (>= 3 files & >= 25 lines)
+        // Balanced mode: enforce on tests (>= 10 lines), regular code edits (>= 25 lines within adaptive cap),
+        // large file creations (>= 35 lines), or multi-file batches (>= 3 files & >= 25 lines)
         (any_test_file && inspection.changed_lines >= SMALL_EDIT_MAX_LINES_BALANCED_TEST)
+            || inspection.changed_lines >= SMALL_EDIT_MAX_LINES_BALANCED_CODE
             || (inspection.is_create_or_overwrite
                 && inspection.changed_lines >= SMALL_CREATE_MAX_LINES_BALANCED)
             || (code_targets.len() >= 3 && inspection.changed_lines >= 25)
@@ -1836,6 +1874,72 @@ mod tests {
             probe_coder_endpoint_readiness(&mag_cfg),
             EndpointProbeOutcome::Ready,
             "C13-M10: Magnitude lazy-load with empty `/models` and non-empty model MUST report Ready!"
+        );
+    }
+
+    #[test]
+    fn antigravity_pre_invocation_injects_strict_protojson_and_empty_noop() {
+        let out = build_pre_invocation_output(&HookProvider::Gemini, Some("hello"));
+        let obj = out.as_object().expect("PreInvocation output must be JSON object");
+        assert_eq!(obj.len(), 1, "strict protojson must contain only injectSteps");
+        assert_eq!(out["injectSteps"][0]["systemMessage"]["systemMessage"], "hello");
+
+        assert_eq!(build_pre_invocation_output(&HookProvider::Gemini, None), json!({}));
+        assert_eq!(build_pre_invocation_output(&HookProvider::Gemini, Some("   ")), json!({}));
+        assert_eq!(build_pre_invocation_output(&HookProvider::Claude, Some("hello")), json!({}));
+    }
+
+    #[test]
+    fn balanced_mode_redirects_medium_code_edits_25_lines_while_allowing_20_lines() {
+        let edit_20 = json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "D:/Dev/games/Hearthbar/src/helper.gd",
+                    "Target": "pass",
+                    "Replacement": sample_code(20)
+                }
+            }
+        });
+        let edit_25 = json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "D:/Dev/games/Hearthbar/src/helper.gd",
+                    "Target": "pass",
+                    "Replacement": sample_code(25)
+                }
+            }
+        });
+        let cfg = test_cfg("balanced");
+        assert_eq!(
+            evaluate_pre_tool(
+                &cfg,
+                &HookProvider::Gemini,
+                &parse_tool_inspection(&HookProvider::Gemini, &edit_20),
+                &ready_env(),
+            ),
+            PreToolDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_pre_tool(
+                &cfg,
+                &HookProvider::Gemini,
+                &parse_tool_inspection(&HookProvider::Gemini, &edit_25),
+                &ready_env(),
+            ),
+            PreToolDecision::Deny { .. }
+        ));
+        let mut large_file_env = ready_env();
+        large_file_env.any_large_existing_file = true;
+        assert_eq!(
+            evaluate_pre_tool(
+                &cfg,
+                &HookProvider::Gemini,
+                &parse_tool_inspection(&HookProvider::Gemini, &edit_25),
+                &large_file_env,
+            ),
+            PreToolDecision::Allow
         );
     }
 }

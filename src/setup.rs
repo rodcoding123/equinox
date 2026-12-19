@@ -5222,6 +5222,13 @@ fn sync_gemini_hooks_at(path: &std::path::Path, enabled: bool, exe: &str) -> Res
                         ]
                     }
                 ],
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": format_hook_command(exe, "pre-invocation", "gemini"),
+                        "timeout": 5
+                    }
+                ],
                 "SessionStart": [
                     {
                         "type": "command",
@@ -6332,6 +6339,7 @@ mod tests {
         let g_val: Value = serde_json::from_str(&std::fs::read_to_string(&gemini_path).unwrap()).unwrap();
         assert!(g_val.get("my-custom-hook").is_some());
         assert!(g_val["equinox-offload-guard"]["PreToolUse"][0]["matcher"].as_str().unwrap().contains("write_file|edit_file"));
+        assert!(g_val["equinox-offload-guard"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook pre-invocation --provider gemini"));
         assert!(g_val["equinox-offload-guard"]["SessionStart"].is_array());
         sync_gemini_hooks_at(&gemini_path, false, exe).unwrap();
         let g_off: Value = serde_json::from_str(&std::fs::read_to_string(&gemini_path).unwrap()).unwrap();
