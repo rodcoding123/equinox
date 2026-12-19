@@ -1223,6 +1223,16 @@ pub async fn recommend_catalog(
         force_refresh,
     )
     .await;
+    if is_magnitude_binary_installed() || mag_backend.map(|b| b.online).unwrap_or(false) {
+        let live_mag = config::probe_magnitude_recommendations_cached_async(force_refresh).await;
+        catalog::apply_live_magnitude_recommendations(
+            &mut enriched,
+            &live_mag,
+            &installed_magnitude,
+            cfg.local_engine.coder_model.as_deref(),
+            &catalog_magnitude_ep,
+        );
+    }
     for gem in &mut enriched.hf_gems {
         gem.target_endpoint = Some(catalog_ollama_ep.clone());
     }

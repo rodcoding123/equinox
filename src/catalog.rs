@@ -176,6 +176,15 @@ pub struct ModelRecommendation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_tag: Option<String>,
     pub active: bool,
+    /// R3-MAG: Populated when Magnitude's local hardware probe assessed this exact model on THIS PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_assessed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_tps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1643,6 +1652,10 @@ pub fn recommend_for_hardware_with_endpoint_identity(
                     already_installed: installed,
                     installed_tag,
                     active,
+                    magnitude_assessed: None,
+                    speculative_method: None,
+                    estimated_tps: None,
+                    residency_mode: None,
                 },
             )
         })
@@ -1798,6 +1811,323 @@ mod tests {
         let mag80 = mag_models.iter().find(|m| m.id == "qwen3-next-80b-a3b-magnitude").unwrap();
         assert_eq!(mag80.fit, "tight");
         assert_eq!(mag80.placement, crate::config::ModelPlacement::VramRamNvme);
+    }
+
+    #[test]
+    fn r3_apply_live_magnitude_recommendations_enriches_and_filters() {
+        let hw = crate::config::HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "AMD Ryzen 7 7800X3D".into(),
+            cpu_cores: 16,
+            ram_total_mb: 32_768,
+            ram_available_mb: 20_000,
+            equinox_rss_mb: 120.0,
+            gpu: Some(crate::config::GpuInfo {
+                name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+                vram_total_mb: 16_384,
+                vram_used_mb: 3_384,
+                vram_free_mb: 13_000,
+                utilization_pct: 5,
+            }),
+            recommended_quant: "Q4_K_M".into(),
+            recommended_note: String::new(),
+        };
+        let mut resp = recommend_for_hardware_with_endpoint_identity(
+            &hw,
+            "magnitude",
+            &[],
+            &[],
+            &[],
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.1:10100/inference/v1",
+            false,
+        );
+        let live = vec![
+            crate::config::MagnitudeRecommendedModel {
+                base: "qwen4-35b-a3b".into(),
+                model_id: "hf:ISTA-DASLab/Qwen4-35B-A3B-IQ2_S.gguf".into(),
+                display_name: "Qwen4 35B-A3B".into(),
+                variant_label: "IQ2".into(),
+                meets_target: false,
+                is_moe: true,
+                params_b: Some(35.0),
+                active_b: Some(3.0),
+                intelligence: Some(48),
+                speculative_method: Some("DFlash2".into()),
+                residency_tag: Some("Resident".into()),
+                storage_gb: Some(36.8),
+                required_ram_gb: Some(5.9),
+                estimated_tps: Some(3.6),
+                context_k: 128,
+            },
+            crate::config::MagnitudeRecommendedModel {
+                base: "nemotron-3.5-bolt-e4b".into(),
+                model_id: "hf:nvidia/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf".into(),
+                display_name: "Nemotron 3.5 Bolt E4B".into(),
+                variant_label: "Q4".into(),
+                meets_target: true,
+                is_moe: false,
+                params_b: Some(7.5),
+                active_b: None,
+                intelligence: Some(16),
+                speculative_method: Some("DFlash".into()),
+                residency_tag: Some("Resident".into()),
+                storage_gb: Some(7.9),
+                required_ram_gb: Some(1.9),
+                estimated_tps: Some(13.7),
+                context_k: 64,
+            },
+            crate::config::MagnitudeRecommendedModel {
+                base: "qwen3.8-flash-next".into(),
+                model_id: "hf:ISTA-DASLab/Qwen3.8-Flash-Next-Q2_0.gguf".into(),
+                display_name: "Qwen3.8 Flash Next".into(),
+                variant_label: "Q2".into(),
+                meets_target: false,
+                is_moe: true,
+                params_b: Some(180.0),
+                active_b: Some(6.0),
+                intelligence: Some(53),
+                speculative_method: Some("MTP".into()),
+                residency_tag: Some("Streamed".into()),
+                storage_gb: Some(70.1),
+                required_ram_gb: Some(6.9),
+                estimated_tps: Some(3.5),
+                context_k: 256,
+            },
+            crate::config::MagnitudeRecommendedModel {
+                base: "deepseek-v4.1-flash".into(),
+                model_id: "hf:magnitudedev/DeepSeek-V4.1-Flash.gguf".into(),
+                display_name: "DeepSeek V4.1 Flash".into(),
+                variant_label: "IQ2".into(),
+                meets_target: false,
+                is_moe: true,
+                params_b: Some(552.0),
+                active_b: Some(16.0),
+                intelligence: Some(67),
+                speculative_method: Some("DSpark".into()),
+                residency_tag: Some("Streamed".into()),
+                storage_gb: Some(283.9),
+                required_ram_gb: Some(15.7),
+                estimated_tps: Some(0.24),
+                context_k: 96,
+            },
+        ];
+        apply_live_magnitude_recommendations(
+            &mut resp,
+            &live,
+            &[],
+            None,
+            "http://127.0.0.1:10100/inference/v1",
+        );
+        let q4 = resp.models.iter().find(|m| m.id == "qwen4-35b-a3b-magnitude").unwrap();
+        assert_eq!(q4.magnitude_assessed, Some(true));
+        assert_eq!(q4.speculative_method.as_deref(), Some("DFlash2"));
+        assert_eq!(q4.source_ref, "hf:ISTA-DASLab/Qwen4-35B-A3B-IQ2_S.gguf");
+        let nem = resp.models.iter().find(|m| m.id == "nemotron-3.5-bolt-e4b-magnitude-live").unwrap();
+        assert_eq!(nem.speculative_method.as_deref(), Some("DFlash"));
+        assert_eq!(nem.estimated_tps, Some(13.7));
+        let q38 = resp.models.iter().find(|m| m.id == "qwen3.8-flash-next-magnitude-live").unwrap();
+        assert_eq!(q38.placement, crate::config::ModelPlacement::VramRamNvme);
+        assert_eq!(q38.speculative_method.as_deref(), Some("MTP"));
+        assert!(
+            resp.models.iter().all(|m| !m.id.starts_with("deepseek-v4.1-flash")),
+            "R3-MAG: Impractical 0.24 t/s / 283.9 GB model must be filtered out!"
+        );
+        assert!(resp.active_sources.iter().any(|s| s == "Magnitude Hardware"));
+    }
+}
+
+/// R3-MAG: Merges live hardware-assessed `magnitude models recommend --json` entries into a
+/// `CatalogResponse`, enriching matching curated Magnitude rows with real speculative decoding tags,
+/// estimated tok/s & pullable IDs, and appending up to 4 practical PC-verified models.
+pub fn apply_live_magnitude_recommendations(
+    resp: &mut CatalogResponse,
+    live: &[crate::config::MagnitudeRecommendedModel],
+    installed_magnitude: &[String],
+    active_coder_model: Option<&str>,
+    catalog_magnitude_ep: &str,
+) {
+    if live.is_empty() {
+        return;
+    }
+    let mut matched_bases = std::collections::HashSet::new();
+    for item in live {
+        let base_l = item.base.trim().to_ascii_lowercase();
+        let mut matched_any = false;
+        for m in resp.models.iter_mut().filter(|m| m.install_method == "magnitude") {
+            let id_match = m.source_ref.eq_ignore_ascii_case(&item.model_id);
+            let base_match = m.id.to_ascii_lowercase() == format!("{base_l}-magnitude")
+                || m.source_ref.to_ascii_lowercase() == base_l;
+            if id_match || base_match {
+                matched_any = true;
+                m.magnitude_assessed = Some(true);
+                m.speculative_method = item.speculative_method.clone();
+                m.estimated_tps = item.estimated_tps;
+                m.residency_mode = item.residency_tag.clone();
+                m.source_ref = item.model_id.clone();
+                if let Some(tps) = item.estimated_tps {
+                    let suffix = item
+                        .speculative_method
+                        .as_deref()
+                        .or(item.residency_tag.as_deref())
+                        .unwrap_or("Magnitude");
+                    m.speed_hint = format!("~{tps:.1} tok/s est. ({suffix})");
+                }
+                if item.residency_tag.as_deref() == Some("Streamed") {
+                    m.placement = crate::config::ModelPlacement::VramRamNvme;
+                    m.fit_label = "VRAM + RAM + NVMe".to_string();
+                }
+            }
+        }
+        if matched_any {
+            matched_bases.insert(base_l);
+        }
+    }
+
+    let mut candidates: Vec<&crate::config::MagnitudeRecommendedModel> = live
+        .iter()
+        .filter(|it| !matched_bases.contains(&it.base.trim().to_ascii_lowercase()))
+        .filter(|it| it.estimated_tps.unwrap_or(0.0) >= 1.5 && it.storage_gb.unwrap_or(0.0) <= 80.0)
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.meets_target
+            .cmp(&a.meets_target)
+            .then_with(|| b.intelligence.unwrap_or(0).cmp(&a.intelligence.unwrap_or(0)))
+            .then_with(|| {
+                b.estimated_tps
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.estimated_tps.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    for item in candidates.into_iter().take(4) {
+        let is_streamed = item.residency_tag.as_deref() == Some("Streamed");
+        let placement = if is_streamed {
+            crate::config::ModelPlacement::VramRamNvme
+        } else {
+            crate::config::ModelPlacement::VramRam
+        };
+        let params_label = match (item.is_moe, item.params_b, item.active_b) {
+            (true, Some(p), Some(a)) => format!("{p:.0}B ({a:.0}B ativos)"),
+            (_, Some(p), _) => format!("{p:.1}B"),
+            _ => "Magnitude".to_string(),
+        };
+        let arch = if item.is_moe {
+            if is_streamed {
+                "Sparse MoE Streamed (VRAM + RAM + NVMe)".to_string()
+            } else {
+                "Sparse MoE (VRAM + RAM)".to_string()
+            }
+        } else {
+            "Dense (Magnitude CUDA)".to_string()
+        };
+        let suffix = item
+            .speculative_method
+            .as_deref()
+            .or(item.residency_tag.as_deref())
+            .unwrap_or("Magnitude");
+        let tps = item.estimated_tps.unwrap_or(0.0);
+        let speed_hint = format!("~{tps:.1} tok/s est. ({suffix})");
+        let size_gb = round1(item.storage_gb.unwrap_or(0.0));
+        let intel = item.intelligence.unwrap_or(30);
+        let code_score = (62u8.saturating_add(intel / 2)).clamp(65, 96);
+        let agent_score = (60u8.saturating_add(intel / 2)).clamp(64, 95);
+        let reasoning_score = (60u8.saturating_add(intel / 2)).clamp(64, 96);
+        let efficiency = if item.meets_target { 94 } else { ((tps * 12.0).round() as u8).clamp(42, 88) };
+        let overall = ((code_score as u16 + agent_score as u16 + efficiency as u16) / 3) as u8;
+        let already_installed = installed_magnitude
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&item.model_id));
+        let active = active_coder_model
+            .map(|c| c.eq_ignore_ascii_case(&item.model_id))
+            .unwrap_or(false);
+        let name = if item.variant_label.is_empty() {
+            format!("{} (Magnitude)", item.display_name)
+        } else {
+            format!("{} {} (Magnitude)", item.display_name, item.variant_label)
+        };
+        let mut highlights = vec![
+            if is_streamed { "Streamed NVMe".to_string() } else { "Resident CUDA".to_string() },
+            format!("~{tps:.1} tok/s est."),
+        ];
+        if let Some(ref sp) = item.speculative_method {
+            highlights.push(format!("{sp} especulativo"));
+        }
+        let ram_note = item
+            .required_ram_gb
+            .map(|r| format!("~{r:.1} GB RAM"))
+            .unwrap_or_else(|| "VRAM + RAM".to_string());
+        resp.models.push(ModelRecommendation {
+            id: format!("{}-magnitude-live", item.base.trim().to_ascii_lowercase()),
+            name,
+            family: item.display_name.split_whitespace().next().unwrap_or("Magnitude").to_string(),
+            architecture: arch,
+            params_label,
+            context_k: item.context_k,
+            license: "Open weights".to_string(),
+            tier: "specialist".to_string(),
+            tagline: format!(
+                "Avaliado pelo Magnitude no seu PC ({speed_hint} · {ram_note})."
+            ),
+            reason: format!(
+                "Descoberto dinamicamente via `magnitude models recommend` para o seu hardware ({} · {size_gb:.1} GB).",
+                if is_streamed { "VRAM + RAM + NVMe" } else { "VRAM + RAM" }
+            ),
+            tradeoff: "Requer Magnitude (:10100); velocidade estimada pelo próprio motor local.".to_string(),
+            install_method: "magnitude".to_string(),
+            source_ref: item.model_id.clone(),
+            hf_repo: None,
+            size_gb,
+            kv_cache_gb: 1.0,
+            total_vram_needed_gb: size_gb,
+            ram_spill_gb: round1(item.required_ram_gb.unwrap_or(0.0)),
+            vram_headroom_gb: 0.0,
+            speed_hint: speed_hint.clone(),
+            highlights,
+            best_for: vec!["coding".into(), "balanced".into(), "reasoning".into()],
+            scores: ModelAxisScores {
+                code: code_score,
+                agents: agent_score,
+                reasoning: reasoning_score,
+                efficiency,
+                overall,
+            },
+            benchmarks: Vec::new(),
+            live_intel: None,
+            local_perf: None,
+            profile_match: overall,
+            profile_reasons_pt: Vec::new(),
+            arena_perf: None,
+            fit: if item.meets_target { "good".to_string() } else { "tight".to_string() },
+            fit_label: if is_streamed {
+                "VRAM + RAM + NVMe".to_string()
+            } else {
+                "VRAM + RAM".to_string()
+            },
+            fit_detail_pt: format!(
+                "Verificado pelo Magnitude no seu PC: ~{tps:.1} tok/s, {ram_note}, {} ctx.",
+                format!("{}K", item.context_k)
+            ),
+            why_for_you_pt: format!(
+                "Modelo {} verificado pelo Magnitude para sua placa ({speed_hint}).",
+                if item.is_moe { "MoE" } else { "denso" }
+            ),
+            placement,
+            recommended_backend: "magnitude".to_string(),
+            target_endpoint: Some(catalog_magnitude_ep.to_string()),
+            recommended: false,
+            already_installed,
+            installed_tag: if already_installed { Some(item.model_id.clone()) } else { None },
+            active,
+            magnitude_assessed: Some(true),
+            speculative_method: item.speculative_method.clone(),
+            estimated_tps: item.estimated_tps,
+            residency_mode: item.residency_tag.clone(),
+        });
+    }
+    if !resp.active_sources.iter().any(|s| s == "Magnitude Hardware") {
+        resp.active_sources.push("Magnitude Hardware".to_string());
     }
 }
 

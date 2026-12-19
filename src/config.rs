@@ -2027,6 +2027,238 @@ pub fn resolve_magnitude_model_label(model_id: &str) -> Option<String> {
 static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MagnitudeRecommendedModel {
+    pub base: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub variant_label: String,
+    pub meets_target: bool,
+    pub is_moe: bool,
+    pub params_b: Option<f32>,
+    pub active_b: Option<f32>,
+    pub intelligence: Option<u8>,
+    pub speculative_method: Option<String>,
+    pub residency_tag: Option<String>,
+    pub storage_gb: Option<f32>,
+    pub required_ram_gb: Option<f32>,
+    pub estimated_tps: Option<f32>,
+    pub context_k: u32,
+}
+
+static MAGNITUDE_RECOMMEND_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<MagnitudeRecommendedModel>)>>,
+> = std::sync::OnceLock::new();
+
+static MAGNITUDE_RECOMMEND_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn normalize_speculative_tag(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("mtp") {
+        Some("MTP".to_string())
+    } else if t.eq_ignore_ascii_case("dflash2") {
+        Some("DFlash2".to_string())
+    } else if t.eq_ignore_ascii_case("dflash") {
+        Some("DFlash".to_string())
+    } else if t.eq_ignore_ascii_case("dspark") {
+        Some("DSpark".to_string())
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// R3-MAG: Parses real `magnitude models recommend --json` output into hardware-assessed cards.
+/// Keeps only entries where `servingState.assessment._tag == "Fits"` and `modelId` is non-empty.
+pub fn parse_magnitude_recommendations_json(
+    val: &serde_json::Value,
+) -> Vec<MagnitudeRecommendedModel> {
+    let Some(arr) = val.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(model) = entry.get("model") else {
+            continue;
+        };
+        let Some(model_id) = model
+            .get("modelId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let serving = model.get("servingState");
+        let assessment = serving.and_then(|s| s.get("assessment"));
+        if assessment.and_then(|a| a.get("_tag")).and_then(|v| v.as_str()) != Some("Fits") {
+            continue;
+        }
+        let base = entry
+            .get("base")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model_id)
+            .to_string();
+        let meets_target = entry
+            .get("meetsTarget")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let pres = model.get("presentation");
+        let display_name = pres
+            .and_then(|p| p.get("displayName"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&base)
+            .to_string();
+        let variant_label = pres
+            .and_then(|p| p.get("variantLabel"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let explore = model.get("explore");
+        let param = explore.and_then(|e| e.get("parameterization"));
+        let is_moe = param
+            .and_then(|p| p.get("architecture"))
+            .and_then(|v| v.as_str())
+            .map(|a| a.to_ascii_lowercase().contains("moe") || a.to_ascii_lowercase().contains("mixtureofexperts"))
+            .unwrap_or(false);
+        let params_b = param
+            .and_then(|p| p.get("totalParameters"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+            .map(|n| (n / 1_000_000_000.0) as f32);
+        let active_b = param
+            .and_then(|p| p.get("activeParameters"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+            .map(|n| (n / 1_000_000_000.0) as f32);
+        let intelligence = explore
+            .and_then(|e| e.get("intelligence"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n.min(100) as u8);
+        let spec_raw = serving
+            .and_then(|s| s.get("speculativeMethod"))
+            .and_then(|m| m.get("_tag"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                explore
+                    .and_then(|e| e.get("drafter"))
+                    .and_then(|d| d.get("method"))
+                    .and_then(|m| m.get("_tag"))
+                    .and_then(|v| v.as_str())
+            });
+        let speculative_method = spec_raw.and_then(normalize_speculative_tag);
+        let residency = assessment.and_then(|a| a.get("residency"));
+        let residency_tag = residency
+            .and_then(|r| r.get("_tag"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let estimated_tps = residency
+            .and_then(|r| r.get("performance"))
+            .and_then(|p| p.get("samples"))
+            .and_then(|s| s.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("estimatedTokensPerSecond"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0 && n.is_finite())
+            .map(|n| n as f32);
+        let storage_gb = model
+            .get("storageBytes")
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+            .map(|n| (n / 1_000_000_000.0) as f32);
+        let required_ram_gb = assessment
+            .and_then(|a| a.get("memory"))
+            .and_then(|m| m.get("requiredSystemMemoryBytes"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+            .map(|n| (n / 1_000_000_000.0) as f32);
+        let context_k = assessment
+            .and_then(|a| a.get("served"))
+            .and_then(|s| s.get("contextLength"))
+            .and_then(|v| v.as_u64())
+            .map(|n| ((n + 1023) / 1024) as u32)
+            .unwrap_or(64);
+
+        out.push(MagnitudeRecommendedModel {
+            base,
+            model_id: model_id.to_string(),
+            display_name,
+            variant_label,
+            meets_target,
+            is_moe,
+            params_b,
+            active_b,
+            intelligence,
+            speculative_method,
+            residency_tag,
+            storage_gb,
+            required_ram_gb,
+            estimated_tps,
+            context_k,
+        });
+    }
+    out
+}
+
+fn check_magnitude_recommend_cache() -> Option<Vec<MagnitudeRecommendedModel>> {
+    let cache = MAGNITUDE_RECOMMEND_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref list)) = *g {
+            let ttl = if list.is_empty() { 30 } else { 300 };
+            if ts.elapsed() < std::time::Duration::from_secs(ttl) {
+                return Some(list.clone());
+            }
+        }
+    }
+    None
+}
+
+/// R3-MAG: Single-flight off-runtime cached probe of `magnitude models recommend --json`.
+/// TTL 300s (30s negative miss); returns empty immediately under `#[cfg(test)]`.
+pub async fn probe_magnitude_recommendations_cached_async(
+    force_refresh: bool,
+) -> Vec<MagnitudeRecommendedModel> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    if !force_refresh {
+        if let Some(hit) = check_magnitude_recommend_cache() {
+            return hit;
+        }
+    }
+    let flight = MAGNITUDE_RECOMMEND_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = flight.lock().await;
+    if !force_refresh {
+        if let Some(hit) = check_magnitude_recommend_cache() {
+            return hit;
+        }
+    }
+    tokio::task::spawn_blocking(|| {
+        let mag_bin = crate::llm::LocalEngineManager::find_magnitude_bin()
+            .unwrap_or_else(|| "magnitude".to_string());
+        let list = run_readonly_cli_json_bounded(&mag_bin, &["models", "recommend", "--json"], 4000)
+            .map(|v| parse_magnitude_recommendations_json(&v))
+            .unwrap_or_default();
+        let cache = MAGNITUDE_RECOMMEND_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = cache.lock() {
+            *g = Some((std::time::Instant::now(), list.clone()));
+        }
+        list
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// M-01: Non-blocking bounded process-tree termination — immediately signals `child.kill()` on the
 /// caller thread and offloads Windows `taskkill /F /T /PID` + `child.wait()` reaping to a detached
 /// cleanup thread so a stalled `taskkill` or hung descendant can NEVER push the caller past deadline!
@@ -5602,5 +5834,83 @@ mod tests {
             ModelPlacement::VramRam,
             "R2-MAG: Magnitude local:... ID resolved to qwen3.5:9b MUST report VramRam, not Unknown!"
         );
+
+        // R3-MAG: Parse live `magnitude models recommend --json` v0.3.40 schema
+        let rec_fixture = serde_json::json!({
+            "models": [
+                {
+                    "base": "nemotron-3.5-bolt-e4b",
+                    "meetsTarget": true,
+                    "model": {
+                        "modelId": "hf:nvidia/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+                        "storageBytes": 7908810560u64,
+                        "presentation": { "displayName": "Nemotron 3.5 Bolt E4B", "variantLabel": "Q4" },
+                        "explore": {
+                            "intelligence": 16,
+                            "parameterization": { "architecture": "dense", "totalParameters": 7520000000u64 },
+                            "drafter": { "method": { "_tag": "DFlash" } }
+                        },
+                        "servingState": {
+                            "speculativeMethod": { "_tag": "DFlash" },
+                            "assessment": {
+                                "_tag": "Fits",
+                                "served": { "contextLength": 65536 },
+                                "memory": { "requiredSystemMemoryBytes": 1914978985u64 },
+                                "residency": {
+                                    "_tag": "Resident",
+                                    "performance": { "samples": [{ "estimatedTokensPerSecond": 13.7 }] }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "base": "qwen3.8-flash-next",
+                    "meetsTarget": false,
+                    "model": {
+                        "modelId": "hf:ISTA-DASLab/Qwen3.8-Flash-Next-Q2_0.gguf",
+                        "storageBytes": 70100000000u64,
+                        "presentation": { "displayName": "Qwen3.8 Flash Next", "variantLabel": "Q2" },
+                        "explore": {
+                            "intelligence": 53,
+                            "parameterization": {
+                                "architecture": "mixtureOfExperts",
+                                "totalParameters": 180000000000u64,
+                                "activeParameters": 6000000000u64
+                            }
+                        },
+                        "servingState": {
+                            "speculativeMethod": { "_tag": "Mtp" },
+                            "assessment": {
+                                "_tag": "Fits",
+                                "served": { "contextLength": 262144 },
+                                "memory": { "requiredSystemMemoryBytes": 6900000000u64 },
+                                "residency": {
+                                    "_tag": "Streamed",
+                                    "performance": { "samples": [{ "estimatedTokensPerSecond": 3.48 }] }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "base": "too-huge-model",
+                    "meetsTarget": false,
+                    "model": {
+                        "modelId": "hf:huge/model.gguf",
+                        "servingState": { "assessment": { "_tag": "DoesNotFit" } }
+                    }
+                }
+            ]
+        });
+        let parsed_recs = parse_magnitude_recommendations_json(&rec_fixture);
+        assert_eq!(parsed_recs.len(), 2, "R3-MAG: DoesNotFit entry must be skipped");
+        assert_eq!(parsed_recs[0].base, "nemotron-3.5-bolt-e4b");
+        assert!(parsed_recs[0].meets_target);
+        assert_eq!(parsed_recs[0].speculative_method.as_deref(), Some("DFlash"));
+        assert_eq!(parsed_recs[0].residency_tag.as_deref(), Some("Resident"));
+        assert_eq!(parsed_recs[1].speculative_method.as_deref(), Some("MTP"));
+        assert!(parsed_recs[1].is_moe);
+        assert_eq!(parsed_recs[1].residency_tag.as_deref(), Some("Streamed"));
     }
 }

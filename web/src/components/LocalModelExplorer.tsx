@@ -1194,7 +1194,15 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   padding: 10,
                 }}
               >
-                {magnitudeModels.map((mm) => {
+                {[...magnitudeModels]
+                  .sort((a, b) => {
+                    const av = a.magnitude_assessed ? 1 : 0;
+                    const bv = b.magnitude_assessed ? 1 : 0;
+                    if (av !== bv) return bv - av;
+                    return (b.estimated_tps ?? 0) - (a.estimated_tps ?? 0);
+                  })
+                  .slice(0, 6)
+                  .map((mm) => {
                   const placementTxt =
                     mm.placement === 'vram_ram_nvme' ? 'VRAM + RAM + NVMe' : 'VRAM + RAM';
                   return (
@@ -1217,12 +1225,33 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           <span className="eq-pill blue" style={{ fontSize: 9.5, padding: '1px 6px' }}>
                             {mm.params_label}
                           </span>
-                          <span className="eq-pill gray" style={{ fontSize: 9.5, padding: '1px 6px', whiteSpace: 'nowrap' }}>
-                            {placementTxt}
-                          </span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                            {mm.speculative_method && (
+                              <span
+                                className="eq-pill"
+                                style={{
+                                  fontSize: 9.5,
+                                  padding: '1px 6px',
+                                  background: 'rgba(109, 40, 217, 0.08)',
+                                  color: 'var(--eq-accent-purple)',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {mm.speculative_method}
+                              </span>
+                            )}
+                            <span className="eq-pill gray" style={{ fontSize: 9.5, padding: '1px 6px', whiteSpace: 'nowrap' }}>
+                              {placementTxt}
+                            </span>
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4, overflowWrap: 'anywhere' }}>
-                          {mm.name.replace(/\s*\(MoE\s*·\s*Magnitude(?:\s+NVMe)?\)/i, '')}
+                        <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4, overflowWrap: 'anywhere', display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <span>{mm.name.replace(/\s*\((?:MoE\s*·\s*)?Magnitude(?:\s+NVMe)?\)/i, '')}</span>
+                          {mm.magnitude_assessed && (
+                            <span className="eq-pill green" style={{ fontSize: 9.5, padding: '0px 5px', whiteSpace: 'nowrap' }}>
+                              {t('No seu PC', 'PC verified')}
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2 }}>
                           {mm.size_gb.toFixed(1)} GB · {mm.speed_hint}
@@ -1389,6 +1418,24 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               {m.recommended_backend === 'magnitude' && (
                                 <span className="eq-pill blue" style={{ fontSize: 10.5, padding: '1px 7px' }}>
                                   Magnitude
+                                </span>
+                              )}
+                              {m.speculative_method && (
+                                <span
+                                  className="eq-pill"
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 7px',
+                                    background: 'rgba(109, 40, 217, 0.08)',
+                                    color: 'var(--eq-accent-purple)',
+                                  }}
+                                >
+                                  {m.speculative_method}
+                                </span>
+                              )}
+                              {m.magnitude_assessed && (
+                                <span className="eq-pill green" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                                  {t('Verificado no PC', 'PC verified')}
                                 </span>
                               )}
                               <span>{m.size_gb.toFixed(1)} GB</span>

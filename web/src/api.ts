@@ -1332,6 +1332,11 @@ export interface ModelRecommendation {
   /** C13-H01: Exact resolved tag observed in backend inventory (frozen into uninstall confirmations). */
   installed_tag?: string;
   active: boolean;
+  /** R3-MAG: Real hardware-assessed telemetry from `magnitude models recommend --json`. */
+  magnitude_assessed?: boolean;
+  speculative_method?: string | null;
+  estimated_tps?: number | null;
+  residency_mode?: string | null;
 }
 
 export interface CatalogResponse {
