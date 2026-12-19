@@ -842,9 +842,10 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| matches!(s.as_str(), "local" | "codex" | "gemini" | "claude"))
         .unwrap_or_else(|| "local".to_string());
+    let title = derive_work_order_title(&req.title, &req.files_hint, &req.spec);
     let wo = WorkOrder {
         id,
-        title: req.title.clone(),
+        title: title.clone(),
         spec: req.spec.clone(),
         repo_path: req.repo_path,
         files_hint: req.files_hint.clone(),
@@ -877,7 +878,8 @@ pub fn create_work_order(db: &Db, cfg: &EquinoxConfig, req: DispatchWorkOrderReq
         } else {
             format!("peer:{target_engine}")
         },
-        task_category: classify_task_category(&req.title, &req.spec, &req.files_hint).to_string(),
+        local_model_label: None,
+        task_category: classify_task_category(&title, &req.spec, &req.files_hint).to_string(),
         duration_ms: 0,
         diff_lines_added: 0,
         diff_lines_removed: 0,
@@ -1741,6 +1743,18 @@ Rules:
                         v_out = format!(
                             "Command not installed on this machine; no official verify_cmd was configured — do not invent missing test runners. Call `finish` if your edits match the spec.\n{v_out}"
                         );
+                    } else if !v_ok && !v_infra_fail {
+                        if let Some(err_ctx) = extract_verify_error_context_snippet(
+                            &workspace_dir,
+                            Some(&effective_repo_root),
+                            &v_out,
+                            &wo.files_hint,
+                        ) {
+                            v_out.push_str(
+                                "\n\n--- Context around reported error line(s) (fix the >>> line directly) ---\n",
+                            );
+                            v_out.push_str(&err_ctx);
+                        }
                     }
 
                     let mut certified_sha: Option<String> = None;
@@ -4800,6 +4814,196 @@ fn execute_worker_tool_with_deadline(
     }
 }
 
+/// Generates a readable work-order title whenever the caller omits `title` or sends the generic
+/// `"Offloaded Task"` placeholder. Reused across MCP & HTTP dispatchers.
+pub fn derive_work_order_title(raw_title: &str, files_hint: &[String], spec: &str) -> String {
+    let trimmed = raw_title.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("offloaded task") {
+        return trimmed.to_string();
+    }
+    let first_line = spec
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let clean_spec = first_line
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | '>' | '`' | ' '))
+        .trim();
+    let lower = clean_spec.to_ascii_lowercase();
+    let verb = if lower.starts_with("create ") || lower.starts_with("criar ") {
+        if lower.starts_with("criar ") { "Criar" } else { "Create" }
+    } else if lower.starts_with("add ") || lower.starts_with("adicionar ") {
+        if lower.starts_with("adicionar ") { "Adicionar" } else { "Add" }
+    } else if lower.starts_with("fix ") || lower.starts_with("corrigir ") {
+        if lower.starts_with("corrigir ") { "Corrigir" } else { "Fix" }
+    } else if lower.starts_with("write ") || lower.starts_with("escrever ") {
+        if lower.starts_with("escrever ") { "Escrever" } else { "Write" }
+    } else if lower.starts_with("refactor ") || lower.starts_with("refatorar ") {
+        if lower.starts_with("refatorar ") { "Refatorar" } else { "Refactor" }
+    } else if lower.starts_with("implement ") || lower.starts_with("implementar ") {
+        if lower.starts_with("implementar ") { "Implementar" } else { "Implement" }
+    } else if lower.starts_with("test ") || lower.starts_with("testar ") {
+        if lower.starts_with("testar ") { "Testar" } else { "Test" }
+    } else {
+        "Update"
+    };
+    if let Some(first_file) = files_hint.iter().map(|s| s.trim()).find(|s| !s.is_empty()) {
+        let extra = if files_hint.len() > 1 {
+            format!(" (+{})", files_hint.len() - 1)
+        } else {
+            String::new()
+        };
+        return format!("{verb} {first_file}{extra}");
+    }
+    if !clean_spec.is_empty() {
+        let mut out: String = clean_spec.chars().take(67).collect();
+        if clean_spec.chars().count() > 67 {
+            out.push('…');
+        }
+        return out;
+    }
+    "Local task".to_string()
+}
+
+/// Extracts up to 2 contained ±8-line source snippets around `file:line` citations in failed
+/// `run_verify` output (Godot `res://path:line`, Python `File "path", line N`, standard `path:line`)
+/// so small local models jump straight to the failing line instead of wandering unrelated code.
+fn extract_verify_error_context_snippet(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    verify_output: &str,
+    files_hint: &[String],
+) -> Option<String> {
+    let mut sites: Vec<(String, usize)> = Vec::new();
+    let push_site = |sites: &mut Vec<(String, usize)>, raw_path: &str, line_str: &str| {
+        if sites.len() >= 2 {
+            return;
+        }
+        let Ok(line_no) = line_str.trim().parse::<usize>() else {
+            return;
+        };
+        if line_no == 0 {
+            return;
+        }
+        let mut p = raw_path
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';'));
+        if let Some(stripped) = p.strip_prefix("res://") {
+            p = stripped;
+        }
+        let p_norm = p.replace('\\', "/");
+        if p_norm.is_empty()
+            || p_norm.contains("://")
+            || p_norm.starts_with('/')
+            || p_norm.contains("..")
+            || p_norm.contains(' ')
+        {
+            return;
+        }
+        if !p_norm.contains('.') {
+            return;
+        }
+        if !sites.iter().any(|(ep, el)| ep == &p_norm && *el == line_no) {
+            sites.push((p_norm, line_no));
+        }
+    };
+
+    for raw_line in verify_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Python style: File "path/to/file.py", line 42
+        if let Some(fi) = line.find("File \"") {
+            let after = &line[fi + 6..];
+            if let Some(endq) = after.find('"') {
+                let fpath = &after[..endq];
+                let tail = &after[endq + 1..];
+                if let Some(li) = tail.find("line ") {
+                    let digits: String = tail[li + 5..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if !digits.is_empty() {
+                        push_site(&mut sites, fpath, &digits);
+                    }
+                }
+            }
+        }
+        // Godot res://path:line and generic path:line(:col) tokens
+        for tok in line.split_whitespace() {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+            let target = cleaned.strip_prefix("res://").unwrap_or(cleaned);
+            if target.contains("://") || target.starts_with("exit=") {
+                continue;
+            }
+            if let Some((path_part, rest)) = target.split_once(':') {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && path_part.contains('.') {
+                    let looks_like_drive = path_part.len() == 1 && path_part.as_bytes()[0].is_ascii_alphabetic();
+                    if !looks_like_drive {
+                        push_site(&mut sites, path_part, &digits);
+                    }
+                }
+            }
+        }
+        if sites.len() >= 2 {
+            break;
+        }
+    }
+
+    // If bare basename matched `files_hint`, prefer hint's relative path when reading fails.
+    let mut rendered = String::new();
+    for (raw_rel, line_no) in sites {
+        let mut candidates = vec![raw_rel.clone()];
+        for h in files_hint {
+            let hn = h.replace('\\', "/");
+            if hn.ends_with(&format!("/{raw_rel}")) || hn == raw_rel {
+                candidates.push(hn);
+            }
+        }
+        let mut loaded: Option<(String, String)> = None;
+        for cand in candidates {
+            if let Ok(Some(text)) = read_file_contained_bounded(workspace, repo_root, &cand, 256 * 1024) {
+                loaded = Some((cand, text));
+                break;
+            }
+        }
+        let Some((resolved_path, text)) = loaded else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let start = line_no.saturating_sub(8).max(1);
+        let end = (line_no + 8).min(lines.len());
+        if start > end {
+            continue;
+        }
+        let mut block = format!("[{resolved_path}:{line_no}]\n");
+        for ln in start..=end {
+            let marker = if ln == line_no { ">>>" } else { "   " };
+            let txt = lines[ln - 1];
+            block.push_str(&format!("{marker} {ln}: {txt}\n"));
+        }
+        if rendered.len() + block.len() > 1600 {
+            let rem = 1600usize.saturating_sub(rendered.len());
+            if rem > 40 {
+                let trunc: String = block.chars().take(rem).collect();
+                rendered.push_str(&trunc);
+            }
+            break;
+        }
+        rendered.push_str(&block);
+    }
+    if rendered.trim().is_empty() {
+        None
+    } else {
+        Some(rendered)
+    }
+}
+
 /// M19-03: Typed verification runner for mid-loop `run_verify` preserving timeout/spawn/infra provenance!
 fn execute_run_verify_typed(
     workspace: &Path,
@@ -4814,6 +5018,31 @@ fn execute_run_verify_typed(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
     let default_cmd = default_verify_cmd.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let run_with_win_py_fallback = |cmd_str: &str| -> ShellRunOutcome {
+        let out = run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), cmd_str, verify_deadline);
+        #[cfg(windows)]
+        {
+            let lower = cmd_str.to_ascii_lowercase();
+            if !out.ok && is_command_not_found_output(&out.output) && lower.starts_with("python ") {
+                let py_cmd = format!("py {}", &cmd_str[7..]);
+                let mut py_out = run_shell_in_dir_with_deadline_typed(
+                    workspace,
+                    Some(repo_root),
+                    &py_cmd,
+                    verify_deadline,
+                );
+                if !py_out.ok && is_command_not_found_output(&py_out.output) {
+                    py_out.infra_error = true;
+                    py_out.output = format!(
+                        "Python runtime not installed on this Windows host (neither `python` nor `py` found).\n{}",
+                        py_out.output
+                    );
+                }
+                return py_out;
+            }
+        }
+        out
+    };
     match (default_cmd, override_cmd) {
         (Some(expected), Some(ov)) if ov != expected => ShellRunOutcome {
             ok: false,
@@ -4823,12 +5052,8 @@ fn execute_run_verify_typed(
             timed_out: false,
             infra_error: false,
         },
-        (Some(expected), _) => {
-            run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), expected, verify_deadline)
-        }
-        (None, Some(ov)) => {
-            run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), ov, verify_deadline)
-        }
+        (Some(expected), _) => run_with_win_py_fallback(expected),
+        (None, Some(ov)) => run_with_win_py_fallback(ov),
         (None, None) => ShellRunOutcome {
             ok: false,
             output: "No verification command configured".to_string(),
@@ -7009,6 +7234,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn derives_readable_work_order_titles_and_extracts_verify_error_context() {
+        assert_eq!(
+            derive_work_order_title("Custom Title", &["a.ts".into()], "Create b.ts"),
+            "Custom Title"
+        );
+        assert_eq!(
+            derive_work_order_title(
+                "Offloaded Task",
+                &["tests/run_sim_tests.gd".into()],
+                "Add edge case checks in run_sim_tests.gd"
+            ),
+            "Add tests/run_sim_tests.gd"
+        );
+        assert_eq!(
+            derive_work_order_title("Offloaded Task", &[], "### Fix save resume serialization bug"),
+            "Fix save resume serialization bug"
+        );
+
+        let dir = std::env::temp_dir().join(format!("equinox_r9_ctx_{}", Uuid::new_v4()));
+        let tests_dir = dir.join("tests");
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        let gd_path = tests_dir.join("run_sim_tests.gd");
+        let mut lines = Vec::new();
+        for i in 1..=25 {
+            if i == 15 {
+                lines.push("for in bad_syntax:".to_string());
+            } else {
+                lines.push(format!("var line_{i}: int = {i}"));
+            }
+        }
+        std::fs::write(&gd_path, lines.join("\n")).unwrap();
+        let verify_out = "SCRIPT ERROR: Parse Error: Expected loop variable name\n   at: GDScript::reload (res://tests/run_sim_tests.gd:15)\n   at: ../outside.gd:3";
+        let ctx = extract_verify_error_context_snippet(
+            &dir,
+            Some(&dir),
+            verify_out,
+            &["tests/run_sim_tests.gd".into()],
+        )
+        .expect("should extract Godot res:// snippet");
+        assert!(ctx.contains("[tests/run_sim_tests.gd:15]"));
+        assert!(ctx.contains(">>> 15: for in bad_syntax:"));
+        assert!(ctx.contains("    7: var line_7: int = 7"));
+        assert!(ctx.contains("    23: var line_23: int = 23"));
+        assert!(!ctx.contains("outside.gd"), "parent-dir traversal must be ignored!");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Strips accidental `read_file` line-number prefixes (`"42: code"`) ONLY when every
@@ -7500,6 +7773,7 @@ mod cycle7_verify_tests {
             finished_at: None,
             quality_score: 0,
             local_model: "rnj-1:latest".into(),
+            local_model_label: None,
             task_category: "tests".into(),
             verified_patch_sha256: None,
             failure_category: None,
@@ -7966,6 +8240,7 @@ mod cycle7_verify_tests {
             finished_at: None,
             quality_score: 0,
             local_model: "rnj-1:latest".into(),
+            local_model_label: None,
             task_category: "tests".into(),
             verified_patch_sha256: None,
             failure_category: None,
@@ -8216,6 +8491,54 @@ mod cycle7_verify_tests {
             "F-H01: Local work-order audit MUST make ZERO outbound HTTP attempts to remote HTTPS primary!"
         );
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derives_readable_work_order_titles_and_extracts_verify_error_context() {
+        assert_eq!(
+            derive_work_order_title("Custom Title", &["a.ts".into()], "Create b.ts"),
+            "Custom Title"
+        );
+        assert_eq!(
+            derive_work_order_title(
+                "Offloaded Task",
+                &["tests/run_sim_tests.gd".into()],
+                "Add edge case checks in run_sim_tests.gd"
+            ),
+            "Add tests/run_sim_tests.gd"
+        );
+        assert_eq!(
+            derive_work_order_title("Offloaded Task", &[], "### Fix save resume serialization bug"),
+            "Fix save resume serialization bug"
+        );
+
+        let dir = std::env::temp_dir().join(format!("equinox_r9_ctx_{}", Uuid::new_v4()));
+        let tests_dir = dir.join("tests");
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        let gd_path = tests_dir.join("run_sim_tests.gd");
+        let mut lines = Vec::new();
+        for i in 1..=25 {
+            if i == 15 {
+                lines.push("for in bad_syntax:".to_string());
+            } else {
+                lines.push(format!("var line_{i}: int = {i}"));
+            }
+        }
+        std::fs::write(&gd_path, lines.join("\n")).unwrap();
+        let verify_out = "SCRIPT ERROR: Parse Error: Expected loop variable name\n   at: GDScript::reload (res://tests/run_sim_tests.gd:15)\n   at: ../outside.gd:3";
+        let ctx = extract_verify_error_context_snippet(
+            &dir,
+            Some(&dir),
+            verify_out,
+            &["tests/run_sim_tests.gd".into()],
+        )
+        .expect("should extract Godot res:// snippet");
+        assert!(ctx.contains("[tests/run_sim_tests.gd:15]"));
+        assert!(ctx.contains(">>> 15: for in bad_syntax:"));
+        assert!(ctx.contains("    7: var line_7: int = 7"));
+        assert!(ctx.contains("    23: var line_23: int = 23"));
+        assert!(!ctx.contains("outside.gd"), "parent-dir traversal must be ignored!");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

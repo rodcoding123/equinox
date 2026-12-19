@@ -1111,20 +1111,63 @@ export function summarizeRunFailure(wo: WorkOrder, locale: Locale): string | nul
 }
 
 /**
+ * Generates a readable title for Runs rows when historical/legacy entries stored "Offloaded Task".
+ */
+export function runDisplayTitle(wo: Pick<WorkOrder, 'title' | 'files_hint' | 'spec'>): string {
+  const raw = (wo.title || '').trim();
+  if (raw && raw.toLowerCase() !== 'offloaded task') {
+    return raw;
+  }
+  const firstLine = (wo.spec || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0) || '';
+  const cleanSpec = firstLine.replace(/^[#*>\-\s`]+/, '').trim();
+  const lower = cleanSpec.toLowerCase();
+  let verb = 'Update';
+  if (lower.startsWith('create ')) verb = 'Create';
+  else if (lower.startsWith('criar ')) verb = 'Criar';
+  else if (lower.startsWith('add ')) verb = 'Add';
+  else if (lower.startsWith('adicionar ')) verb = 'Adicionar';
+  else if (lower.startsWith('fix ')) verb = 'Fix';
+  else if (lower.startsWith('corrigir ')) verb = 'Corrigir';
+  else if (lower.startsWith('write ')) verb = 'Write';
+  else if (lower.startsWith('refactor ')) verb = 'Refactor';
+  else if (lower.startsWith('implement ')) verb = 'Implement';
+  else if (lower.startsWith('test ')) verb = 'Test';
+  else if (lower.startsWith('testar ')) verb = 'Testar';
+
+  const hints = (wo.files_hint || []).map((s) => s.trim()).filter(Boolean);
+  if (hints.length > 0) {
+    const extra = hints.length > 1 ? ` (+${hints.length - 1})` : '';
+    return `${verb} ${hints[0]}${extra}`;
+  }
+  if (cleanSpec) {
+    return cleanSpec.length > 68 ? `${cleanSpec.slice(0, 67)}…` : cleanSpec;
+  }
+  return raw || 'Local task';
+}
+
+/**
  * Compact lane/model label for Runs rows when executed locally.
  */
-export function runLaneLabel(wo: WorkOrder, locale: Locale): string | null {
+export function runLaneLabel(
+  wo: WorkOrder,
+  locale: Locale,
+  modelLabels?: Record<string, string>
+): string | null {
   if (wo.assigned_engine !== 'local') return null;
   const model = (wo.local_model || '').trim();
   if (!model) return null;
+  const resolvedLabel = (wo.local_model_label || modelLabels?.[model] || '').trim();
   const lower = model.toLowerCase();
   if (lower.startsWith('local:')) {
     const clean = model.replace(/^local:/i, '').split(':')[0] || 'Magnitude';
-    return `Magnitude · ${clean}`;
+    return `Magnitude · ${resolvedLabel || clean}`;
   }
   if (lower.includes('30b') || lower.includes('80b') || lower.includes('magnitude') || lower.startsWith('hf:')) {
     const short = lower.startsWith('hf:') ? (model.split('/').pop() || model).replace(/\.gguf$/i, '') : model;
-    return locale === 'en' ? `Coder · ${short}` : `Coder · ${short}`;
+    return resolvedLabel ? `Magnitude · ${resolvedLabel}` : (locale === 'en' ? `Coder · ${short}` : `Coder · ${short}`);
   }
   return model;
 }

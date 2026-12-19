@@ -2713,6 +2713,7 @@ mod tests {
             summary: Some("done".into()),
             error: if status == "failed" { Some("boom".into()) } else { None },
             local_model: model.into(),
+            local_model_label: None,
             task_category: "tests".into(),
             duration_ms: 18_000,
             diff_lines_added: 40,

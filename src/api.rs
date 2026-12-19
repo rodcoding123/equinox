@@ -843,7 +843,10 @@ async fn list_work_orders(
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0);
     match state.db.list_work_orders_paged_with_total(limit, offset) {
-        Ok((items, total)) => {
+        Ok((mut items, total)) => {
+            for wo in &mut items {
+                wo.local_model_label = crate::config::resolve_magnitude_model_label(&wo.local_model);
+            }
             let has_more = offset.saturating_add(items.len()) < total;
             (
                 StatusCode::OK,
@@ -876,6 +879,7 @@ async fn get_work_order(State(state): State<AppState>, Path(id): Path<String>) -
     match state.db.get_work_order(&id) {
         Ok(Some(mut wo)) => {
             worker::fail_if_stale_orphan(&state.db, &mut wo);
+            wo.local_model_label = crate::config::resolve_magnitude_model_label(&wo.local_model);
             let steps = state.db.list_work_order_steps(&id).unwrap_or_default();
             (StatusCode::OK, Json(json!({"work_order": wo, "steps": steps}))).into_response()
         }

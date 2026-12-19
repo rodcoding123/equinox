@@ -2277,6 +2277,26 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
     'qwen3.5:9b'
   );
   assert.equal(runLaneLabel({ assigned_engine: 'codex', local_model: '' }, 'en'), null);
+  assert.equal(
+    runLaneLabel(
+      {
+        assigned_engine: 'local',
+        local_model: 'local:source-q4_k_m:18dee0193217',
+        local_model_label: 'qwen3.5:9b',
+      },
+      'en'
+    ),
+    'Magnitude · qwen3.5:9b'
+  );
+  const { runDisplayTitle } = selectors;
+  assert.equal(
+    runDisplayTitle({
+      title: 'Offloaded Task',
+      files_hint: ['tests/run_sim_tests.gd'],
+      spec: 'Create tests/run_sim_tests.gd',
+    }),
+    'Create tests/run_sim_tests.gd'
+  );
 }
 
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

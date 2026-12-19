@@ -119,6 +119,7 @@ export interface WorkOrder {
   summary: string | null;
   error: string | null;
   local_model: string;
+  local_model_label?: string | null;
   task_category: string;
   duration_ms: number;
   diff_lines_added: number;

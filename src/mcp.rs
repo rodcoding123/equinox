@@ -220,27 +220,30 @@ async fn dispatch_tool_call(
             Ok(tool_text_ok(&serde_json::to_string_pretty(&saved).unwrap()))
         }
         "equinox_offload_task" => {
+            let files_hint: Vec<String> = args
+                .get("files_hint")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let spec = args
+                .get("spec")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing required argument `spec`".to_string()))?
+                .to_string();
+            let title = crate::worker::derive_work_order_title(
+                args.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                &files_hint,
+                &spec,
+            );
             let req = DispatchWorkOrderReq {
-                title: args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Offloaded Task")
-                    .to_string(),
-                spec: args
-                    .get("spec")
-                    .and_then(|v| v.as_str())
-                    .ok_or((-32602, "Missing required argument `spec`".to_string()))?
-                    .to_string(),
+                title,
+                spec,
                 repo_path: args
                     .get("repo_path")
                     .and_then(|v| v.as_str())
                     .ok_or((-32602, "Missing required argument `repo_path`".to_string()))?
                     .to_string(),
-                files_hint: args
-                    .get("files_hint")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                    .unwrap_or_default(),
+                files_hint,
                 verify_cmd: args
                     .get("verify_cmd")
                     .and_then(|v| v.as_str())
@@ -2118,6 +2121,7 @@ mod tests {
             summary: Some("provider reports success".into()),
             error: Some("post-provider diff failed".into()),
             local_model: "rnj-1:latest".into(),
+            local_model_label: None,
             task_category: "tests".into(),
             duration_ms: 500,
             diff_lines_added: 0,

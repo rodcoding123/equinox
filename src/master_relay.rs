@@ -5795,6 +5795,7 @@ mod tests {
             summary: Some("Aplicado pelo Claude com sucesso".into()),
             error: None,
             local_model: String::new(),
+            local_model_label: None,
             task_category: "coding".into(),
             duration_ms: 1200,
             diff_lines_added: 10,

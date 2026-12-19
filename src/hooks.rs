@@ -1585,6 +1585,7 @@ mod tests {
             summary: None,
             error: None,
             local_model: "gpt-oss:20b".into(),
+            local_model_label: None,
             task_category: "feature".into(),
             duration_ms: 0,
             diff_lines_added: 0,

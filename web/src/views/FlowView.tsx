@@ -35,7 +35,7 @@ import { fetchCached, getCached } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { providerName, resolveProviderQuotaSnapshot, runLaneLabel, runVerdict, summarizeRunFailure } from '../selectors';
+import { providerName, resolveProviderQuotaSnapshot, runDisplayTitle, runLaneLabel, runVerdict, summarizeRunFailure } from '../selectors';
 
 interface Props {
   refreshTick: number;
@@ -1821,7 +1821,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     }}
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="st-row-title">{wo.title}</div>
+                      <div className="st-row-title">{runDisplayTitle(wo)}</div>
                       <div className="st-row-sub">
                         {providerName(wo.assigned_engine, locale)}
                         {lane ? ` · ${lane}` : ''}
@@ -2161,7 +2161,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         onClose={() => setSelectedWoId(null)}
         variant="drawer"
         style={{ width: 'min(760px, 100vw)' }}
-        ariaLabel={selectedWo ? `${t('Execução', 'Run')}: ${selectedWo.title}` : t('Detalhes da execução', 'Run details')}
+        ariaLabel={selectedWo ? `${t('Execução', 'Run')}: ${runDisplayTitle(selectedWo)}` : t('Detalhes da execução', 'Run details')}
       >
         {selectedWo &&
           (() => {
@@ -2213,7 +2213,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                         lineHeight: 1.3,
                       }}
                     >
-                      {selectedWo.title}
+                      {runDisplayTitle(selectedWo)}
                     </h3>
                     <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', marginTop: 3 }}>
                       {providerName(selectedWo.assigned_engine, locale)} ·{' '}

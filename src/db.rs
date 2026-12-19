@@ -109,6 +109,8 @@ pub struct WorkOrder {
     pub error: Option<String>,
     #[serde(default)]
     pub local_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model_label: Option<String>,
     #[serde(default)]
     pub task_category: String,
     #[serde(default)]
@@ -10408,6 +10410,7 @@ fn map_work_order_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
         summary: r.get(21)?,
         error: r.get(22)?,
         local_model: r.get::<_, String>(23).unwrap_or_default(),
+        local_model_label: None,
         task_category: r.get::<_, String>(24).unwrap_or_else(|_| "other".into()),
         duration_ms: r.get::<_, i64>(25).unwrap_or(0),
         diff_lines_added: r.get::<_, i64>(26).unwrap_or(0),
@@ -10520,6 +10523,7 @@ mod tests {
             summary: None,
             error: None,
             local_model: "gpt-oss:20b".into(),
+            local_model_label: None,
             task_category: "tests".into(),
             duration_ms: 0,
             diff_lines_added: 0,
