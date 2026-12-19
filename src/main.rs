@@ -374,6 +374,11 @@ async fn main() -> Result<()> {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
                 }
             }
+            if let Ok(cleared_wt) = db.clear_orphaned_scratch_worktrees() {
+                if cleared_wt > 0 {
+                    tracing::info!("Cleared {cleared_wt} orphaned scratch worktree badge(s) (repo and worktree deleted)");
+                }
+            }
             // M-07: Never blame the current primary model for unattributed legacy historical Work Orders!
             if let Ok(backfilled) = worker::backfill_historical_work_orders(&db, "unknown_legacy") {
                 if backfilled > 0 {

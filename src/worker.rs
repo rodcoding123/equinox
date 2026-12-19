@@ -2079,7 +2079,9 @@ Rules:
                     last_optional_verify_passed = Some(ok);
                     last_verify_output = Some(output.clone());
                     if !ok {
-                        had_optional_verify_failure = true;
+                        if verify_fail_cat != Some(WorkOrderFailureCategory::Infrastructure) {
+                            had_optional_verify_failure = true;
+                        }
                         if last_verify_passed.is_none() {
                             last_verify_failure_category = verify_fail_cat;
                         }
@@ -5303,25 +5305,49 @@ fn execute_run_verify_typed(
     let default_cmd = default_verify_cmd.map(|s| s.trim()).filter(|s| !s.is_empty());
     let run_with_win_py_fallback = |cmd_str: &str| -> ShellRunOutcome {
         let out = run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), cmd_str, verify_deadline);
-        #[cfg(windows)]
-        {
-            let lower = cmd_str.to_ascii_lowercase();
-            if !out.ok && is_command_not_found_output(&out.output) && lower.starts_with("python ") {
-                let py_cmd = format!("py {}", &cmd_str[7..]);
-                let mut py_out = run_shell_in_dir_with_deadline_typed(
-                    workspace,
-                    Some(repo_root),
-                    &py_cmd,
-                    verify_deadline,
-                );
-                if !py_out.ok && is_command_not_found_output(&py_out.output) {
-                    py_out.infra_error = true;
-                    py_out.output = format!(
-                        "Python runtime not installed on this Windows host (neither `python` nor `py` found).\n{}",
-                        py_out.output
+        let lower = cmd_str.to_ascii_lowercase();
+        let py_rest = if lower.starts_with("python3 ") {
+            Some(&cmd_str[8..])
+        } else if lower.starts_with("python ") {
+            Some(&cmd_str[7..])
+        } else if lower.starts_with("py ") {
+            Some(&cmd_str[3..])
+        } else {
+            None
+        };
+        if !out.ok && is_command_not_found_output(&out.output) {
+            if let Some(rest) = py_rest {
+                if let Some(py_path) = resolve_python_executable(workspace) {
+                    let resolved_cmd = format!("\"{}\" {}", py_path.display(), rest);
+                    let py_out = run_shell_in_dir_with_deadline_typed(
+                        workspace,
+                        Some(repo_root),
+                        &resolved_cmd,
+                        verify_deadline,
                     );
+                    if py_out.ok || !is_command_not_found_output(&py_out.output) {
+                        return py_out;
+                    }
                 }
-                return py_out;
+                if crate::config::which_binary("uv").is_some() {
+                    let uv_cmd = format!("uv run --no-project python {rest}");
+                    let uv_out = run_shell_in_dir_with_deadline_typed(
+                        workspace,
+                        Some(repo_root),
+                        &uv_cmd,
+                        verify_deadline,
+                    );
+                    if uv_out.ok || !is_command_not_found_output(&uv_out.output) {
+                        return uv_out;
+                    }
+                }
+                let mut miss = out;
+                miss.infra_error = true;
+                miss.output = format!(
+                    "Python runtime not found on this host (checked .venv, PATH, uv, and standard installs).\n{}",
+                    miss.output
+                );
+                return miss;
             }
         }
         out
@@ -8981,11 +9007,29 @@ fn run_auto_syntax_verify(
             "py" => {
                 let abs_s = abs.to_string_lossy().to_string();
                 let mut ran = None;
-                for bin in ["py", "python", "python3"] {
-                    if let Some(res) = run_cmd_with_timeout(bin, &["-m", "py_compile", &abs_s], 10) {
-                        ran = Some(res);
-                        break;
+                if let Some(py_path) = resolve_python_executable(workspace_dir) {
+                    ran = run_cmd_with_timeout(
+                        &py_path.to_string_lossy(),
+                        &["-m", "py_compile", &abs_s],
+                        10,
+                    );
+                }
+                if ran.is_none() {
+                    for bin in ["py", "python", "python3"] {
+                        if let Some(res) =
+                            run_cmd_with_timeout(bin, &["-m", "py_compile", &abs_s], 10)
+                        {
+                            ran = Some(res);
+                            break;
+                        }
                     }
+                }
+                if ran.is_none() && crate::config::which_binary("uv").is_some() {
+                    ran = run_cmd_with_timeout(
+                        "uv",
+                        &["run", "--no-project", "python", "-m", "py_compile", &abs_s],
+                        10,
+                    );
                 }
                 let out = ran?;
                 if !out.0 {
@@ -9007,6 +9051,96 @@ fn run_auto_syntax_verify(
             format!("auto_syntax_verify passed: {}", checked.join(", ")),
         ))
     }
+}
+
+/// Resolves a real, runnable Python interpreter without hitting Windows Store 0-byte stubs.
+/// Order: workspace virtualenv -> PATH (`py`/`python`/`python3`) -> `uv` managed Pythons -> standard user installs.
+fn resolve_python_executable(workspace: &Path) -> Option<PathBuf> {
+    let is_real_py = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("\\microsoft\\windowsapps\\") {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 1. Workspace virtualenvs
+    for rel in [
+        ".venv/Scripts/python.exe",
+        "venv/Scripts/python.exe",
+        ".venv/bin/python3",
+        ".venv/bin/python",
+        "venv/bin/python3",
+    ] {
+        let cand = workspace.join(rel);
+        if is_real_py(&cand) {
+            return Some(cand);
+        }
+    }
+
+    // 2. PATH binaries (ignoring Windows Store alias stubs)
+    for name in ["py", "python", "python3"] {
+        if let Some(cand) = crate::config::which_binary(name) {
+            if is_real_py(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    // 3. `uv`-managed Python installations (newest version first)
+    let mut uv_roots: Vec<(PathBuf, &str)> = Vec::new();
+    #[cfg(windows)]
+    if let Some(data_dir) = dirs::data_dir() {
+        uv_roots.push((data_dir.join("uv").join("python"), "python.exe"));
+    }
+    #[cfg(not(windows))]
+    if let Some(local_data) = dirs::data_local_dir() {
+        uv_roots.push((local_data.join("uv").join("python"), "bin/python3"));
+    }
+    for (root, inner) in uv_roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut dirs_list: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs_list.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            for d in dirs_list {
+                let cand = d.join(inner);
+                if is_real_py(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    // 4. Standard Windows user Python installs (%LOCALAPPDATA%\Programs\Python\Python3*\python.exe)
+    #[cfg(windows)]
+    if let Some(local_data) = dirs::data_local_dir() {
+        let root = local_data.join("Programs").join("Python");
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut dirs_list: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs_list.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            for d in dirs_list {
+                let cand = d.join("python.exe");
+                if is_real_py(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout_secs: u64) -> Option<(bool, String)> {
@@ -9082,6 +9216,26 @@ mod auto_syntax_tests {
         s4.insert("ok.mjs".to_string());
         if let Some((ok, msg)) = run_auto_syntax_verify(&dir, &s4) {
             assert!(ok, "expected valid mjs to pass: {msg}");
+        }
+
+        if resolve_python_executable(&dir).is_some() {
+            let good_py = dir.join("ok.py");
+            std::fs::write(&good_py, "def clamp(v, lo, hi):\n    return max(lo, min(hi, v))\n").unwrap();
+            let mut s5 = HashSet::new();
+            s5.insert("ok.py".to_string());
+            assert!(
+                matches!(run_auto_syntax_verify(&dir, &s5), Some((true, _))),
+                "expected valid py to pass auto syntax verify"
+            );
+
+            let bad_py = dir.join("bad.py");
+            std::fs::write(&bad_py, "def broken(:\n    pass\n").unwrap();
+            let mut s6 = HashSet::new();
+            s6.insert("bad.py".to_string());
+            assert!(
+                matches!(run_auto_syntax_verify(&dir, &s6), Some((false, _))),
+                "expected broken py to fail auto syntax verify"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

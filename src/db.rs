@@ -4224,6 +4224,39 @@ impl Db {
         Ok(changed)
     }
 
+    /// Clears `use_worktree` / `worktree_path` on succeeded work orders whose BOTH
+    /// `repo_path` and `worktree_path` no longer exist on disk (e.g. deleted scratch smoke repos),
+    /// so Studio never leaves ghost "Ready to apply" badges indefinitely.
+    pub fn clear_orphaned_scratch_worktrees(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_path, worktree_path
+             FROM work_orders
+             WHERE status = 'succeeded' AND use_worktree = 1",
+        )?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        drop(stmt);
+
+        let mut cleared = 0usize;
+        for (id, repo_path, wt_path) in rows {
+            let repo_exists = std::path::Path::new(&repo_path).exists();
+            let wt_exists = wt_path
+                .as_deref()
+                .map(|p| !p.trim().is_empty() && std::path::Path::new(p).exists())
+                .unwrap_or(false);
+            if !repo_exists && !wt_exists {
+                cleared += conn.execute(
+                    "UPDATE work_orders SET use_worktree = 0, worktree_path = NULL WHERE id = ?1",
+                    [id],
+                )?;
+            }
+        }
+        Ok(cleared)
+    }
+
     /// Anti-deadlock check for PreToolUse hooks: returns true if a local Work Order
     /// failed within `window_secs` on the same repository or targeting any of `target_paths`.
     pub fn has_recent_failed_work_order(
