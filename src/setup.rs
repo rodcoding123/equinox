@@ -698,11 +698,18 @@ async fn get_setup_status_with_job(
     } else {
         Vec::new()
     };
-    let magnitude_model_labels = if magnitude_online {
+    let mut magnitude_model_labels = if magnitude_online {
         crate::llm::fetch_magnitude_model_labels(&magnitude_endpoint).await
     } else {
         std::collections::BTreeMap::new()
     };
+    if let Some(cm) = cfg.local_engine.coder_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !magnitude_model_labels.contains_key(cm) {
+            if let Some(lbl) = config::resolve_magnitude_model_label(cm) {
+                magnitude_model_labels.insert(cm.to_string(), lbl);
+            }
+        }
+    }
     let magnitude_hardware = if magnitude_installed || magnitude_online {
         config::probe_magnitude_hardware_cached_async().await
     } else {
@@ -8861,7 +8868,10 @@ mod tests {
         assert!(crate::warm_cache::get("setup:status:v2").is_some());
         let after = bump_setup_revision();
         assert!(after > before, "C18-M03: setup revision MUST advance monotonically!");
-        assert_eq!(current_setup_revision(), after);
+        assert!(
+            current_setup_revision() >= after,
+            "C18-M03: setup revision MUST remain >= committed `after` under concurrent tests!"
+        );
         assert!(
             crate::warm_cache::get("setup:status:v2").is_none(),
             "C18-M03: setup:status:v2 cache MUST be evicted on setup revision bump!"

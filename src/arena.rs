@@ -2281,8 +2281,10 @@ fn conflicting_trimmed_task_ids(run: &ArenaRunResult) -> HashSet<String> {
             }
         }
     }
-    for (tid, raws) in raws_by_tid {
-        if raws.len() > 1 && titles_by_tid.get(&tid).is_some_and(|ts| ts.len() > 1) {
+    // C21-M01: Flag conflicting titles under a single canonical `task_id` even when raw IDs
+    // were already normalized (no longer gated on `raws.len() > 1`).
+    for (tid, _raws) in raws_by_tid {
+        if titles_by_tid.get(&tid).is_some_and(|ts| ts.len() > 1) {
             conflicts.insert(tid);
         }
     }
@@ -5721,6 +5723,19 @@ mod tests {
                 assert!(
                     record_blind_vote(&db, "arn_c20_clash", "t1", "tie").is_err(),
                     "C20-M03: Conflicting historical task IDs MUST block blind vote!"
+                );
+
+                // C21-M01: Same canonical `task_id` with conflicting titles MUST also block blind vote!
+                let mut same_id_clash = emb_run.clone();
+                same_id_clash.id = "arn_c21_same_id_clash".into();
+                same_id_clash.results[0].tasks[0].task_id = "t1".into();
+                same_id_clash.results[0].tasks[0].task_title = "Sort".into();
+                let mut t_same = same_id_clash.results[0].tasks[0].clone();
+                t_same.task_title = "Parse".into();
+                same_id_clash.results[0].tasks.push(t_same);
+                assert!(
+                    conflicting_trimmed_task_ids(&same_id_clash).contains("t1"),
+                    "C21-M01: Conflicting titles under same canonical task_id MUST be flagged!"
                 );
             }
 

@@ -1617,19 +1617,50 @@ impl Db {
             }
         }
 
-        // C20-H01: Idempotent sensitivity backfill for legacy/migrated `arena_tasks` rows so
-        // pre-Cycle-20 personal/repo_dna/replay/local/uncertain-provenance rows never lose protection!
-        tx.execute(
-            "UPDATE arena_tasks
-             SET local_only = 1
-             WHERE local_only = 0
-               AND (
-                 LOWER(TRIM(suite)) = 'personal'
-                 OR LOWER(TRIM(curated_by)) IN ('repo_dna', 'replay', 'local', 'ai_codesign', 'frontier', 'claude', 'codex', 'gemini')
-                 OR (is_builtin = 0 AND LOWER(TRIM(curated_by)) NOT IN ('builtin', 'user'))
-               )",
-            [],
-        )?;
+        // C20-H01 + C21-H01: Idempotent sensitivity backfill using exact Rust `str::trim()`
+        // (handles tabs & Unicode whitespace that SQLite `TRIM()` misses!) so legacy/migrated
+        // personal/repo_dna/replay/local/uncertain-provenance rows never lose protection!
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, suite, curated_by, is_builtin FROM arena_tasks WHERE local_only = 0",
+            )?;
+            let ids_to_protect: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })?
+                .filter_map(|res| res.ok())
+                .filter(|(_, suite, curated_by, is_builtin)| {
+                    let s = suite.trim().to_ascii_lowercase();
+                    let c = curated_by.trim().to_ascii_lowercase();
+                    s == "personal"
+                        || matches!(
+                            c.as_str(),
+                            "repo_dna"
+                                | "replay"
+                                | "local"
+                                | "ai_codesign"
+                                | "frontier"
+                                | "claude"
+                                | "codex"
+                                | "gemini"
+                        )
+                        || (*is_builtin == 0 && !matches!(c.as_str(), "builtin" | "user"))
+                })
+                .map(|(id, _, _, _)| id)
+                .collect();
+            drop(stmt);
+            for id in ids_to_protect {
+                tx.execute(
+                    "UPDATE arena_tasks SET local_only = 1 WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
 
         // M39-02 + M39-07: Create sargable nanosecond-timestamp indexes AFTER ensuring columns exist!
         tx.execute_batch(

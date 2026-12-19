@@ -961,6 +961,7 @@ fn is_in_syntactic_type_position(line: &str, match_offset: usize) -> bool {
     let adj_offset = match_offset.saturating_sub(prefix_len).min(rest.len());
     let trim_lead = rest.len() - rest.trim_start().len();
     let stripped = rest.trim_start();
+    let is_python_func = stripped.starts_with("def ") || stripped.starts_with("async def ");
     let is_func_decl = [
         "function ",
         "async function ",
@@ -1031,6 +1032,10 @@ fn is_in_syntactic_type_position(line: &str, match_offset: usize) -> bool {
             continue;
         }
         if b == b'/' && next == Some(b'/') {
+            return false;
+        }
+        // C21-H02: Python `#` starts an inline comment inside `def f(  # token: ExampleOnly`.
+        if is_python_func && b == b'#' {
             return false;
         }
         if b == b'/' && next == Some(b'*') {
@@ -4240,5 +4245,17 @@ mod tests {
                 "C18-L01: Ordinary code MUST NOT trigger unresolved-secret detector: {line}"
             );
         }
+
+        // C21-H02: Python `#` comment inside `def f(...)` MUST NOT be exempted as a type annotation!
+        let py_comment = "def f(  # token: ExampleOnly, retry";
+        assert!(
+            has_unresolved_secret_marker(py_comment),
+            "C21-H02: Python inline `#` comment MUST NOT evade secret detection!"
+        );
+        let py_redacted = redact_secrets_in_diff(py_comment);
+        assert!(
+            !py_redacted.contains("ExampleOnly"),
+            "C21-H02: Python inline `#` comment secret MUST be redacted! got={py_redacted}"
+        );
     }
 }

@@ -675,8 +675,8 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
         <>
           {/* 1. Hardware Physics + Live User Profile + Personalized Advisor */}
           <div className="st-panel">
-            <div className="st-row">
-              <div style={{ minWidth: 0 }}>
+            <div className="st-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ minWidth: 0, flex: '1 1 200px' }}>
                 <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <Cpu size={14} />
                   <span>{t('Ativo', 'Active')}: {setup?.active_local_model || t('Nenhum', 'None')}</span>
@@ -696,7 +696,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', flexShrink: 0, alignItems: 'center' }}>
                 <button
                   className="eq-btn soft sm"
                   title={t('Testar latência da GPU local agora', 'Test local GPU latency now')}
