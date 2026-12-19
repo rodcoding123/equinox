@@ -2372,6 +2372,45 @@ impl LocalEngineManager {
         self.try_start_magnitude_at("http://127.0.0.1:10100").await
     }
 
+    /// R7-WDDM: Symmetrically unloads Magnitude's active resident model (~800ms, keeps service
+    /// `Ready`!) when transitioning away from `ActiveGpuLane::Magnitude` on GPUs <= 16 GB VRAM so
+    /// Ollama/llama-server never shares VRAM with a lingering ~10 GB Magnitude worker.
+    async fn stop_magnitude_active_model_best_effort(&self) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        let Some(bin) = Self::find_magnitude_bin() else {
+            return false;
+        };
+        let fut = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.args(["models", "stop"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        });
+        match tokio::time::timeout(Duration::from_secs(5), fut).await {
+            Ok(Ok(true)) => {
+                tracing::info!("WDDM Mutual VRAM Exclusion: stopped active Magnitude model to release VRAM");
+                true
+            }
+            Ok(Ok(false)) => {
+                tracing::debug!("Magnitude `models stop` exited non-zero (likely no active model)");
+                false
+            }
+            _ => {
+                tracing::debug!("Magnitude `models stop` timed out or failed");
+                false
+            }
+        }
+    }
+
     pub(crate) async fn try_start_magnitude_at(&self, base: &str) -> bool {
         let clean = base.trim_end_matches('/');
         match self.probe_magnitude_health(clean).await {
@@ -3193,6 +3232,7 @@ impl LocalEngineManager {
                             tracing::info!(
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to Ollama"
                             );
+                            let _ = self.stop_magnitude_active_model_best_effort().await;
                         }
                         let stopped_live_pid = self.unload_managed_unlocked().await?;
                         self.guard_foreign_managed_owner_with_pending(
@@ -3204,6 +3244,9 @@ impl LocalEngineManager {
                         )?;
                     }
                     ActiveGpuLane::Other => {
+                        if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
+                            let _ = self.stop_magnitude_active_model_best_effort().await;
+                        }
                         let stopped_live_pid = self.unload_managed_unlocked().await?;
                         self.guard_foreign_managed_owner_with_pending(
                             ipc_managed_pid_before,
@@ -3228,6 +3271,7 @@ impl LocalEngineManager {
                             tracing::info!(
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to managed llama-server"
                             );
+                            let _ = self.stop_magnitude_active_model_best_effort().await;
                         }
                     }
                     ActiveGpuLane::Magnitude | ActiveGpuLane::None => {}
@@ -4177,6 +4221,13 @@ impl LocalEngineManager {
         if tool_calls.is_empty() && content.contains("<tool_call>") {
             tool_calls = parse_xml_tool_calls(&content);
         }
+        // R7-XML (wo_463cda05f2): Fallback parser for Qwen3.5 `<function=NAME><parameter=KEY>VAL</parameter></function>`
+        if tool_calls.is_empty()
+            && tools.map(|t| !t.is_empty()).unwrap_or(false)
+            && content.contains("<function=")
+        {
+            tool_calls = parse_function_xml_tool_calls(&content);
+        }
         // Fallback parser for compact models emitting fenced/bare JSON tool calls in plain text
         if tool_calls.is_empty() && tools.map(|t| !t.is_empty()).unwrap_or(false) {
             tool_calls = parse_json_tool_calls_fallback(&content);
@@ -4660,6 +4711,77 @@ fn parse_json_tool_calls_fallback(content: &str) -> Vec<ParsedToolCall> {
     calls
 }
 
+/// R7-XML (wo_463cda05f2): Parses Qwen3.5 `<function=NAME><parameter=KEY>VAL</parameter></function>`
+/// XML blocks emitted in plain text, strictly restricted to `KNOWN_WORKER_TOOLS`, stripping at most
+/// one leading/trailing newline around parameter values so indentation and empty deletions stay exact.
+fn parse_function_xml_tool_calls(content: &str) -> Vec<ParsedToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = content;
+    let mut idx = 0usize;
+    while let Some(open_pos) = rest.find("<function=") {
+        let after_eq = &rest[open_pos + "<function=".len()..];
+        let Some(gt_pos) = after_eq.find('>') else {
+            break;
+        };
+        let fn_name = after_eq[..gt_pos].trim();
+        let body_start = &after_eq[gt_pos + 1..];
+        let Some(close_pos) = body_start.find("</function>") else {
+            break;
+        };
+        let body = &body_start[..close_pos];
+        rest = &body_start[close_pos + "</function>".len()..];
+        if !KNOWN_WORKER_TOOLS.contains(&fn_name) {
+            continue;
+        }
+        let mut args = serde_json::Map::new();
+        let mut p_rest = body;
+        while let Some(p_open) = p_rest.find("<parameter=") {
+            let p_after = &p_rest[p_open + "<parameter=".len()..];
+            let Some(p_gt) = p_after.find('>') else {
+                break;
+            };
+            let key = p_after[..p_gt].trim();
+            let val_start = &p_after[p_gt + 1..];
+            let Some(p_close) = val_start.find("</parameter>") else {
+                break;
+            };
+            let mut raw_val = &val_start[..p_close];
+            if let Some(s) = raw_val.strip_prefix("\r\n").or_else(|| raw_val.strip_prefix('\n')) {
+                raw_val = s;
+            }
+            if let Some(s) = raw_val.strip_suffix("\r\n").or_else(|| raw_val.strip_suffix('\n')) {
+                raw_val = s;
+            }
+            p_rest = &val_start[p_close + "</parameter>".len()..];
+            if key.is_empty() {
+                continue;
+            }
+            let val = if matches!(key, "start_line" | "end_line" | "max_lines" | "limit" | "offset") {
+                match raw_val.trim().parse::<i64>() {
+                    Ok(n) => json!(n),
+                    Err(_) => json!(raw_val),
+                }
+            } else if matches!(key, "replace_all" | "recursive" | "create_dirs") {
+                match raw_val.trim() {
+                    "true" => json!(true),
+                    "false" => json!(false),
+                    _ => json!(raw_val),
+                }
+            } else {
+                json!(raw_val)
+            };
+            args.insert(key.to_string(), val);
+        }
+        calls.push(ParsedToolCall {
+            id: format!("xml_fn_call_{idx}"),
+            name: fn_name.to_string(),
+            arguments: Value::Object(args),
+        });
+        idx += 1;
+    }
+    calls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4689,6 +4811,18 @@ mod tests {
         // Unknown tool names must be ignored.
         let unknown = "{\"name\":\"rm_rf\",\"arguments\":{}}";
         assert!(parse_json_tool_calls_fallback(unknown).is_empty());
+    }
+
+    #[test]
+    fn parses_qwen35_function_xml_tool_calls() {
+        let sample = "I need to remove the duplicate `_total_copies` function:\n\n<function=replace_lines>\n<parameter=end_line>\n327\n</parameter>\n<parameter=new_text>\n\n</parameter>\n<parameter=path>\ntests/run_sim_tests.gd\n</parameter>\n<parameter=start_line>\n316\n</parameter>\n</function>\n<function=rm_rf><parameter=path>/</parameter></function>";
+        let calls = parse_function_xml_tool_calls(sample);
+        assert_eq!(calls.len(), 1, "R7-XML: Unknown tool rm_rf must be ignored!");
+        assert_eq!(calls[0].name, "replace_lines");
+        assert_eq!(calls[0].arguments["start_line"], 316);
+        assert_eq!(calls[0].arguments["end_line"], 327);
+        assert_eq!(calls[0].arguments["path"], "tests/run_sim_tests.gd");
+        assert_eq!(calls[0].arguments["new_text"], "");
     }
 
     #[test]

@@ -6310,9 +6310,18 @@ fn overlay_dirty_hint_files_into_worktree(
             .output()
             .context("Failed committing baseline overlay in worktree")?;
         if !commit_out.status.success() {
+            let stdout = String::from_utf8_lossy(&commit_out.stdout);
             let stderr = String::from_utf8_lossy(&commit_out.stderr);
-            if !stderr.to_ascii_lowercase().contains("nothing to commit") {
-                return Err(anyhow!("git commit baseline overlay failed: {}", stderr.trim()));
+            let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+            // R7-WT (wo_463cda05f2): Git prints "nothing to commit" to STDOUT, not stderr!
+            if !combined_lower.contains("nothing to commit")
+                && !combined_lower.contains("nothing added to commit")
+            {
+                return Err(anyhow!(
+                    "git commit baseline overlay failed: {} {}",
+                    stderr.trim(),
+                    stdout.trim()
+                ));
             }
             overlaid_git_rels.clear();
         }
