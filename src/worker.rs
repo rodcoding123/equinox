@@ -967,8 +967,8 @@ pub async fn execute_work_order(
 
     // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
     const LOCAL_HARD_SLA_SECS: u64 = 180;
-    const MAGNITUDE_HARD_SLA_SECS: u64 = 300;
-    const MAGNITUDE_STEP1_CAP_SECS: u64 = 185;
+    const MAGNITUDE_HARD_SLA_SECS: u64 = 330;
+    const MAGNITUDE_STEP1_CAP_SECS: u64 = 210;
     let coder_engine_cfg = cfg.local_engine.for_coder_role();
     let is_magnitude_lane =
         crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
@@ -1274,6 +1274,8 @@ Rules:
     let mut optional_verify_gen: Option<u64> = None;
     let mut had_optional_verify_failure = false;
     let mut touched_files: HashSet<String> = HashSet::new();
+    let mut tool_lines_added: i64 = 0;
+    let mut tool_lines_removed: i64 = 0;
     let mut nudged_to_edit = false;
     let mut nudged_premature_stop = false;
     let mut nudged_empty_turn_count: u8 = 0;
@@ -1978,6 +1980,52 @@ Rules:
                         touched_files.insert(clean);
                     }
                 }
+                match tc.name.as_str() {
+                    "write_file" => {
+                        tool_lines_added += tc
+                            .arguments
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.lines().count() as i64)
+                            .unwrap_or(0);
+                    }
+                    "patch_file" => {
+                        tool_lines_added += tc
+                            .arguments
+                            .get("new_text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.lines().count() as i64)
+                            .unwrap_or(0);
+                        tool_lines_removed += tc
+                            .arguments
+                            .get("old_text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.lines().count() as i64)
+                            .unwrap_or(0);
+                    }
+                    "replace_lines" => {
+                        tool_lines_added += tc
+                            .arguments
+                            .get("new_text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.lines().count() as i64)
+                            .unwrap_or(0);
+                        let start_line = tc
+                            .arguments
+                            .get("start_line")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let end_line = tc
+                            .arguments
+                            .get("end_line")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(start_line);
+                        if end_line >= start_line && start_line > 0 {
+                            tool_lines_removed += (end_line - start_line + 1) as i64;
+                        }
+                    }
+                    _ => {}
+                }
             }
             if tc.name == "run_verify" && verify_executed {
                 let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -2567,11 +2615,39 @@ Rules:
         wo.summary = Some(sanitize_worker_summary(s));
     }
 
+    if wo.status == "succeeded"
+        && wo
+            .verify_cmd
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        && wo.verify_passed.is_none()
+        && !had_optional_verify_failure
+        && !touched_files.is_empty()
+    {
+        if let Some((syn_ok, syn_msg)) = run_auto_syntax_verify(&workspace_dir, &touched_files) {
+            if syn_ok {
+                wo.verify_passed = Some(true);
+                wo.verify_output = Some(syn_msg);
+            } else {
+                wo.verify_passed = Some(false);
+                wo.status = "failed".to_string();
+                wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
+                wo.verify_output = Some(syn_msg.clone());
+                wo.error = Some(syn_msg);
+            }
+        }
+    }
+
     // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
     wo.frontier_tokens_saved =
         crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
 
-    let (added, removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
+    let (mut added, mut removed) = count_diff_lines(wo.git_diff.as_deref().unwrap_or(""));
+    if added == 0 && removed == 0 && (tool_lines_added > 0 || tool_lines_removed > 0) {
+        added = tool_lines_added;
+        removed = tool_lines_removed;
+    }
     wo.diff_lines_added = added;
     wo.diff_lines_removed = removed;
     wo.tool_errors = tool_errors_count;
@@ -8846,5 +8922,168 @@ fn prune_old_run_logs(keep_max: usize) {
     let drop_n = files.len().saturating_sub(keep_max);
     for (_, p) in files.into_iter().take(drop_n) {
         let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Lightweight automatic syntax verification when a caller omits `verify_cmd`.
+/// Returns `Some((true, msg))` when every touched file has a supported syntax checker and passes,
+/// `Some((false, msg))` on the first syntax error, or `None` when any touched file lacks a standalone
+/// checker (or the runtime binary is unavailable), failing open to unverified honestly.
+fn run_auto_syntax_verify(
+    workspace_dir: &Path,
+    touched_files: &HashSet<String>,
+) -> Option<(bool, String)> {
+    if touched_files.is_empty() {
+        return None;
+    }
+    let mut sorted_files: Vec<&String> = touched_files.iter().collect();
+    sorted_files.sort();
+    let mut checked: Vec<String> = Vec::new();
+    for rel in sorted_files {
+        let abs = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            workspace_dir.join(rel)
+        };
+        if !abs.is_file() {
+            return None;
+        }
+        let ext = abs
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "json" => {
+                let text = std::fs::read_to_string(&abs).ok()?;
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+                    return Some((false, format!("auto_syntax_verify JSON failed ({rel}): {e}")));
+                }
+                checked.push(rel.clone());
+            }
+            "toml" => {
+                let text = std::fs::read_to_string(&abs).ok()?;
+                if let Err(e) = toml::from_str::<toml::Value>(&text) {
+                    return Some((false, format!("auto_syntax_verify TOML failed ({rel}): {e}")));
+                }
+                checked.push(rel.clone());
+            }
+            "js" | "mjs" | "cjs" => {
+                let out = run_cmd_with_timeout("node", &["--check", &abs.to_string_lossy()], 10)?;
+                if !out.0 {
+                    return Some((
+                        false,
+                        format!("auto_syntax_verify JS failed ({rel}): {}", out.1.trim()),
+                    ));
+                }
+                checked.push(rel.clone());
+            }
+            "py" => {
+                let abs_s = abs.to_string_lossy().to_string();
+                let mut ran = None;
+                for bin in ["py", "python", "python3"] {
+                    if let Some(res) = run_cmd_with_timeout(bin, &["-m", "py_compile", &abs_s], 10) {
+                        ran = Some(res);
+                        break;
+                    }
+                }
+                let out = ran?;
+                if !out.0 {
+                    return Some((
+                        false,
+                        format!("auto_syntax_verify Python failed ({rel}): {}", out.1.trim()),
+                    ));
+                }
+                checked.push(rel.clone());
+            }
+            _ => return None,
+        }
+    }
+    if checked.is_empty() {
+        None
+    } else {
+        Some((
+            true,
+            format!("auto_syntax_verify passed: {}", checked.join(", ")),
+        ))
+    }
+}
+
+fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout_secs: u64) -> Option<(bool, String)> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let output = child.wait_with_output().ok()?;
+                let ok = output.status.success();
+                let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
+                if msg.trim().is_empty() {
+                    msg = String::from_utf8_lossy(&output.stdout).to_string();
+                }
+                return Some((ok, msg));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod auto_syntax_tests {
+    use super::*;
+
+    #[test]
+    fn test_run_auto_syntax_verify_json_mjs_md() {
+        let dir = std::env::temp_dir().join(format!("eq_auto_syn_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_json = dir.join("ok.json");
+        std::fs::write(&good_json, r#"{"a": 1, "b": [true, false]}"#).unwrap();
+        let mut s1 = HashSet::new();
+        s1.insert("ok.json".to_string());
+        assert!(matches!(run_auto_syntax_verify(&dir, &s1), Some((true, _))));
+
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, r#"{"a": }"#).unwrap();
+        let mut s2 = HashSet::new();
+        s2.insert("bad.json".to_string());
+        assert!(matches!(run_auto_syntax_verify(&dir, &s2), Some((false, _))));
+
+        let md = dir.join("note.md");
+        std::fs::write(&md, "# hello\n").unwrap();
+        let mut s3 = HashSet::new();
+        s3.insert("note.md".to_string());
+        assert!(run_auto_syntax_verify(&dir, &s3).is_none());
+
+        let mjs = dir.join("ok.mjs");
+        std::fs::write(&mjs, "export function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }\n").unwrap();
+        let mut s4 = HashSet::new();
+        s4.insert("ok.mjs".to_string());
+        if let Some((ok, msg)) = run_auto_syntax_verify(&dir, &s4) {
+            assert!(ok, "expected valid mjs to pass: {msg}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

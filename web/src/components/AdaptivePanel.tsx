@@ -51,9 +51,32 @@ function weeklyPillTone(status: string): string {
   return 'gray';
 }
 
+function friendlyModelLabel(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return s;
+  if (s.startsWith('hf:')) {
+    const tail = s.slice(3).split('/').pop() || s.slice(3);
+    const noExt = tail.replace(/-\d{5}-of-\d{5}\.gguf$/i, '').replace(/\.gguf$/i, '');
+    const m = noExt.match(/^(.*?)(?:[-_](?:GSQ|RCO|UD|Q\d|IQ\d).*)$/i);
+    const base = (m ? m[1] : noExt).replace(/[-_]+/g, ' ').trim();
+    const q = noExt.match(/(IQ\d(?:_[A-Z0-9]+)?|Q\d(?:_[A-Z0-9_]+)?)/i);
+    if (q) {
+      const qShort = q[1].split('_')[0].toUpperCase();
+      return `${base} (${qShort})`;
+    }
+    return base || tail;
+  }
+  if (s.startsWith('local:')) {
+    const parts = s.split(':');
+    if (parts.length >= 2 && parts[1]) return parts[1];
+  }
+  return s;
+}
+
 function verdictPillTone(verdict: string): string {
   if (verdict === 'otimo') return 'green';
   if (verdict === 'lucrativo') return 'blue';
+  if (verdict === 'calibrando') return 'blue';
   if (verdict === 'saturado') return 'red';
   return 'gray';
 }
@@ -61,6 +84,7 @@ function verdictPillTone(verdict: string): string {
 function verdictLabel(verdict: string, en: boolean): string {
   if (verdict === 'otimo') return en ? '★ Sweet spot' : '★ Ponto ótimo';
   if (verdict === 'lucrativo') return en ? 'Profitable' : 'Lucrativo';
+  if (verdict === 'calibrando') return en ? 'Calibrating' : 'Calibrando';
   if (verdict === 'saturado') return en ? 'Saturated' : 'Saturado';
   return en ? 'Break-even' : 'Equilíbrio';
 }
@@ -130,6 +154,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
     }
   }, [slidersOpen]);
   const [curveFilter, setCurveFilter] = useState<string>('all');
+  const [curveModelScope, setCurveModelScope] = useState<'all' | 'active'>('all');
+  const [showAllCurveRows, setShowAllCurveRows] = useState(false);
   const [showHistoricalModels, setShowHistoricalModels] = useState(false);
 
   // Live Quota Calibration inline state + Smart Plan Optimizer budget slider
@@ -262,9 +288,15 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
 
   const filteredCurve: FrontierCurvePoint[] = useMemo(() => {
     if (!dash) return [];
-    if (curveFilter === 'all') return dash.curve;
-    return dash.curve.filter((c) => c.provider === curveFilter);
-  }, [dash, curveFilter]);
+    const activeLower = (dash.active_local_model || '').toLowerCase();
+    return dash.curve
+      .filter((c) => (curveFilter === 'all' ? true : c.provider === curveFilter))
+      .filter((c) =>
+        curveModelScope === 'active'
+          ? (c.local_model || '').toLowerCase() === activeLower
+          : true
+      );
+  }, [dash, curveFilter, curveModelScope]);
 
   // Aggregate curve by level (L0..L4) for clean SVG chart
   const chartLevels = useMemo(() => {
@@ -1159,8 +1191,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                       <span style={{ width: 8, height: 8, borderRadius: '50%', background: color }} />
                       {prof.provider_label}
                     </div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
-                      {prof.local_model}
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)' }} title={prof.local_model}>
+                      {friendlyModelLabel(prof.local_model)}
                     </div>
                   </div>
                   <span
@@ -1299,21 +1331,37 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Activity size={13} /> {t('Curva Real: Complexidade × ROI Líquido (Benchmark Aplicado)', 'Real Curve: Complexity × Net ROI (Applied Benchmark)')}
           </span>
-          <div className="eq-seg">
-            {[
-              { id: 'all', label: t('Todos', 'All') },
-              { id: 'claude', label: 'Claude' },
-              { id: 'codex', label: 'Codex' },
-              { id: 'gemini', label: 'Antigravity' },
-            ].map((f) => (
-              <button
-                key={f.id}
-                className={`eq-seg-btn ${curveFilter === f.id ? 'active' : ''}`}
-                onClick={() => setCurveFilter(f.id)}
-              >
-                {f.label}
-              </button>
-            ))}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <div className="eq-seg">
+              {[
+                { id: 'all', label: t('Todos modelos', 'All models') },
+                { id: 'active', label: t('Modelo ativo', 'Active model') },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  className={`eq-seg-btn ${curveModelScope === m.id ? 'active' : ''}`}
+                  onClick={() => setCurveModelScope(m.id as 'all' | 'active')}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <div className="eq-seg">
+              {[
+                { id: 'all', label: t('Todos', 'All') },
+                { id: 'claude', label: 'Claude' },
+                { id: 'codex', label: 'Codex' },
+                { id: 'gemini', label: 'Antigravity' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  className={`eq-seg-btn ${curveFilter === f.id ? 'active' : ''}`}
+                  onClick={() => setCurveFilter(f.id)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -1427,35 +1475,90 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredCurve.slice(0, 14).map((pt) => (
-                      <tr
-                        key={`${pt.provider}:${pt.local_model}:${pt.level}`}
-                        style={{ borderBottom: '1px solid var(--eq-line)', fontVariantNumeric: 'tabular-nums' }}
-                      >
-                        <td style={{ padding: '7px 8px', fontWeight: 500 }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(pt.provider) }} />
-                            {pt.provider} · <span className="mono" style={{ fontSize: 11 }}>{pt.local_model}</span>
-                          </span>
-                        </td>
-                        <td style={{ padding: '7px 8px', fontWeight: 600 }}>{pt.level_code}</td>
-                        <td style={{ padding: '7px 8px' }}>{pt.runs}</td>
-                        <td style={{ padding: '7px 8px' }}>{pt.first_pass_pct}%</td>
-                        <td style={{ padding: '7px 8px' }}>{money(pt.avg_gross_usd, 3)}</td>
-                        <td style={{ padding: '7px 8px', color: '#b45309' }}>-{money(pt.avg_review_usd, 3)}</td>
-                        <td style={{ padding: '7px 8px', fontWeight: 600, color: pt.avg_net_roi_usd >= 0 ? 'var(--eq-green)' : '#dc2626' }}>
-                          {pt.avg_net_roi_usd >= 0 ? '+' : ''}
-                          {money(pt.avg_net_roi_usd, 3)}
-                        </td>
-                        <td style={{ padding: '7px 8px' }}>
-                          <span className={`eq-pill ${verdictPillTone(pt.verdict)}`} style={{ fontSize: 10.5 }}>
-                            {verdictLabel(pt.verdict, isEn)}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {(showAllCurveRows ? filteredCurve : filteredCurve.slice(0, 16)).map((pt) => {
+                      const isActiveMdl =
+                        (pt.local_model || '').toLowerCase() === (dash.active_local_model || '').toLowerCase();
+                      const unv = pt.unverified_runs ?? 0;
+                      const ver = pt.verified_runs ?? pt.runs;
+                      return (
+                        <tr
+                          key={`${pt.provider}:${pt.local_model}:${pt.level}`}
+                          style={{
+                            borderBottom: '1px solid var(--eq-line)',
+                            fontVariantNumeric: 'tabular-nums',
+                            background: isActiveMdl ? 'rgba(0,102,255,0.035)' : undefined,
+                          }}
+                        >
+                          <td style={{ padding: '7px 8px', fontWeight: 500 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(pt.provider) }} />
+                              <span>{pt.provider} ·</span>
+                              <span className="mono" style={{ fontSize: 11 }} title={pt.local_model}>
+                                {pt.model_label || friendlyModelLabel(pt.local_model)}
+                              </span>
+                              {isActiveMdl && (
+                                <span className="eq-pill blue" style={{ fontSize: 9.5, padding: '1px 5px' }}>
+                                  {t('Ativo', 'Active')}
+                                </span>
+                              )}
+                            </span>
+                          </td>
+                          <td style={{ padding: '7px 8px', fontWeight: 600 }}>{pt.level_code}</td>
+                          <td style={{ padding: '7px 8px' }}>
+                            {pt.runs}
+                            {unv > 0 && (
+                              <span style={{ color: 'var(--eq-ink-3)', fontSize: 10.5, marginLeft: 4 }}>
+                                ({unv} {t('s/ verify', 'unverified')})
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: '7px 8px' }}>{ver === 0 ? '—' : `${pt.first_pass_pct}%`}</td>
+                          <td style={{ padding: '7px 8px' }}>{ver === 0 ? '—' : money(pt.avg_gross_usd, 3)}</td>
+                          <td style={{ padding: '7px 8px', color: '#b45309' }}>
+                            {ver === 0 ? '—' : `-${money(pt.avg_review_usd, 3)}`}
+                          </td>
+                          <td
+                            style={{
+                              padding: '7px 8px',
+                              fontWeight: 600,
+                              color:
+                                ver === 0
+                                  ? 'var(--eq-ink-3)'
+                                  : pt.avg_net_roi_usd >= 0
+                                    ? 'var(--eq-green)'
+                                    : '#dc2626',
+                            }}
+                          >
+                            {ver === 0
+                              ? '—'
+                              : `${pt.avg_net_roi_usd >= 0 ? '+' : ''}${money(pt.avg_net_roi_usd, 3)}`}
+                          </td>
+                          <td style={{ padding: '7px 8px' }}>
+                            <span className={`eq-pill ${verdictPillTone(pt.verdict)}`} style={{ fontSize: 10.5 }}>
+                              {verdictLabel(pt.verdict, isEn)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
+                {filteredCurve.length > 16 && (
+                  <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 10 }}>
+                    <button
+                      type="button"
+                      className="eq-btn sm"
+                      onClick={() => setShowAllCurveRows((v) => !v)}
+                    >
+                      {showAllCurveRows
+                        ? t('Mostrar menos', 'Show less')
+                        : t(
+                            `Mostrar todas as ${filteredCurve.length} linhas (ocultas: ${filteredCurve.length - 16})`,
+                            `Show all ${filteredCurve.length} rows (${filteredCurve.length - 16} hidden)`
+                          )}
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -1496,8 +1599,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     <span style={{ width: 7, height: 7, borderRadius: '50%', background: providerColor(row.provider) }} />
                     <span>{row.provider}</span>
                     <span className="eq-pill gray" style={{ fontSize: 10 }}>L{row.level}</span>
-                    <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }}>
-                      {row.local_model}
+                    <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: 'var(--eq-ink-3)' }} title={row.local_model}>
+                      {friendlyModelLabel(row.local_model)}
                     </span>
                     {row.rework_detected && (
                       <span className="eq-pill red" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 3 }}>

@@ -130,9 +130,15 @@ pub struct AdaptiveProfileView {
 pub struct FrontierCurvePoint {
     pub provider: String,
     pub local_model: String,
+    #[serde(default)]
+    pub model_label: String,
     pub level: u8,
     pub level_code: String,
     pub runs: usize,
+    #[serde(default)]
+    pub unverified_runs: usize,
+    #[serde(default)]
+    pub verified_runs: usize,
     pub first_pass_pct: u8,
     pub rework_pct: u8,
     pub avg_duration_s: f64,
@@ -141,7 +147,7 @@ pub struct FrontierCurvePoint {
     pub avg_review_usd: f64,
     pub avg_net_roi_usd: f64,
     pub total_net_roi_usd: f64,
-    /// "otimo" | "lucrativo" | "equilibrio" | "saturado"
+    /// "otimo" | "lucrativo" | "equilibrio" | "saturado" | "calibrando"
     pub verdict: String,
 }
 
@@ -815,6 +821,20 @@ fn classify_work_order_failure(wo: &WorkOrder) -> WorkOrderFailureCategory {
     WorkOrderFailureCategory::ModelQuality
 }
 
+fn is_unverified_succeeded_wo(wo: &WorkOrder) -> bool {
+    matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed.is_none()
+}
+
+fn is_neutral_unverified_row(t: &AdaptiveTrajectoryRow) -> bool {
+    t.verify_passed.is_none()
+        && !t.rework_detected
+        && to_u4(t.gross_saved_usd) == 0
+        && to_u4(t.spec_review_cost_usd) == 0
+        && to_u4(t.rework_cost_usd) == 0
+        && to_u4(t.energy_cost_usd) == 0
+        && to_u4(t.net_roi_usd) == 0
+}
+
 pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     if wo.assigned_engine != "local" {
         return;
@@ -857,6 +877,7 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     let existing = db.get_adaptive_trajectory_by_wo(&wo.id).ok().flatten();
     let already_rework = existing.as_ref().map(|e| e.rework_detected).unwrap_or(false);
     let rework_reason = existing.as_ref().and_then(|e| e.rework_reason.clone());
+    let is_neutral_unverified = is_unverified_succeeded_wo(wo) && !already_rework;
 
     let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
     let realized_tokens = crate::db::realized_work_order_tokens_saved(
@@ -868,17 +889,21 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     // NEVER overwrites observed rework size with the original work-order diff size!
     let observed_rework_lines = extract_rework_lines_from_reason(rework_reason.as_deref())
         .unwrap_or(diff_lines as usize);
-    let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
-        provider,
-        realized_tokens,
-        wo.spec.len(),
-        diff_lines,
-        wo.duration_ms,
-        verified_ok,
-        already_rework,
-        observed_rework_lines,
-        cfg.economics.electricity_kwh_usd,
-    );
+    let (gross, review, rework, energy, net_roi) = if is_neutral_unverified {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        compute_trajectory_economics(
+            provider,
+            realized_tokens,
+            wo.spec.len(),
+            diff_lines,
+            wo.duration_ms,
+            verified_ok,
+            already_rework,
+            observed_rework_lines,
+            cfg.economics.electricity_kwh_usd,
+        )
+    };
 
     let row = AdaptiveTrajectoryRow {
         id: existing
@@ -917,7 +942,15 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     };
 
     let _ = db.upsert_adaptive_trajectory(&row);
-    recompute_profile_after_event(db, cfg, &mut profile, &row, &env, existing.is_some());
+    recompute_profile_after_event(
+        db,
+        cfg,
+        &mut profile,
+        &row,
+        &env,
+        existing.is_some(),
+        is_neutral_unverified,
+    );
     let _ = db.upsert_adaptive_profile(&profile);
     crate::warm_cache::mark_stale_prefix("adaptive");
 }
@@ -1009,7 +1042,7 @@ pub fn record_possible_rework(
             .flatten()
             .unwrap_or_else(|| default_profile(&trj.provider, &trj.local_model));
         let env = sample_envelope(cfg, false);
-        recompute_profile_after_event(db, cfg, &mut profile, &trj, &env, false);
+        recompute_profile_after_event(db, cfg, &mut profile, &trj, &env, false, false);
         let _ = db.upsert_adaptive_profile(&profile);
 
         let _ = db.log_event(
@@ -1064,36 +1097,49 @@ fn normalize_trajectory_rows(
     }
     for t in rows.iter_mut() {
         if let Some(wo) = wo_lookup.get(&t.work_order_id) {
-            let realized_tok = crate::db::realized_work_order_tokens_saved(
-                &wo.status,
-                wo.verify_passed,
-                wo.frontier_tokens_saved,
-            );
-            let verified_ok =
-                matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
-            let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
-            // M12-05: Use the EXACT persisted rework line count from `t.rework_reason` (e.g. "(35 linhas)")
-            // instead of substituting the original work-order diff size during reconstruction!
-            let observed_rework_lines = extract_rework_lines_from_reason(t.rework_reason.as_deref())
-                .unwrap_or(diff_lines as usize);
-            let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
-                &t.provider,
-                realized_tok,
-                t.spec_chars,
-                diff_lines,
-                t.duration_ms,
-                verified_ok,
-                t.rework_detected,
-                observed_rework_lines,
-                cfg.economics.electricity_kwh_usd,
-            );
-            t.verify_passed = wo.verify_passed;
-            t.first_pass_ok = verified_ok && !t.rework_detected && (wo.quality_score == 0 || wo.quality_score >= 70);
-            t.gross_saved_usd = gross;
-            t.spec_review_cost_usd = review;
-            t.rework_cost_usd = rework;
-            t.energy_cost_usd = energy;
-            t.net_roi_usd = net_roi;
+            if is_unverified_succeeded_wo(wo) && !t.rework_detected {
+                t.verify_passed = None;
+                t.first_pass_ok = false;
+                t.gross_saved_usd = 0.0;
+                t.spec_review_cost_usd = 0.0;
+                t.rework_cost_usd = 0.0;
+                t.energy_cost_usd = 0.0;
+                t.net_roi_usd = 0.0;
+            } else {
+                let realized_tok = crate::db::realized_work_order_tokens_saved(
+                    &wo.status,
+                    wo.verify_passed,
+                    wo.frontier_tokens_saved,
+                );
+                let verified_ok = matches!(wo.status.as_str(), "succeeded" | "applied")
+                    && wo.verify_passed == Some(true);
+                let diff_lines = (wo.diff_lines_added + wo.diff_lines_removed).max(15);
+                // M12-05: Use the EXACT persisted rework line count from `t.rework_reason` (e.g. "(35 linhas)")
+                // instead of substituting the original work-order diff size during reconstruction!
+                let observed_rework_lines =
+                    extract_rework_lines_from_reason(t.rework_reason.as_deref())
+                        .unwrap_or(diff_lines as usize);
+                let (gross, review, rework, energy, net_roi) = compute_trajectory_economics(
+                    &t.provider,
+                    realized_tok,
+                    t.spec_chars,
+                    diff_lines,
+                    t.duration_ms,
+                    verified_ok,
+                    t.rework_detected,
+                    observed_rework_lines,
+                    cfg.economics.electricity_kwh_usd,
+                );
+                t.verify_passed = wo.verify_passed;
+                t.first_pass_ok = verified_ok
+                    && !t.rework_detected
+                    && (wo.quality_score == 0 || wo.quality_score >= 70);
+                t.gross_saved_usd = gross;
+                t.spec_review_cost_usd = review;
+                t.rework_cost_usd = rework;
+                t.energy_cost_usd = energy;
+                t.net_roi_usd = net_roi;
+            }
         } else if t.verify_passed != Some(true) {
             t.first_pass_ok = false;
             t.gross_saved_usd = 0.0;
@@ -1154,6 +1200,7 @@ fn recompute_profile_after_event(
     event: &AdaptiveTrajectoryRow,
     env: &BudgetEnvelopeStatus,
     was_update_only: bool,
+    is_neutral_unverified: bool,
 ) {
     let mut hist = db
         .list_adaptive_trajectory_for_pair(&profile.provider, &profile.local_model, 40)
@@ -1163,7 +1210,7 @@ fn recompute_profile_after_event(
     profile.total_net_roi_usd = round4(hist.iter().map(|h| h.net_roi_usd).sum());
     profile.updated_at = Utc::now().to_rfc3339();
 
-    if was_update_only {
+    if was_update_only || is_neutral_unverified {
         return;
     }
 
@@ -2306,17 +2353,26 @@ pub fn build_adaptive_dashboard_with_epoch(
                 .filter(|t| t.provider == row.provider && t.local_model == row.local_model)
                 .collect();
             let n = hist.len();
-            let first_pass_rate_pct = if n == 0 {
+            let measured: Vec<&AdaptiveTrajectoryRow> = hist
+                .iter()
+                .copied()
+                .filter(|h| !is_neutral_unverified_row(h))
+                .collect();
+            let measured_n = measured.len();
+            let first_pass_rate_pct = if measured_n == 0 {
                 100
             } else {
-                (((hist.iter().filter(|h| h.first_pass_ok).count() as f64 / n as f64) * 100.0)
+                (((measured.iter().filter(|h| h.first_pass_ok).count() as f64 / measured_n as f64)
+                    * 100.0)
                     .round() as u8)
                     .min(100)
             };
-            let rework_rate_pct = if n == 0 {
+            let rework_rate_pct = if measured_n == 0 {
                 0
             } else {
-                (((hist.iter().filter(|h| h.rework_detected).count() as f64 / n as f64) * 100.0)
+                (((measured.iter().filter(|h| h.rework_detected).count() as f64
+                    / measured_n as f64)
+                    * 100.0)
                     .round() as u8)
                     .min(100)
             };
@@ -2334,10 +2390,10 @@ pub fn build_adaptive_dashboard_with_epoch(
                     .sum(),
             );
             let total_net_roi_usd = round4(hist.iter().map(|h| h.net_roi_usd).sum());
-            let avg_net_roi_usd = if n == 0 {
+            let avg_net_roi_usd = if measured_n == 0 {
                 0.0
             } else {
-                round4(total_net_roi_usd / n as f64)
+                round4(total_net_roi_usd / measured_n as f64)
             };
 
             let cap = cfg.resource_budget.max_level_cap.min(4);
@@ -2431,10 +2487,18 @@ pub fn build_adaptive_dashboard_with_epoch(
             .push(t);
     }
 
-    // Determine best positive-ROI level per (provider, local_model) to tag "otimo"
+    // Determine best positive-ROI level per (provider, local_model) using measured rows only
     let mut best_lvl_by_pair: HashMap<(String, String), (u8, f64)> = HashMap::new();
     for ((prov, mdl, lvl), items) in &buckets {
-        let avg_net = items.iter().map(|x| x.net_roi_usd).sum::<f64>() / items.len() as f64;
+        let measured: Vec<&&AdaptiveTrajectoryRow> = items
+            .iter()
+            .filter(|x| !is_neutral_unverified_row(x))
+            .collect();
+        if measured.is_empty() {
+            continue;
+        }
+        let avg_net =
+            measured.iter().map(|x| x.net_roi_usd).sum::<f64>() / measured.len() as f64;
         if avg_net > 0.0 {
             let entry = best_lvl_by_pair
                 .entry((prov.clone(), mdl.clone()))
@@ -2449,46 +2513,72 @@ pub fn build_adaptive_dashboard_with_epoch(
         .into_iter()
         .map(|((prov, mdl, lvl), items)| {
             let n = items.len();
-            let ok = items.iter().filter(|x| x.first_pass_ok).count();
-            let rw = items.iter().filter(|x| x.rework_detected).count();
+            let measured: Vec<&AdaptiveTrajectoryRow> = items
+                .iter()
+                .copied()
+                .filter(|x| !is_neutral_unverified_row(x))
+                .collect();
+            let verified_runs = measured.len();
+            let unverified_runs = n.saturating_sub(verified_runs);
             let avg_dur =
                 (items.iter().map(|x| x.duration_ms as f64).sum::<f64>() / n as f64) / 1000.0;
             let avg_q =
                 (items.iter().map(|x| x.quality_score as f64).sum::<f64>() / n as f64).round() as u8;
-            let avg_gross =
-                round4(items.iter().map(|x| x.gross_saved_usd).sum::<f64>() / n as f64);
-            let avg_review = round4(
-                items
-                    .iter()
-                    .map(|x| x.spec_review_cost_usd + x.rework_cost_usd)
-                    .sum::<f64>()
-                    / n as f64,
-            );
-            let total_net = round4(items.iter().map(|x| x.net_roi_usd).sum::<f64>());
-            let avg_net = round4(total_net / n as f64);
-            let is_best = best_lvl_by_pair
-                .get(&(prov.clone(), mdl.clone()))
-                .map(|(bl, _)| *bl == lvl)
-                .unwrap_or(false);
-            let verdict = if avg_net < 0.0 {
-                "saturado"
-            } else if is_best {
-                "otimo"
-            } else if avg_net >= 0.005 {
-                "lucrativo"
-            } else {
-                "equilibrio"
-            }
-            .to_string();
+            let total_net = round4(measured.iter().map(|x| x.net_roi_usd).sum());
+            let (first_pass_pct, rework_pct, avg_gross, avg_review, avg_net, verdict) =
+                if verified_runs == 0 {
+                    (0u8, 0u8, 0.0, 0.0, 0.0, "calibrando".to_string())
+                } else {
+                    let ok = measured.iter().filter(|x| x.first_pass_ok).count();
+                    let rw = measured.iter().filter(|x| x.rework_detected).count();
+                    let avg_gross = round4(
+                        measured.iter().map(|x| x.gross_saved_usd).sum::<f64>()
+                            / verified_runs as f64,
+                    );
+                    let avg_review = round4(
+                        measured
+                            .iter()
+                            .map(|x| x.spec_review_cost_usd + x.rework_cost_usd)
+                            .sum::<f64>()
+                            / verified_runs as f64,
+                    );
+                    let avg_net = round4(total_net / verified_runs as f64);
+                    let is_best = best_lvl_by_pair
+                        .get(&(prov.clone(), mdl.clone()))
+                        .map(|(bl, _)| *bl == lvl)
+                        .unwrap_or(false);
+                    let verdict = if avg_net < 0.0 {
+                        "saturado"
+                    } else if is_best {
+                        "otimo"
+                    } else if avg_net >= 0.005 {
+                        "lucrativo"
+                    } else {
+                        "equilibrio"
+                    }
+                    .to_string();
+                    (
+                        (((ok as f64 / verified_runs as f64) * 100.0).round() as u8).min(100),
+                        (((rw as f64 / verified_runs as f64) * 100.0).round() as u8).min(100),
+                        avg_gross,
+                        avg_review,
+                        avg_net,
+                        verdict,
+                    )
+                };
 
+            let model_label = crate::active_economy::format_offer_model_label(&mdl);
             FrontierCurvePoint {
                 provider: prov,
                 local_model: mdl,
+                model_label,
                 level: lvl,
                 level_code: format!("L{lvl}"),
                 runs: n,
-                first_pass_pct: (((ok as f64 / n as f64) * 100.0).round() as u8).min(100),
-                rework_pct: (((rw as f64 / n as f64) * 100.0).round() as u8).min(100),
+                unverified_runs,
+                verified_runs,
+                first_pass_pct,
+                rework_pct,
                 avg_duration_s: (avg_dur * 10.0).round() / 10.0,
                 avg_quality: avg_q.min(100),
                 avg_gross_usd: avg_gross,
@@ -2500,8 +2590,12 @@ pub fn build_adaptive_dashboard_with_epoch(
         })
         .collect();
     curve.sort_by(|a, b| {
-        a.provider
-            .cmp(&b.provider)
+        let a_active = a.local_model.eq_ignore_ascii_case(&active_model);
+        let b_active = b.local_model.eq_ignore_ascii_case(&active_model);
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.runs.cmp(&a.runs))
+            .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.local_model.cmp(&b.local_model))
             .then_with(|| a.level.cmp(&b.level))
     });
@@ -2885,6 +2979,48 @@ mod tests {
             "P1: effective_allowance_for MUST track coder_model, not fast model!"
         );
         assert_eq!(allow.effective_level, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_succeeded_delivery_is_neutral_and_never_saturates_curve() {
+        let dir = std::env::temp_dir().join(format!("eq_unver_neutral_{}", Uuid::new_v4().simple()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.model = "qwen4-test".into();
+        cfg.resource_budget.min_free_ram_gb = 0.0;
+        cfg.resource_budget.max_vram_pct = 100;
+        cfg.resource_budget.max_cpu_pct = 100;
+        cfg.resource_budget.max_gpu_util_pct = 100;
+
+        let mut wo = sample_wo("wo_unver_1", "codex", "qwen4-test", "succeeded", 0, 900, vec!["tests/a.py"]);
+        wo.verify_cmd = None;
+        wo.verify_passed = None;
+        db.insert_work_order(&wo).unwrap();
+
+        record_work_order_outcome(&db, &cfg, &wo);
+
+        let trj = db.get_adaptive_trajectory_by_wo("wo_unver_1").unwrap().unwrap();
+        assert_eq!(trj.gross_saved_usd, 0.0);
+        assert_eq!(trj.spec_review_cost_usd, 0.0);
+        assert_eq!(trj.net_roi_usd, 0.0);
+        assert!(!trj.first_pass_ok);
+
+        let prof = db.get_adaptive_profile("codex", "qwen4-test").unwrap().unwrap();
+        assert_eq!(prof.consecutive_losses, 0, "unverified succeeded must not increment losses");
+        assert_eq!(prof.current_level, 1, "unverified succeeded must not demote level");
+
+        let dash = build_adaptive_dashboard(&db, &cfg);
+        let pt = dash
+            .curve
+            .iter()
+            .find(|c| c.provider == "codex" && c.local_model == "qwen4-test")
+            .expect("curve point expected");
+        assert_eq!(pt.runs, 1);
+        assert_eq!(pt.unverified_runs, 1);
+        assert_eq!(pt.verified_runs, 0);
+        assert_eq!(pt.verdict, "calibrando");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

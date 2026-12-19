@@ -935,16 +935,16 @@ impl LocalEngineManager {
     ) -> Self {
         // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
         // destination can NEVER redirect inference prompts or source code to an unconsented host!
-        // R5-MAG (wo_e720ca6808): Allow up to 210s on HTTP transport so Magnitude's 36.8 GB MoE
-        // cold-load (~64-115s) + first prefill (~43s) are NEVER silently aborted by reqwest!
+        // R5-MAG (wo_e720ca6808 / wo_c507a2a042): Allow up to 230s on HTTP transport so Magnitude's
+        // 36.8 GB MoE cold-load + first prefill never hit the 210s step-1 cap prematurely.
         // Callers with tighter budgets still enforce stricter `tokio::time::timeout`.
         let client = Client::builder()
-            .timeout(Duration::from_secs(210))
+            .timeout(Duration::from_secs(230))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(210))
+            .timeout(Duration::from_secs(230))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()

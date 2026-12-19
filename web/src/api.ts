@@ -1945,9 +1945,12 @@ export interface AdaptiveProfileView {
 export interface FrontierCurvePoint {
   provider: string;
   local_model: string;
+  model_label?: string;
   level: number;
   level_code: string;
   runs: number;
+  unverified_runs?: number;
+  verified_runs?: number;
   first_pass_pct: number;
   rework_pct: number;
   avg_duration_s: number;
@@ -1956,7 +1959,7 @@ export interface FrontierCurvePoint {
   avg_review_usd: number;
   avg_net_roi_usd: number;
   total_net_roi_usd: number;
-  verdict: 'otimo' | 'lucrativo' | 'equilibrio' | 'saturado' | string;
+  verdict: 'otimo' | 'lucrativo' | 'equilibrio' | 'saturado' | 'calibrando' | string;
 }
 
 export interface AdaptiveTrajectoryRow {
