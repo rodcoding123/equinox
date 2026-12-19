@@ -107,6 +107,7 @@ export function NowView({
       return false;
     }
   });
+  const [qsActivatingHooks, setQsActivatingHooks] = useState(false);
   const autoSummarizedRef = useRef(false);
 
   // Project Drawer & M11-03 Operation-ID Ownership
@@ -878,7 +879,33 @@ export function NowView({
 
   const localReady = setup.local_ready || overview.engine.status === 'ready';
   const connectedCount = [setup.claude_connected, setup.codex_connected, setup.gemini_connected].filter(Boolean).length;
-  const showQuickstart = !quickstartDismissed && (connectedCount === 0 || !localReady);
+  const hooksAndRulesReady = Boolean(setup.hooks_installed && setup.protocols_synced);
+  const coderModelReady = localReady && (Boolean(setup.coder_ready) || !setup.magnitude_online);
+  const showQuickstart = !quickstartDismissed && (connectedCount === 0 || !localReady || !hooksAndRulesReady);
+
+  async function handleQuickstartEnableHooks() {
+    if (qsActivatingHooks) return;
+    setQsActivatingHooks(true);
+    try {
+      await api.setupHooks(true);
+      await api.setupProtocols(true);
+      onToast(
+        t(
+          'Hooks e regras do Equinox ativados em todas as IAs!',
+          'Equinox hooks and rules enabled across all AIs!'
+        )
+      );
+      onRefresh();
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Falha ao ativar hooks/regras.', 'Failed to enable hooks/rules.')
+      );
+    } finally {
+      setQsActivatingHooks(false);
+    }
+  }
 
   // Reconciled Savings (exact cent agreement between card, drawer, Costs, and Limits — M12-03 + M12-04 + M13-05 + M13-06!)
   const currency = econ?.currency ?? 'USD';
@@ -1001,18 +1028,43 @@ export function NowView({
                 {connectedCount > 0 ? t('Gerenciar', 'Manage') : t('Conectar', 'Connect')}
               </button>
             </div>
-            <div className={`eq-qs-step ${localReady ? 'done' : ''}`}>
-              <span className="eq-qs-num">{localReady ? '✓' : '2'}</span>
+            <div className={`eq-qs-step ${hooksAndRulesReady ? 'done' : ''}`}>
+              <span className="eq-qs-num">{hooksAndRulesReady ? '✓' : '2'}</span>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>{t('Ativar GPU local', 'Set up local GPU')}</div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  {t('Auto-offload, Hooks e Regras', 'Auto-offload, Hooks & Rules')}
+                </div>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
-                  {localReady
+                  {t(
+                    'Redireciona edições ≥25L, RTK Bash e ativa Economia Ativa',
+                    'Redirects ≥25L edits, RTK Bash & turns on Active Economy'
+                  )}
+                </div>
+              </div>
+              <button
+                className="eq-btn soft sm"
+                disabled={qsActivatingHooks || hooksAndRulesReady}
+                onClick={handleQuickstartEnableHooks}
+              >
+                {hooksAndRulesReady
+                  ? t('Ativo', 'Active')
+                  : qsActivatingHooks
+                    ? t('Ativando…', 'Enabling…')
+                    : t('Ativar agora', 'Enable now')}
+              </button>
+            </div>
+            <div className={`eq-qs-step ${coderModelReady ? 'done' : ''}`}>
+              <span className="eq-qs-num">{coderModelReady ? '✓' : '3'}</span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>{t('GPU local e modelo', 'Local GPU & model')}</div>
+                <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
+                  {coderModelReady
                     ? overview.engine.active_model
-                    : t('Faz tarefas pequenas e lê logs a $0', 'Handles small tasks and log reading at $0')}
+                    : t('Baixe o modelo ideal para seu hardware a $0', 'Download the best model for your hardware at $0')}
                 </div>
               </div>
               <button className="eq-btn soft sm" onClick={() => onOpenSettings('local')}>
-                {localReady ? t('Ativa', 'Ready') : t('Configurar', 'Set up')}
+                {coderModelReady ? t('Ativa', 'Ready') : t('Baixar modelo recomendado', 'Set up local model')}
               </button>
             </div>
           </div>

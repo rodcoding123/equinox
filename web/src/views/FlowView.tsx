@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ActiveEconomyStatus,
   api,
   fmtCronHuman,
   fmtMoney,
@@ -190,6 +191,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   >({});
   const [fullDiffLoadingId, setFullDiffLoadingId] = useState<string | null>(null);
   const [runsDiag, setRunsDiag] = useState<WorkOrdersDiagnosticsSummary | null>(null);
+  const [activeEcon, setActiveEcon] = useState<ActiveEconomyStatus | null>(() => getCached('active_economy'));
+  const [requestingWork, setRequestingWork] = useState(false);
   const [woDetailById, setWoDetailById] = useState<
     Record<string, { steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics }>
   >({});
@@ -360,6 +363,35 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         if (seq === woSeqRef.current && d) setRunsDiag(d);
       })
       .catch(() => {});
+    fetchCached('active_economy', () => api.activeEconomyStatus(), {
+      maxAgeMs: 15_000,
+      force,
+    })
+      .then((ae) => {
+        if (seq === woSeqRef.current && ae) setActiveEcon(ae);
+      })
+      .catch(() => {});
+  }
+
+  async function handleRequestWorkNow() {
+    if (requestingWork) return;
+    setRequestingWork(true);
+    try {
+      const res = await api.activeEconomyTrigger(true);
+      onToast(
+        res?.message ||
+          t('Pedido de trabalho enviado às IAs ativas.', 'Work request sent to active AIs.')
+      );
+      window.setTimeout(() => refreshWorkOrders(true, Math.max(30, workOrders.length || 30)), 1200);
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Falha ao pedir trabalho às IAs.', 'Failed to request work from AIs.')
+      );
+    } finally {
+      setRequestingWork(false);
+    }
   }
 
   async function handleLoadMoreRuns() {
@@ -1858,6 +1890,97 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   {isEn ? b.label_en : b.label_pt} ({b.count})
                 </span>
               ))}
+            </div>
+          )}
+          {activeEcon && (
+            <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))' }}>
+              <details
+                className="eq-more"
+                open={activeEcon.active_offers.length > 0 || activeEcon.recent_shadows.length > 0}
+              >
+                <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
+                    {' · '}
+                    <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                      {activeEcon.total_offers_sent} {t('ofertas', 'offers')} · {activeEcon.total_shadow_runs}{' '}
+                      {t('revisões Shadow', 'Shadow reviews')} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
+                      {t('tokens poupados', 'tokens saved')}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    disabled={requestingWork}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleRequestWorkNow();
+                    }}
+                  >
+                    {requestingWork ? t('Solicitando…', 'Requesting…') : t('Pedir trabalho', 'Request work')}
+                  </button>
+                </summary>
+                <div className="eq-more-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {activeEcon.active_offers.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {activeEcon.active_offers.map((o) => (
+                          <span key={o.provider} className="eq-pill gray" style={{ fontSize: 11 }}>
+                            {o.provider_label} · {o.project} · {o.level_code} ·{' '}
+                            {t('aguardando IA aceitar', 'waiting for AI')}
+                          </span>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {t(
+                          'Ofertas são enviadas via hook/inbox e só viram uma execução abaixo quando a IA delega uma edição via equinox_offload_task.',
+                          'Offers are delivered via hook/inbox and appear in Runs below once the AI delegates an edit via equinox_offload_task.'
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  {activeEcon.recent_shadows.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {activeEcon.recent_shadows.slice(0, 6).map((sh) => (
+                        <div
+                          key={sh.id}
+                          style={{
+                            padding: '7px 10px',
+                            borderRadius: 6,
+                            background: 'var(--eq-canvas)',
+                            border: '1px solid var(--eq-line, rgba(128,128,128,0.14))',
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
+                              {sh.kind_label_pt || sh.kind || 'Shadow'}
+                            </span>
+                            <strong>{sh.project}</strong>
+                            {sh.target_file && <span className="mono" style={{ color: 'var(--eq-ink-2)', fontSize: 11 }}>{sh.target_file}</span>}
+                            <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                              {sh.model} · {(sh.duration_ms / 1000).toFixed(1)}s · ~{fmtTokens(sh.tokens_saved)} · {fmtTime(sh.created_at)}
+                            </span>
+                          </div>
+                          {sh.summary_pt && (
+                            <details style={{ marginTop: 4 }}>
+                              <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                                {sh.summary_pt}
+                              </summary>
+                              {sh.findings_md && (
+                                <pre className="eq-code-box" style={{ fontSize: 11, marginTop: 6, maxHeight: 160, overflow: 'auto' }}>
+                                  {sh.findings_md}
+                                </pre>
+                              )}
+                            </details>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </details>
             </div>
           )}
           {workOrders.length === 0 ? (

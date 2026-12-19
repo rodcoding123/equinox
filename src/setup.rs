@@ -5935,6 +5935,31 @@ foreach ($lnkPath in @($startMenu, $desktop)) {{
     }
 }
 
+/// True when `local_engine` still carries the untouched factory default (`:8080/v1` placeholder),
+/// so `onboard --apply --local-engine auto` can wire Ollama/Magnitude without overwriting custom setups.
+fn is_factory_default_local_engine(le: &config::LocalEngineConfig) -> bool {
+    le.coder_backend.is_none()
+        && le.coder_endpoint.is_none()
+        && le.coder_model.is_none()
+        && (le.endpoint.trim() == "http://127.0.0.1:8080/v1"
+            || le.model.trim().is_empty()
+            || le.model.trim() == "Qwen4-35B-A3B-Fable-5-Coding-Distilled")
+}
+
+/// Returns a Magnitude-supported fallback model ID (never unsupported `qwen3moe` / `gpt-oss` families).
+fn fallback_supported_magnitude_model(hw: &config::HardwareProfile) -> &'static str {
+    let has_12gb_gpu = hw
+        .gpu
+        .as_ref()
+        .map(|g| g.vram_total_mb >= 12_000)
+        .unwrap_or(false);
+    if hw.ram_total_mb >= 28_000 && has_12gb_gpu {
+        "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+    } else {
+        "qwen3.5:9b"
+    }
+}
+
 /// 100% READ-ONLY Dry-Run Preview (`equinox onboard [--local-engine auto|ollama|magnitude]`):
 /// Runs BEFORE initializing ~/.equinox/config.toml or SQLite, listing exact target files and surgical edits.
 /// Security: NEVER auto-executes remote shell installers (`irm | iex` / `curl | sh`).
@@ -5978,10 +6003,12 @@ pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
         lines.push("  • Local Engine   : configure coder lane -> Magnitude (`http://127.0.0.1:10100/inference/v1`, WDDM VRAM mutual exclusion enabled)".to_string());
         lines.push(format!("  • Privacy Note   : {}", MAGNITUDE_PRIVACY_NOTE_EN));
         if !mag_ok {
-            lines.push("  • Note           : `magnitude` CLI not on PATH — install manually from https://magnitude.dev (Equinox never auto-runs remote shell pipes).".to_string());
+            lines.push("  • Note           : `magnitude` CLI not on PATH — bundled auto-provision runs on `equinox serve` (Equinox never auto-runs remote shell pipes).".to_string());
         }
     } else if engine_pref == "ollama" {
         lines.push("  • Local Engine   : configure primary local engine -> Ollama (`http://127.0.0.1:11434/v1`, 100% offline zero-telemetry)".to_string());
+    } else {
+        lines.push("  • Local Engine   : auto-detect Ollama (`:11434`) fast lane + bundled Magnitude (`:10100`) Dual-Lane coder if still factory default (never overwrites custom setups)".to_string());
     }
     if claude_ok {
         lines.push(format!(
@@ -6012,6 +6039,8 @@ pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
             home.join(".gemini").join("settings.json").display()
         ));
     }
+    lines.push("  • Hooks          : install PreToolUse (Claude/Codex/Antigravity) + Antigravity PreInvocation + SessionStart + Claude UserPromptSubmit + RTK Bash filter (backups -> *.equinox.orig.bak)".to_string());
+    lines.push("  • Protocols      : upsert fenced `<!-- EQUINOX:BEGIN -->...<!-- EQUINOX:END -->` block in CLAUDE.md, AGENTS.md, GEMINI.md (preserves existing user rules)".to_string());
     lines.push("Next     : Run `equinox onboard --apply` to apply safely with immutable `.equinox.orig.bak` backups.".to_string());
     lines.push("Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox while preserving post-install edits.".to_string());
     Ok(lines.join("\n"))
@@ -6049,9 +6078,13 @@ pub async fn run_onboard_cli(
         ),
     ];
 
-    if let Some(pref_raw) = local_engine.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-        match pref_raw.as_str() {
-            "magnitude" => {
+    let effective_pref = local_engine
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+
+    match effective_pref.as_str() {
+        "magnitude" => {
                 // C12-M01: Capture in-process activation generation AND persisted disk revision
                 // BEFORE asynchronous Magnitude discovery so concurrent Studio/CLI writes are
                 // NEVER overwritten when onboarding discovery finishes!
@@ -6065,11 +6098,12 @@ pub async fn run_onboard_cli(
                     "http://127.0.0.1:10100/inference/v1",
                 )
                 .await;
-                let default_mag_model = if hw.ram_total_mb >= 56_000 {
-                    "qwen3-next-80b-a3b"
-                } else {
-                    "qwen3-coder-30b-a3b"
-                };
+                let live_recs = config::probe_magnitude_recommendations_cached_async(false).await;
+                let default_mag_model = live_recs
+                    .iter()
+                    .find(|m| !m.model_id.trim().is_empty())
+                    .map(|m| m.model_id.clone())
+                    .unwrap_or_else(|| fallback_supported_magnitude_model(&hw).to_string());
                 let vram_total_mb = hw.gpu.as_ref().map(|g| g.vram_total_mb);
                 let resolved_coder_model = mag_b
                     .as_ref()
@@ -6096,7 +6130,7 @@ pub async fn run_onboard_cli(
                             })
                             .cloned()
                     })
-                    .unwrap_or_else(|| default_mag_model.to_string());
+                    .unwrap_or_else(|| default_mag_model.clone());
                 let mag_online = mag_b.is_some();
                 let mag_model_ready = mag_b
                     .as_ref()
@@ -6124,7 +6158,7 @@ pub async fn run_onboard_cli(
                     } else if which_binary("magnitude").is_some() {
                         "CLI installed, daemon offline (`magnitude serve`)"
                     } else {
-                        "configured, CLI not installed (https://magnitude.dev)"
+                        "configured, CLI auto-provisions on `equinox serve`"
                     };
                     lines.push(format!(
                         "  ✓ local-engine: Dual-Lane coder -> Magnitude (`http://127.0.0.1:10100/inference/v1`, model `{resolved_coder_model}`, status: {status_tag})"
@@ -6135,8 +6169,8 @@ pub async fn run_onboard_cli(
                         "  ℹ local-engine: skipped Magnitude coder write because a newer local_engine configuration was saved during discovery.".to_string(),
                     );
                 }
-            }
-            "ollama" => {
+        }
+        "ollama" => {
                 // M-12 + C2-H01: Clear stale primary credentials on origin change AND clear coder overrides so 100% offline claim is truthful!
                 let _ = commit_local_engine_mutation(cfg, |c| {
                     c.local_engine
@@ -6151,13 +6185,101 @@ pub async fn run_onboard_cli(
                     Ok(())
                 })?;
                 lines.push("  ✓ local-engine: primary engine set to Ollama (`http://127.0.0.1:11434/v1`, coder lane cleared, 100% offline zero-telemetry)".to_string());
+        }
+        "auto" => {
+            if is_factory_default_local_engine(&cfg.local_engine) {
+                let entry_act_gen = current_activation_generation();
+                let entry_disk_rev = cfg.local_engine.config_revision;
+                let ollama_models = match detect_ollama_models_probe("http://127.0.0.1:11434").await {
+                    OllamaTagsProbe::Ready(live) => live,
+                    _ => Vec::new(),
+                };
+                let chosen_ollama = ollama_models
+                    .iter()
+                    .find(|m| m.to_ascii_lowercase().contains("granite4:tiny"))
+                    .or_else(|| ollama_models.iter().find(|m| m.to_ascii_lowercase().contains("qwen3.5:9b")))
+                    .or_else(|| {
+                        ollama_models
+                            .iter()
+                            .find(|m| !m.to_ascii_lowercase().contains("embed"))
+                    })
+                    .cloned();
+
+                let mag_b = if !cfg.local_engine.disable_bundled_magnitude {
+                    probe_magnitude_for_onboarding(
+                        &cfg.local_engine,
+                        "http://127.0.0.1:10100/inference/v1",
+                    )
+                    .await
+                } else {
+                    None
+                };
+                let chosen_mag = if !cfg.local_engine.disable_bundled_magnitude {
+                    let from_inv = mag_b.as_ref().and_then(|b| {
+                        b.models
+                            .iter()
+                            .find(|m| !m.to_ascii_lowercase().contains("embed"))
+                            .cloned()
+                    });
+                    if from_inv.is_some() {
+                        from_inv
+                    } else {
+                        let live_recs = config::probe_magnitude_recommendations_cached_async(false).await;
+                        live_recs
+                            .iter()
+                            .find(|m| !m.model_id.trim().is_empty())
+                            .map(|m| m.model_id.clone())
+                            .or_else(|| Some(fallback_supported_magnitude_model(&hw).to_string()))
+                    }
+                } else {
+                    None
+                };
+
+                if chosen_ollama.is_some() || chosen_mag.is_some() {
+                    let co = chosen_ollama.clone();
+                    let cm = chosen_mag.clone();
+                    let committed = commit_local_engine_mutation_if_unmodified(
+                        cfg,
+                        entry_act_gen,
+                        entry_disk_rev,
+                        |c| {
+                            if let Some(ref om) = co {
+                                c.local_engine.set_primary_endpoint_with_backend(
+                                    "http://127.0.0.1:11434/v1".to_string(),
+                                    Some("ollama"),
+                                    Some("ollama"),
+                                );
+                                c.local_engine.model = om.clone();
+                            }
+                            if let Some(ref mm) = cm {
+                                c.local_engine.set_coder_endpoint(
+                                    Some("http://127.0.0.1:10100/inference/v1".to_string()),
+                                    Some("magnitude".to_string()),
+                                );
+                                c.local_engine.coder_model = Some(mm.clone());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if committed.is_some() {
+                        if let Some(om) = chosen_ollama {
+                            lines.push(format!("  ✓ local-engine: Ollama fast lane auto-wired -> `{om}` (`:11434`)"));
+                        }
+                        if let Some(mm) = chosen_mag {
+                            lines.push(format!(
+                                "  ✓ local-engine: Magnitude Dual-Lane coder auto-wired -> `{mm}` (`:10100`)"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                lines.push("  ℹ local-engine: kept existing custom configuration untouched.".to_string());
             }
-            "auto" => {}
-            other => {
-                return Err(anyhow!(
-                    "Invalid `--local-engine` preset `{other}` — expected `auto`, `ollama`, or `magnitude`."
-                ));
-            }
+        }
+        other => {
+            return Err(anyhow!(
+                "Invalid `--local-engine` preset `{other}` — expected `auto`, `ollama`, or `magnitude`."
+            ));
         }
     }
 
@@ -6175,6 +6297,48 @@ pub async fn run_onboard_cli(
                 lines.push(format!("  ! {name}: skipped ({err})"));
             }
         }
+    }
+
+    // Sync PreToolUse / PreInvocation / SessionStart / UserPromptSubmit hooks + RTK filter with backups
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "equinox".to_string());
+    let _ = cfg.mutate_locked(|c| {
+        c.routing.enforce_hooks = true;
+        Ok(())
+    });
+    let mut synced_hooks = Vec::new();
+    let gemini_hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    if gemini_ok {
+        let _ = backup_pristine_once(&gemini_hooks_path);
+        if let Ok(true) = sync_gemini_hooks_at(&gemini_hooks_path, true, &exe) {
+            synced_hooks.push("Antigravity");
+        }
+    }
+    let claude_settings_path = home.join(".claude").join("settings.json");
+    if claude_ok {
+        let _ = backup_pristine_once(&claude_settings_path);
+        if let Ok(true) = sync_claude_hooks_at(&claude_settings_path, true, &exe) {
+            synced_hooks.push("Claude");
+        }
+    }
+    let codex_hooks_path = home.join(".codex").join("hooks.json");
+    if codex_ok {
+        let _ = backup_pristine_once(&codex_hooks_path);
+        if let Ok(true) = sync_codex_hooks_at(&codex_hooks_path, true, &exe) {
+            synced_hooks.push("Codex");
+        }
+    }
+    if !synced_hooks.is_empty() {
+        lines.push(format!(
+            "  ✓ hooks: enabled across {} (PreToolUse + Antigravity PreInvocation + RTK filter)",
+            synced_hooks.join(", ")
+        ));
+    }
+
+    match set_provider_protocols(true, &cfg.routing.offload_mode, db, tx) {
+        Ok(pmsg) => lines.push(format!("  ✓ protocols: {pmsg}")),
+        Err(err) => lines.push(format!("  ! protocols: skipped ({err})")),
     }
 
     lines.push(format!(
@@ -8935,5 +9099,55 @@ mod tests {
         // Reject oversized bundle
         let bad_size = json!({"artifacts": [{"id": "cli-only-windows-x64-msvc", "filename": "a.tar.gz", "bytes": 9999999999u64, "sha256": "0a9dd18121b182fabd7bda1fe585ec095a9febef82fcdae52956e874e6852436"}]});
         assert!(select_magnitude_cli_artifact(&bad_size, "windows", "x86_64").is_err());
+    }
+
+    #[test]
+    fn onboard_helpers_pick_supported_magnitude_models_and_detect_factory_defaults() {
+        let mut cfg = EquinoxConfig::default();
+        assert!(is_factory_default_local_engine(&cfg.local_engine));
+        cfg.local_engine.coder_backend = Some("magnitude".into());
+        assert!(!is_factory_default_local_engine(&cfg.local_engine));
+
+        let mut custom = EquinoxConfig::default();
+        custom.local_engine.endpoint = "http://127.0.0.1:11434/v1".into();
+        custom.local_engine.model = "qwen3.5:9b".into();
+        assert!(!is_factory_default_local_engine(&custom.local_engine));
+
+        let hw_big = config::HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "Test CPU".into(),
+            cpu_cores: 16,
+            ram_total_mb: 32_000,
+            ram_available_mb: 24_000,
+            equinox_rss_mb: 40.0,
+            gpu: Some(config::GpuInfo {
+                name: "RTX 4080 SUPER".into(),
+                vram_total_mb: 16_000,
+                vram_used_mb: 1_000,
+                vram_free_mb: 15_000,
+                utilization_pct: 5,
+            }),
+            recommended_quant: "IQ2_S".into(),
+            recommended_note: String::new(),
+        };
+        let big = fallback_supported_magnitude_model(&hw_big);
+        assert!(!big.contains("qwen3-coder-30b-a3b"));
+        assert!(!big.contains("qwen3-next-80b-a3b"));
+        assert!(big.contains("Qwen4-35B-A3B"));
+
+        let hw_small = config::HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "Laptop CPU".into(),
+            cpu_cores: 8,
+            ram_total_mb: 16_000,
+            ram_available_mb: 8_000,
+            equinox_rss_mb: 40.0,
+            gpu: None,
+            recommended_quant: "Q4_K_M".into(),
+            recommended_note: String::new(),
+        };
+        assert_eq!(fallback_supported_magnitude_model(&hw_small), "qwen3.5:9b");
     }
 }
