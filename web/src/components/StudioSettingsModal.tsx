@@ -211,7 +211,8 @@ export function StudioSettingsModal({
     setBusy('dual_lane');
     try {
       const res = await api.setupDualLane({ coder_backend: 'magnitude' });
-      const chosenModel = res?.local_engine?.coder_model || setup?.magnitude_models?.[0] || 'qwen3-coder-30b-a3b';
+      const rawChosen = res?.local_engine?.coder_model || setup?.magnitude_models?.[0] || 'qwen3-coder-30b-a3b';
+      const chosenModel = setup?.magnitude_model_labels?.[rawChosen] || rawChosen;
       onToast(
         t(
           `Magnitude ativado automaticamente na faixa Coder (${chosenModel}) — faixa rápida mantida no Ollama.`,
@@ -234,6 +235,12 @@ export function StudioSettingsModal({
       if (mountedRef.current) setBusy(null);
     }
   }
+
+  const friendlyCoderModel = useMemo(() => {
+    const raw = setup?.coder_model || setup?.active_local_model || '';
+    if (!raw) return '';
+    return setup?.magnitude_model_labels?.[raw] || raw;
+  }, [setup?.coder_model, setup?.active_local_model, setup?.magnitude_model_labels]);
 
   const magnitudeOrigin = useMemo(
     () => deriveOriginFromEndpoint(setup?.magnitude_endpoint),
@@ -943,15 +950,15 @@ equinox filter -- git status`
                       <span>{t('Faixa Coder dedicada (Dual-Lane)', 'Dedicated Coder Lane (Dual-Lane)')}</span>
                       {setup?.dual_lane_active && (
                         <span className="eq-pill blue" style={{ fontSize: 10.5, maxWidth: '100%', overflowWrap: 'anywhere' }}>
-                          {setup.coder_backend || 'dual'} · {setup.coder_model || setup.active_local_model}
+                          {setup.coder_backend || 'dual'} · {friendlyCoderModel}
                         </span>
                       )}
                     </div>
                     <div className="st-row-sub" style={{ overflowWrap: 'anywhere' }}>
                       {setup?.dual_lane_active
                         ? t(
-                            `Faixa rápida: ${setup.active_local_model || 'padrão'} · Faixa código: ${setup.coder_model || setup.active_local_model} (${setup.coder_endpoint || setup.active_local_endpoint}).`,
-                            `Fast lane: ${setup.active_local_model || 'default'} · Coder lane: ${setup.coder_model || setup.active_local_model} (${setup.coder_endpoint || setup.active_local_endpoint}).`
+                            `Faixa rápida: ${setup.active_local_model || 'padrão'} · Faixa código: ${friendlyCoderModel} (${setup.coder_endpoint || setup.active_local_endpoint}).`,
+                            `Fast lane: ${setup.active_local_model || 'default'} · Coder lane: ${friendlyCoderModel} (${setup.coder_endpoint || setup.active_local_endpoint}).`
                           )
                         : t(
                             'Mantenha um modelo leve na VRAM para resumos/Ombro e envie tarefas de código para um modelo mais forte (Ollama ou Magnitude).',

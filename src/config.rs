@@ -2149,20 +2149,61 @@ pub fn parse_magnitude_cli_json(
     hw_json: Option<&serde_json::Value>,
     mem_json: Option<&serde_json::Value>,
 ) -> Option<MagnitudeHardwareSnapshot> {
-    let hw_obj = hw_json.filter(|v| v.is_object());
+    let hw_raw = hw_json.filter(|v| v.is_object());
     let mem_raw = mem_json.filter(|v| v.is_object());
-    if hw_obj.is_none() && mem_raw.is_none() {
+    if hw_raw.is_none() && mem_raw.is_none() {
         return None;
     }
+    // Magnitude 0.3.40 wraps `hardware --json` inside `{ "hardware": { ... } }` while legacy/mock
+    // fixtures use top-level fields. Unwrap transparently so BOTH schemas parse identically!
+    let hw_obj = hw_raw.and_then(|h| h.get("hardware").filter(|v| v.is_object()).or(Some(h)));
     let gpu_obj = hw_obj.and_then(|h| {
         h.get("gpu")
             .or_else(|| h.get("gpus").and_then(|a| a.as_array()).and_then(|a| a.first()))
+            .or_else(|| {
+                h.get("accelerators").and_then(|a| a.as_array()).and_then(|arr| {
+                    // Prefer discrete/CUDA accelerator over integrated GPU when multiple are present.
+                    arr.iter()
+                        .find(|x| {
+                            x.get("executors")
+                                .and_then(|e| e.as_array())
+                                .map(|exs| {
+                                    exs.iter().any(|ex| {
+                                        ex.get("backend")
+                                            .and_then(|b| b.as_str())
+                                            .map(|s| s.eq_ignore_ascii_case("cuda") || s.eq_ignore_ascii_case("metal"))
+                                            .unwrap_or(false)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        })
+                        .or_else(|| arr.first())
+                })
+            })
     });
     let mem_obj = mem_raw
         .or_else(|| hw_obj.and_then(|h| h.get("memory")))
         .or(hw_obj);
     let storage_obj = hw_obj
         .and_then(|h| h.get("storage").or_else(|| h.get("nvme")).or_else(|| h.get("disk")));
+
+    // Helper for Magnitude 0.3.40 `memoryDomains[]` and `pools[]` arrays
+    let domain_bytes = |arr_opt: Option<&Vec<serde_json::Value>>, kind_want: &str, keys: &[&str]| -> Option<u64> {
+        arr_opt?.iter().find_map(|d| {
+            let kind = d.get("kind").and_then(|s| s.as_str()).unwrap_or("");
+            if !kind.eq_ignore_ascii_case(kind_want) {
+                return None;
+            }
+            for k in keys {
+                if let Some(n) = d.get(*k).and_then(|v| v.as_u64()).filter(|n| *n > 0) {
+                    return Some(n / (1024 * 1024));
+                }
+            }
+            None
+        })
+    };
+    let hw_domains = hw_obj.and_then(|h| h.get("memoryDomains").and_then(|a| a.as_array()));
+    let mem_pools = mem_raw.and_then(|m| m.get("pools").and_then(|a| a.as_array()));
 
     let gpu_name = gpu_obj
         .and_then(|g| g.get("name").or_else(|| g.get("model")).and_then(|s| s.as_str()))
@@ -2172,21 +2213,28 @@ pub fn parse_magnitude_cli_json(
 
     let vram_total_mb = gpu_obj
         .and_then(|g| json_u64_mb(g, &["vram_mb", "memory_mb", "total_mb"], &["vram_gb", "memory_gb"], &["vram_bytes", "memory_bytes", "total_bytes"]))
+        .or_else(|| domain_bytes(hw_domains, "PhysicalDevice", &["totalBytes", "effectiveBytes", "physicalBytes"]))
+        .or_else(|| domain_bytes(mem_pools, "PhysicalDevice", &["effectiveBytes", "physicalBytes", "totalBytes"]))
         .or_else(|| hw_obj.and_then(|h| json_u64_mb(h, &["vram_mb", "vram_total_mb"], &["vram_gb", "vram_total_gb"], &["vram_bytes"])))
         .or_else(|| mem_obj.and_then(|m| json_u64_mb(m, &["vram_mb", "vram_limit_mb"], &["vram_gb", "vram_limit_gb"], &["vram_bytes", "vram_limit_bytes"])));
 
     let ram_total_mb = mem_obj
         .and_then(|m| json_u64_mb(m, &["ram_total_mb", "total_ram_mb", "ram_mb"], &["ram_total_gb", "total_ram_gb", "ram_gb"], &["ram_total_bytes", "ram_bytes"]))
-        .or_else(|| hw_obj.and_then(|h| json_u64_mb(h, &["ram_total_mb", "ram_mb"], &["ram_total_gb", "ram_gb"], &["ram_bytes"])));
+        .or_else(|| domain_bytes(mem_pools, "System", &["physicalBytes", "totalBytes", "effectiveBytes"]))
+        .or_else(|| domain_bytes(hw_domains, "System", &["totalBytes", "physicalBytes"]))
+        .or_else(|| hw_obj.and_then(|h| json_u64_mb(h, &["ram_total_mb", "ram_mb"], &["ram_total_gb", "ram_gb"], &["ram_bytes", "totalSystemMemoryBytes"])));
 
-    let ram_budget_mb = mem_obj.and_then(|m| {
-        json_u64_mb(
-            m,
-            &["ram_budget_mb", "ram_limit_mb", "max_ram_mb", "cpu_ram_mb"],
-            &["ram_budget_gb", "ram_limit_gb", "max_ram_gb", "cpu_ram_gb"],
-            &["ram_budget_bytes", "ram_limit_bytes", "max_ram_bytes"],
-        )
-    });
+    let ram_budget_mb = mem_obj
+        .and_then(|m| {
+            json_u64_mb(
+                m,
+                &["ram_budget_mb", "ram_limit_mb", "max_ram_mb", "cpu_ram_mb"],
+                &["ram_budget_gb", "ram_limit_gb", "max_ram_gb", "cpu_ram_gb"],
+                &["ram_budget_bytes", "ram_limit_bytes", "max_ram_bytes"],
+            )
+        })
+        .or_else(|| domain_bytes(mem_pools, "System", &["maxBytes", "effectiveBytes"]))
+        .or_else(|| domain_bytes(hw_domains, "System", &["availableBytes"]));
 
     let nvme_read_mb_s = storage_obj
         .and_then(|s| s.get("read_mb_s").or_else(|| s.get("seq_read_mb_s")).or_else(|| s.get("bandwidth_mb_s")).and_then(|v| v.as_f64()))
@@ -2294,13 +2342,14 @@ pub async fn probe_magnitude_hardware_cached_async() -> Option<MagnitudeHardware
         .flatten()
 }
 
-/// Returns `Some(cached_opt)` when cache is warm (either positive hit `Some(Some(snap))` or negative hit `Some(None)`),
-/// or `None` when cache is empty/expired.
+/// Returns `Some(cached_opt)` when cache is warm (positive hit cached 180s; negative miss cached
+/// only 15s so transient boot-time misses recover immediately!).
 fn check_magnitude_hw_cache_state() -> Option<Option<MagnitudeHardwareSnapshot>> {
     let cache = MAGNITUDE_HW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(g) = cache.lock() {
         if let Some((ts, ref snap)) = *g {
-            if ts.elapsed() < std::time::Duration::from_secs(180) {
+            let ttl = if snap.detected { 180 } else { 15 };
+            if ts.elapsed() < std::time::Duration::from_secs(ttl) {
                 return Some(if snap.detected { Some(snap.clone()) } else { None });
             }
         }
@@ -4984,6 +5033,33 @@ mod tests {
         // Partial memory-only response (hardware failed) MUST still parse cleanly!
         let mem_only = parse_magnitude_cli_json(None, Some(&serde_json::json!({"ram_budget_gb": 24.0}))).unwrap();
         assert_eq!(mem_only.ram_budget_mb, Some(24_576));
+
+        // Magnitude v0.3.40 nested real CLI JSON schema (`hardware.accelerators`, `memoryDomains`, `pools`)
+        let v0340_hw = serde_json::json!({
+            "hardware": {
+                "accelerators": [
+                    { "name": "AMD Radeon(TM) Graphics", "executors": [{"backend": "vulkan"}] },
+                    { "name": "NVIDIA GeForce RTX 4080 SUPER", "executors": [{"backend": "cuda"}, {"backend": "vulkan"}] }
+                ],
+                "totalSystemMemoryBytes": 33963393024u64,
+                "memoryDomains": [
+                    { "kind": "System", "totalBytes": 33963393024u64, "availableBytes": 21746940032u64 },
+                    { "kind": "PhysicalDevice", "totalBytes": 16824401920u64 }
+                ]
+            }
+        });
+        let v0340_mem = serde_json::json!({
+            "mode": "automatic",
+            "pools": [
+                { "pool": "System memory", "kind": "System", "physicalBytes": 33963393024u64, "effectiveBytes": 33963393024u64 },
+                { "pool": "NVIDIA GeForce RTX 4080 SUPER · GPU 1", "kind": "PhysicalDevice", "physicalBytes": 16824401920u64, "effectiveBytes": 16824401920u64 }
+            ]
+        });
+        let real_snap = parse_magnitude_cli_json(Some(&v0340_hw), Some(&v0340_mem)).unwrap();
+        assert_eq!(real_snap.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4080 SUPER"));
+        assert_eq!(real_snap.vram_total_mb, Some(16045));
+        assert_eq!(real_snap.ram_total_mb, Some(32390));
+        assert!(real_snap.tier_summary.contains("VRAM") && real_snap.tier_summary.contains("RAM"));
     }
 
     #[test]

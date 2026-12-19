@@ -1118,8 +1118,13 @@ export function runLaneLabel(wo: WorkOrder, locale: Locale): string | null {
   const model = (wo.local_model || '').trim();
   if (!model) return null;
   const lower = model.toLowerCase();
-  if (lower.includes('30b') || lower.includes('80b') || lower.includes('magnitude')) {
-    return locale === 'en' ? `Coder · ${model}` : `Coder · ${model}`;
+  if (lower.startsWith('local:')) {
+    const clean = model.replace(/^local:/i, '').split(':')[0] || 'Magnitude';
+    return `Magnitude · ${clean}`;
+  }
+  if (lower.includes('30b') || lower.includes('80b') || lower.includes('magnitude') || lower.startsWith('hf:')) {
+    const short = lower.startsWith('hf:') ? (model.split('/').pop() || model).replace(/\.gguf$/i, '') : model;
+    return locale === 'en' ? `Coder · ${short}` : `Coder · ${short}`;
   }
   return model;
 }

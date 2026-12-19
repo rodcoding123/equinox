@@ -218,6 +218,8 @@ pub struct SetupStatus {
     #[serde(default)]
     pub magnitude_models: Vec<String>,
     #[serde(default)]
+    pub magnitude_model_labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub magnitude_hardware: Option<config::MagnitudeHardwareSnapshot>,
     #[serde(default)]
     pub coder_model: Option<String>,
@@ -696,6 +698,11 @@ async fn get_setup_status_with_job(
     } else {
         Vec::new()
     };
+    let magnitude_model_labels = if magnitude_online {
+        crate::llm::fetch_magnitude_model_labels(&magnitude_endpoint).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let magnitude_hardware = if magnitude_installed || magnitude_online {
         config::probe_magnitude_hardware_cached_async().await
     } else {
@@ -728,6 +735,7 @@ async fn get_setup_status_with_job(
         magnitude_online,
         magnitude_endpoint,
         magnitude_models,
+        magnitude_model_labels,
         magnitude_hardware,
         coder_model: cfg.local_engine.coder_model.clone(),
         coder_endpoint: cfg.local_engine.coder_endpoint.clone(),
@@ -1463,6 +1471,96 @@ pub async fn install_or_activate_model_with_backend(
                     ),
                 )
             } else if online {
+                // Real 1-click `magnitude models pull <modelId>` when Magnitude CLI is installed locally!
+                if let Some(mag_bin) = LocalEngineManager::find_magnitude_bin().filter(|_| {
+                    LocalEngineManager::is_default_magnitude_origin(&resolved_ep)
+                        && !runtime_model.is_empty()
+                        && !runtime_model.chars().any(|c| c.is_whitespace() || c.is_control())
+                }) {
+                    let pull_model = runtime_model.clone();
+                    let pull_display = display_name.clone();
+                    let pull_ep = resolved_ep.clone();
+                    let (my_job_id, initial) = {
+                        let mut cur = job.write().await;
+                        if cur.state == "running" {
+                            return Ok(cur.clone());
+                        }
+                        let jid = next_install_job_id();
+                        let st = InstallJobState {
+                            state: "running".to_string(),
+                            percent: 8,
+                            step: format!("Baixando {pull_display} via Magnitude…"),
+                            message: format!("Puxando `{pull_model}` com placement automático VRAM/RAM/NVMe."),
+                            job_id: jid,
+                            instance_id: daemon_instance_id(),
+                            revision: next_install_revision(),
+                            outcome_code: None,
+                            model_name: Some(pull_model.clone()),
+                            backend: Some("magnitude".to_string()),
+                        };
+                        *cur = st.clone();
+                        (jid, st)
+                    };
+                    let _ = tx.send(json!({"type": "setup_updated", "data": initial}).to_string());
+                    let job_bg = job.clone();
+                    let tx_bg = tx.clone();
+                    tokio::spawn(async move {
+                        let mut cmd = Command::new(&mag_bin);
+                        cmd.args(["models", "pull", &pull_model])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        match cmd.output().await {
+                            Ok(out) if out.status.success() => {
+                                bump_setup_revision();
+                                crate::warm_cache::evict_prefix("models:");
+                                crate::warm_cache::evict_prefix("topology");
+                                crate::warm_cache::evict_local_engine_caches();
+                                let done = InstallJobState {
+                                    state: "done".to_string(),
+                                    percent: 100,
+                                    step: "Modelo Magnitude pronto!".to_string(),
+                                    message: format!(
+                                        "{pull_display} (`{pull_model}`) baixado e ativado na faixa Coder ({pull_ep})."
+                                    ),
+                                    job_id: my_job_id,
+                                    instance_id: daemon_instance_id(),
+                                    revision: next_install_revision(),
+                                    outcome_code: Some("magnitude_ready".to_string()),
+                                    model_name: Some(pull_model),
+                                    backend: Some("magnitude".to_string()),
+                                };
+                                let _ = set_job_done_owned(&job_bg, &tx_bg, my_job_id, None, done).await;
+                            }
+                            Ok(out) => {
+                                let err_txt = String::from_utf8_lossy(&out.stderr);
+                                let out_txt = String::from_utf8_lossy(&out.stdout);
+                                let detail = if !err_txt.trim().is_empty() {
+                                    err_txt.trim()
+                                } else {
+                                    out_txt.trim()
+                                };
+                                let short: String = detail.chars().take(240).collect();
+                                set_job_error_owned(
+                                    &job_bg,
+                                    &tx_bg,
+                                    my_job_id,
+                                    format!("Magnitude não conseguiu baixar `{pull_model}`: {short}"),
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                set_job_error_owned(
+                                    &job_bg,
+                                    &tx_bg,
+                                    my_job_id,
+                                    format!("Erro ao executar `magnitude models pull`: {e}"),
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                    return Ok(initial);
+                }
                 (
                     "magnitude_model_missing".to_string(),
                     "Configurado (modelo pendente no Magnitude)".to_string(),

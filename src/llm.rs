@@ -3925,11 +3925,14 @@ impl LocalEngineManager {
             // Cycle 16 + Track 1 balance: 1.12 curbs THOUGHT: loops without corrupting JSON escaping
             // inside small coders' tool-call arguments.
             let repeat_penalty = if is_coding_agent { 1.12 } else { 1.10 };
+            // Keep VRAM free on <= 16 GB GPUs (e.g. RTX 4080 SUPER) so Ollama doesn't squat 10+ GB
+            // across two models while Magnitude or another lane needs VRAM.
+            let keep_alive = if vram_mb > 0 && vram_mb <= 17000 { "3m" } else { "10m" };
             let mut p = json!({
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
                 "stream": false,
-                "keep_alive": "10m",
+                "keep_alive": keep_alive,
                 "options": {
                     "num_ctx": num_ctx,
                     "temperature": temperature,
@@ -3968,6 +3971,11 @@ impl LocalEngineManager {
                     p["tools"] = Value::Array(t.to_vec());
                     p["tool_choice"] = json!("auto");
                 }
+            }
+            // Live Magnitude 0.3.40 models default to `reasoning_effort: "high"/"xhigh"`.
+            // Disable unbounded hidden reasoning during coding tool-calls so steps finish fast.
+            if is_coding_agent && LocalEngineConfig::is_magnitude_endpoint(endpoint) {
+                p["reasoning_effort"] = json!("none");
             }
             (url, p)
         };
@@ -4028,6 +4036,14 @@ impl LocalEngineManager {
         let body_text = resp.text().await?;
         if !status.is_success() {
             let preview: String = body_text.chars().take(400).collect();
+            if status.as_u16() == 409
+                && body_text.contains("memory_shortage")
+                && LocalEngineConfig::is_magnitude_endpoint(endpoint)
+            {
+                return Err(anyhow!(
+                    "Magnitude sem VRAM suficiente agora (HTTP 409 memory_shortage). Modelos do Ollama ainda podem estar ocupando a GPU — aguarde alguns minutos ou descarregue no Ollama. Detalhe: {preview}"
+                ));
+            }
             return Err(anyhow!("Local LLM error HTTP {}: {}", status, preview));
         }
 
@@ -4216,24 +4232,63 @@ fn pick_fast_vram_fallback(available: &[String], failed_model: &str) -> Option<S
 /// containing a non-empty string `"id"` (<= 256 chars). Rejects HTML pages, plain text, empty `{}`
 /// objects, or non-OpenAI payloads so unrelated local servers cannot spoof discovery!
 pub fn parse_openai_models_response(bytes: &[u8]) -> Option<Vec<String>> {
+    parse_openai_models_with_labels(bytes).map(|(ids, _)| ids)
+}
+
+/// Parses OpenAI `/models` JSON preserving optional human-friendly `name` labels
+/// (e.g. Magnitude returns `id: "local:source-q4_k_m:..."`, `name: "qwen3.5:9b"`).
+pub fn parse_openai_models_with_labels(
+    bytes: &[u8],
+) -> Option<(Vec<String>, std::collections::BTreeMap<String, String>)> {
     let body: Value = serde_json::from_slice(bytes).ok()?;
     let arr = body.as_object()?.get("data")?.as_array()?;
     if arr.len() > 256 {
         return None;
     }
     let mut models = Vec::with_capacity(arr.len());
+    let mut labels = std::collections::BTreeMap::new();
     for item in arr {
-        let id = item
-            .as_object()?
-            .get("id")?
-            .as_str()?
-            .trim();
+        let obj = item.as_object()?;
+        let id = obj.get("id")?.as_str()?.trim();
         if id.is_empty() || id.len() > 256 {
             return None;
         }
+        if let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 160) {
+            labels.insert(id.to_string(), name.to_string());
+        }
         models.push(id.to_string());
     }
-    Some(models)
+    Some((models, labels))
+}
+
+/// Fetches friendly model display labels from a loopback Magnitude `/models` endpoint (<= 1.5s timeout).
+pub async fn fetch_magnitude_model_labels(
+    endpoint: &str,
+) -> std::collections::BTreeMap<String, String> {
+    if !LocalEngineManager::is_loopback_endpoint(endpoint) {
+        return std::collections::BTreeMap::new();
+    }
+    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(resp) = client.get(&url).send().await else {
+        return std::collections::BTreeMap::new();
+    };
+    if !resp.status().is_success() {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return std::collections::BTreeMap::new();
+    };
+    parse_openai_models_with_labels(&bytes)
+        .map(|(_, labels)| labels)
+        .unwrap_or_default()
 }
 
 /// M-11: Verifies that an OpenAI `/models` inventory advertised by a managed `llama-server`

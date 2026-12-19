@@ -1121,6 +1121,7 @@ export interface SetupStatus {
   magnitude_online?: boolean;
   magnitude_endpoint?: string;
   magnitude_models?: string[];
+  magnitude_model_labels?: Record<string, string>;
   magnitude_hardware?: MagnitudeHardwareSnapshot | null;
   coder_model?: string | null;
   coder_endpoint?: string | null;
