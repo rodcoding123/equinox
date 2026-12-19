@@ -1605,6 +1605,10 @@ impl EquinoxConfig {
     /// explicitly tagged larger variants (e.g. `deepseek-r1:70b` = ~44.4 GB, NEVER inheriting `14b`!)
     /// receive safe, conservative footprints!
     pub fn estimate_external_model_footprint_mb(model_name: &str) -> Option<u64> {
+        Self::estimate_external_model_footprint_mb_inner(model_name, true)
+    }
+
+    fn estimate_external_model_footprint_mb_inner(model_name: &str, allow_alias: bool) -> Option<u64> {
         let lower = model_name.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
@@ -1683,6 +1687,16 @@ impl EquinoxConfig {
         }
         if lower.contains("rnj-1") {
             return Some(5800);
+        }
+        // R2-MAG: Resolve opaque Magnitude model IDs (e.g. `local:source-q4_k_m:...`) via
+        // cached human-friendly `/inference/v1/models` labels (e.g. `qwen3.5:9b`) so placement
+        // classification reflects the real model instead of falling back to `Unknown` / `Mixed`.
+        if allow_alias {
+            if let Some(label) = resolve_magnitude_model_label(model_name) {
+                if !label.eq_ignore_ascii_case(model_name.trim()) {
+                    return Self::estimate_external_model_footprint_mb_inner(&label, false);
+                }
+            }
         }
         None
     }
@@ -1977,6 +1991,38 @@ const MAX_CLI_JSON_BYTES: u64 = 256 * 1024; // 256 KiB hard cap on read-only CLI
 static MAGNITUDE_HW_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(std::time::Instant, MagnitudeHardwareSnapshot)>>,
 > = std::sync::OnceLock::new();
+
+static MAGNITUDE_MODEL_LABEL_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+/// R2-MAG: Merges human-friendly Magnitude model labels (`id` -> `name`) from `/inference/v1/models`.
+pub fn cache_magnitude_model_labels(labels: &std::collections::BTreeMap<String, String>) {
+    if labels.is_empty() {
+        return;
+    }
+    let cache = MAGNITUDE_MODEL_LABEL_CACHE
+        .get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()));
+    if let Ok(mut w) = cache.write() {
+        for (id, label) in labels {
+            let k = id.trim();
+            let v = label.trim();
+            if !k.is_empty() && !v.is_empty() && (w.len() < 256 || w.contains_key(k)) {
+                w.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+}
+
+/// R2-MAG: Looks up the cached human-friendly display label for a Magnitude model ID.
+pub fn resolve_magnitude_model_label(model_id: &str) -> Option<String> {
+    let key = model_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let cache = MAGNITUDE_MODEL_LABEL_CACHE.get()?;
+    cache.read().ok().and_then(|r| r.get(key).cloned())
+}
 
 static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
@@ -5538,5 +5584,23 @@ mod tests {
             assert_eq!(m9_meta.estimated_model_placement(Some(16_384)), ModelPlacement::VramOnly);
             let _ = std::fs::remove_file(&tmp_gguf);
         }
+
+        // R2-MAG: Hashed Magnitude model IDs resolve via cached `/models` label for accurate placement
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("local:source-q4_k_m:18dee0193217".to_string(), "qwen3.5:9b".to_string());
+        cache_magnitude_model_labels(&labels);
+        assert_eq!(
+            resolve_magnitude_model_label("local:source-q4_k_m:18dee0193217").as_deref(),
+            Some("qwen3.5:9b")
+        );
+        let mut r2_mag_cfg = EquinoxConfig::default();
+        r2_mag_cfg.local_engine.coder_backend = Some("magnitude".into());
+        r2_mag_cfg.local_engine.coder_endpoint = Some("http://127.0.0.1:10100/inference/v1".into());
+        r2_mag_cfg.local_engine.coder_model = Some("local:source-q4_k_m:18dee0193217".into());
+        assert_eq!(
+            r2_mag_cfg.estimated_model_placement(Some(16_384)),
+            ModelPlacement::VramRam,
+            "R2-MAG: Magnitude local:... ID resolved to qwen3.5:9b MUST report VramRam, not Unknown!"
+        );
     }
 }

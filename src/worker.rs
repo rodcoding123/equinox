@@ -1324,7 +1324,11 @@ Rules:
                 }
             }
         }
-        let step_timeout = remaining_sla.min(Duration::from_secs(85));
+        // R2-MAG: Magnitude cold-loads CUDA graphs/weights on step 1 (~45–66s on 9B–35B MoEs),
+        // while warm turns finish in <1s. Allow 110s on step 1 for Magnitude (capped by remaining_sla).
+        let is_magnitude_lane = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
+        let step_cap_secs = if step == 1 && is_magnitude_lane { 110 } else { 85 };
+        let step_timeout = remaining_sla.min(Duration::from_secs(step_cap_secs));
         let t0 = Instant::now();
         let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
             0.25

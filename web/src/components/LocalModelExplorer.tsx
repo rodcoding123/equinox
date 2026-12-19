@@ -683,47 +683,65 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   {catalog && (
                     <span className="eq-pill green">
                       {catalog.usable_vram_gb > 0
-                        ? `${catalog.usable_vram_gb.toFixed(1)} GB VRAM úteis`
+                        ? t(
+                            `${catalog.usable_vram_gb.toFixed(1)} GB VRAM úteis`,
+                            `${catalog.usable_vram_gb.toFixed(1)} GB usable VRAM`
+                          )
                         : `${catalog.ram_gb.toFixed(0)} GB RAM`}
                     </span>
                   )}
                 </div>
-                <div className="st-row-sub">{catalog?.hardware_tier_label || 'Detectando placa de vídeo e RAM…'}</div>
+                <div className="st-row-sub">
+                  {catalog?.hardware_tier_label || t('Detectando placa de vídeo e RAM…', 'Detecting GPU and RAM…')}
+                </div>
               </div>
 
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                 <button
                   className="eq-btn soft sm"
-                  title="Testar latência da GPU local agora"
+                  title={t('Testar latência da GPU local agora', 'Test local GPU latency now')}
                   onClick={async () => {
                     const r = await api.setupTestLocal();
-                    onToast(r.ok ? `GPU respondeu em ${r.latency_ms}ms (${r.model}).` : r.reply);
+                    onToast(
+                      r.ok
+                        ? t(
+                            `GPU respondeu em ${r.latency_ms}ms (${r.model}).`,
+                            `GPU responded in ${r.latency_ms}ms (${r.model}).`
+                          )
+                        : r.reply
+                    );
                   }}
                 >
-                  Testar
+                  {t('Testar', 'Test')}
                 </button>
                 <button
                   className="eq-btn soft sm"
                   disabled={refreshingIntel}
-                  title="Atualizar scores ao vivo do Hugging Face, Aider Polyglot, EvalPlus e Artificial Analysis"
+                  title={t(
+                    'Atualizar scores ao vivo do Hugging Face, Aider Polyglot, EvalPlus e Artificial Analysis',
+                    'Refresh live scores from Hugging Face, Aider Polyglot, EvalPlus, and Artificial Analysis'
+                  )}
                   onClick={() => loadCatalog(activeUseCaseRef.current, true)}
                 >
                   <RefreshCw size={12} className={refreshingIntel ? 'spin' : ''} />
-                  {refreshingIntel ? 'Sincronizando…' : 'Scores'}
+                  {refreshingIntel ? t('Sincronizando…', 'Syncing…') : 'Scores'}
                 </button>
                 <button
                   className={`eq-btn sm ${catalog?.aa_key_configured ? 'soft' : 'ghost'}`}
-                  title="Conectar API gratuita da Artificial Analysis / LLM Insights"
+                  title={t(
+                    'Conectar API gratuita da Artificial Analysis / LLM Insights',
+                    'Connect free Artificial Analysis / LLM Insights API'
+                  )}
                   onClick={() => setAaOpen((v) => !v)}
                 >
-                  <KeyRound size={12} /> {catalog?.aa_key_configured ? 'AA Ativo' : 'API AA'}
+                  <KeyRound size={12} /> {catalog?.aa_key_configured ? t('AA Ativo', 'AA Active') : t('API AA', 'AA API')}
                 </button>
                 <button
                   className="eq-btn primary sm"
                   disabled={busy === 'autoresearch'}
                   onClick={handleAutoresearch}
                 >
-                  <Trophy size={12} /> {busy === 'autoresearch' ? 'Testando…' : 'Torneio'}
+                  <Trophy size={12} /> {busy === 'autoresearch' ? t('Testando…', 'Testing…') : t('Torneio', 'Shootout')}
                 </button>
               </div>
             </div>
@@ -745,22 +763,25 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 230, flexWrap: 'wrap' }}>
                   <UserCheck size={14} color="var(--eq-green)" />
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--eq-ink)' }}>
-                    Perfil:
+                    {t('Perfil:', 'Profile:')}
                   </span>
                   <span style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
                     {profile.signals_summary_pt}
                   </span>
                   <span className={`eq-pill ${profile.confidence_pct >= 80 ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
-                    {profile.confidence_pct}% calibrado
+                    {t(`${profile.confidence_pct}% calibrado`, `${profile.confidence_pct}% calibrated`)}
                   </span>
                 </div>
                 <button
                   type="button"
                   className="eq-btn soft sm"
                   onClick={openProfileModal}
-                  title="Ajuste seu papel, prioridade, stack e carga multitarefa em 10 segundos"
+                  title={t(
+                    'Ajuste seu papel, prioridade, stack e carga multitarefa em 10 segundos',
+                    'Tune your role, priority, stack, and multitasking load in 10 seconds'
+                  )}
                 >
-                  <SlidersHorizontal size={12} /> Editar perfil
+                  <SlidersHorizontal size={12} /> {t('Editar perfil', 'Edit profile')}
                 </button>
               </div>
             )}
@@ -774,22 +795,28 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
               >
                 <div style={{ flex: 1, minWidth: 220 }}>
                   <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                    Artificial Analysis / LLM Insights API (gratuita em artificialanalysis.ai)
+                    {t(
+                      'Artificial Analysis / LLM Insights API (gratuita em artificialanalysis.ai)',
+                      'Artificial Analysis / LLM Insights API (free at artificialanalysis.ai)'
+                    )}
                   </div>
                   <input
                     type="password"
                     className="eq-input"
-                    placeholder="Cole sua x-api-key (ou deixe vazio para remover)…"
+                    placeholder={t(
+                      'Cole sua x-api-key (ou deixe vazio para remover)…',
+                      'Paste your x-api-key (or leave blank to remove)…'
+                    )}
                     value={aaKeyInput}
                     onChange={(e) => setAaKeyInput(e.target.value)}
                   />
                 </div>
                 <div style={{ display: 'flex', gap: 6, alignSelf: 'flex-end' }}>
                   <button type="button" className="eq-btn soft sm" onClick={() => setAaOpen(false)}>
-                    Fechar
+                    {t('Fechar', 'Close')}
                   </button>
                   <button type="submit" className="eq-btn primary sm" disabled={busy === 'aa_key'}>
-                    Salvar &amp; sincronizar
+                    {t('Salvar & sincronizar', 'Save & sync')}
                   </button>
                 </div>
               </form>
@@ -811,7 +838,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                   </div>
                 )}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-                  <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>Fontes ativas:</span>
+                  <span style={{ fontSize: 10.5, color: 'var(--eq-ink-3)' }}>{t('Fontes ativas:', 'Active sources:')}</span>
                   {catalog.active_sources.map((src) => (
                     <span key={src} className="eq-pill gray" style={{ fontSize: 10.5, padding: '1px 7px' }}>
                       {src}

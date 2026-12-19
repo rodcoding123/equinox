@@ -1752,6 +1752,8 @@ pub struct LocalGpuTopologyNode {
     pub model: String,
     #[serde(default)]
     pub coder_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coder_model_label: Option<String>,
     #[serde(default)]
     pub dual_lane_active: bool,
     #[serde(default)]
@@ -2309,6 +2311,9 @@ pub async fn build_live_topology_snapshot_with_epoch(
     } else {
         None
     };
+    let coder_model_label = coder_model_opt.as_deref().and_then(|cm| {
+        crate::config::resolve_magnitude_model_label(cm).filter(|lbl| lbl != cm)
+    });
     let model_placement = cfg.estimated_model_placement(queue.vram_total_mb);
     // C11-M04: Reuse the single credential-qualified Magnitude lookup shared with status/setup/catalog!
     let (mag_backend, mag_endpoint) = crate::llm::LocalEngineManager::find_magnitude_backend_for_config(
@@ -2362,6 +2367,7 @@ pub async fn build_live_topology_snapshot_with_epoch(
         local_gpu: LocalGpuTopologyNode {
             model: model_name,
             coder_model: coder_model_opt,
+            coder_model_label,
             dual_lane_active: cfg.local_engine.is_dual_lane_active(),
             model_placement,
             magnitude: magnitude_status,

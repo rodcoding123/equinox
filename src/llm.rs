@@ -184,6 +184,11 @@ struct GpuIpcStateRecord {
     /// local ownership intact after remove-then-readd!
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     ollama_origin_generations: std::collections::BTreeMap<String, u64>,
+    /// R2-WDDM: Persisted Equinox-owned Ollama `(origin, model)` pairs so a restarted daemon can
+    /// safely evict its OWN lingering Ollama models when switching to Magnitude while still
+    /// protecting truly external third-party Ollama models!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owned_ollama_models: Vec<(String, String)>,
 }
 
 /// C2-H03 + H-03 + M1 + F-M01 + C10-M04 + C11-M05 + C12-M04: Crash-consistent cross-process GPU
@@ -201,6 +206,7 @@ struct CrossProcessGpuLock {
     observed_unresolved_ollama_origins: Vec<String>,
     observed_state_revision: u64,
     observed_ollama_origin_generations: std::collections::BTreeMap<String, u64>,
+    observed_owned_ollama_models: Vec<(String, String)>,
     observed_has_state_file: bool,
 }
 
@@ -214,8 +220,9 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
 /// IPC state record held under exclusive lock so both authoritative removals AND remove-then-readd
 /// incarnation changes across skipped IPC revisions purge stale local Ollama ownership!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
+    let was_initial_sync = w.last_synced_ipc_revision == 0;
     if lk.observed_has_state_file
-        && (lk.observed_state_revision > w.last_synced_ipc_revision || w.last_synced_ipc_revision == 0)
+        && (lk.observed_state_revision > w.last_synced_ipc_revision || was_initial_sync)
     {
         let auth_set: std::collections::HashSet<String> = lk
             .observed_unresolved_ollama_origins
@@ -278,6 +285,19 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
         w.unresolved_ollama_origins = auth_set;
+        // R2-WDDM: Hydrate Equinox-owned Ollama models persisted by a prior daemon run (or sibling
+        // process) for active, non-invalidated origins without resurrecting externally replaced models!
+        for (o, m) in &lk.observed_owned_ollama_models {
+            if w.unresolved_ollama_origins.contains(o)
+                && (was_initial_sync || !invalidated_origins.contains(o))
+                && !w
+                    .externally_owned_ollama_models
+                    .iter()
+                    .any(|(eo, em)| eo == o && ollama_model_matches(em, m))
+            {
+                w.owned_ollama_models.insert((o.clone(), m.clone()));
+            }
+        }
         w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
         w.last_synced_ipc_revision = lk.observed_state_revision;
     } else if !lk.observed_unresolved_ollama_origins.is_empty() {
@@ -347,6 +367,7 @@ impl CrossProcessGpuLock {
         Vec<String>,
         u64,
         std::collections::BTreeMap<String, u64>,
+        Vec<(String, String)>,
         bool,
     )> {
         use std::io::{Read, Seek, SeekFrom};
@@ -400,6 +421,22 @@ impl CrossProcessGpuLock {
                         }
                     }
                 }
+                let mut owned_models: Vec<(String, String)> = rec
+                    .owned_ollama_models
+                    .into_iter()
+                    .filter_map(|(raw_o, raw_m)| {
+                        let o = LocalEngineConfig::canonicalize_native_ollama_base(&raw_o).or_else(
+                            || {
+                                let t = raw_o.trim().trim_end_matches('/').to_string();
+                                (!t.is_empty()).then_some(t)
+                            },
+                        )?;
+                        let m = raw_m.trim().to_ascii_lowercase();
+                        (!m.is_empty()).then_some((o, m))
+                    })
+                    .collect();
+                owned_models.sort_unstable();
+                owned_models.dedup();
                 return Ok((
                     lane,
                     rec.managed_pid,
@@ -408,6 +445,7 @@ impl CrossProcessGpuLock {
                     unresolved,
                     rec.state_revision,
                     origin_gens,
+                    owned_models,
                     true,
                 ));
             }
@@ -437,6 +475,7 @@ impl CrossProcessGpuLock {
                 Vec::new(),
                 0,
                 std::collections::BTreeMap::new(),
+                Vec::new(),
                 false,
             ));
         }
@@ -474,8 +513,29 @@ impl CrossProcessGpuLock {
             Vec::new(),
             0,
             std::collections::BTreeMap::new(),
+            Vec::new(),
             false,
         ))
+    }
+
+    fn set_owned_ollama_models(
+        &mut self,
+        owned: &std::collections::HashSet<(String, String)>,
+    ) {
+        let mut list: Vec<(String, String)> = owned
+            .iter()
+            .filter_map(|(raw_o, raw_m)| {
+                let o = LocalEngineConfig::canonicalize_native_ollama_base(raw_o).or_else(|| {
+                    let t = raw_o.trim().trim_end_matches('/').to_string();
+                    (!t.is_empty()).then_some(t)
+                })?;
+                let m = raw_m.trim().to_ascii_lowercase();
+                (!m.is_empty()).then_some((o, m))
+            })
+            .collect();
+        list.sort_unstable();
+        list.dedup();
+        self.observed_owned_ollama_models = list;
     }
 
     fn set_unresolved_ollama_origins(&mut self, origins: &std::collections::HashSet<String>) {
@@ -563,6 +623,7 @@ impl CrossProcessGpuLock {
             unresolved_ollama_origins: self.observed_unresolved_ollama_origins.clone(),
             state_revision: next_revision,
             ollama_origin_generations: self.observed_ollama_origin_generations.clone(),
+            owned_ollama_models: self.observed_owned_ollama_models.clone(),
         };
         let payload = serde_json::to_vec(&rec)?;
         let tmp_name = format!(
@@ -634,6 +695,7 @@ impl CrossProcessGpuLock {
                 observed_unresolved_ollama_origins,
                 observed_state_revision,
                 observed_ollama_origin_generations,
+                observed_owned_ollama_models,
                 observed_has_state_file,
             ) = Self::read_state_strict(&state_path, &mut file)?;
             Ok(Self {
@@ -646,6 +708,7 @@ impl CrossProcessGpuLock {
                 observed_unresolved_ollama_origins,
                 observed_state_revision,
                 observed_ollama_origin_generations,
+                observed_owned_ollama_models,
                 observed_has_state_file,
             })
         })
@@ -1052,11 +1115,14 @@ impl LocalEngineManager {
                 match req.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         // P0 + M-02 + C2-M02: Streaming bounded `/models` JSON schema validation (<= 2 MiB, <= 256 models).
-                        let valid_models = read_response_bytes_bounded(resp, 2 * 1024 * 1024)
+                        let parsed_models = read_response_bytes_bounded(resp, 2 * 1024 * 1024)
                             .await
                             .ok()
-                            .and_then(|bytes| parse_openai_models_response(&bytes));
-                        if let Some(models) = valid_models {
+                            .and_then(|bytes| parse_openai_models_with_labels(&bytes));
+                        if let Some((models, labels)) = parsed_models {
+                            if !labels.is_empty() {
+                                crate::config::cache_magnitude_model_labels(&labels);
+                            }
                             DiscoveredBackend {
                                 name,
                                 endpoint: ep,
@@ -1599,6 +1665,7 @@ impl LocalEngineManager {
                     }
                     if let Some(lk) = ipc_excl.as_deref_mut() {
                         lk.set_unresolved_ollama_origins(&residency_w.unresolved_ollama_origins);
+                        lk.set_owned_ollama_models(&residency_w.owned_ollama_models);
                         lk.persist_current_state()?;
                         commit_ipc_sync(residency_w, lk);
                     }
@@ -2907,6 +2974,7 @@ impl LocalEngineManager {
         w.owned_ollama_models.insert((origin_key, model_key));
         if let Some(ref mut lk) = ipc_excl {
             lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
+            lk.set_owned_ollama_models(&w.owned_ollama_models);
             lk.persist_current_state()?;
             commit_ipc_sync(&mut w, lk);
         }
@@ -3202,6 +3270,7 @@ impl LocalEngineManager {
                     None
                 };
                 lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
+                lk.set_owned_ollama_models(&w.owned_ollama_models);
                 lk.write_state_preserving_foreign_pending(target_lane, persisted_managed_pid)?;
                 commit_ipc_sync(&mut w, lk);
             }
@@ -4286,9 +4355,13 @@ pub async fn fetch_magnitude_model_labels(
     let Ok(bytes) = resp.bytes().await else {
         return std::collections::BTreeMap::new();
     };
-    parse_openai_models_with_labels(&bytes)
+    let labels = parse_openai_models_with_labels(&bytes)
         .map(|(_, labels)| labels)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !labels.is_empty() {
+        crate::config::cache_magnitude_model_labels(&labels);
+    }
+    labels
 }
 
 /// M-11: Verifies that an OpenAI `/models` inventory advertised by a managed `llama-server`
@@ -6073,6 +6146,7 @@ mod tests {
                     unresolved_ollama_origins: vec![],
                     state_revision: 1,
                     ollama_origin_generations: std::collections::BTreeMap::new(),
+                    owned_ollama_models: vec![],
                 })
                 .unwrap(),
             )
@@ -6965,6 +7039,7 @@ mod tests {
                     unresolved_ollama_origins: vec![],
                     state_revision: 1,
                     ollama_origin_generations: std::collections::BTreeMap::new(),
+                    owned_ollama_models: vec![],
                 })
                 .unwrap(),
             )
@@ -8187,6 +8262,102 @@ mod tests {
                 !err.to_string().contains("Backend fixado"),
                 "C13-M09: Pinned managed_llama_server MUST attempt start_managed_scoped instead of returning generic pinned-offline error! got: {err}"
             );
+        }
+
+        // 22. Overwatch R2-WDDM: Persisted Equinox-owned Ollama models survive daemon restarts
+        //     so switching to Magnitude cleanly evicts Equinox's own models while STILL blocking
+        //     unrecorded third-party external Ollama models!
+        {
+            let lock_dir = std::env::temp_dir().join(format!("equinox_r2_wddm_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&lock_dir).unwrap();
+            let lock_path = lock_dir.join("gpu_residency.lock");
+
+            let ps_models = Arc::new(tokio::sync::RwLock::new(vec!["granite4:tiny-h".to_string()]));
+            let evicted_calls = Arc::new(tokio::sync::RwLock::new(Vec::<String>::new()));
+            let ps_c = ps_models.clone();
+            let ev_c = evicted_calls.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let app = axum::Router::new()
+                    .route(
+                        "/api/ps",
+                        axum::routing::get({
+                            let ps = ps_c.clone();
+                            move || {
+                                let ps = ps.clone();
+                                async move {
+                                    let list = ps.read().await.clone();
+                                    let arr: Vec<Value> = list.into_iter().map(|n| json!({ "name": n })).collect();
+                                    axum::Json(json!({ "models": arr }))
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/generate",
+                        axum::routing::post({
+                            let ps = ps_c.clone();
+                            let ev = ev_c.clone();
+                            move |axum::Json(body): axum::Json<Value>| {
+                                let ps = ps.clone();
+                                let ev = ev.clone();
+                                async move {
+                                    if body.get("keep_alive").and_then(|v| v.as_i64()) == Some(0) {
+                                        if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
+                                            ev.write().await.push(m.to_string());
+                                            ps.write().await.retain(|x| !x.eq_ignore_ascii_case(m));
+                                        }
+                                    }
+                                    axum::Json(json!({ "done": true }))
+                                }
+                            }
+                        }),
+                    );
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let mut mag_cfg = crate::config::EquinoxConfig::default().local_engine;
+            mag_cfg.mode = "external".into();
+            mag_cfg.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+            mag_cfg.model = "qwen3.5:9b".into();
+
+            // Daemon instance #1 records Equinox ownership of `granite4:tiny-h`
+            let mgr1 = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+                .with_ipc_lock_path(lock_path.clone());
+            let ep1 = mgr1.residency_lock.read().await.ownership_epoch;
+            mgr1.record_ollama_load_succeeded(&origin, "granite4:tiny-h", PreloadCheckState::ConfirmedAbsent, ep1)
+                .await
+                .unwrap();
+
+            // Simulated daemon restart: brand-new manager #2 shares only `lock_path` on disk!
+            let mgr2 = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+                .with_ipc_lock_path(lock_path.clone());
+            {
+                let mut w2 = mgr2.residency_lock.write().await;
+                let mut ipc2 = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true).await.unwrap();
+                let evicted = mgr2
+                    .evict_and_reconcile_owned_ollama_with_ipc(&mag_cfg, &mut w2, ipc2.as_mut())
+                    .await
+                    .expect("R2-WDDM: Restarted daemon MUST evict Equinox's own persisted Ollama model!");
+                assert_eq!(evicted, 1);
+            }
+            assert_eq!(evicted_calls.read().await.clone(), vec!["granite4:tiny-h".to_string()]);
+
+            // Third-party unrecorded model MUST still be blocked fail-closed!
+            *ps_models.write().await = vec!["external-user-model:7b".to_string()];
+            {
+                let mut w2 = mgr2.residency_lock.write().await;
+                let mut ipc2 = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true).await.unwrap();
+                let err = mgr2
+                    .evict_and_reconcile_owned_ollama_with_ipc(&mag_cfg, &mut w2, ipc2.as_mut())
+                    .await
+                    .expect_err("R2-WDDM: Unrecorded external Ollama model MUST remain protected!");
+                assert!(err.to_string().contains("external-user-model:7b"));
+            }
+
+            srv.abort();
+            let _ = std::fs::remove_dir_all(&lock_dir);
         }
     }
 }

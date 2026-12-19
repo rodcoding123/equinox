@@ -3384,7 +3384,16 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   {t('GPU Local — Execução e fila', 'Local GPU — Runs & queue')}
                 </h3>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                  <span className="mono">{topology.local_gpu.coder_model || topology.local_gpu.model}</span>
+                  <span
+                    className="mono"
+                    title={
+                      topology.local_gpu.coder_model_label && topology.local_gpu.coder_model
+                        ? topology.local_gpu.coder_model
+                        : undefined
+                    }
+                  >
+                    {topology.local_gpu.coder_model_label || topology.local_gpu.coder_model || topology.local_gpu.model}
+                  </span>
                   {topology.local_gpu.dual_lane_active && topology.local_gpu.coder_model && (
                     <> · {t('Rápido:', 'Fast:')} <span className="mono">{topology.local_gpu.model}</span></>
                   )}

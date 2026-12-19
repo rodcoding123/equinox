@@ -889,6 +889,7 @@ export interface MagnitudeTopologyStatus {
 export interface LocalGpuTopologyNode {
   model: string;
   coder_model?: string | null;
+  coder_model_label?: string | null;
   dual_lane_active?: boolean;
   model_placement?: ModelPlacement;
   magnitude?: MagnitudeTopologyStatus | null;
