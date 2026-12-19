@@ -565,6 +565,12 @@ pub async fn run_patrol_once(
     //    Stage 3: `shadow_digest` (surgical ~250-tok symbol dossier for modified >420-line files)
     // Runs AT MOST 1 stage across distinct dirty repos per patrol cycle (zero git mutation, $0 GPU).
     if allow_shadow {
+        if !force_manual && engine.is_magnitude_warm(1200).await {
+            tracing::info!(
+                "Shadow Copilot paused: preserving warm Magnitude coder model in VRAM (20m window)"
+            );
+            return get_status(cfg);
+        }
         let mut candidates: Vec<&ActiveTarget> = active_by_provider
             .values()
             .filter(|t| t.repo_path.as_deref().map(|r| Path::new(r).is_dir()).unwrap_or(false))

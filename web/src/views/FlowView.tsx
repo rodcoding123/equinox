@@ -29,6 +29,9 @@ import {
   ScheduledTask,
   TopologyProviderNode,
   WorkOrder,
+  WorkOrderDiagnostics,
+  WorkOrdersDiagnosticsSummary,
+  WorkOrderStep,
 } from '../api';
 import type { CoordinateIntent, ShowToastFn } from '../App';
 import { fetchCached, getCached } from '../cache';
@@ -186,6 +189,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     >
   >({});
   const [fullDiffLoadingId, setFullDiffLoadingId] = useState<string | null>(null);
+  const [runsDiag, setRunsDiag] = useState<WorkOrdersDiagnosticsSummary | null>(null);
+  const [woDetailById, setWoDetailById] = useState<
+    Record<string, { steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics }>
+  >({});
+  const [woDetailLoadingId, setWoDetailLoadingId] = useState<string | null>(null);
 
   // M12-07: Live-derived WorkOrder + per-work-order pending map (switching A -> B -> A never loses A's lock!)
   const selectedWo: WorkOrder | null = useMemo(
@@ -202,6 +210,25 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   useEffect(() => {
     selectedWoIdRef.current = selectedWoId;
     setShowAllDiff(false);
+    if (!selectedWoId) return;
+    let cancelled = false;
+    setWoDetailLoadingId(selectedWoId);
+    api
+      .workOrderGet(selectedWoId)
+      .then((res) => {
+        if (cancelled) return;
+        setWoDetailById((prev) => ({
+          ...prev,
+          [selectedWoId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
+        }));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setWoDetailLoadingId((cur) => (cur === selectedWoId ? null : cur));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedWoId]);
 
   const flowDebounceRef = useRef<number | null>(null);
@@ -325,6 +352,14 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       const serverMore = Boolean(wos.has_more ?? total > wos.items.length);
       return serverMore || prevHasMore;
     });
+    fetchCached('work_orders_diag_50', () => api.workOrdersDiagnostics(50), {
+      maxAgeMs: 20_000,
+      force,
+    })
+      .then((d) => {
+        if (seq === woSeqRef.current && d) setRunsDiag(d);
+      })
+      .catch(() => {});
   }
 
   async function handleLoadMoreRuns() {
@@ -1795,9 +1830,36 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         </div>
       )}
 
-      {/* SUB 2: RUNS LIST (Shared runVerdict + Server-Backed Pagination L12-05) */}
+      {/* SUB 2: RUNS LIST (Shared runVerdict + Server-Backed Pagination L12-05 + Failure Diagnostics Strip) */}
       {sub === 'runs' && (
         <div className="st-panel">
+          {runsDiag && runsDiag.failed > 0 && (
+            <div
+              style={{
+                padding: '10px 16px',
+                borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                fontSize: 12,
+                background: 'var(--eq-canvas)',
+              }}
+            >
+              <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)', fontVariantNumeric: 'tabular-nums' }}>
+                {t(
+                  `Últimas ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% OK`,
+                  `Last ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% pass`
+                )}
+              </span>
+              <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
+              {runsDiag.failure_buckets.slice(0, 4).map((b) => (
+                <span key={b.bucket} className="eq-pill amber" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                  {isEn ? b.label_en : b.label_pt} ({b.count})
+                </span>
+              ))}
+            </div>
+          )}
           {workOrders.length === 0 ? (
             <div className="eq-empty">{t('Nenhuma execução registrada ainda.', 'No runs recorded yet.')}</div>
           ) : (
@@ -2498,6 +2560,188 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       )}
                     </div>
                   </details>
+
+                  {/* 5b. Step-by-Step Timeline & Telemetry (Forensic Diagnostics) */}
+                  {(() => {
+                    const detail = woDetailById[selectedWo.id];
+                    const steps = detail?.steps ?? [];
+                    const diag = detail?.diagnostics;
+                    const loadingDetail = woDetailLoadingId === selectedWo.id && !detail;
+                    const pb = diag?.phase_breakdown_ms;
+                    const fmtMs = (ms: number) =>
+                      ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+                    const actorColor = (actor: string) =>
+                      actor === 'local_llm'
+                        ? 'var(--eq-blue, #2563eb)'
+                        : actor === 'guard'
+                          ? 'var(--eq-amber, #d97706)'
+                          : actor === 'verifier'
+                            ? 'var(--eq-green, #16a34a)'
+                            : actor === 'harness'
+                              ? 'var(--eq-ink-3)'
+                              : 'var(--eq-ink-2)';
+                    const actorLabel = (actor: string) =>
+                      actor === 'local_llm'
+                        ? 'LLM'
+                        : actor === 'guard'
+                          ? 'Guard'
+                          : actor === 'verifier'
+                            ? 'Verify'
+                            : actor === 'harness'
+                              ? 'Harness'
+                              : 'Tool';
+                    const copyDiag = async () => {
+                      const lines = [
+                        `# Equinox Run Diagnostic: ${selectedWo.id}`,
+                        `- Title: ${runDisplayTitle(selectedWo)}`,
+                        `- Status: ${selectedWo.status} (category: ${selectedWo.failure_category ?? 'none'}, bucket: ${diag?.failure_bucket ?? 'none'})`,
+                        `- Model: ${selectedWo.local_model_label || selectedWo.local_model || 'unknown'}`,
+                        `- Duration: ${fmtMs(selectedWo.duration_ms)} | Steps: ${selectedWo.steps_taken}/${selectedWo.max_steps}`,
+                        `- Tokens: in=${selectedWo.local_tokens_in} out=${selectedWo.local_tokens_out} | Avg tok/s: ${diag?.avg_tok_per_sec ?? 'n/a'}`,
+                        pb
+                          ? `- Phases: LLM=${fmtMs(pb.llm_ms)} Tool=${fmtMs(pb.tool_ms)} Verify=${fmtMs(pb.verify_ms)} Guard=${fmtMs(pb.guard_ms)} Unaccounted=${fmtMs(pb.unaccounted_ms)}`
+                          : null,
+                        diag?.log_path ? `- Trace JSONL: ${diag.log_path}` : null,
+                        selectedWo.error ? `- Error: ${selectedWo.error}` : null,
+                        selectedWo.verify_output ? `\n## Verify output\n${selectedWo.verify_output}` : null,
+                        steps.length > 0 ? '\n## Steps' : null,
+                        ...steps.map(
+                          (s) =>
+                            `- #${s.step_no} [${actorLabel(s.actor)}] ${s.tool_name ?? ''} (${fmtMs(s.duration_ms)}): ${s.input_summary} => ${s.output_summary}`
+                        ),
+                      ].filter(Boolean);
+                      try {
+                        await navigator.clipboard.writeText(lines.join('\n'));
+                        onToast(t('Diagnóstico copiado.', 'Diagnostic copied.'));
+                      } catch {
+                        onToast(t('Não foi possível copiar.', 'Could not copy to clipboard.'));
+                      }
+                    };
+                    return (
+                      <details className="eq-more" open={selectedWo.status === 'failed'}>
+                        <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <span>
+                            {t('Linha do tempo & Telemetria', 'Timeline & Telemetry')}
+                            {steps.length > 0 ? ` (${steps.length})` : ''}
+                          </span>
+                        </summary>
+                        <div className="eq-more-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
+                            {pb && (
+                              <>
+                                <span className="eq-pill gray" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                                  LLM {fmtMs(pb.llm_ms)}
+                                </span>
+                                <span className="eq-pill gray" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                                  Tools {fmtMs(pb.tool_ms)}
+                                </span>
+                                <span className="eq-pill gray" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                                  Verify {fmtMs(pb.verify_ms)}
+                                </span>
+                                <span className="eq-pill amber" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                                  Guard {fmtMs(pb.guard_ms)}
+                                </span>
+                              </>
+                            )}
+                            {diag?.avg_tok_per_sec != null && (
+                              <span className="eq-pill gray" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                                {diag.avg_tok_per_sec.toFixed(1)} tok/s
+                              </span>
+                            )}
+                            {selectedWo.failure_category && (
+                              <span className="eq-pill amber" style={{ fontSize: 11 }}>
+                                {selectedWo.failure_category}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="eq-btn soft sm"
+                              style={{ marginLeft: 'auto', fontSize: 11, padding: '3px 8px' }}
+                              onClick={copyDiag}
+                            >
+                              {t('Copiar diagnóstico', 'Copy diagnostic log')}
+                            </button>
+                          </div>
+                          {diag?.log_path && (
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', wordBreak: 'break-all' }}>
+                              Trace: {diag.log_path}
+                            </div>
+                          )}
+                          {loadingDetail ? (
+                            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                              {t('Carregando passos…', 'Loading steps…')}
+                            </div>
+                          ) : steps.length === 0 ? (
+                            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                              {t('Nenhum passo registrado nesta execução.', 'No steps recorded for this run.')}
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              {steps.map((s) => (
+                                <div
+                                  key={s.id}
+                                  style={{
+                                    padding: '6px 9px',
+                                    borderRadius: 6,
+                                    background: 'var(--eq-canvas)',
+                                    border: '1px solid var(--eq-line, rgba(128,128,128,0.14))',
+                                    fontSize: 11.5,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 2,
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <span className="mono" style={{ color: 'var(--eq-ink-3)', fontSize: 11 }}>
+                                      #{s.step_no}
+                                    </span>
+                                    <span style={{ fontWeight: 600, color: actorColor(s.actor) }}>
+                                      {actorLabel(s.actor)}
+                                    </span>
+                                    {s.tool_name && (
+                                      <span className="mono" style={{ color: 'var(--eq-ink-1)' }}>
+                                        {s.tool_name}
+                                      </span>
+                                    )}
+                                    <span
+                                      className="mono"
+                                      style={{
+                                        marginLeft: 'auto',
+                                        color: 'var(--eq-ink-3)',
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      {fmtMs(s.duration_ms)}
+                                    </span>
+                                  </div>
+                                  {s.input_summary && (
+                                    <div style={{ color: 'var(--eq-ink-2)', wordBreak: 'break-word' }}>
+                                      {s.input_summary}
+                                    </div>
+                                  )}
+                                  {s.output_summary && (
+                                    <div
+                                      className="mono"
+                                      style={{
+                                        fontSize: 11,
+                                        color: 'var(--eq-ink-3)',
+                                        whiteSpace: 'pre-wrap',
+                                        wordBreak: 'break-word',
+                                        maxHeight: 96,
+                                        overflow: 'auto',
+                                      }}
+                                    >
+                                      {s.output_summary}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    );
+                  })()}
                 </div>
 
                 {/* 6. Sticky Footer AFTER proof & diff (Joint lock disables both Apply & Send) */}

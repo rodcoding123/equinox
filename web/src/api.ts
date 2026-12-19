@@ -118,6 +118,7 @@ export interface WorkOrder {
   git_diff: string | null;
   summary: string | null;
   error: string | null;
+  failure_category?: string | null;
   local_model: string;
   local_model_label?: string | null;
   task_category: string;
@@ -989,6 +990,50 @@ export interface WorkOrderStep {
   output_summary: string;
   duration_ms: number;
   created_at: string;
+}
+
+export interface WorkOrderDiagnostics {
+  phase_breakdown_ms: {
+    llm_ms: number;
+    tool_ms: number;
+    verify_ms: number;
+    guard_ms: number;
+    harness_ms: number;
+    accounted_ms: number;
+    unaccounted_ms: number;
+    total_ms: number;
+  };
+  llm_turns: number;
+  tool_calls: number;
+  guard_events: number;
+  verify_runs: number;
+  avg_tok_per_sec: number | null;
+  failure_bucket: string | null;
+  log_path: string | null;
+}
+
+export interface WorkOrdersDiagnosticsSummary {
+  total: number;
+  succeeded: number;
+  applied: number;
+  failed: number;
+  success_rate_pct: number;
+  failure_buckets: Array<{
+    bucket: string;
+    label_pt: string;
+    label_en: string;
+    count: number;
+    pct: number;
+    sample_ids: string[];
+  }>;
+  by_model: Array<{
+    model_label: string;
+    total: number;
+    succeeded: number;
+    failed: number;
+    avg_duration_ms: number;
+    avg_tokens_out: number;
+  }>;
 }
 
 export interface ScheduledTask {
@@ -2411,7 +2456,9 @@ export const api = {
       hash_matches: boolean | null;
     }>(`/api/work-orders/${id}/diff`),
   workOrderGet: (id: string) =>
-    req<{ work_order: WorkOrder; steps: WorkOrderStep[] }>(`/api/work-orders/${id}`),
+    req<{ work_order: WorkOrder; steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics }>(`/api/work-orders/${id}`),
+  workOrdersDiagnostics: (limit = 50) =>
+    req<WorkOrdersDiagnosticsSummary>(`/api/work-orders/diagnostics?limit=${limit}`),
   workOrderDispatch: (body: {
     title: string;
     spec: string;

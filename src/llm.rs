@@ -935,16 +935,16 @@ impl LocalEngineManager {
     ) -> Self {
         // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
         // destination can NEVER redirect inference prompts or source code to an unconsented host!
-        // R5-MAG (wo_e720ca6808): Allow up to 125s on HTTP transport so Magnitude's ~65s CUDA
-        // cold-load (and `worker.rs`'s 110s step-1 cap) are NEVER silently aborted at 48s!
+        // R5-MAG (wo_e720ca6808): Allow up to 210s on HTTP transport so Magnitude's 36.8 GB MoE
+        // cold-load (~64-115s) + first prefill (~43s) are NEVER silently aborted by reqwest!
         // Callers with tighter budgets still enforce stricter `tokio::time::timeout`.
         let client = Client::builder()
-            .timeout(Duration::from_secs(125))
+            .timeout(Duration::from_secs(210))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(125))
+            .timeout(Duration::from_secs(210))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -996,6 +996,19 @@ impl LocalEngineManager {
             #[cfg(test)]
             test_extra_anon_candidates: Vec::new(),
         }
+    }
+
+    /// Returns true when Magnitude currently holds the active GPU lane and served a turn within `within_secs`.
+    /// Used by background Shadow Copilot to avoid evicting a warm 36 GB Magnitude coder model from VRAM+RAM.
+    pub async fn is_magnitude_warm(&self, within_secs: u64) -> bool {
+        let lane = self.residency_lock.read().await.active_lane;
+        if lane != ActiveGpuLane::Magnitude {
+            return false;
+        }
+        let g = self.inner.read().await;
+        g.last_used
+            .map(|t| t.elapsed() < Duration::from_secs(within_secs))
+            .unwrap_or(false)
     }
 
     /// Returns true ONLY when `endpoint` strictly targets a loopback host (`127.x.x.x`, `::1`, or `localhost`),
@@ -8502,5 +8515,30 @@ mod tests {
             srv.abort();
             let _ = std::fs::remove_dir_all(&lock_dir);
         }
+    }
+
+    #[tokio::test]
+    async fn is_magnitude_warm_respects_active_lane_and_recency() {
+        let cfg = crate::config::EquinoxConfig::default().local_engine;
+        let mgr = LocalEngineManager::new(&cfg);
+        assert!(!mgr.is_magnitude_warm(1200).await);
+
+        {
+            let mut r = mgr.residency_lock.write().await;
+            r.active_lane = ActiveGpuLane::Magnitude;
+        }
+        assert!(!mgr.is_magnitude_warm(1200).await, "must be false without last_used");
+
+        {
+            let mut st = mgr.inner.write().await;
+            st.last_used = Some(Instant::now());
+        }
+        assert!(mgr.is_magnitude_warm(1200).await);
+
+        {
+            let mut st = mgr.inner.write().await;
+            st.last_used = Some(Instant::now() - Duration::from_secs(1205));
+        }
+        assert!(!mgr.is_magnitude_warm(1200).await);
     }
 }

@@ -98,6 +98,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/backup/export", get(export_backup))
         // Work Orders (Harness²) & Local Queue Guard
         .route("/api/work-orders", get(list_work_orders).post(dispatch_work_order))
+        .route("/api/work-orders/diagnostics", get(get_work_orders_diagnostics))
         .route("/api/work-orders/{id}", get(get_work_order))
         .route("/api/work-orders/{id}/diff", get(get_work_order_full_diff))
         .route("/api/work-orders/{id}/apply", post(apply_work_order))
@@ -881,11 +882,280 @@ async fn get_work_order(State(state): State<AppState>, Path(id): Path<String>) -
             worker::fail_if_stale_orphan(&state.db, &mut wo);
             wo.local_model_label = crate::config::resolve_magnitude_model_label(&wo.local_model);
             let steps = state.db.list_work_order_steps(&id).unwrap_or_default();
-            (StatusCode::OK, Json(json!({"work_order": wo, "steps": steps}))).into_response()
+            let diagnostics = compute_work_order_diagnostics(&wo, &steps);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "work_order": wo,
+                    "steps": steps,
+                    "diagnostics": diagnostics
+                })),
+            )
+                .into_response()
         }
         Ok(None) => err_json(StatusCode::NOT_FOUND, "Work order not found".into()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct DiagnosticsQuery {
+    limit: Option<usize>,
+}
+
+fn classify_failure_bucket(wo: &crate::db::WorkOrder) -> Option<(&'static str, &'static str, &'static str)> {
+    if wo.status != "failed" {
+        return None;
+    }
+    let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    let sum = wo.summary.as_deref().unwrap_or("").to_ascii_lowercase();
+    let vpass = wo.verify_passed;
+    let bucket = if err.contains("sla local")
+        || err.contains("tempo limite")
+        || err.contains("timed out")
+        || err.contains("timeout")
+    {
+        ("sla_timeout", "Timeout SLA", "SLA timeout")
+    } else if err.contains("wddm") || err.contains("vram guard") {
+        ("wddm_vram_guard", "Bloqueio VRAM (WDDM)", "WDDM VRAM guard")
+    } else if err.contains("daemon foi reiniciado") {
+        ("daemon_restart", "Daemon reiniciado", "Daemon restart")
+    } else if err.contains("completeness gate")
+        || err.contains("arquivos obrigatórios")
+        || err.contains("required file")
+    {
+        ("completeness_gate", "Arquivos faltando", "Missing files")
+    } else if err.contains("sem alterar nenhum arquivo")
+        || err.contains("git_diff vazio")
+        || err.contains("no file edits")
+    {
+        ("no_edits", "Sem edições", "No edits")
+    } else if err.contains("failed calling local llm")
+        || err.contains("http timeout")
+        || err.contains("conexão recusada")
+    {
+        ("llm_http_error", "Erro HTTP LLM", "LLM HTTP error")
+    } else if vpass == Some(false)
+        || err.contains("verification failed")
+        || sum.contains("verification failed")
+    {
+        ("verify_failed", "Verificação falhou", "Verify failed")
+    } else {
+        ("other", "Outros", "Other")
+    };
+    Some(bucket)
+}
+
+fn compute_work_order_diagnostics(
+    wo: &crate::db::WorkOrder,
+    steps: &[crate::db::WorkOrderStep],
+) -> serde_json::Value {
+    let mut llm_ms: i64 = 0;
+    let mut tool_ms: i64 = 0;
+    let mut verify_ms: i64 = 0;
+    let mut guard_ms: i64 = 0;
+    let mut harness_ms: i64 = 0;
+    let mut llm_turns: usize = 0;
+    let mut tool_calls: usize = 0;
+    let mut guard_events: usize = 0;
+    let mut verify_runs: usize = 0;
+
+    for s in steps {
+        let d = s.duration_ms.max(0);
+        let tname = s.tool_name.as_deref().unwrap_or("");
+        match s.actor.as_str() {
+            "local_llm" => {
+                llm_ms += d;
+                llm_turns += 1;
+            }
+            "verifier" => {
+                verify_ms += d;
+                verify_runs += 1;
+            }
+            "guard" => {
+                guard_ms += d;
+                guard_events += 1;
+            }
+            "harness" => {
+                harness_ms += d;
+            }
+            "tool" => {
+                if tname == "run_verify" {
+                    verify_ms += d;
+                    verify_runs += 1;
+                } else {
+                    tool_ms += d;
+                }
+                tool_calls += 1;
+            }
+            _ => {
+                tool_ms += d;
+            }
+        }
+    }
+
+    let accounted_ms = llm_ms + tool_ms + verify_ms + guard_ms + harness_ms;
+    let total_ms = wo.duration_ms.max(0);
+    let unaccounted_ms = (total_ms - accounted_ms).max(0);
+    let avg_tok_per_sec = if llm_ms > 0 && wo.local_tokens_out > 0 {
+        Some((((wo.local_tokens_out as f64) / (llm_ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    let failure_bucket = classify_failure_bucket(wo).map(|(k, _, _)| k);
+    let log_candidate = worker::run_trace_log_path(&wo.id);
+    let log_path = if log_candidate.is_file() {
+        Some(log_candidate.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    json!({
+        "phase_breakdown_ms": {
+            "llm_ms": llm_ms,
+            "tool_ms": tool_ms,
+            "verify_ms": verify_ms,
+            "guard_ms": guard_ms,
+            "harness_ms": harness_ms,
+            "accounted_ms": accounted_ms,
+            "unaccounted_ms": unaccounted_ms,
+            "total_ms": total_ms,
+        },
+        "llm_turns": llm_turns,
+        "tool_calls": tool_calls,
+        "guard_events": guard_events,
+        "verify_runs": verify_runs,
+        "avg_tok_per_sec": avg_tok_per_sec,
+        "failure_bucket": failure_bucket,
+        "log_path": log_path,
+    })
+}
+
+async fn get_work_orders_diagnostics(
+    State(state): State<AppState>,
+    Query(q): Query<DiagnosticsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let items = match state.db.list_work_orders(limit) {
+        Ok(list) => list,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let total = items.len();
+    let mut succeeded = 0usize;
+    let mut applied = 0usize;
+    let mut failed = 0usize;
+
+    let mut buckets: std::collections::BTreeMap<
+        &'static str,
+        (&'static str, &'static str, usize, Vec<String>),
+    > = std::collections::BTreeMap::new();
+    let mut models: std::collections::BTreeMap<String, (usize, usize, usize, i64, i64)> =
+        std::collections::BTreeMap::new();
+
+    for wo in &items {
+        let model_label = crate::config::resolve_magnitude_model_label(&wo.local_model)
+            .unwrap_or_else(|| {
+                if wo.local_model.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    wo.local_model.clone()
+                }
+            });
+        let entry = models.entry(model_label).or_insert((0, 0, 0, 0, 0));
+        entry.0 += 1;
+        entry.3 += wo.duration_ms.max(0);
+        entry.4 += wo.local_tokens_out.max(0);
+
+        match wo.status.as_str() {
+            "succeeded" => {
+                succeeded += 1;
+                entry.1 += 1;
+            }
+            "applied" => {
+                applied += 1;
+                entry.1 += 1;
+            }
+            "failed" => {
+                failed += 1;
+                entry.2 += 1;
+                if let Some((key, lpt, len)) = classify_failure_bucket(wo) {
+                    let b = buckets.entry(key).or_insert((lpt, len, 0, Vec::new()));
+                    b.2 += 1;
+                    if b.3.len() < 3 {
+                        b.3.push(wo.id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut failure_buckets: Vec<serde_json::Value> = buckets
+        .into_iter()
+        .map(|(key, (lpt, len, count, sample_ids))| {
+            let pct = if failed > 0 {
+                ((count as f64 / failed as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "bucket": key,
+                "label_pt": lpt,
+                "label_en": len,
+                "count": count,
+                "pct": pct,
+                "sample_ids": sample_ids,
+            })
+        })
+        .collect();
+    failure_buckets.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+    });
+
+    let mut by_model: Vec<serde_json::Value> = models
+        .into_iter()
+        .map(|(label, (t, ok_n, fail_n, dur_sum, tok_sum))| {
+            json!({
+                "model_label": label,
+                "total": t,
+                "succeeded": ok_n,
+                "failed": fail_n,
+                "avg_duration_ms": if t > 0 { dur_sum / (t as i64) } else { 0 },
+                "avg_tokens_out": if t > 0 { tok_sum / (t as i64) } else { 0 },
+            })
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        b["total"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["total"].as_u64().unwrap_or(0))
+    });
+
+    let finished = succeeded + applied + failed;
+    let success_rate_pct = if finished > 0 {
+        (((succeeded + applied) as f64 / finished as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "total": total,
+            "succeeded": succeeded,
+            "applied": applied,
+            "failed": failed,
+            "success_rate_pct": success_rate_pct,
+            "failure_buckets": failure_buckets,
+            "by_model": by_model,
+        })),
+    )
+        .into_response()
 }
 
 async fn dispatch_work_order(
@@ -3888,5 +4158,101 @@ async fn scan_guard_api(Json(body): Json<GuardRepoBody>) -> impl IntoResponse {
         Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn compute_work_order_diagnostics_and_failure_buckets() {
+        let mut wo = crate::db::WorkOrder {
+            id: "wo_diag_test".into(),
+            title: "Test".into(),
+            spec: "Spec".into(),
+            repo_path: "D:/repo".into(),
+            requested_by: "claude".into(),
+            assigned_engine: "local".into(),
+            local_model: "qwen3.5:9b".into(),
+            local_model_label: None,
+            escalate_to: None,
+            branch_name: None,
+            worktree_path: None,
+            use_worktree: false,
+            status: "failed".into(),
+            files_hint: vec![],
+            verify_cmd: None,
+            verify_passed: Some(false),
+            verify_output: Some("ERROR: syntax failed".into()),
+            verified_patch_sha256: None,
+            git_diff: None,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            summary: None,
+            error: Some("SLA local de 300s atingido".into()),
+            failure_category: None,
+            steps_taken: 2,
+            max_steps: 16,
+            local_tokens_in: 1200,
+            local_tokens_out: 300,
+            frontier_tokens_saved: 0,
+            task_category: "coding".into(),
+            tool_errors: 0,
+            quality_score: 25,
+            duration_ms: 10000,
+            audit_report: None,
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+        };
+        let steps = vec![
+            crate::db::WorkOrderStep {
+                id: 1,
+                work_order_id: "wo_diag_test".into(),
+                step_no: 1,
+                actor: "local_llm".into(),
+                tool_name: Some("qwen3.5:9b".into()),
+                input_summary: "prompt=1200".into(),
+                output_summary: "out=300".into(),
+                duration_ms: 6000,
+                created_at: String::new(),
+            },
+            crate::db::WorkOrderStep {
+                id: 2,
+                work_order_id: "wo_diag_test".into(),
+                step_no: 1,
+                actor: "tool".into(),
+                tool_name: Some("read_file".into()),
+                input_summary: "a.gd".into(),
+                output_summary: "ok".into(),
+                duration_ms: 500,
+                created_at: String::new(),
+            },
+            crate::db::WorkOrderStep {
+                id: 3,
+                work_order_id: "wo_diag_test".into(),
+                step_no: 2,
+                actor: "verifier".into(),
+                tool_name: Some("final_verify".into()),
+                input_summary: "godot".into(),
+                output_summary: "exit=1".into(),
+                duration_ms: 1500,
+                created_at: String::new(),
+            },
+        ];
+        let diag = compute_work_order_diagnostics(&wo, &steps);
+        assert_eq!(diag["phase_breakdown_ms"]["llm_ms"], 6000);
+        assert_eq!(diag["phase_breakdown_ms"]["tool_ms"], 500);
+        assert_eq!(diag["phase_breakdown_ms"]["verify_ms"], 1500);
+        assert_eq!(diag["phase_breakdown_ms"]["unaccounted_ms"], 2000);
+        assert_eq!(diag["avg_tok_per_sec"], 50.0);
+        assert_eq!(diag["failure_bucket"], "sla_timeout");
+
+        wo.error = None;
+        wo.verify_passed = Some(false);
+        assert_eq!(classify_failure_bucket(&wo).unwrap().0, "verify_failed");
+        wo.error = Some("WDDM VRAM guard bloqueou Magnitude".into());
+        assert_eq!(classify_failure_bucket(&wo).unwrap().0, "wddm_vram_guard");
     }
 }

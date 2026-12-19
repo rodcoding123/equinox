@@ -967,8 +967,43 @@ pub async fn execute_work_order(
 
     // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
     const LOCAL_HARD_SLA_SECS: u64 = 180;
+    const MAGNITUDE_HARD_SLA_SECS: u64 = 300;
+    const MAGNITUDE_STEP1_CAP_SECS: u64 = 185;
+    let coder_engine_cfg = cfg.local_engine.for_coder_role();
+    let is_magnitude_lane =
+        crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
+    let hard_sla_secs = if is_magnitude_lane {
+        MAGNITUDE_HARD_SLA_SECS
+    } else {
+        LOCAL_HARD_SLA_SECS
+    };
+    let step1_cap_secs = if is_magnitude_lane {
+        MAGNITUDE_STEP1_CAP_SECS
+    } else {
+        85
+    };
     let wo_started_at = Instant::now();
-    let hard_deadline = wo_started_at + Duration::from_secs(LOCAL_HARD_SLA_SECS);
+    let hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+
+    prune_old_run_logs(100);
+    append_run_trace_event(
+        &wo.id,
+        json!({
+            "event": "run_start",
+            "ts": Utc::now().to_rfc3339(),
+            "wo_id": wo.id,
+            "title": wo.title,
+            "repo_path": wo.repo_path,
+            "model": coder_engine_cfg.model,
+            "endpoint": coder_engine_cfg.endpoint,
+            "is_magnitude_lane": is_magnitude_lane,
+            "hard_sla_secs": hard_sla_secs,
+            "step1_cap_secs": step1_cap_secs,
+            "use_worktree": wo.use_worktree,
+            "files_hint": wo.files_hint,
+            "verify_cmd": wo.verify_cmd,
+        }),
+    );
 
     let repo = PathBuf::from(&wo.repo_path);
     if !repo.exists() {
@@ -1247,7 +1282,6 @@ Rules:
     let mut nudged_verify_repair_count: u8 = 0;
     let mut retried_step_timeout = false;
     let mut tool_errors_count: i64 = 0;
-    let coder_engine_cfg = cfg.local_engine.for_coder_role();
     // C12-M15: When a coder lane or explicit external engine is configured, pin execution strictly
     // to the requested model so runtime dispatch agrees with `coder_model_present` / `coder_ready`
     // and NEVER silently executes an unrelated advertised model!
@@ -1287,7 +1321,7 @@ Rules:
                 break;
             }
             let sla_msg = format!(
-                "SLA local de {LOCAL_HARD_SLA_SECS}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
+                "SLA local de {hard_sla_secs}s atingido ({} passos concluídos) — worker encerrado automaticamente para não fazer você esperar; conclua esta fatia direto no frontier sem reenviar.",
                 wo.steps_taken
             );
             // M19-03 + M20-02: Preserve any outstanding verification infrastructure failure category
@@ -1306,9 +1340,20 @@ Rules:
                 step,
                 "guard",
                 Some("sla_timeout"),
-                "Hard SLA wall-clock cap (150s)",
+                &format!("Hard SLA wall-clock cap ({hard_sla_secs}s)"),
                 wo.error.as_deref().unwrap_or("SLA timeout"),
                 0,
+            );
+            append_run_trace_event(
+                &wo.id,
+                json!({
+                    "event": "sla_timeout",
+                    "ts": Utc::now().to_rfc3339(),
+                    "step": step,
+                    "hard_sla_secs": hard_sla_secs,
+                    "steps_taken": wo.steps_taken,
+                    "elapsed_ms": wo_started_at.elapsed().as_millis() as i64,
+                }),
             );
             break;
         }
@@ -1326,10 +1371,13 @@ Rules:
                 }
             }
         }
-        // R2-MAG: Magnitude cold-loads CUDA graphs/weights on step 1 (~45–66s on 9B–35B MoEs),
-        // while warm turns finish in <1s. Allow 110s on step 1 for Magnitude (capped by remaining_sla).
-        let is_magnitude_lane = crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
-        let step_cap_secs = if step == 1 && is_magnitude_lane { 110 } else { 85 };
+        // R2-MAG + Telemetry Fix: Magnitude 36.8 GB MoE cold-loads CUDA weights + first prefill
+        // in ~105-155s on step 1, while warm turns finish in <1-15s.
+        let step_cap_secs = if is_magnitude_lane {
+            if step == 1 { MAGNITUDE_STEP1_CAP_SECS } else { 95 }
+        } else {
+            85
+        };
         let step_timeout = remaining_sla.min(Duration::from_secs(step_cap_secs));
         let t0 = Instant::now();
         let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
@@ -1365,6 +1413,16 @@ Rules:
                     "Invoke local model",
                     &format!("ERROR: {e}"),
                     t0.elapsed().as_millis() as i64,
+                );
+                append_run_trace_event(
+                    &wo.id,
+                    json!({
+                        "event": "llm_error",
+                        "ts": Utc::now().to_rfc3339(),
+                        "step": step,
+                        "duration_ms": t0.elapsed().as_millis() as i64,
+                        "error": e.to_string(),
+                    }),
                 );
                 break;
             }
@@ -1415,6 +1473,16 @@ Rules:
                         &note,
                         t0.elapsed().as_millis() as i64,
                     );
+                    append_run_trace_event(
+                        &wo.id,
+                        json!({
+                            "event": "step_timeout_retry",
+                            "ts": Utc::now().to_rfc3339(),
+                            "step": step,
+                            "duration_ms": t0.elapsed().as_millis() as i64,
+                            "remaining_sla_secs": rem_after,
+                        }),
+                    );
                     continue;
                 }
                 let msg = if rem_after > 15 {
@@ -1423,7 +1491,7 @@ Rules:
                     )
                 } else {
                     format!(
-                        "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
+                        "SLA local de {hard_sla_secs}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
                     )
                 };
                 let sla_cat = last_verify_failure_category.unwrap_or_else(|| {
@@ -1443,15 +1511,88 @@ Rules:
                     &msg,
                     t0.elapsed().as_millis() as i64,
                 );
+                append_run_trace_event(
+                    &wo.id,
+                    json!({
+                        "event": "sla_timeout",
+                        "ts": Utc::now().to_rfc3339(),
+                        "step": step,
+                        "duration_ms": t0.elapsed().as_millis() as i64,
+                        "remaining_sla_secs": rem_after,
+                        "error": msg,
+                    }),
+                );
                 break;
             }
         };
 
+        let llm_ms = t0.elapsed().as_millis() as i64;
         wo.steps_taken = step;
         wo.local_tokens_in += resp.prompt_tokens;
         wo.local_tokens_out += resp.completion_tokens;
         if !resp.model.trim().is_empty() {
             wo.local_model = resp.model.clone();
+        }
+        {
+            let tok_per_sec = if llm_ms > 0 {
+                (resp.completion_tokens as f64) / (llm_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+            let tool_names: Vec<&str> = resp.tool_calls.iter().map(|t| t.name.as_str()).collect();
+            let tool_list = if tool_names.is_empty() {
+                "text_only".to_string()
+            } else {
+                tool_names.join(", ")
+            };
+            let model_label = crate::config::resolve_magnitude_model_label(&wo.local_model)
+                .unwrap_or_else(|| wo.local_model.clone());
+            let reply_preview = truncate(resp.content.trim(), 220);
+            let preview_suffix = if reply_preview.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", reply_preview.replace('\n', " "))
+            };
+            let input_summary = format!(
+                "prompt={} tok · tools={} ({}) · temp={:.2}",
+                resp.prompt_tokens,
+                resp.tool_calls.len(),
+                tool_list,
+                step_temp
+            );
+            let output_summary = format!(
+                "out={} tok · {:.1} tok/s · {:.1}s{}",
+                resp.completion_tokens,
+                tok_per_sec,
+                llm_ms as f64 / 1000.0,
+                preview_suffix
+            );
+            let _ = db.add_work_order_step(
+                &wo.id,
+                step,
+                "local_llm",
+                Some(&model_label),
+                &input_summary,
+                &output_summary,
+                llm_ms,
+            );
+            append_run_trace_event(
+                &wo.id,
+                json!({
+                    "event": "llm_turn",
+                    "ts": Utc::now().to_rfc3339(),
+                    "step": step,
+                    "model": wo.local_model,
+                    "model_label": model_label,
+                    "prompt_tokens": resp.prompt_tokens,
+                    "completion_tokens": resp.completion_tokens,
+                    "duration_ms": llm_ms,
+                    "tok_per_sec": (tok_per_sec * 10.0).round() / 10.0,
+                    "temp": step_temp,
+                    "tool_calls": tool_names,
+                    "reply_preview": reply_preview,
+                }),
+            );
         }
 
         if resp.tool_calls.is_empty() {
@@ -2019,6 +2160,7 @@ Rules:
                 stop_loop = true;
             }
 
+            let tool_ms = tool_t0.elapsed().as_millis() as i64;
             let _ = db.add_work_order_step(
                 &wo.id,
                 step,
@@ -2026,7 +2168,19 @@ Rules:
                 Some(&tc.name),
                 &input_preview,
                 &truncate(&output, 600),
-                tool_t0.elapsed().as_millis() as i64,
+                tool_ms,
+            );
+            append_run_trace_event(
+                &wo.id,
+                json!({
+                    "event": if tc.name == "run_verify" { "verify" } else { "tool_call" },
+                    "ts": Utc::now().to_rfc3339(),
+                    "step": step,
+                    "tool": tc.name,
+                    "duration_ms": tool_ms,
+                    "input": truncate(&input_preview, 400),
+                    "output": truncate(&output, 800),
+                }),
             );
 
             messages.push(json!({
@@ -2174,6 +2328,7 @@ Rules:
                     last_verify_output = Some(out.clone());
                     last_verified_patch_sha = if ok { certified_sha } else { None };
                     in_place_verify_digest = if ok { certified_in_place } else { None };
+                    let verify_ms = vt0.elapsed().as_millis() as i64;
                     let _ = db.add_work_order_step(
                         &wo.id,
                         wo.steps_taken + 1,
@@ -2181,7 +2336,19 @@ Rules:
                         Some("final_verify"),
                         vcmd,
                         &truncate(&out, 800),
-                        vt0.elapsed().as_millis() as i64,
+                        verify_ms,
+                    );
+                    append_run_trace_event(
+                        &wo.id,
+                        json!({
+                            "event": "verify",
+                            "ts": Utc::now().to_rfc3339(),
+                            "step": wo.steps_taken + 1,
+                            "cmd": vcmd,
+                            "passed": ok,
+                            "duration_ms": verify_ms,
+                            "output": truncate(&out, 1200),
+                        }),
                     );
                 } else {
                     let msg = "SLA local atingido aguardando fila da verificação final.".to_string();
@@ -2311,6 +2478,12 @@ Rules:
                 wo.failure_category.get_or_insert(
                     last_verify_failure_category.unwrap_or(WorkOrderFailureCategory::ModelQuality),
                 );
+                if wo.error.is_none() {
+                    wo.error = Some(format!(
+                        "Verification failed: {}",
+                        summarize_verify_error_line(wo.verify_output.as_deref())
+                    ));
+                }
                 "failed".to_string()
             };
             wo.summary = finished_summary.or_else(|| {
@@ -2414,6 +2587,23 @@ Rules:
     );
 
     wo.finished_at = Some(Utc::now().to_rfc3339());
+    append_run_trace_event(
+        &wo.id,
+        json!({
+            "event": "run_end",
+            "ts": wo.finished_at,
+            "status": wo.status,
+            "failure_category": wo.failure_category,
+            "verify_passed": wo.verify_passed,
+            "steps_taken": wo.steps_taken,
+            "duration_ms": wo_started_at.elapsed().as_millis() as i64,
+            "local_tokens_in": wo.local_tokens_in,
+            "local_tokens_out": wo.local_tokens_out,
+            "diff_lines_added": wo.diff_lines_added,
+            "diff_lines_removed": wo.diff_lines_removed,
+            "error": wo.error,
+        }),
+    );
     db.update_work_order(&wo)?;
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
 
@@ -2933,6 +3123,23 @@ async fn execute_peer_work_order(
     }
 
     wo.finished_at = Some(Utc::now().to_rfc3339());
+    append_run_trace_event(
+        &wo.id,
+        json!({
+            "event": "run_end",
+            "ts": wo.finished_at,
+            "status": wo.status,
+            "failure_category": wo.failure_category,
+            "verify_passed": wo.verify_passed,
+            "steps_taken": wo.steps_taken,
+            "duration_ms": wo.duration_ms,
+            "local_tokens_in": wo.local_tokens_in,
+            "local_tokens_out": wo.local_tokens_out,
+            "diff_lines_added": wo.diff_lines_added,
+            "diff_lines_removed": wo.diff_lines_removed,
+            "error": wo.error,
+        }),
+    );
     db.update_work_order(&wo)?;
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
     let peer_outcome = authoritative_work_order_outcome(&wo);
@@ -8540,5 +8747,104 @@ mod cycle7_verify_tests {
         assert!(ctx.contains("    23: var line_23: int = 23"));
         assert!(!ctx.contains("outside.gd"), "parent-dir traversal must be ignored!");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarize_verify_error_line_picks_highest_signal_line() {
+        let out = "Godot Engine v4.4\nLoading scene...\nERROR: Parse error at line 12: unexpected token\nDone.\n";
+        assert_eq!(
+            summarize_verify_error_line(Some(out)),
+            "ERROR: Parse error at line 12: unexpected token"
+        );
+        assert_eq!(
+            summarize_verify_error_line(Some("  \n  first real line\nsecond\n")),
+            "first real line"
+        );
+        assert_eq!(
+            summarize_verify_error_line(None),
+            "Verification command exited non-zero."
+        );
+    }
+}
+
+/// Extracts the single highest-signal error line from verification output so failed Work Orders
+/// always persist a readable `wo.error` reason instead of `null`.
+pub(crate) fn summarize_verify_error_line(verify_output: Option<&str>) -> String {
+    let Some(raw) = verify_output.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Verification command exited non-zero.".to_string();
+    };
+    let mut first_non_empty: Option<&str> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(t);
+        }
+        let low = t.to_ascii_lowercase();
+        if low.contains("error")
+            || low.contains("failed")
+            || low.contains("panic")
+            || low.contains("assertion")
+            || low.contains("parse error")
+            || low.contains("script error")
+            || t.starts_with(">>>")
+            || low.starts_with("exit=")
+        {
+            return truncate(t, 180);
+        }
+    }
+    truncate(first_non_empty.unwrap_or("Verification command exited non-zero."), 180)
+}
+
+/// Returns the forensic per-run JSONL trace path (`~/.equinox/logs/runs/<wo_id>.jsonl`).
+pub fn run_trace_log_path(wo_id: &str) -> PathBuf {
+    crate::config::EquinoxConfig::home_dir()
+        .join("logs")
+        .join("runs")
+        .join(format!("{wo_id}.jsonl"))
+}
+
+fn append_run_trace_event(wo_id: &str, event: serde_json::Value) {
+    if cfg!(test) {
+        return;
+    }
+    let path = run_trace_log_path(wo_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(&event) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+fn prune_old_run_logs(keep_max: usize) {
+    if cfg!(test) {
+        return;
+    }
+    let dir = crate::config::EquinoxConfig::home_dir().join("logs").join("runs");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?.modified().ok()?;
+            Some((m, p))
+        })
+        .collect();
+    if files.len() <= keep_max {
+        return;
+    }
+    files.sort_by_key(|(m, _)| *m);
+    let drop_n = files.len().saturating_sub(keep_max);
+    for (_, p) in files.into_iter().take(drop_n) {
+        let _ = std::fs::remove_file(p);
     }
 }
