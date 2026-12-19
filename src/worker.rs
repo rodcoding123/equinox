@@ -964,7 +964,7 @@ pub async fn execute_work_order(
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
     // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
-    const LOCAL_HARD_SLA_SECS: u64 = 150;
+    const LOCAL_HARD_SLA_SECS: u64 = 180;
     let wo_started_at = Instant::now();
     let hard_deadline = wo_started_at + Duration::from_secs(LOCAL_HARD_SLA_SECS);
 
@@ -1044,6 +1044,39 @@ pub async fn execute_work_order(
                         &format!("Worktree ready at {}", effective_ws.display()),
                         0,
                     );
+                    if !wo.files_hint.is_empty() {
+                        match overlay_dirty_hint_files_into_worktree(
+                            root,
+                            &repo,
+                            &wt_path,
+                            &effective_ws,
+                            &wo.files_hint,
+                        ) {
+                            Ok(synced) if !synced.is_empty() => {
+                                let _ = db.add_work_order_step(
+                                    &wo.id,
+                                    0,
+                                    "harness",
+                                    Some("worktree_overlay"),
+                                    &format!("Synced {} uncommitted file(s) into worktree baseline", synced.len()),
+                                    &synced.join(", "),
+                                    0,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let _ = db.add_work_order_step(
+                                    &wo.id,
+                                    0,
+                                    "harness",
+                                    Some("worktree_overlay"),
+                                    "Skipped baseline overlay due to error",
+                                    &e.to_string(),
+                                    0,
+                                );
+                            }
+                        }
+                    }
                     effective_ws
                 }
                 Err(e) => {
@@ -1210,6 +1243,7 @@ Rules:
     let mut nudged_repeat_loop_count: u8 = 0;
     let mut nudged_completeness_count: u8 = 0;
     let mut nudged_verify_repair_count: u8 = 0;
+    let mut retried_step_timeout = false;
     let mut tool_errors_count: i64 = 0;
     let coder_engine_cfg = cfg.local_engine.for_coder_role();
     // C12-M15: When a coder lane or explicit external engine is configured, pin execution strictly
@@ -1290,7 +1324,7 @@ Rules:
                 }
             }
         }
-        let step_timeout = remaining_sla.min(Duration::from_secs(48));
+        let step_timeout = remaining_sla.min(Duration::from_secs(85));
         let t0 = Instant::now();
         let step_temp: f32 = if last_verify_passed == Some(false) || tool_errors_count > 0 {
             0.25
@@ -1329,23 +1363,63 @@ Rules:
                 break;
             }
             Err(_) => {
+                let elapsed_step_s = t0.elapsed().as_secs();
+                let rem_after = hard_deadline.saturating_duration_since(Instant::now()).as_secs();
                 let in_place_unchanged = wo.worktree_path.is_some()
                     || (in_place_verify_digest.is_some()
                         && compute_touched_files_digest(&workspace_dir, &touched_files) == in_place_verify_digest);
-                if last_verify_passed == Some(true)
-                && official_verify_gen == Some(edit_gen)
-                && !touched_files.is_empty()
-                && in_place_unchanged
-            {
-                    finished_summary = Some(format!(
-                        "Verified edits completed cleanly ({} steps; final turn timed out).",
-                        wo.steps_taken
-                    ));
+                let official_complete = last_verify_passed == Some(true)
+                    && official_verify_gen == Some(edit_gen)
+                    && !touched_files.is_empty()
+                    && in_place_unchanged;
+                let unverified_hint_complete = wo.verify_cmd.is_none()
+                    && !had_optional_verify_failure
+                    && !touched_files.is_empty()
+                    && {
+                        let (missing_all, missing_tests) =
+                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                        !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests)
+                    };
+                if official_complete || unverified_hint_complete {
+                    finished_summary = Some(if official_complete {
+                        format!(
+                            "Verified edits completed cleanly ({} steps; final turn timed out).",
+                            wo.steps_taken
+                        )
+                    } else {
+                        format!(
+                            "Edited {} (finalization turn timed out at {}s; no verify_cmd configured).",
+                            touched_files.iter().cloned().collect::<Vec<_>>().join(", "),
+                            elapsed_step_s
+                        )
+                    });
                     break;
                 }
-                let msg = format!(
-                    "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
-                );
+                if !retried_step_timeout && rem_after >= 45 && step < wo.max_steps {
+                    retried_step_timeout = true;
+                    let note = format!(
+                        "Passo {step} excedeu {elapsed_step_s}s (ex.: carregamento inicial do modelo) — tentando novamente com {rem_after}s restantes no SLA."
+                    );
+                    let _ = db.add_work_order_step(
+                        &wo.id,
+                        step,
+                        "guard",
+                        Some("step_timeout_retry"),
+                        "Retried after slow model turn",
+                        &note,
+                        t0.elapsed().as_millis() as i64,
+                    );
+                    continue;
+                }
+                let msg = if rem_after > 15 {
+                    format!(
+                        "Tempo limite do passo {step} ({elapsed_step_s}s) atingido — worker interrompido para não travar a sessão; conclua esta fatia direto no frontier."
+                    )
+                } else {
+                    format!(
+                        "SLA local de {LOCAL_HARD_SLA_SECS}s atingido durante o passo {step} — worker interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
+                    )
+                };
                 let sla_cat = last_verify_failure_category.unwrap_or_else(|| {
                     if wo.steps_taken == 0 {
                         WorkOrderFailureCategory::Infrastructure
@@ -1359,7 +1433,7 @@ Rules:
                     step,
                     "guard",
                     Some("sla_timeout"),
-                    "Hard SLA wall-clock cap (150s)",
+                    if rem_after > 15 { "Per-step timeout" } else { "Hard SLA wall-clock cap" },
                     &msg,
                     t0.elapsed().as_millis() as i64,
                 );
@@ -1599,6 +1673,27 @@ Rules:
                         None,
                         false,
                     )
+                } else if req_verify.is_none() && requested_override.is_none() {
+                    // Track 1 fix: calling `run_verify({})` when no verify_cmd is configured must NOT
+                    // poison `had_optional_verify_failure`! Auto-finish when all hinted files are already touched.
+                    if !touched_files.is_empty() {
+                        let (missing_all, missing_tests) =
+                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                        if !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests) {
+                            finished_summary = Some(format!(
+                                "Edited {} (no verification command configured).",
+                                touched_files.iter().cloned().collect::<Vec<_>>().join(", ")
+                            ));
+                            stop_loop = true;
+                        }
+                    }
+                    (
+                        true,
+                        "No verification command configured — verification skipped. You may call `finish` now if all edits are complete.".to_string(),
+                        None,
+                        None,
+                        false,
+                    )
                 } else {
                     let pre_sha = if is_official {
                         wo.worktree_path
@@ -1635,6 +1730,14 @@ Rules:
                     let mut v_ok = shell_res.ok;
                     let mut v_out = shell_res.output;
                     let mut v_infra_fail = shell_res.timed_out || shell_res.infra_error;
+                    let invented_missing_bin =
+                        !is_official && !v_ok && is_command_not_found_output(&v_out);
+                    if invented_missing_bin {
+                        v_infra_fail = true;
+                        v_out = format!(
+                            "Command not installed on this machine; no official verify_cmd was configured — do not invent missing test runners. Call `finish` if your edits match the spec.\n{v_out}"
+                        );
+                    }
 
                     let mut certified_sha: Option<String> = None;
                     if is_official && v_ok {
@@ -1679,7 +1782,13 @@ Rules:
                     } else {
                         Some(WorkOrderFailureCategory::ModelQuality)
                     };
-                    (v_ok, v_out, if is_official { certified_sha } else { None }, fail_cat, true)
+                    (
+                        v_ok,
+                        v_out,
+                        if is_official { certified_sha } else { None },
+                        fail_cat,
+                        !invented_missing_bin,
+                    )
                 }
             } else {
                 let (t_ok, t_out) = execute_worker_tool(
@@ -4452,9 +4561,22 @@ fn execute_worker_tool_with_deadline(
                 return (false, "Missing required argument `path`".to_string());
             }
             // H16-06: Enforce opened-handle identity, link-count & containment on every read_file!
-            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
-                Ok(Some(c)) => c,
-                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
+            let content = match read_file_contained_bounded_outcome(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(ContainedReadOutcome::Text(c)) => c,
+                Ok(ContainedReadOutcome::NotFound) => {
+                    return (
+                        false,
+                        format!(
+                            "File does not exist yet in workspace: {rel} (use write_file to create it, or list_files to check the exact path)"
+                        ),
+                    );
+                }
+                Ok(ContainedReadOutcome::Blocked) => {
+                    return (
+                        false,
+                        format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}"),
+                    );
+                }
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             let lines: Vec<&str> = content.lines().collect();
@@ -4495,9 +4617,20 @@ fn execute_worker_tool_with_deadline(
                 Err(e) => return (false, e.to_string()),
             };
             // H16-06: Read through opened-handle containment before computing line replacements!
-            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
-                Ok(Some(c)) => c,
-                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
+            let content = match read_file_contained_bounded_outcome(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(ContainedReadOutcome::Text(c)) => c,
+                Ok(ContainedReadOutcome::NotFound) => {
+                    return (
+                        false,
+                        format!("File does not exist in workspace: {rel} (use write_file to create a new file)"),
+                    );
+                }
+                Ok(ContainedReadOutcome::Blocked) => {
+                    return (
+                        false,
+                        format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}"),
+                    );
+                }
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             let uses_crlf = content.contains("\r\n");
@@ -4582,9 +4715,20 @@ fn execute_worker_tool_with_deadline(
                 Err(e) => return (false, e.to_string()),
             };
             // H16-06: Read through opened-handle containment before patching!
-            let content = match read_file_contained_bounded(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
-                Ok(Some(c)) => c,
-                Ok(None) => return (false, format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}")),
+            let content = match read_file_contained_bounded_outcome(workspace, Some(repo_root), rel, 2 * 1024 * 1024) {
+                Ok(ContainedReadOutcome::Text(c)) => c,
+                Ok(ContainedReadOutcome::NotFound) => {
+                    return (
+                        false,
+                        format!("File does not exist in workspace: {rel} (use write_file to create a new file)"),
+                    );
+                }
+                Ok(ContainedReadOutcome::Blocked) => {
+                    return (
+                        false,
+                        format!("Blocked or unreadable file (binary, symlink/hardlink, or >2 MiB): {rel}"),
+                    );
+                }
                 Err(e) => return (false, format!("Failed to read {rel}: {e}")),
             };
             match apply_resilient_patch(&content, old_text, new_text, rel) {
@@ -5428,16 +5572,37 @@ mod win_handle {
     }
 }
 
-/// H14-02 + H15-04 + C17-CL-H01 + H17-03 + H18-02 + H18-05: Containment-safe, single-handle
-/// file opener shared by bounded reads and streaming SHA-256 hashing. Validates path containment,
-/// opened-handle identity (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW` on Windows,
-/// `dev/ino` + `O_NOFOLLOW` on Unix), and rejects symlinks/reparse points and hard links.
-fn open_contained_file(
+fn is_command_not_found_output(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("is not recognized as a name of a cmdlet")
+        || low.contains("is not recognized as an internal or external command")
+        || low.contains("command not found")
+        || low.contains("exit=127")
+        || (low.contains("no such file or directory") && low.contains("spawn"))
+}
+
+/// Distinguishes a genuinely absent path (`NotFound`) from security/format blocks
+/// (symlink/reparse, hardlink, outside containment, binary/NUL, non-UTF8, or size cap).
+#[derive(Debug)]
+enum ContainedFileOutcome {
+    File(std::fs::File),
+    NotFound,
+    Blocked,
+}
+
+#[derive(Debug)]
+enum ContainedReadOutcome {
+    Text(String),
+    NotFound,
+    Blocked,
+}
+
+fn open_contained_file_outcome(
     workspace: &Path,
     repo_root: Option<&Path>,
     raw_path: &str,
     verbatim: bool,
-) -> Result<Option<std::fs::File>> {
+) -> Result<ContainedFileOutcome> {
     let path = if verbatim {
         resolve_safe_path_verbatim(workspace, raw_path, false)?
     } else {
@@ -5453,50 +5618,69 @@ fn open_contained_file(
     }
     let file = match opts.open(&path) {
         Ok(f) => f,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ContainedFileOutcome::NotFound);
+        }
+        Err(_) => return Ok(ContainedFileOutcome::Blocked),
     };
     let hmeta = file.metadata()?;
     if !hmeta.is_file() || is_symlink_or_reparse(&hmeta) {
-        return Ok(None);
+        return Ok(ContainedFileOutcome::Blocked);
     }
     let pmeta = std::fs::symlink_metadata(&path)?;
     if is_symlink_or_reparse(&pmeta) {
-        return Ok(None);
+        return Ok(ContainedFileOutcome::Blocked);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if hmeta.dev() != pmeta.dev() || hmeta.ino() != pmeta.ino() || hmeta.nlink() > 1 {
-            return Ok(None);
+            return Ok(ContainedFileOutcome::Blocked);
         }
         let canon = std::fs::canonicalize(&path)?;
         if !canon.starts_with(&canon_root) {
-            return Ok(None);
+            return Ok(ContainedFileOutcome::Blocked);
         }
     }
     #[cfg(windows)]
     {
         let Ok(hid) = win_handle::inspect_handle(&file) else {
-            return Ok(None);
+            return Ok(ContainedFileOutcome::Blocked);
         };
         if hid.number_of_links > 1 || !win_handle::handle_in_root(&hid.final_path, &canon_root) {
-            return Ok(None);
+            return Ok(ContainedFileOutcome::Blocked);
         }
         if let Ok(check_file) = std::fs::OpenOptions::new().read(true).open(&path) {
             let Ok(pid) = win_handle::inspect_handle(&check_file) else {
-                return Ok(None);
+                return Ok(ContainedFileOutcome::Blocked);
             };
             if hid.volume_serial != pid.volume_serial
                 || hid.file_index_high != pid.file_index_high
                 || hid.file_index_low != pid.file_index_low
             {
-                return Ok(None);
+                return Ok(ContainedFileOutcome::Blocked);
             }
         } else {
-            return Ok(None);
+            return Ok(ContainedFileOutcome::Blocked);
         }
     }
-    Ok(Some(file))
+    Ok(ContainedFileOutcome::File(file))
+}
+
+/// H14-02 + H15-04 + C17-CL-H01 + H17-03 + H18-02 + H18-05: Containment-safe, single-handle
+/// file opener shared by bounded reads and streaming SHA-256 hashing. Validates path containment,
+/// opened-handle identity (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW` on Windows,
+/// `dev/ino` + `O_NOFOLLOW` on Unix), and rejects symlinks/reparse points and hard links.
+fn open_contained_file(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    verbatim: bool,
+) -> Result<Option<std::fs::File>> {
+    match open_contained_file_outcome(workspace, repo_root, raw_path, verbatim)? {
+        ContainedFileOutcome::File(f) => Ok(Some(f)),
+        ContainedFileOutcome::NotFound | ContainedFileOutcome::Blocked => Ok(None),
+    }
 }
 
 fn read_bytes_contained_bounded(
@@ -5533,6 +5717,29 @@ fn read_bytes_contained_bounded_mode(
         return Ok(None);
     }
     Ok(Some(buf))
+}
+
+fn read_file_contained_bounded_outcome(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<ContainedReadOutcome> {
+    use std::io::Read;
+    let file = match open_contained_file_outcome(workspace, repo_root, raw_path, false)? {
+        ContainedFileOutcome::File(f) => f,
+        ContainedFileOutcome::NotFound => return Ok(ContainedReadOutcome::NotFound),
+        ContainedFileOutcome::Blocked => return Ok(ContainedReadOutcome::Blocked),
+    };
+    let mut buf = Vec::with_capacity((max_bytes + 1).min(16_384));
+    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes || buf.contains(&0) {
+        return Ok(ContainedReadOutcome::Blocked);
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(ContainedReadOutcome::Text(s)),
+        Err(_) => Ok(ContainedReadOutcome::Blocked),
+    }
 }
 
 /// Text wrapper around `read_bytes_contained_bounded` rejecting NUL/binary and non-UTF8 files.
@@ -6005,6 +6212,109 @@ fn create_git_worktree_in_root(
     // Hydrate gitignored dependency/asset folders cleanly so JS/TS (`tsc`/`vitest`) & RustEmbed verify immediately
     hydrate_worktree_deps(repo, &wt_path);
     Ok((wt_path, branch))
+}
+
+/// Safely syncs up to 6 dirty/untracked `files_hint` text files (<= 2 MiB each) from the main
+/// working tree into the isolated worktree and commits them as the ephemeral baseline on
+/// `equinox/<wo_id>` so:
+/// 1. Local workers can read/edit uncommitted files delegated by frontier agents;
+/// 2. `git diff HEAD` inside the worktree captures ONLY the worker's incremental edits;
+/// 3. `apply_worktree_to_repo` cleanly patches the main repo without leaking baseline bytes.
+fn overlay_dirty_hint_files_into_worktree(
+    repo_root: &Path,
+    repo_dir: &Path,
+    wt_root: &Path,
+    effective_ws: &Path,
+    files_hint: &[String],
+) -> Result<Vec<String>> {
+    const MAX_OVERLAY_FILES: usize = 6;
+    const MAX_OVERLAY_BYTES: usize = 2 * 1024 * 1024;
+    let canon_wt_root = std::fs::canonicalize(wt_root)?;
+    let mut overlaid_git_rels = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw_hint in files_hint.iter().take(MAX_OVERLAY_FILES) {
+        let hint = raw_hint.trim();
+        if hint.is_empty() {
+            continue;
+        }
+        // Only copy regular, non-symlink, non-hardlinked UTF-8 files strictly inside source repo.
+        let src_text = match read_file_contained_bounded_outcome(
+            repo_dir,
+            Some(repo_root),
+            hint,
+            MAX_OVERLAY_BYTES,
+        ) {
+            Ok(ContainedReadOutcome::Text(t)) => t,
+            _ => continue,
+        };
+        let dst_path = match resolve_safe_path_with_repo(effective_ws, Some(repo_root), hint, false) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        // Skip if worktree already has identical bytes at this path.
+        if let Ok(Some(existing)) =
+            read_file_contained_bounded(effective_ws, Some(repo_root), hint, MAX_OVERLAY_BYTES)
+        {
+            if existing == src_text {
+                continue;
+            }
+        }
+        // Compute path relative to worktree root for `git add`.
+        let Ok(rel_from_wt) = dst_path.strip_prefix(&canon_wt_root) else {
+            continue;
+        };
+        let git_rel = rel_from_wt.to_string_lossy().replace('\\', "/");
+        if git_rel.is_empty() || !seen.insert(git_rel.clone()) {
+            continue;
+        }
+        if write_file_contained(effective_ws, &dst_path, &src_text).is_err() {
+            continue;
+        }
+        overlaid_git_rels.push(git_rel);
+    }
+
+    if !overlaid_git_rels.is_empty() {
+        let mut add_cmd = Command::new("git");
+        add_cmd.arg("-C").arg(wt_root).args(["add", "--"]);
+        for rel in &overlaid_git_rels {
+            add_cmd.arg(rel);
+        }
+        let add_out = add_cmd
+            .output()
+            .context("Failed staging baseline overlay in worktree")?;
+        if !add_out.status.success() {
+            return Err(anyhow!(
+                "git add baseline overlay failed: {}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            ));
+        }
+        let commit_out = Command::new("git")
+            .arg("-C")
+            .arg(wt_root)
+            .args([
+                "-c",
+                "user.name=Equinox",
+                "-c",
+                "user.email=equinox@local",
+                "commit",
+                "--no-verify",
+                "--no-gpg-sign",
+                "-m",
+                "equinox: sync working-tree baseline",
+            ])
+            .output()
+            .context("Failed committing baseline overlay in worktree")?;
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr);
+            if !stderr.to_ascii_lowercase().contains("nothing to commit") {
+                return Err(anyhow!("git commit baseline overlay failed: {}", stderr.trim()));
+            }
+            overlaid_git_rels.clear();
+        }
+    }
+
+    Ok(overlaid_git_rels)
 }
 
 const WORKTREE_JUNCTION_DIRS: &[&str] = &[
@@ -6935,6 +7245,79 @@ mod cycle7_verify_tests {
         assert!(is_degenerate_repetition(&spam));
         let cleaned = sanitize_worker_summary(&spam);
         assert!(cleaned.len() < 420 && cleaned.contains("trimmed"));
+    }
+
+    #[test]
+    fn track1_notfound_distinct_from_blocked_and_command_not_found() {
+        let dir = std::env::temp_dir().join(format!("eq_track1_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ok_nf, msg_nf) = execute_worker_tool(
+            &dir,
+            &dir,
+            "read_file",
+            &json!({"path": "missing_new.gd"}),
+            None,
+        );
+        assert!(!ok_nf);
+        assert!(msg_nf.contains("does not exist yet"), "Expected NotFound message, got: {msg_nf}");
+        assert!(!msg_nf.contains("Blocked or unreadable"));
+
+        // Binary/NUL file must STILL report Blocked or unreadable!
+        std::fs::write(dir.join("bin.dat"), b"abc\0def").unwrap();
+        let (ok_bin, msg_bin) = execute_worker_tool(
+            &dir,
+            &dir,
+            "read_file",
+            &json!({"path": "bin.dat"}),
+            None,
+        );
+        assert!(!ok_bin);
+        assert!(msg_bin.contains("Blocked or unreadable"), "Expected Blocked message, got: {msg_bin}");
+
+        assert!(is_command_not_found_output("luau: The term 'luau' is not recognized as a name of a cmdlet"));
+        assert!(is_command_not_found_output("bash: foo: command not found"));
+        assert!(!is_command_not_found_output("assertion failed: expected 2 got 3"));
+
+        // Worktree overlay syncs uncommitted/untracked files_hint cleanly into isolated worktree baseline.
+        let wt_root = dir.join("_wts");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["config", "user.email", "t@equinox.local"]);
+        run_git(&repo, &["config", "user.name", "Equinox Test"]);
+        std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        // Create uncommitted untracked file & modify tracked file in main repo
+        std::fs::write(repo.join("untracked.gd"), "extends Node\nvar x = 1\n").unwrap();
+        std::fs::write(repo.join("base.txt"), "v2-dirty\n").unwrap();
+        let (wt, _branch) = create_git_worktree_in_root(&repo, &wt_root, "wo_ov_test").unwrap();
+        let synced = overlay_dirty_hint_files_into_worktree(
+            &repo,
+            &repo,
+            &wt,
+            &wt,
+            &["untracked.gd".into(), "base.txt".into()],
+        )
+        .unwrap();
+        assert_eq!(synced.len(), 2);
+        assert_eq!(std::fs::read_to_string(wt.join("untracked.gd")).unwrap(), "extends Node\nvar x = 1\n");
+        assert_eq!(std::fs::read_to_string(wt.join("base.txt")).unwrap(), "v2-dirty\n");
+        // Baseline diff BEFORE worker edits must be empty!
+        let before_diff = capture_full_worktree_diff_bytes(&wt).unwrap();
+        assert!(before_diff.is_empty(), "Overlay baseline must commit cleanly so pre-edit diff is empty");
+        // Worker edit on overlaid file must appear ONLY as incremental diff!
+        std::fs::write(wt.join("base.txt"), "v3-worker\n").unwrap();
+        let after_diff = String::from_utf8_lossy(&capture_full_worktree_diff_bytes(&wt).unwrap()).to_string();
+        assert!(after_diff.contains("-v2-dirty") && after_diff.contains("+v3-worker"));
+
+        cleanup_git_worktree(&repo, &wt, Some("equinox/wo_ov_test"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

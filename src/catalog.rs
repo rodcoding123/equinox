@@ -951,6 +951,105 @@ pub fn all_models() -> Vec<ModelSpec> {
             ],
         },
         ModelSpec {
+            id: "glm-4.7-flash-magnitude".into(),
+            name: "GLM-4.7 Flash 30B-A3B (MoE · Magnitude)".into(),
+            family: "GLM".into(),
+            architecture: "Sparse MoE (3B ativos / 30B total)".into(),
+            params_label: "30B (3B ativos)".into(),
+            context_k: 200,
+            license: "MIT".into(),
+            tier: "specialist".into(),
+            tagline: "MoE ágil da Z.ai via Magnitude — forte em agentes, diffs e código multilíngue.".into(),
+            reason: "Com 3B ativos por token e arquitetura MoE enxuta, roda distribuído entre VRAM e RAM no Magnitude superando modelos densos de 8–14B em tarefas agênticas.".into(),
+            tradeoff: "Requer Magnitude (:10100) e ~6–10 GB de RAM livre além da VRAM.".into(),
+            install_method: "magnitude".into(),
+            source_ref: "glm-4.7-flash".into(),
+            hf_repo: Some("zai-org/GLM-4.7-Flash".into()),
+            size_gb: 17.7,
+            kv_cache_gb: 1.4,
+            min_vram_gb: 8.0,
+            ideal_vram_gb: 16.0,
+            min_ram_gb: 24.0,
+            best_for: vec!["coding".into(), "balanced".into()],
+            speed_hint: "~24–48 tok/s via Magnitude".into(),
+            highlights: vec!["3B ativos / 30B total".into(), "MIT".into(), "VRAM + RAM".into()],
+            code_score: 89,
+            agent_score: 89,
+            reasoning_score: 86,
+            tool_score: 90,
+            benchmarks: vec![
+                bm("Agentes", "SWE-bench Verified", 59.2, "59.2%"),
+                bm("Código", "LiveCodeBench", 68.5, "68.5%"),
+                bm("Ferramentas", "BFCL", 80.5, "80.5%"),
+            ],
+        },
+        ModelSpec {
+            id: "gemma4-26b-a4b-magnitude".into(),
+            name: "Gemma 4 26B-A4B (MoE · Magnitude)".into(),
+            family: "Gemma".into(),
+            architecture: "Sparse MoE (4B ativos / 26B total)".into(),
+            params_label: "26B (4B ativos)".into(),
+            context_k: 256,
+            license: "Apache 2.0".into(),
+            tier: "specialist".into(),
+            tagline: "MoE do Google com 256K de contexto via Magnitude — ótimo para UI e raciocínio.".into(),
+            reason: "Apenas 4B ativos por token dão velocidade alta em 16 GB VRAM + RAM, com excelente qualidade em TypeScript/React, explicações e planejamento.".into(),
+            tradeoff: "Requer Magnitude (:10100); em tarefas puramente de diff curto o Qwen3-Coder costuma vencer.".into(),
+            install_method: "magnitude".into(),
+            source_ref: "gemma-4-26b-a4b".into(),
+            hf_repo: Some("google/gemma-4-26B-A4B-it".into()),
+            size_gb: 17.4,
+            kv_cache_gb: 1.5,
+            min_vram_gb: 8.0,
+            ideal_vram_gb: 16.0,
+            min_ram_gb: 24.0,
+            best_for: vec!["balanced".into(), "reasoning".into(), "coding".into()],
+            speed_hint: "~26–50 tok/s via Magnitude".into(),
+            highlights: vec!["4B ativos / 26B total".into(), "256K ctx".into(), "Google Apache 2.0".into()],
+            code_score: 86,
+            agent_score: 84,
+            reasoning_score: 88,
+            tool_score: 86,
+            benchmarks: vec![
+                bm("Código", "LiveCodeBench", 66.0, "66.0%"),
+                bm("Raciocínio", "GPQA Diamond", 74.0, "74.0%"),
+                bm("Ferramentas", "BFCL", 78.0, "78.0%"),
+            ],
+        },
+        ModelSpec {
+            id: "gpt-oss-20b-magnitude".into(),
+            name: "GPT-OSS 20B (MoE · Magnitude)".into(),
+            family: "OpenAI".into(),
+            architecture: "Sparse MoE (3.6B ativos / 20B total)".into(),
+            params_label: "20B (3.6B ativos)".into(),
+            context_k: 128,
+            license: "Apache 2.0".into(),
+            tier: "mainstream".into(),
+            tagline: "MoE aberto da OpenAI acelerado pelos kernels Seismic do Magnitude.".into(),
+            reason: "Cabe com folga em 16 GB VRAM + RAM via Magnitude (12.8 GB), entregando raciocínio estruturado mais rápido e estável do que em spillover padrão.".into(),
+            tradeoff: "Requer Magnitude (:10100); foca mais em raciocínio do que em edições de código puras.".into(),
+            install_method: "magnitude".into(),
+            source_ref: "gpt-oss-20b".into(),
+            hf_repo: Some("openai/gpt-oss-20b".into()),
+            size_gb: 12.8,
+            kv_cache_gb: 1.4,
+            min_vram_gb: 8.0,
+            ideal_vram_gb: 16.0,
+            min_ram_gb: 16.0,
+            best_for: vec!["reasoning".into(), "balanced".into()],
+            speed_hint: "~35–65 tok/s via Magnitude".into(),
+            highlights: vec!["3.6B ativos / 20B total".into(), "Cabe c/ folga".into(), "OpenAI Apache 2.0".into()],
+            code_score: 82,
+            agent_score: 80,
+            reasoning_score: 89,
+            tool_score: 83,
+            benchmarks: vec![
+                bm("Raciocínio", "AIME / GPQA", 78.0, "78.0%"),
+                bm("Código", "LiveCodeBench", 61.0, "61.0%"),
+                bm("Ferramentas", "Function Calling", 80.0, "80.0%"),
+            ],
+        },
+        ModelSpec {
             id: "qwen3-next-80b-a3b-magnitude".into(),
             name: "Qwen3-Next 80B-A3B (MoE · Magnitude NVMe)".into(),
             family: "Qwen".into(),
@@ -1278,7 +1377,9 @@ pub fn recommend_for_hardware_with_endpoint_identity(
                             40,
                             crate::config::ModelPlacement::VramRam,
                         )
-                    } else if effective_vram_gb >= m.min_vram_gb && ram_gb >= m.min_ram_gb {
+                    } else if effective_vram_gb >= m.min_vram_gb && (ram_gb + 1.5) >= m.min_ram_gb {
+                        // Allow 1.5 GB OS reservation tolerance so a 32 GB RAM Windows PC (~31.2 GB reported)
+                        // cleanly qualifies for `min_ram_gb: 32.0` NVMe-tiered MoE models!
                         let uses_nvme = spill > (ram_gb * 0.55);
                         if uses_nvme {
                             (
@@ -1677,6 +1778,26 @@ mod tests {
         );
         let rnj = rnj_rec.models.iter().find(|m| m.id == "rnj-1").unwrap();
         assert_eq!(rnj.installed_tag.as_deref(), Some("rnj-1:latest"));
+
+        // Track 2: On 16 GB VRAM + 31.2 GB RAM (32 GB physical Windows PC), ALL 5 Magnitude MoE models
+        // appear and NONE (including 80B NVMe) are falsely blocked as `too_heavy`.
+        let win32 = HardwareProfile {
+            ram_total_mb: 31948,
+            ..desktop.clone()
+        };
+        let win32_rec = recommend_for_hardware_with_backends(&win32, "for_you", &[], &[], "", false);
+        let mag_models: Vec<_> = win32_rec
+            .models
+            .iter()
+            .filter(|m| m.install_method == "magnitude")
+            .collect();
+        assert_eq!(mag_models.len(), 5, "Expected 5 curated Magnitude MoE models");
+        for mm in &mag_models {
+            assert_ne!(mm.fit, "too_heavy", "Magnitude model {} should fit 16GB VRAM + 31.2GB RAM", mm.id);
+        }
+        let mag80 = mag_models.iter().find(|m| m.id == "qwen3-next-80b-a3b-magnitude").unwrap();
+        assert_eq!(mag80.fit, "tight");
+        assert_eq!(mag80.placement, crate::config::ModelPlacement::VramRamNvme);
     }
 }
 

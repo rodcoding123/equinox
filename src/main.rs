@@ -413,6 +413,27 @@ async fn main() -> Result<()> {
                 install_job.clone(),
             );
 
+            // Auto-provision (SHA-256 verified bundle) & auto-start Magnitude in the background
+            // whenever not explicitly opted out via `disable_bundled_magnitude = true`.
+            if !cfg.local_engine.disable_bundled_magnitude {
+                let eng_boot = engine.clone();
+                let job_boot = install_job.clone();
+                let tx_boot = tx.clone();
+                tokio::spawn(async move {
+                    match setup::ensure_magnitude_installed_and_started(&eng_boot, &job_boot, &tx_boot).await {
+                        Ok(true) => {
+                            tracing::info!("Magnitude local MoE engine ready at http://127.0.0.1:10100");
+                        }
+                        Ok(false) => {
+                            tracing::warn!("Magnitude bundle ready, but daemon did not answer :10100 yet");
+                        }
+                        Err(e) => {
+                            tracing::warn!("Magnitude auto-provisioning skipped/failed: {e}");
+                        }
+                    }
+                });
+            }
+
             let state = api::AppState {
                 db,
                 cfg: cfg_lock,

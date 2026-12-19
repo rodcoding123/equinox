@@ -2248,4 +2248,35 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(resolveNormalizedArenaBlindVote(rTie.blind_votes, 'x'), 'tie', 'C20-L02: Uppercase TIE MUST canonicalize to lowercase tie!');
 }
 
+// 21. Track 1: summarizeRunFailure & runLaneLabel
+{
+  const { summarizeRunFailure, runLaneLabel } = selectors;
+  assert.equal(summarizeRunFailure({ status: 'succeeded', error: null }, 'en'), null);
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: 'SLA local de 180s atingido durante o passo 4' }, 'en'),
+    'Local GPU timed out'
+  );
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: 'Worker local encerrou sem alterar nenhum arquivo (git_diff vazio).' }, 'pt'),
+    'Modelo não aplicou edições (sem diff)'
+  );
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: 'Conclusão parcial bloqueada (Completeness Gate): 1 de 1' }, 'en'),
+    'Required file not updated'
+  );
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: '', verify_passed: false }, 'en'),
+    'Verification failed'
+  );
+  assert.equal(
+    runLaneLabel({ assigned_engine: 'local', local_model: 'qwen3-coder-30b-a3b' }, 'en'),
+    'Coder · qwen3-coder-30b-a3b'
+  );
+  assert.equal(
+    runLaneLabel({ assigned_engine: 'local', local_model: 'qwen3.5:9b' }, 'pt'),
+    'qwen3.5:9b'
+  );
+  assert.equal(runLaneLabel({ assigned_engine: 'codex', local_model: '' }, 'en'), null);
+}
+
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

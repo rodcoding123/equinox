@@ -35,7 +35,7 @@ import { fetchCached, getCached } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { providerName, resolveProviderQuotaSnapshot, runVerdict } from '../selectors';
+import { providerName, resolveProviderQuotaSnapshot, runLaneLabel, runVerdict, summarizeRunFailure } from '../selectors';
 
 interface Props {
   refreshTick: number;
@@ -1804,6 +1804,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
             <>
               {workOrders.map((wo) => {
                 const verdict = runVerdict(wo, locale);
+                const lane = runLaneLabel(wo, locale);
+                const failReason = summarizeRunFailure(wo, locale);
                 return (
                   <div
                     key={wo.id}
@@ -1822,6 +1824,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       <div className="st-row-title">{wo.title}</div>
                       <div className="st-row-sub">
                         {providerName(wo.assigned_engine, locale)}
+                        {lane ? ` · ${lane}` : ''}
                         {' · '}
                         {wo.use_worktree ? t('Cópia segura', 'Safe copy') : t('Nos seus arquivos', 'In your files')}
                         {' · '}
@@ -1833,6 +1836,20 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('poupados', 'saved')}`
                           : ''}
                       </div>
+                      {failReason && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--eq-red, #c2410c)',
+                            marginTop: 2,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {failReason}
+                        </div>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                       <span className={`eq-pill ${verdictPillTone(verdict.tone)}`}>{verdict.listLabel}</span>

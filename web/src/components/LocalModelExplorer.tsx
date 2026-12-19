@@ -51,7 +51,7 @@ import {
 } from '../selectors';
 import { ArenaPanel } from './ArenaPanel';
 
-type UseCaseTab = 'for_you' | 'coding' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
+type UseCaseTab = 'for_you' | 'coding' | 'magnitude' | 'gems' | 'reasoning' | 'fast' | 'balanced' | 'hf_radar';
 
 interface Props {
   setup: SetupStatus | null;
@@ -198,7 +198,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
     // C16-M03: Reject obsolete tab requests BEFORE bumping sequence or toggling loading/refreshing state!
     if (uc !== activeUseCaseRef.current) return;
     const reqSeq = ++catalogLoadSeqRef.current;
-    const apiUc = uc === 'hf_radar' ? 'for_you' : uc;
+    const apiUc = uc === 'hf_radar' || uc === 'magnitude' ? 'for_you' : uc;
     const key = `models:${apiUc}`;
     const cached = getCached<CatalogResponse>(key);
     if (cached && !forceRefresh) {
@@ -505,15 +505,82 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   }
 
   const allModels = catalog?.models ?? [];
+  const magnitudeModels: ModelRecommendation[] = allModels.filter(
+    (m) => m.install_method === 'magnitude' && m.fit !== 'too_heavy'
+  );
   const filteredModels: ModelRecommendation[] = allModels.filter((m) => {
     if (onlyFitsGpu && m.fit === 'too_heavy' && !m.already_installed && !m.active) {
       return false;
+    }
+    if (useCase === 'magnitude') {
+      return m.install_method === 'magnitude';
     }
     if (useCase === 'gems') {
       return m.tier === 'hidden_gem';
     }
     return true;
   });
+
+  async function handleMagnitudeQuickAction(m: ModelRecommendation) {
+    if (setup?.magnitude_online) {
+      await handleInstall(
+        m.source_ref,
+        m.name,
+        buildCatalogInstallOptions({
+          id: m.id,
+          source_ref: m.source_ref,
+          install_method: m.install_method,
+          recommended_backend: m.recommended_backend,
+          target_endpoint: m.target_endpoint,
+          installed_tag: m.installed_tag,
+          already_installed: m.already_installed,
+        }),
+        m.id
+      );
+      return;
+    }
+    setBusy(`inst_${m.id}`);
+    try {
+      const res = await api.setupStartMagnitude();
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('topology');
+      onRefresh();
+      if (res.online) {
+        await handleInstall(
+          m.source_ref,
+          m.name,
+          buildCatalogInstallOptions({
+            id: m.id,
+            source_ref: m.source_ref,
+            install_method: m.install_method,
+            recommended_backend: m.recommended_backend,
+            target_endpoint: m.target_endpoint,
+            installed_tag: m.installed_tag,
+            already_installed: m.already_installed,
+          }),
+          m.id
+        );
+      } else {
+        onToast(
+          res.message ||
+            t(
+              'Magnitude preparado! Clique novamente para ativar este modelo na faixa Coder.',
+              'Magnitude ready! Click again to enable this model in your Coder lane.'
+            )
+        );
+        await loadCatalog(activeUseCaseRef.current, true);
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Não foi possível preparar o motor Magnitude agora.', 'Could not set up the Magnitude engine right now.')
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const hiddenCount = allModels.length - filteredModels.length;
   const gemsToDisplay = hfSearchResults ?? catalog?.hf_gems ?? [];
@@ -835,6 +902,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 [
                   ['for_you', t('Para você', 'For you')],
                   ['coding', t('Código', 'Coding')],
+                  ['magnitude', t('Magnitude MoE', 'Magnitude MoE')],
                   ['gems', t('Joias escondidas', 'Hidden gems')],
                   ['reasoning', t('Raciocínio', 'Reasoning')],
                   ['fast', t('Leve (0 spill)', 'Fast (0 spill)')],
@@ -1054,6 +1122,103 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
             </div>
             );
           })()}
+
+          {/* 2C. DEDICATED MAGNITUDE SHELF: Concrete before/after MoE unlock for THIS PC */}
+          {useCase === 'for_you' && magnitudeModels.length > 0 && (
+            <div className="st-panel">
+              <div className="st-row" style={{ background: 'rgba(124, 58, 237, 0.04)', paddingTop: 10, paddingBottom: 10, gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+                  <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, flexWrap: 'wrap' }}>
+                    <Sparkles size={13} color="var(--eq-accent-purple)" />
+                    <span>
+                      {t(
+                        `Desbloqueados pelo Magnitude no seu PC (${magnitudeModels.length} MoEs)`,
+                        `Unlocked by Magnitude on your PC (${magnitudeModels.length} MoEs)`
+                      )}
+                    </span>
+                    <span className={`eq-pill ${setup?.magnitude_online ? 'green' : 'gray'}`} style={{ fontSize: 10 }}>
+                      {setup?.magnitude_online
+                        ? t('Online · 1 clique', 'Online · 1 click')
+                        : setup?.magnitude_installed
+                          ? t('Instalado (offline)', 'Installed (offline)')
+                          : t('Opcional', 'Optional')}
+                    </span>
+                  </div>
+                  <div className="st-row-sub" style={{ marginTop: 2 }}>
+                    {t(
+                      'Ganho real: sobe seu teto local de ~14B VRAM para MoEs 20B–80B via VRAM + RAM + NVMe (poupa cota paga em tarefas médias).',
+                      'Real gain: raises your local ceiling from ~14B VRAM to 20B–80B MoEs via VRAM + RAM + NVMe (saves paid quota on medium tasks).'
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="eq-btn ghost sm"
+                  onClick={() => setUseCase('magnitude')}
+                >
+                  {t('Ver todos →', 'See all →')}
+                </button>
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
+                  gap: 8,
+                  padding: 10,
+                }}
+              >
+                {magnitudeModels.map((mm) => {
+                  const placementTxt =
+                    mm.placement === 'vram_ram_nvme' ? 'VRAM + RAM + NVMe' : 'VRAM + RAM';
+                  return (
+                    <div
+                      key={mm.id}
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 10,
+                        border: mm.active ? '1.5px solid var(--eq-green)' : '1px solid var(--eq-line)',
+                        background: 'var(--eq-surface)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: 7,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
+                          <span className="eq-pill blue" style={{ fontSize: 9.5, padding: '1px 6px' }}>
+                            {mm.params_label}
+                          </span>
+                          <span className="eq-pill gray" style={{ fontSize: 9.5, padding: '1px 6px', whiteSpace: 'nowrap' }}>
+                            {placementTxt}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4, overflowWrap: 'anywhere' }}>
+                          {mm.name.replace(/\s*\(MoE\s*·\s*Magnitude(?:\s+NVMe)?\)/i, '')}
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2 }}>
+                          {mm.size_gb.toFixed(1)} GB · {mm.speed_hint}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`eq-btn sm ${mm.active ? 'soft' : setup?.magnitude_online ? 'primary' : 'soft'}`}
+                        disabled={mm.active || busy === `inst_${mm.id}` || job?.state === 'running'}
+                        onClick={() => handleMagnitudeQuickAction(mm)}
+                      >
+                        {mm.active
+                          ? t('Ativo na faixa Coder', 'Active in Coder lane')
+                          : setup?.magnitude_online
+                            ? t('Usar para código (1 clique)', 'Use for coding (1 click)')
+                            : t('Preparar e usar (1 clique)', 'Set up & use (1 click)')}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {useCase === 'for_you' && squad.length > 0 && (
             <div className="st-panel">

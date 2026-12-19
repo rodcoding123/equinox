@@ -615,10 +615,17 @@ pub struct LocalEngineConfig {
     /// mutation inside `mutate_locked`, enabling cross-process supersession detection (e.g. CLI onboarding)!
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub config_revision: u64,
+    /// Opt-out flag to prevent Equinox from auto-provisioning/starting the bundled Magnitude engine.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub disable_bundled_magnitude: bool,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
 }
 
 /// L-01 + H-01: Dedicated public API response DTO for `LocalEngineConfig` that structurally omits
@@ -1314,6 +1321,7 @@ impl Default for EquinoxConfig {
                 lazy_mode: "auto".to_string(),
                 extra_args: vec![],
                 config_revision: 0,
+                disable_bundled_magnitude: false,
             },
             routing: RoutingConfig {
                 default_worker_max_steps: 16,
@@ -2246,8 +2254,10 @@ pub fn peek_magnitude_hardware_cached() -> Option<MagnitudeHardwareSnapshot> {
 
 fn probe_magnitude_hardware_blocking_uncached() -> Option<MagnitudeHardwareSnapshot> {
     // L-02: Probe both read-only commands independently so `memory show` still populates when `hardware` fails!
-    let hw_json = run_readonly_cli_json_bounded("magnitude", &["hardware", "--json"], 2000);
-    let mem_json = run_readonly_cli_json_bounded("magnitude", &["memory", "show", "--json"], 1500);
+    let mag_bin = crate::llm::LocalEngineManager::find_magnitude_bin()
+        .unwrap_or_else(|| "magnitude".to_string());
+    let hw_json = run_readonly_cli_json_bounded(&mag_bin, &["hardware", "--json"], 3500);
+    let mem_json = run_readonly_cli_json_bounded(&mag_bin, &["memory", "show", "--json"], 2500);
     let parsed = parse_magnitude_cli_json(hw_json.as_ref(), mem_json.as_ref());
     let to_store = parsed.clone().unwrap_or_else(|| MagnitudeHardwareSnapshot {
         detected: false,

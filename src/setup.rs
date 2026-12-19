@@ -509,7 +509,47 @@ async fn configure_dual_lane_with_gen(
     if let (Some(b), Some(ep)) = (norm_coder_backend.as_deref(), norm_coder_ep.as_deref()) {
         validate_backend_endpoint_consistency(b, ep)?;
     }
-    let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, req, norm_coder_backend, norm_primary_ep, norm_coder_ep).await?;
+    // Track 2: 1-click zero-config Magnitude Dual-Lane — if caller asks for `coder_backend = "magnitude"`
+    // without naming a model/endpoint, auto-select the discovered Magnitude endpoint & best available MoE model.
+    let mut eff_req = req;
+    let mut eff_coder_ep = norm_coder_ep;
+    if norm_coder_backend.as_deref() == Some("magnitude") && !eff_req.clear_coder_lane {
+        let needs_model = eff_req
+            .coder_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let needs_ep = eff_coder_ep.is_none();
+        if needs_model || needs_ep {
+            let cur_cfg = cfg_lock.read().await.clone();
+            let eng_snap = engine.status(&cur_cfg.local_engine).await;
+            let (mag_backend, mag_ep) = LocalEngineManager::find_magnitude_backend_for_config(
+                &eng_snap.discovered_backends,
+                &cur_cfg.local_engine,
+            );
+            if needs_ep && !mag_ep.trim().is_empty() {
+                if let Ok(valid_ep) = validate_local_http_endpoint(&mag_ep, true) {
+                    if validate_backend_endpoint_consistency("magnitude", &valid_ep).is_ok() {
+                        eff_coder_ep = Some(valid_ep);
+                    }
+                }
+            }
+            if needs_model {
+                let preferred = mag_backend
+                    .and_then(|b| {
+                        b.models
+                            .iter()
+                            .find(|m| m.to_ascii_lowercase().contains("coder"))
+                            .or_else(|| b.models.first())
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| "qwen3-coder-30b-a3b".to_string());
+                eff_req.coder_model = Some(preferred);
+            }
+        }
+    }
+    let (saved, act_gen) = configure_dual_lane_inner(cfg_lock, eff_req, norm_coder_backend, norm_primary_ep, eff_coder_ep).await?;
     let status = engine.status(&saved).await;
     EquinoxConfig::invalidate_quota_caches();
     bump_setup_revision();
@@ -642,7 +682,7 @@ async fn get_setup_status_with_job(
         .unwrap_or(false);
 
     let (hooks_installed, hooks_providers) = check_hooks_status();
-    let magnitude_installed = which_binary("magnitude").is_some();
+    let magnitude_installed = LocalEngineManager::find_magnitude_bin().is_some();
     // C10-M03 + C11-M04: Reuse the single credential-qualified Magnitude lookup shared across
     // runtime status, setup status, catalog recommendations, and live topology so shared
     // authenticated primary/coder endpoints NEVER lose `/models` inventory due to probe labels!
@@ -3167,6 +3207,529 @@ async fn start_qwen4_install_with_baseline(
     Ok(initial)
 }
 
+fn magnitude_cli_host_id(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("windows-x64-msvc"),
+        ("windows", "aarch64") => Some("windows-arm64-msvc"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("linux", "x86_64") => Some("linux-x64-gnu"),
+        ("linux", "aarch64") => Some("linux-arm64-gnu"),
+        _ => None,
+    }
+}
+
+fn validate_magnitude_release_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/magnitudedev/magnitude/releases/download/") {
+        return Err(anyhow!(
+            "URL de download Magnitude rejeitada (fora do repositório oficial): {trimmed}"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!("URL de download Magnitude contém caracteres inválidos."));
+    }
+    Ok(())
+}
+
+/// Validates and selects the exact `cli-only-<host>` bundle entry from `magnitude-release.json`.
+pub fn select_magnitude_cli_artifact(
+    manifest: &Value,
+    os: &str,
+    arch: &str,
+) -> Result<(String, String, u64, String)> {
+    let host_id = magnitude_cli_host_id(os, arch)
+        .ok_or_else(|| anyhow!("Plataforma sem bundle Magnitude cli-only suportado: {os}/{arch}"))?;
+    let target_id = format!("cli-only-{host_id}");
+    let artifacts = manifest
+        .get("artifacts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Manifesto magnitude-release.json inválido (sem `artifacts`)."))?;
+    let entry = artifacts
+        .iter()
+        .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(target_id.as_str()))
+        .ok_or_else(|| anyhow!("Artefato `{target_id}` ausente em magnitude-release.json."))?;
+    let filename = entry
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Artefato `{target_id}` sem `filename`."))?
+        .to_string();
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || !filename.ends_with(".tar.gz")
+    {
+        return Err(anyhow!("Nome de arquivo Magnitude inválido/inseguro: `{filename}`"));
+    }
+    let bytes = entry
+        .get("bytes")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("Artefato `{target_id}` sem `bytes`."))?;
+    const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+    if bytes == 0 || bytes > MAX_BUNDLE_BYTES {
+        return Err(anyhow!("Tamanho de bundle Magnitude inválido: {bytes} bytes"));
+    }
+    let sha256 = entry
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Artefato `{target_id}` sem `sha256`."))?
+        .to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("SHA-256 inválido no manifesto Magnitude para `{target_id}`."));
+    }
+    Ok((target_id, filename, bytes, sha256))
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return (meta.file_attributes() & 0x0400) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn magnitude_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn validate_magnitude_version(ver: &str) -> Result<String> {
+    let v = ver.trim();
+    if v.is_empty()
+        || v.len() > 96
+        || v.contains('/')
+        || v.contains('\\')
+        || v.contains("..")
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return Err(anyhow!("Versão Magnitude inválida no manifesto: `{v}`"));
+    }
+    Ok(v.to_string())
+}
+
+async fn resolve_magnitude_bundle_download(
+    client: &reqwest::Client,
+) -> Result<(String, String, String, u64, String)> {
+    // Primary: official GitHub latest release manifest (`magnitude-release.json`).
+    let gh_res = client
+        .get("https://api.github.com/repos/magnitudedev/magnitude/releases/latest")
+        .send()
+        .await;
+    if let Ok(resp) = gh_res {
+        if resp.status().is_success() {
+            if let Ok(rel) = resp.json::<Value>().await {
+                if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+                    let manifest_url = assets
+                        .iter()
+                        .find(|a| a.get("name").and_then(|s| s.as_str()) == Some("magnitude-release.json"))
+                        .and_then(|a| a.get("browser_download_url").and_then(|s| s.as_str()));
+                    if let Some(murl) = manifest_url {
+                        if validate_magnitude_release_url(murl).is_ok() {
+                            if let Ok(mresp) = client.get(murl).send().await {
+                                if mresp.status().is_success() {
+                                    if let Ok(manifest) = mresp.json::<Value>().await {
+                                        let ver = validate_magnitude_version(
+                                            manifest
+                                                .get("version")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
+                                        )?;
+                                        let (_id, filename, bytes, sha256) = select_magnitude_cli_artifact(
+                                            &manifest,
+                                            std::env::consts::OS,
+                                            std::env::consts::ARCH,
+                                        )?;
+                                        let dl_url = assets
+                                            .iter()
+                                            .find(|a| {
+                                                a.get("name").and_then(|s| s.as_str())
+                                                    == Some(filename.as_str())
+                                            })
+                                            .and_then(|a| {
+                                                a.get("browser_download_url")
+                                                    .and_then(|s| s.as_str())
+                                            })
+                                            .ok_or_else(|| {
+                                                anyhow!("Asset `{filename}` ausente no release do Magnitude.")
+                                            })?;
+                                        validate_magnitude_release_url(dl_url)?;
+                                        return Ok((dl_url.to_string(), filename, ver, bytes, sha256));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: official magnitude.dev signed offer endpoint (returns exact same GitHub URL + SHA-256 + bytes).
+    let os_q = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "darwin",
+        _ => "linux",
+    };
+    let arch_q = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "x64",
+    };
+    let offer_url = format!(
+        "https://magnitude.dev/api/installer?os={os_q}&arch={arch_q}&package=cli-only&offer=1"
+    );
+    let offer: Value = client
+        .get(&offer_url)
+        .send()
+        .await
+        .context("Falha ao consultar oferta oficial do Magnitude")?
+        .error_for_status()
+        .context("Servidor oficial Magnitude retornou erro ao buscar release")?
+        .json()
+        .await
+        .context("Oferta Magnitude em formato inválido")?;
+    let ver = validate_magnitude_version(
+        offer
+            .pointer("/release/version")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )?;
+    let dl_url = offer
+        .get("download")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Oferta Magnitude sem URL `download`."))?
+        .to_string();
+    validate_magnitude_release_url(&dl_url)?;
+    let bytes = offer
+        .pointer("/release/bytes")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("Oferta Magnitude sem `release.bytes`."))?;
+    let sha256 = offer
+        .pointer("/release/sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Oferta Magnitude sem `release.sha256`."))?
+        .to_ascii_lowercase();
+    if bytes == 0 || bytes > 512 * 1024 * 1024 || sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("Oferta Magnitude falhou validação de tamanho/SHA-256."));
+    }
+    let filename = dl_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("magnitude-cli-only.tar.gz")
+        .to_string();
+    Ok((dl_url, filename, ver, bytes, sha256))
+}
+
+/// Pure-Rust SHA-256 verified auto-installer for the official Magnitude `cli-only` bundle.
+/// Installs using the exact official layout (`~/.magnitude/cli/<version>/` + `current`)
+/// required by Magnitude's self-integrity check (preserving Apache-2.0 `LICENSE`).
+pub async fn auto_install_magnitude_bundle(
+    job: Option<&Arc<RwLock<InstallJobState>>>,
+    tx: Option<&broadcast::Sender<String>>,
+    owner_job_id: Option<u64>,
+) -> Result<PathBuf> {
+    let _guard = magnitude_install_lock().lock().await;
+    if let Some(existing) = LocalEngineManager::find_magnitude_bin() {
+        return Ok(PathBuf::from(existing));
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("Equinox-Hub/5.15")
+        .timeout(Duration::from_secs(300))
+        .build()?;
+
+    if let (Some(j), Some(t), Some(jid)) = (job, tx, owner_job_id) {
+        set_job_progress_owned(
+            j,
+            t,
+            jid,
+            10,
+            "Preparando motor Magnitude MoE integrado…",
+            "Verificando último release oficial e checksum SHA-256.",
+        )
+        .await;
+    }
+
+    let (dl_url, filename, version, expected_bytes, expected_sha256) =
+        resolve_magnitude_bundle_download(&client).await?;
+
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Diretório home não encontrado."))?;
+    let cli_root = home.join(".magnitude").join("cli");
+    let dest_dir = cli_root.join(&version);
+    std::fs::create_dir_all(&cli_root)?;
+    let tmp_archive = cli_root.join(".download.tar.gz");
+    let staging_dir = cli_root.join(format!(".staging-{version}"));
+    let _ = std::fs::remove_file(&tmp_archive);
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::create_dir_all(&staging_dir)?;
+
+    let mut resp = client
+        .get(&dl_url)
+        .send()
+        .await
+        .with_context(|| format!("Falha ao baixar {filename}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP inválido ao baixar {filename}"))?;
+    let final_url = resp.url().as_str();
+    if !final_url.starts_with("https://") {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(anyhow!("Redirect inseguro (não-HTTPS) ao baixar Magnitude."));
+    }
+
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let mut file = std::fs::File::create(&tmp_archive)?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut last_pct: u8 = 12;
+
+    while let Some(chunk) = resp.chunk().await.context("Falha no download do bundle Magnitude")? {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > expected_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_archive);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(anyhow!(
+                "Download Magnitude excedeu o tamanho esperado ({expected_bytes} bytes)."
+            ));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+
+        let pct = (12u64 + (total_bytes.saturating_mul(68) / expected_bytes.max(1))).min(80) as u8;
+        if pct >= last_pct + 4 {
+            last_pct = pct;
+            if let (Some(j), Some(t), Some(jid)) = (job, tx, owner_job_id) {
+                let mb_done = total_bytes as f64 / (1024.0 * 1024.0);
+                let mb_tot = expected_bytes as f64 / (1024.0 * 1024.0);
+                set_job_progress_owned(
+                    j,
+                    t,
+                    jid,
+                    pct,
+                    "Baixando motor Magnitude MoE integrado…",
+                    &format!("{mb_done:.1} MB / {mb_tot:.1} MB — verificado por SHA-256."),
+                )
+                .await;
+            }
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    if total_bytes != expected_bytes {
+        let _ = std::fs::remove_file(&tmp_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(anyhow!(
+            "Download Magnitude incompleto ({total_bytes} / {expected_bytes} bytes)."
+        ));
+    }
+    let got_sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if got_sha256 != expected_sha256 {
+        let _ = std::fs::remove_file(&tmp_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(anyhow!(
+            "Checksum SHA-256 do Magnitude não confere (esperado {expected_sha256}, obtido {got_sha256})."
+        ));
+    }
+
+    if let (Some(j), Some(t), Some(jid)) = (job, tx, owner_job_id) {
+        set_job_progress_owned(
+            j,
+            t,
+            jid,
+            84,
+            "Verificando e extraindo motor Magnitude…",
+            "Checksum SHA-256 validado com sucesso.",
+        )
+        .await;
+    }
+
+    let tar_out = Command::new("tar")
+        .arg("-xf")
+        .arg(&tmp_archive)
+        .arg("-C")
+        .arg(&staging_dir)
+        .output()
+        .await
+        .context("Falha ao executar `tar` para extrair bundle Magnitude")?;
+    let _ = std::fs::remove_file(&tmp_archive);
+    if !tar_out.status.success() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(anyhow!(
+            "Falha ao extrair bundle Magnitude: {}",
+            String::from_utf8_lossy(&tar_out.stderr).trim()
+        ));
+    }
+
+    let exe_name = if cfg!(windows) { "magnitude.exe" } else { "magnitude" };
+    let mut found_exe_dir: Option<PathBuf> = None;
+    for entry in walkdir::WalkDir::new(&staging_dir).into_iter() {
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if is_reparse_or_symlink(&meta) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(anyhow!(
+                "Bundle Magnitude contém symlink/reparse point bloqueado: {}",
+                entry.path().display()
+            ));
+        }
+        if meta.is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(exe_name)
+        {
+            found_exe_dir = entry.path().parent().map(|p| p.to_path_buf());
+        }
+    }
+    let Some(src_dir) = found_exe_dir else {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(anyhow!("Executável `{exe_name}` não encontrado no bundle Magnitude."));
+    };
+
+    if dest_dir.exists() {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+    }
+    std::fs::create_dir_all(&dest_dir)?;
+
+    for entry in std::fs::read_dir(&src_dir)? {
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        let target = dest_dir.join(entry.file_name());
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(entry.path(), &target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "magnitude" || name == "magnitude-service" || name == "magnitude-launcher" {
+                let mut perms = std::fs::metadata(&target)?.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&target, perms);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::write(cli_root.join("current"), format!("{version}\n"))?;
+
+    let final_bin = dest_dir.join(exe_name);
+    if !final_bin.is_file() {
+        return Err(anyhow!("Instalação Magnitude incompleta: `{}` ausente.", final_bin.display()));
+    }
+    tracing::info!("Magnitude bundled runtime v{version} installed & SHA-256 verified at {}", final_bin.display());
+    Ok(final_bin)
+}
+
+/// Ensures Magnitude is installed (auto-provisioning the SHA-256 verified bundle inside
+/// `~/.equinox/bin/magnitude/` if absent) AND running on `http://127.0.0.1:10100`.
+pub async fn ensure_magnitude_installed_and_started(
+    engine: &LocalEngineManager,
+    job: &Arc<RwLock<InstallJobState>>,
+    tx: &broadcast::Sender<String>,
+) -> Result<bool> {
+    let mut reserved_job_id: Option<u64> = None;
+    if LocalEngineManager::find_magnitude_bin().is_none() {
+        let jid = {
+            let mut cur = job.write().await;
+            if cur.state == "running" && cur.backend.as_deref() == Some("magnitude") {
+                None
+            } else {
+                let id = next_install_job_id();
+                let st = InstallJobState {
+                    state: "running".to_string(),
+                    percent: 5,
+                    step: "Preparando motor Magnitude MoE integrado…".to_string(),
+                    message: "Configuração automática única (SHA-256 verificado).".to_string(),
+                    job_id: id,
+                    instance_id: daemon_instance_id(),
+                    revision: next_install_revision(),
+                    outcome_code: None,
+                    model_name: Some("Magnitude Engine".to_string()),
+                    backend: Some("magnitude".to_string()),
+                };
+                *cur = st.clone();
+                let _ = tx.send(json!({"type": "setup_updated", "data": st}).to_string());
+                Some(id)
+            }
+        };
+        reserved_job_id = jid;
+        if let Err(e) = auto_install_magnitude_bundle(Some(job), Some(tx), reserved_job_id).await {
+            if let Some(id) = reserved_job_id {
+                set_job_error_owned(job, tx, id, e.to_string()).await;
+            }
+            return Err(e);
+        }
+    }
+
+    if let Some(id) = reserved_job_id {
+        set_job_progress_owned(
+            job,
+            tx,
+            id,
+            92,
+            "Iniciando motor Magnitude (:10100)…",
+            "Conectando automaticamente ao Equinox.",
+        )
+        .await;
+    }
+
+    let online = engine.try_start_magnitude().await;
+    bump_setup_revision();
+    crate::warm_cache::evict_prefix("topology");
+    crate::warm_cache::evict_prefix("models:");
+    crate::warm_cache::evict_local_engine_caches();
+
+    if let Some(id) = reserved_job_id {
+        if online {
+            let done = InstallJobState {
+                state: "done".to_string(),
+                percent: 100,
+                step: "Motor Magnitude pronto!".to_string(),
+                message: "Magnitude instalado e ativo em http://127.0.0.1:10100.".to_string(),
+                job_id: id,
+                instance_id: daemon_instance_id(),
+                revision: next_install_revision(),
+                outcome_code: Some("magnitude_ready".to_string()),
+                model_name: Some("Magnitude Engine".to_string()),
+                backend: Some("magnitude".to_string()),
+            };
+            let _ = set_job_done_owned(job, tx, id, None, done).await;
+        } else {
+            set_job_error_owned(
+                job,
+                tx,
+                id,
+                "Magnitude instalado, mas não respondeu em :10100. Tente clicar em Ativar novamente."
+                    .to_string(),
+            )
+            .await;
+        }
+    } else if online {
+        let _ = tx.send(json!({"type": "setup_updated", "data": {"magnitude_online": true}}).to_string());
+    }
+    Ok(online)
+}
+
 async fn auto_install_llama_server(hw: &config::HardwareProfile) -> Result<PathBuf> {
     let bin_dir = EquinoxConfig::home_dir().join("bin");
     std::fs::create_dir_all(&bin_dir)?;
@@ -3382,7 +3945,7 @@ pub(crate) enum OllamaTagsProbe {
     Error(String),
 }
 
-fn is_reqwest_confirmed_connection_refused(err: &reqwest::Error) -> bool {
+pub(crate) fn is_reqwest_confirmed_connection_refused(err: &reqwest::Error) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
@@ -8209,5 +8772,42 @@ mod tests {
         assert!(res.is_err());
         assert!(current_setup_revision() > before);
         assert!(crate::warm_cache::get("setup:status:v2").is_none());
+    }
+
+    #[test]
+    fn magnitude_bundle_manifest_selector_validates_integrity() {
+        let manifest = json!({
+            "artifacts": [
+                {
+                    "id": "cli-only-windows-x64-msvc",
+                    "filename": "magnitude-cli-only-windows-x64-msvc.tar.gz",
+                    "bytes": 96408563,
+                    "sha256": "0a9dd18121b182fabd7bda1fe585ec095a9febef82fcdae52956e874e6852436"
+                },
+                {
+                    "id": "cli-only-darwin-arm64",
+                    "filename": "magnitude-cli-only-darwin-arm64.tar.gz",
+                    "bytes": 67790446,
+                    "sha256": "8b24a1f70f6dfa150671eb04e722e4b67235aa7f3d0e6eb5254b9cd5d047fe56"
+                }
+            ]
+        });
+        let (id, fname, bytes, sha) = select_magnitude_cli_artifact(&manifest, "windows", "x86_64").unwrap();
+        assert_eq!(id, "cli-only-windows-x64-msvc");
+        assert_eq!(fname, "magnitude-cli-only-windows-x64-msvc.tar.gz");
+        assert_eq!(bytes, 96408563);
+        assert_eq!(sha.len(), 64);
+
+        // Reject path traversal filename
+        let bad_name = json!({"artifacts": [{"id": "cli-only-windows-x64-msvc", "filename": "../evil.tar.gz", "bytes": 100, "sha256": "0a9dd18121b182fabd7bda1fe585ec095a9febef82fcdae52956e874e6852436"}]});
+        assert!(select_magnitude_cli_artifact(&bad_name, "windows", "x86_64").is_err());
+
+        // Reject short SHA-256
+        let bad_sha = json!({"artifacts": [{"id": "cli-only-windows-x64-msvc", "filename": "a.tar.gz", "bytes": 100, "sha256": "deadbeef"}]});
+        assert!(select_magnitude_cli_artifact(&bad_sha, "windows", "x86_64").is_err());
+
+        // Reject oversized bundle
+        let bad_size = json!({"artifacts": [{"id": "cli-only-windows-x64-msvc", "filename": "a.tar.gz", "bytes": 9999999999u64, "sha256": "0a9dd18121b182fabd7bda1fe585ec095a9febef82fcdae52956e874e6852436"}]});
+        assert!(select_magnitude_cli_artifact(&bad_size, "windows", "x86_64").is_err());
     }
 }

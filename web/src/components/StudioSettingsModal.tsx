@@ -179,6 +179,62 @@ export function StudioSettingsModal({
     return { url: fallback, label: ':10100' };
   }
 
+  const isWindowsClient = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent);
+  void isWindowsClient;
+
+  async function handleStartMagnitude() {
+    if (busy === 'start_magnitude') return;
+    setBusy('start_magnitude');
+    try {
+      const res = await api.setupStartMagnitude();
+      onToast(
+        res.message ||
+          t('Magnitude iniciado em http://127.0.0.1:10100.', 'Magnitude started at http://127.0.0.1:10100.')
+      );
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('topology');
+      onRefresh();
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Não foi possível iniciar o Magnitude agora.', 'Could not start Magnitude right now.')
+      );
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
+  async function handleAutoWireMagnitude() {
+    if (dualMutating) return;
+    setBusy('dual_lane');
+    try {
+      const res = await api.setupDualLane({ coder_backend: 'magnitude' });
+      const chosenModel = res?.local_engine?.coder_model || setup?.magnitude_models?.[0] || 'qwen3-coder-30b-a3b';
+      onToast(
+        t(
+          `Magnitude ativado automaticamente na faixa Coder (${chosenModel}) — faixa rápida mantida no Ollama.`,
+          `Magnitude auto-enabled for Coder lane (${chosenModel}) — fast lane stays on Ollama.`
+        )
+      );
+      invalidateCachedPrefix('setup:');
+      invalidateCachedPrefix('models:');
+      invalidateCachedPrefix('arena');
+      invalidateCachedPrefix('topology');
+      window.dispatchEvent(new CustomEvent('equinox:setup-done', { detail: { dual_lane: true } }));
+      onRefresh();
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : t('Falha ao ativar Magnitude automaticamente.', 'Failed to auto-enable Magnitude.')
+      );
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
   const magnitudeOrigin = useMemo(
     () => deriveOriginFromEndpoint(setup?.magnitude_endpoint),
     [setup?.magnitude_endpoint]
@@ -782,6 +838,103 @@ equinox filter -- git status`
                     )}
                   </div>
                 </div>
+
+                {/* Apple-simple Magnitude zero-config callout (auto-wire when online, copyable official cmd when missing) */}
+                {setup?.magnitude_online && setup?.coder_backend !== 'magnitude' && (
+                  <div
+                    className="st-row"
+                    style={{
+                      background: 'rgba(0, 102, 255, 0.04)',
+                      borderBottom: '1px solid var(--eq-line)',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+                      <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <Sparkles size={13} color="#0066ff" />
+                        <span>{t('Magnitude detectado — pronto para 1 clique', 'Magnitude detected — ready in 1 click')}</span>
+                      </div>
+                      <div className="st-row-sub">
+                        {t(
+                          'Ative MoEs 30B–80B para código mantendo o Ollama leve para resumos e tarefas rápidas.',
+                          'Route 30B–80B MoEs for coding while keeping Ollama light for fast tasks.'
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="eq-btn primary sm"
+                      disabled={dualMutating}
+                      onClick={handleAutoWireMagnitude}
+                    >
+                      {busy === 'dual_lane'
+                        ? t('Ativando…', 'Enabling…')
+                        : t('Ativar automático (1 clique)', 'Auto-enable (1 click)')}
+                    </button>
+                  </div>
+                )}
+
+                {!setup?.magnitude_online && (
+                  <div
+                    className="st-row"
+                    style={{
+                      background: 'rgba(124, 58, 237, 0.04)',
+                      borderBottom: '1px solid var(--eq-line)',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+                      <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <Sparkles size={13} color="var(--eq-accent-purple)" />
+                        <span>
+                          {installRunning && setup?.install_job?.backend === 'magnitude'
+                            ? setup.install_job.step || t('Preparando motor Magnitude…', 'Setting up Magnitude engine…')
+                            : setup?.magnitude_installed
+                              ? t('Motor Magnitude integrado — pronto para iniciar', 'Bundled Magnitude engine — ready to start')
+                              : t('Motor Magnitude MoE integrado (30B–80B)', 'Bundled Magnitude MoE engine (30B–80B)')}
+                        </span>
+                      </div>
+                      <div className="st-row-sub">
+                        {installRunning && setup?.install_job?.backend === 'magnitude'
+                          ? `${setup.install_job.percent}% · ${setup.install_job.message}`
+                          : t(
+                              'Sobe seu teto local de ~14B VRAM para MoEs 20B–80B via VRAM + RAM + NVMe — provisionado e iniciado automaticamente pelo Equinox (zero terminal).',
+                              'Lifts your local ceiling from ~14B VRAM to 20B–80B MoEs via VRAM + RAM + NVMe — auto-provisioned & started by Equinox (zero terminal).'
+                            )}
+                      </div>
+                      {installRunning && setup?.install_job?.backend === 'magnitude' && (
+                        <div className="st-track" style={{ marginTop: 6 }}>
+                          <div
+                            className="st-track-fill"
+                            style={{ width: `${Math.max(5, setup.install_job.percent)}%`, background: 'var(--eq-accent-purple)' }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="eq-btn primary sm"
+                        disabled={busy === 'start_magnitude' || (installRunning && setup?.install_job?.backend === 'magnitude')}
+                        onClick={handleStartMagnitude}
+                      >
+                        {busy === 'start_magnitude' || (installRunning && setup?.install_job?.backend === 'magnitude')
+                          ? t('Preparando…', 'Preparing…')
+                          : t('Ativar motor Magnitude', 'Enable Magnitude engine')}
+                      </button>
+                      <button
+                        type="button"
+                        className="eq-btn ghost sm"
+                        onClick={() => onRefresh()}
+                        title={t('Detectar novamente', 'Re-detect')}
+                      >
+                        <RefreshCw size={11} />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Dual-Lane Coder Row */}
                 <div className="st-row">

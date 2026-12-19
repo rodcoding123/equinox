@@ -2509,6 +2509,11 @@ export const api = {
       '/api/setup/activate-ollama',
       { method: 'POST', body: '{}' }
     ),
+  setupStartMagnitude: () =>
+    req<{ ok: boolean; online?: boolean; message?: string; error?: string }>(
+      '/api/setup/start-magnitude',
+      { method: 'POST', body: '{}' }
+    ),
   setupDualLane: (body: {
     primary_endpoint?: string;
     primary_model?: string;

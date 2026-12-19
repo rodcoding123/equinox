@@ -704,6 +704,11 @@ pub struct LocalEngineManager {
     ollama_spawn_attempts: Arc<AtomicUsize>,
     #[cfg(test)]
     test_force_default_ollama_spawn_eligible: bool,
+    /// Counts `magnitude serve` spawn attempts in tests (mirrors F-M06 for Magnitude auto-start).
+    #[cfg(test)]
+    magnitude_spawn_attempts: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_force_default_magnitude_spawn_eligible: bool,
     /// C10-M03: Optional test hook injecting an anonymous candidate for a specified endpoint to
     /// exercise production default-candidate anonymous fallback rejection in tests hermetically!
     #[cfg(test)]
@@ -838,6 +843,17 @@ impl LocalEngineManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_test_default_magnitude_spawn_eligible(mut self, enabled: bool) -> Self {
+        self.test_force_default_magnitude_spawn_eligible = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn magnitude_spawn_attempt_count(&self) -> usize {
+        self.magnitude_spawn_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_test_extra_anon_candidate(
         mut self,
         name: impl Into<String>,
@@ -907,6 +923,10 @@ impl LocalEngineManager {
             ollama_spawn_attempts: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_force_default_ollama_spawn_eligible: false,
+            #[cfg(test)]
+            magnitude_spawn_attempts: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_force_default_magnitude_spawn_eligible: false,
             #[cfg(test)]
             test_extra_anon_candidates: Vec::new(),
         }
@@ -2140,6 +2160,201 @@ impl LocalEngineManager {
         false
     }
 
+    /// Resolves the `magnitude` CLI executable from:
+    /// 1) Side-by-side bundle dir next to the `equinox` binary (`<exe_dir>/magnitude/`);
+    /// 2) Equinox managed bundle dir (`~/.equinox/bin/magnitude/`);
+    /// 3) Official per-user Magnitude install folders;
+    /// 4) `PATH`.
+    pub fn find_magnitude_bin() -> Option<String> {
+        let exe_name = if cfg!(windows) { "magnitude.exe" } else { "magnitude" };
+        // 1. Official Magnitude CLI layout (`~/.magnitude/cli/current` -> `<version>/magnitude(.exe)`)
+        //    (preferred because Magnitude's self-check requires this exact structure).
+        if let Some(home) = dirs::home_dir() {
+            let cli_root = home.join(".magnitude").join("cli");
+            if let Ok(cur_ver) = std::fs::read_to_string(cli_root.join("current")) {
+                let v = cur_ver.trim();
+                if !v.is_empty() && !v.contains('/') && !v.contains('\\') && !v.contains("..") {
+                    let p = cli_root.join(v).join(exe_name);
+                    if p.is_file() {
+                        return Some(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        // 2. Bundled right next to `equinox` executable
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(dir) = cur_exe.parent() {
+                let p = dir.join("magnitude").join(exe_name);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
+        // 3. Official per-user install folders
+        #[cfg(windows)]
+        {
+            let mut candidates = Vec::new();
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                let la = std::path::PathBuf::from(local_app);
+                candidates.push(la.join("Programs").join("Magnitude CLI").join("magnitude.exe"));
+                candidates.push(la.join("Programs").join("Magnitude").join("magnitude.exe"));
+                candidates.push(la.join("Magnitude").join("magnitude.exe"));
+            }
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join(".magnitude").join("bin").join("magnitude.exe"));
+                candidates.push(home.join(".local").join("bin").join("magnitude.exe"));
+            }
+            for p in candidates {
+                if p.is_file() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if let Some(home) = dirs::home_dir() {
+            for p in [
+                home.join(".magnitude").join("bin").join("magnitude"),
+                home.join(".local").join("bin").join("magnitude"),
+            ] {
+                if p.is_file() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
+        // 4. System PATH
+        if let Some(p) = crate::config::which_binary("magnitude") {
+            return Some(p.to_string_lossy().to_string());
+        }
+        None
+    }
+
+    /// Returns `true` ONLY for canonical default loopback Magnitude origins
+    /// (`http://127.0.0.1:10100` or `http://localhost:10100`, with empty or `/inference/v1` path).
+    pub fn is_default_magnitude_origin(ep: &str) -> bool {
+        let Ok(u) = LocalEngineConfig::parse_http_endpoint_url(ep) else {
+            return false;
+        };
+        if !u.scheme().eq_ignore_ascii_case("http") {
+            return false;
+        }
+        let host_ok = matches!(
+            u.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+            Some("127.0.0.1") | Some("localhost")
+        );
+        if !host_ok || u.port() != Some(10100) {
+            return false;
+        }
+        let p = u.path().trim_end_matches('/');
+        p.is_empty() || p == "/inference/v1"
+    }
+
+    async fn probe_magnitude_health(&self, base: &str) -> MagnitudeHealthProbe {
+        let clean = base.trim_end_matches('/');
+        let health_url = format!("{clean}/health");
+        match self
+            .loopback_client
+            .get(&health_url)
+            // Windows loopback TCP SYN retries to an unbound port take ~2055ms before delivering
+            // ConnectionRefused; use 4s so offline ports report `e.is_connect()` cleanly instead of timing out!
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    MagnitudeHealthProbe::Ready
+                } else {
+                    MagnitudeHealthProbe::Error
+                }
+            }
+            Err(e) if e.is_connect() || crate::setup::is_reqwest_confirmed_connection_refused(&e) => {
+                MagnitudeHealthProbe::ConfirmedOffline
+            }
+            Err(e) if e.is_timeout() && Self::is_loopback_endpoint(clean) => {
+                // Confirm real ConnectionRefused via a bounded raw TCP connect (hanging HTTP servers accept TCP in <5ms).
+                if let Ok(parsed) = LocalEngineConfig::parse_http_endpoint_url(clean) {
+                    if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                        let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+                        match tokio::time::timeout(
+                            Duration::from_millis(2600),
+                            tokio::net::TcpStream::connect((clean_host, port)),
+                        )
+                        .await
+                        {
+                            Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                return MagnitudeHealthProbe::ConfirmedOffline;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                MagnitudeHealthProbe::Error
+            }
+            Err(_) => MagnitudeHealthProbe::Error,
+        }
+    }
+
+    /// Auto-starts local default Magnitude (`magnitude serve`) ONLY on confirmed TCP refusal at
+    /// `http://127.0.0.1:10100` (mirrors `try_start_ollama`). Never spawns on HTTP 401/500 or
+    /// non-default/remote endpoints.
+    pub async fn try_start_magnitude(&self) -> bool {
+        let _start_guard = self.start_lock.lock().await;
+        self.try_start_magnitude_at("http://127.0.0.1:10100").await
+    }
+
+    pub(crate) async fn try_start_magnitude_at(&self, base: &str) -> bool {
+        let clean = base.trim_end_matches('/');
+        match self.probe_magnitude_health(clean).await {
+            MagnitudeHealthProbe::Ready => return true,
+            MagnitudeHealthProbe::Error => return false,
+            MagnitudeHealthProbe::ConfirmedOffline => {}
+        }
+        let origin_eligible = Self::is_default_magnitude_origin(clean) || {
+            #[cfg(test)]
+            {
+                self.test_force_default_magnitude_spawn_eligible
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if !origin_eligible {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.magnitude_spawn_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.test_force_default_magnitude_spawn_eligible {
+                return false;
+            }
+        }
+        let Some(bin) = Self::find_magnitude_bin() else {
+            return false;
+        };
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000 | 0x00000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+        }
+        if cmd.spawn().is_err() {
+            return false;
+        }
+        // Cold first boot on Windows CUDA takes ~14s (returns 503 while starting) — wait up to 30s.
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if matches!(self.probe_magnitude_health(clean).await, MagnitudeHealthProbe::Ready) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// F-M06: Auto-starts local default Ollama ONLY on confirmed TCP refusal (`ConfirmedOffline`),
     /// reusing the typed `detect_ollama_models_probe` (NEVER spawning `ollama serve` on HTTP 401/500
     /// or malformed JSON!) and explicitly binding `OLLAMA_HOST`!
@@ -2544,6 +2759,7 @@ impl LocalEngineManager {
             lazy_mode: "auto".into(),
             extra_args: vec![],
             config_revision: 0,
+            disable_bundled_magnitude: false,
         };
         fake_cfg.endpoint = crate::config::EquinoxConfig::normalize_local_endpoint(&fake_cfg.endpoint, "auto");
         // H-05: Enforce spill-aware cold-load RAM admission preserving configured `min_free_ram_mb`!
@@ -3121,11 +3337,36 @@ impl LocalEngineManager {
             return Ok((b.endpoint.clone(), model));
         }
 
-        // If user explicitly targeted Magnitude or `pinned`, fail cleanly without silently hijacking another endpoint!
+        // If user explicitly targeted Magnitude, try safe on-demand auto-start on default :10100 first!
         if wants_magnitude {
-            return Err(anyhow!(
-                "Magnitude ({norm_ep}) está offline. Inicie o daemon do Magnitude (`magnitude serve`) ou conclua esta fatia na faixa rápida / frontier."
-            ));
+            if Self::is_default_magnitude_origin(&norm_ep) && self.try_start_magnitude().await {
+                let re_probed = self.probe_backends_filtered(cfg, require_loopback).await;
+                if let Some(b) = re_probed.iter().find(|b| {
+                    b.online
+                        && LocalEngineConfig::endpoints_equal(&b.endpoint, &norm_ep)
+                        && b.cred_fingerprint == primary_cred_fp
+                }) {
+                    let model = resolve_model_for_endpoint(
+                        &b.models,
+                        &cfg.model,
+                        &b.endpoint,
+                        Some("magnitude"),
+                        pinned,
+                    )?;
+                    let mut st = self.inner.write().await;
+                    st.last_used = Some(Instant::now());
+                    st.status = "ready".to_string();
+                    st.active_endpoint = b.endpoint.clone();
+                    st.active_model = model.clone();
+                    return Ok((b.endpoint.clone(), model));
+                }
+            }
+            let hint = if Self::find_magnitude_bin().is_some() {
+                "Magnitude está instalado, mas não respondeu em :10100. Tente clicar em \"Iniciar Magnitude\" em Ajustes ou rode `magnitude serve`."
+            } else {
+                "Magnitude não está instalado neste PC. Instale em https://magnitude.dev ou conclua esta fatia na faixa rápida / frontier."
+            };
+            return Err(anyhow!("Magnitude ({norm_ep}) está offline. {hint}"));
         }
         // C13-M09: Permit cold startup of the EXACT configured managed `llama-server` model before
         // returning pinned-offline, while keeping all non-managed endpoints strictly pinned!
@@ -3681,9 +3922,9 @@ impl LocalEngineManager {
             } else {
                 max_tokens
             };
-            // Cycle 16 empirical fix: Stronger repeat_penalty + repeat_last_n prevents small local
-            // coders (e.g. rnj-1:latest) from degenerating into 60x THOUGHT: repetition loops on repair steps!
-            let repeat_penalty = if is_coding_agent { 1.18 } else { 1.10 };
+            // Cycle 16 + Track 1 balance: 1.12 curbs THOUGHT: loops without corrupting JSON escaping
+            // inside small coders' tool-call arguments.
+            let repeat_penalty = if is_coding_agent { 1.12 } else { 1.10 };
             let mut p = json!({
                 "model": model,
                 "messages": normalize_messages_for_ollama(messages),
@@ -3842,6 +4083,10 @@ impl LocalEngineManager {
         if tool_calls.is_empty() && content.contains("<tool_call>") {
             tool_calls = parse_xml_tool_calls(&content);
         }
+        // Fallback parser for compact models emitting fenced/bare JSON tool calls in plain text
+        if tool_calls.is_empty() && tools.map(|t| !t.is_empty()).unwrap_or(false) {
+            tool_calls = parse_json_tool_calls_fallback(&content);
+        }
         // Last-resort fallback: if a reasoning model spent its entire budget in thinking/reasoning with no tool call
         if content.trim().is_empty() && tool_calls.is_empty() {
             if let Some(t) = msg
@@ -3872,6 +4117,12 @@ impl LocalEngineManager {
             completion_tokens,
         })
     }
+}
+
+enum MagnitudeHealthProbe {
+    Ready,
+    Error,
+    ConfirmedOffline,
 }
 
 #[derive(Debug, Clone)]
@@ -3922,19 +4173,33 @@ fn is_false_safety_refusal(content: &str, tool_calls_empty: bool) -> bool {
 
 fn pick_fast_vram_fallback(available: &[String], failed_model: &str) -> Option<String> {
     let failed_lower = failed_model.to_ascii_lowercase();
-    // Prefer fast non-thinking compact coding models first to avoid VRAM thrashing & 150s SLA timeouts
-    let preferred_patterns = [
-        "rnj-1",
-        "granite4:tiny-h",
-        "qwen2.5-coder:7b",
-        "qwen3.5:9b",
-        "qwen3-coder",
-        "qwen2.5-coder:14b",
-        "qwen3.5",
-        "qwen3:",
-        "devstral",
-        "deepseek-coder",
-    ];
+    let vram_mb = cached_vram_total_mb();
+    // On >= 12 GB VRAM GPUs, prioritize higher empirical pass-rate coders (qwen2.5-coder:14b,
+    // qwen3.5:9b, cogito:14b) ahead of smaller 8B models (rnj-1) that loop more on multi-step edits.
+    let preferred_patterns: &[&str] = if vram_mb >= 12_000 || vram_mb == 0 {
+        &[
+            "qwen2.5-coder:14b",
+            "qwen3.5:9b",
+            "cogito:14b",
+            "qwen3-coder",
+            "qwen2.5-coder:7b",
+            "qwen3.5",
+            "qwen3:",
+            "devstral",
+            "deepseek-coder",
+            "rnj-1",
+            "granite4:tiny-h",
+        ]
+    } else {
+        &[
+            "qwen3.5:9b",
+            "qwen2.5-coder:7b",
+            "rnj-1",
+            "granite4:tiny-h",
+            "qwen3-coder",
+            "deepseek-coder",
+        ]
+    };
     for pat in preferred_patterns {
         if let Some(m) = available.iter().find(|m| {
             let l = m.to_ascii_lowercase();
@@ -4190,6 +4455,74 @@ fn parse_xml_tool_calls(content: &str) -> Vec<ParsedToolCall> {
     calls
 }
 
+const KNOWN_WORKER_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "replace_lines",
+    "patch_file",
+    "list_files",
+    "search_text",
+    "run_verify",
+    "finish",
+];
+
+fn parse_single_json_tool_call(raw: &str, idx: usize) -> Option<ParsedToolCall> {
+    let v = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let obj = v.as_object()?;
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("tool"))
+        .and_then(|n| n.as_str())?
+        .trim();
+    if !KNOWN_WORKER_TOOLS.contains(&name) {
+        return None;
+    }
+    let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
+        Some(Value::String(s)) => serde_json::from_str(s).ok()?,
+        Some(val) if val.is_object() => val.clone(),
+        Some(_) => return None,
+        None => json!({}),
+    };
+    Some(ParsedToolCall {
+        id: format!("json_call_{idx}"),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+fn parse_json_tool_calls_fallback(content: &str) -> Vec<ParsedToolCall> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some(call) = parse_single_json_tool_call(trimmed, 0) {
+        return vec![call];
+    }
+    let mut calls = Vec::new();
+    let mut rest = trimmed;
+    let mut idx = 0;
+    while let Some(fence_pos) = rest.find("```") {
+        let after_open = &rest[fence_pos + 3..];
+        let Some(nl_pos) = after_open.find('\n') else {
+            break;
+        };
+        let lang = after_open[..nl_pos].trim().to_ascii_lowercase();
+        let body_start = &after_open[nl_pos + 1..];
+        let Some(close_pos) = body_start.find("```") else {
+            break;
+        };
+        if lang.is_empty() || lang == "json" || lang == "tool_call" {
+            let block = body_start[..close_pos].trim();
+            if let Some(call) = parse_single_json_tool_call(block, idx) {
+                calls.push(call);
+                idx += 1;
+            }
+        }
+        rest = &body_start[close_pos + 3..];
+    }
+    calls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4201,6 +4534,24 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn parses_fenced_and_bare_json_tool_calls_fallback() {
+        let fenced = "I will edit now:\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.ts\",\"content\":\"export const a = 1;\"}}\n```";
+        let calls = parse_json_tool_calls_fallback(fenced);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(calls[0].arguments["path"], "a.ts");
+
+        let bare = "{\"name\":\"finish\",\"arguments\":{\"summary\":\"done\"}}";
+        let calls2 = parse_json_tool_calls_fallback(bare);
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "finish");
+
+        // Unknown tool names must be ignored.
+        let unknown = "{\"name\":\"rm_rf\",\"arguments\":{}}";
+        assert!(parse_json_tool_calls_fallback(unknown).is_empty());
     }
 
     #[test]
@@ -7201,6 +7552,40 @@ mod tests {
                 mgr.ollama_spawn_attempt_count(),
                 0,
                 "F-M06: Default-origin-eligible HTTP 401 MUST record ZERO ollama serve spawn attempts!"
+            );
+            srv.abort();
+        }
+
+        // Magnitude auto-start origin validation & F-M06 no-spawn-on-401/500 guard
+        {
+            assert!(LocalEngineManager::is_default_magnitude_origin("http://127.0.0.1:10100"));
+            assert!(LocalEngineManager::is_default_magnitude_origin("http://127.0.0.1:10100/inference/v1"));
+            assert!(LocalEngineManager::is_default_magnitude_origin("http://localhost:10100/inference/v1"));
+            assert!(!LocalEngineManager::is_default_magnitude_origin("http://127.0.0.1:10101/inference/v1"));
+            assert!(!LocalEngineManager::is_default_magnitude_origin("http://127.0.0.1:10100/custom/v1"));
+            assert!(!LocalEngineManager::is_default_magnitude_origin("https://evil.example.com:10100/inference/v1"));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await;
+                    });
+                }
+            });
+            let cfg = crate::config::EquinoxConfig::default().local_engine;
+            let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+                .with_test_default_magnitude_spawn_eligible(true);
+            assert!(!mgr.try_start_magnitude_at(&format!("http://{addr}")).await);
+            assert_eq!(
+                mgr.magnitude_spawn_attempt_count(),
+                0,
+                "Magnitude HTTP 500 MUST record ZERO spawn attempts!"
             );
             srv.abort();
         }

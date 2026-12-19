@@ -1071,6 +1071,60 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
 }
 
 /**
+ * Compact 1-line failure reason for the Runs list so `"Did not finish"` is never opaque.
+ */
+export function summarizeRunFailure(wo: WorkOrder, locale: Locale): string | null {
+  if (wo.status !== 'failed') return null;
+  const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
+  const err = (wo.error || '').trim();
+  const low = err.toLowerCase();
+
+  if (low.includes('sla local') || low.includes('tempo limite do passo') || low.includes('timeout')) {
+    return t('Tempo esgotado na GPU local', 'Local GPU timed out');
+  }
+  if (low.includes('git_diff vazio') || low.includes('sem alterar nenhum arquivo')) {
+    return t('Modelo não aplicou edições (sem diff)', 'Model made no file edits');
+  }
+  if (low.includes('completeness gate')) {
+    return t('Faltou editar arquivo pedido', 'Required file not updated');
+  }
+  if (low.includes('reiniciado')) {
+    return t('Equinox reiniciou durante a execução', 'Daemon restarted mid-run');
+  }
+  if (low.includes('fila local ocupada')) {
+    return t('Fila local estava cheia', 'Local queue was full');
+  }
+  if (low.includes('ram livre')) {
+    return t('Proteção de RAM bloqueou o carregamento', 'RAM guard blocked cold load');
+  }
+  if (low.includes('not found') || low.includes('não encontrado')) {
+    return t('Ferramenta ou CLI ausente', 'Missing tool or CLI');
+  }
+  if (!err && wo.verify_passed === false) {
+    return t('Verificação falhou', 'Verification failed');
+  }
+  if (!err) {
+    return t('Encerrou sem concluir a especificação', 'Stopped before finishing spec');
+  }
+  const oneLine = err.replace(/\s+/g, ' ');
+  return oneLine.length > 88 ? `${oneLine.slice(0, 85)}…` : oneLine;
+}
+
+/**
+ * Compact lane/model label for Runs rows when executed locally.
+ */
+export function runLaneLabel(wo: WorkOrder, locale: Locale): string | null {
+  if (wo.assigned_engine !== 'local') return null;
+  const model = (wo.local_model || '').trim();
+  if (!model) return null;
+  const lower = model.toLowerCase();
+  if (lower.includes('30b') || lower.includes('80b') || lower.includes('magnitude')) {
+    return locale === 'en' ? `Coder · ${model}` : `Coder · ${model}`;
+  }
+  return model;
+}
+
+/**
  * M-07: Case-sensitive HTTP path comparison (scheme + hostname normalized per RFC 3986,
  * pathname & query compared strictly case-sensitively so `/Team/v1` !== `/team/v1`).
  */

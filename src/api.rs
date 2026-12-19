@@ -239,6 +239,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/shortcut", post(create_shortcut))
         .route("/api/setup/activate-ollama", post(activate_ollama_oneclick))
         .route("/api/setup/dual-lane", post(configure_dual_lane_api))
+        .route("/api/setup/start-magnitude", post(start_magnitude_oneclick))
         .route("/api/setup/install-qwen4", post(install_qwen4_oneclick))
         .route("/api/setup/install-model", post(install_model_oneclick))
         .route("/api/setup/uninstall-model", post(uninstall_model_oneclick))
@@ -1527,6 +1528,38 @@ async fn update_local_engine_config(
         })),
     )
         .into_response()
+}
+
+async fn start_magnitude_oneclick(State(state): State<AppState>) -> impl IntoResponse {
+    match setup::ensure_magnitude_installed_and_started(&state.engine, &state.install_job, &state.tx).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "online": true,
+                "message": "Magnitude pronto e online em http://127.0.0.1:10100."
+            })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "online": false,
+                "error": "Magnitude instalado, mas não respondeu em :10100 ainda. Tente novamente."
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "online": false,
+                "error": e.to_string()
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn configure_dual_lane_api(
