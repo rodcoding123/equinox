@@ -1443,6 +1443,18 @@ export function applySetupSnapshot<T extends { install_job: InstallJobState }>(
   const inHasRevWm = typeof incoming.install_job?.revision === 'number' && Number.isFinite(incoming.install_job.revision);
   const inJobIdWm = incoming.install_job?.job_id ?? 0;
   const wm = state.lastCommittedSnapshot;
+  // C21-L01: Once a versioned daemon identity has been committed, reject identity-less snapshots.
+  if (wm && wm.instanceId && !inInst) {
+    return {
+      nextState: {
+        ...state,
+        retiredInstanceIds: effectiveRetired,
+        inFlightRefreshInstanceId: wm.instanceId,
+      },
+      accepted: false,
+      shouldRefetch: true,
+    };
+  }
   if (wm && inInst && wm.instanceId === inInst) {
     const revBehindWm = wm.revision !== null && (!inHasRevWm || (incoming.install_job.revision as number) < wm.revision);
     const jobBehindWm = wm.jobId > 0 && inJobIdWm > 0 && inJobIdWm < wm.jobId;

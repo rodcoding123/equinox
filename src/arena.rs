@@ -1763,11 +1763,7 @@ pub fn curate_tasks_from_frontier_with_sensitivity(
     let saved = if replace_personal {
         db.replace_personal_arena_tasks(&prepared)?
     } else {
-        let mut out = Vec::with_capacity(prepared.len());
-        for row in &prepared {
-            out.push(db.upsert_arena_task_returning(row)?);
-        }
-        out
+        db.upsert_arena_tasks_batch_returning(&prepared)?
     };
     let _ = db.log_event(
         "arena",
@@ -5751,6 +5747,19 @@ mod tests {
                 assert!(
                     saved_p2[0].local_only,
                     "C21-L02: Recreated personal task MUST retain sticky local_only=true across replace!"
+                );
+
+                // C21-M02: Append-mode batch MUST reject duplicate canonical IDs atomically (zero partial commits).
+                let dup_a = mk_task("c21_batch_dup", "custom", "user");
+                let dup_b = mk_task(" c21_batch_dup ", "custom", "user");
+                let first_ok = mk_task("c21_batch_first_rolled_back", "custom", "user");
+                assert!(
+                    db.upsert_arena_tasks_batch_returning(&[first_ok, dup_a, dup_b]).is_err(),
+                    "C21-M02: Duplicate canonical IDs in append batch MUST fail!"
+                );
+                assert!(
+                    db.list_arena_tasks().unwrap().iter().all(|t| t.id != "c21_batch_first_rolled_back"),
+                    "C21-M02: Failed append batch MUST roll back atomically!"
                 );
             }
 

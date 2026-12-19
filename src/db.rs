@@ -9709,6 +9709,61 @@ impl Db {
         Self::get_arena_task_by_id_conn(&conn, canon_id)
     }
 
+    /// C21-M02: Atomically upserts an append-mode Arena batch inside `BEGIN IMMEDIATE`, rejecting
+    /// duplicate canonical IDs within the batch AND collisions against uncanonicalized padded IDs
+    /// so partial curations can NEVER commit!
+    pub fn upsert_arena_tasks_batch_returning(
+        &self,
+        rows: &[ArenaTaskRow],
+    ) -> Result<Vec<ArenaTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<Vec<ArenaTaskRow>> {
+            let mut batch_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut normalized: Vec<(String, &ArenaTaskRow)> = Vec::with_capacity(rows.len());
+            for row in rows {
+                let canon_id = row.id.trim().to_string();
+                if canon_id.is_empty() {
+                    return Err(anyhow!("ID de tarefa Arena vazio."));
+                }
+                if !batch_ids.insert(canon_id.clone()) {
+                    return Err(anyhow!(
+                        "Conflito ambíguo de ID duplicado no lote Arena: `{canon_id}`."
+                    ));
+                }
+                let collision: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM arena_tasks WHERE TRIM(id) = ?1 AND id != ?1 LIMIT 1",
+                        params![canon_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(existing_raw) = collision {
+                    return Err(anyhow!(
+                        "Conflito ambíguo de ID de tarefa Arena para `{canon_id}` (registro existente: `{existing_raw}`)."
+                    ));
+                }
+                normalized.push((canon_id, row));
+            }
+            let mut saved = Vec::with_capacity(normalized.len());
+            for (canon_id, row) in normalized {
+                Self::upsert_arena_task_conn(&conn, row, &canon_id, row.local_only)?;
+                saved.push(Self::get_arena_task_by_id_conn(&conn, &canon_id)?);
+            }
+            Ok(saved)
+        })();
+        match res {
+            Ok(saved) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(saved)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
     /// C20-H01 + C20-M03: Atomically replaces the `personal` suite inside `BEGIN IMMEDIATE` while
     /// preserving sticky `local_only` flags on any reused canonical IDs and rejecting collisions!
     pub fn replace_personal_arena_tasks(&self, rows: &[ArenaTaskRow]) -> Result<Vec<ArenaTaskRow>> {
