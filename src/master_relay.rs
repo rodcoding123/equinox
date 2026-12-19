@@ -4637,9 +4637,16 @@ mod tests {
         let repo_dir = base.join("LaunchRepo");
         std::fs::create_dir_all(&repo_dir).unwrap();
         let repo_s = repo_dir.to_string_lossy().to_string();
-        // Existing non-executable file triggers `cli_available == true`, then synchronous `cmd.spawn()` failure!
+        // Existing non-launchable file triggers `cli_available == true`, then synchronous `cmd.spawn()` failure!
         let bad_bin = base.join("broken_codex.bin");
-        std::fs::write(&bad_bin, b"not-a-valid-executable").unwrap();
+        std::fs::write(&bad_bin, b"#!/nonexistent_equinox_interpreter_m32_01\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bad_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bad_bin, perms).unwrap();
+        }
 
         let db = Db::open(&base.join("m32_01.db")).unwrap();
         let mut cfg = EquinoxConfig::default();

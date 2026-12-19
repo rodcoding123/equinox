@@ -341,9 +341,28 @@ fn process_name_matches_managed(proc_name: &str, expected_bin_name: Option<&str>
 fn has_live_managed_process(expected_bin_name: Option<&str>) -> bool {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes()
-        .values()
-        .any(|p| process_name_matches_managed(&p.name().to_string_lossy(), expected_bin_name))
+    sys.processes().values().any(|p| {
+        if process_name_matches_managed(&p.name().to_string_lossy(), expected_bin_name) {
+            return true;
+        }
+        // On Linux, /proc/<pid>/comm (`p.name()`) truncates executable names to 15 bytes.
+        if let Some(exe_name) = p.exe().and_then(|e| e.file_name()).and_then(|n| n.to_str()) {
+            if process_name_matches_managed(exe_name, expected_bin_name) {
+                return true;
+            }
+        }
+        if let Some(argv0_name) = p
+            .cmd()
+            .first()
+            .and_then(|a| std::path::Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+        {
+            if process_name_matches_managed(argv0_name, expected_bin_name) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 impl CrossProcessGpuLock {
@@ -4901,7 +4920,8 @@ mod tests {
         cfg.endpoint = format!("http://{}/v1", addr);
         cfg.model = "test-local".into();
         cfg.mode = "external".into();
-        let mgr = LocalEngineManager::new(&cfg);
+        let mgr = LocalEngineManager::new_for_test(&cfg, Some(16_384), None)
+            .with_ram_available_override_mb(32_000);
         let msgs = vec![json!({"role": "user", "content": "secret diff"})];
         let err = mgr
             .chat_loopback_only(&cfg, &msgs, None, 0.1, 32)
