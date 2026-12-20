@@ -273,12 +273,10 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
 /// the authoritative versioned IPC state record held under exclusive lock, returning `true` when IPC
 /// diverged (lane/revision/nonce/chain reset or missing state file) so callers always re-reconcile!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) -> bool {
-    // R17/R19: Centralize Magnitude confirmation invalidation & epoch bump BEFORE updating
-    // `w.last_synced_ipc_*` so EVERY caller (including cold first Magnitude turn before
-    // `magnitude_confirmed_resident` is set) enforces fail-closed invalidation on any divergence.
-    let magnitude_ipc_diverged = if lk.observed_has_state_file {
-        lk.observed_lane != ActiveGpuLane::Magnitude
-            || lk.observed_state_revision != w.last_synced_ipc_revision
+    // R17/R19/R24: Centralize Magnitude confirmation invalidation, epoch bump & recency reset BEFORE
+    // updating `w.last_synced_ipc_*` so EVERY caller enforces fail-closed invalidation on divergence!
+    let ipc_identity_diverged = if lk.observed_has_state_file {
+        lk.observed_state_revision != w.last_synced_ipc_revision
             || lk.observed_state_nonce.is_none()
             || lk.observed_state_nonce != w.last_synced_ipc_nonce
             || lk.observed_state_chain_id.is_none()
@@ -286,6 +284,8 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
     } else {
         true
     };
+    let magnitude_ipc_diverged =
+        ipc_identity_diverged || lk.observed_lane != ActiveGpuLane::Magnitude;
     if magnitude_ipc_diverged
         && (w.active_lane == ActiveGpuLane::Magnitude
             || w.magnitude_confirmed_resident
@@ -445,6 +445,9 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         for origin in &lk.observed_unresolved_ollama_origins {
             w.unresolved_ollama_origins.insert(origin.clone());
         }
+    }
+    if ipc_identity_diverged || chain_reset || !lk.observed_has_state_file {
+        w.last_reconciled_at = None;
     }
     magnitude_ipc_diverged || chain_reset || !lk.observed_has_state_file
 }
@@ -3359,6 +3362,10 @@ impl LocalEngineManager {
                             && (!needs_mutual_exclusion
                                 || target_lane != ActiveGpuLane::Magnitude
                                 || lk.observed_unresolved_ollama_origins.is_empty())
+                            && (!needs_mutual_exclusion
+                                || target_lane == ActiveGpuLane::ManagedLlama
+                                || (lk.observed_managed_pid.is_none()
+                                    && lk.observed_startup_pending_owner_pid.is_none()))
                     }
                     None => true,
                 };
