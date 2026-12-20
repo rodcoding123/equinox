@@ -2874,6 +2874,8 @@ Rules:
                                     || line.starts_with(b"rename to ")
                                     || line.starts_with(b"copy from ")
                                     || line.starts_with(b"copy to ")
+                                    || line.starts_with(b"Submodule ")
+                                    || (line.starts_with(b"diff --") && !line.starts_with(b"diff --git "))
                                 {
                                     return false;
                                 }
@@ -7467,6 +7469,8 @@ fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
             "--no-textconv",
             "--no-color",
             "--binary",
+            "--submodule=short",
+            "--ignore-submodules=none",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "HEAD",
@@ -7515,6 +7519,8 @@ fn capture_full_worktree_diff_bytes(dir: &Path) -> Result<Vec<u8>> {
             "--no-textconv",
             "--no-color",
             "--binary",
+            "--submodule=short",
+            "--ignore-submodules=none",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "HEAD",

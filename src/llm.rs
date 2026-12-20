@@ -3238,7 +3238,16 @@ impl LocalEngineManager {
                 .unwrap_or(w.active_lane);
             // R12 (P1): Cross-process eviction or IPC revision advance invalidates any cached local
             // Magnitude residency confirmation (bumping ownership_epoch only when it was previously true).
-            let ipc_rev_changed = w.last_synced_ipc_revision != prev_ipc_rev;
+            let ipc_rev_changed = ipc_excl
+                .as_ref()
+                .map(|lk| {
+                    if lk.observed_has_state_file {
+                        lk.observed_state_revision != prev_ipc_rev
+                    } else {
+                        prev_ipc_rev > 0
+                    }
+                })
+                .unwrap_or(false);
             if (ipc_lane_before != ActiveGpuLane::Magnitude || ipc_rev_changed)
                 && (w.magnitude_confirmed_resident
                     || w.last_magnitude_model.is_some()
@@ -3472,11 +3481,23 @@ impl LocalEngineManager {
             }
 
             let epoch = w.ownership_epoch;
+            let synced_rev = w.last_synced_ipc_revision;
+            let had_ipc_excl = ipc_excl.is_some();
             drop(ipc_excl);
             let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
+            // R13 (P1): Require BOTH lane AND IPC revision continuity across excl -> shared reacquisition
+            // so a cross-process eviction/return between locks always retries and clears stale Magnitude state.
             let confirmed_same_lane = match &ipc_shared {
-                Some(lk) if needs_mutual_exclusion => lk.observed_lane == target_lane,
-                _ => true,
+                Some(lk) => {
+                    let lane_ok = !needs_mutual_exclusion || lk.observed_lane == target_lane;
+                    let rev_ok = if had_ipc_excl {
+                        lk.observed_has_state_file && lk.observed_state_revision == synced_rev
+                    } else {
+                        !lk.observed_has_state_file || lk.observed_state_revision == synced_rev
+                    };
+                    lane_ok && rev_ok
+                }
+                None => true,
             };
             if confirmed_same_lane {
                 return Ok((w.downgrade(), ipc_shared, preload_state, epoch));
