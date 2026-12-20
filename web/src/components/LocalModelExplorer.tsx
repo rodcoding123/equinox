@@ -162,6 +162,7 @@ function AxisBar({ label, value }: { label: string; value: number }) {
 
 export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
   const { t, tn, locale } = useLocale();
+  const isEn = locale === 'en';
   const [section, setSection] = useState<'catalog' | 'arena'>('catalog');
   const [useCase, setUseCase] = useState<UseCaseTab>('for_you');
   const [onlyFitsGpu, setOnlyFitsGpu] = useState(true);
@@ -693,9 +694,19 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                 </div>
                 <div className="st-row-sub" style={{ marginTop: 2 }}>
                   {catalog
-                    ? catalog.usable_vram_gb > 0
-                      ? `${catalog.usable_vram_gb.toFixed(1)} GB VRAM · ${catalog.hardware_tier_label}`
-                      : `${catalog.ram_gb.toFixed(0)} GB RAM · ${catalog.hardware_tier_label}`
+                    ? (() => {
+                        const rawTier = isEn
+                          ? catalog.hardware_tier_label
+                              .replace(/úteis/gi, 'usable')
+                              .replace(/útil/gi, 'usable')
+                          : catalog.hardware_tier_label;
+                        const tierHasVram = /VRAM/i.test(rawTier);
+                        return catalog.usable_vram_gb > 0
+                          ? tierHasVram
+                            ? rawTier
+                            : `${catalog.usable_vram_gb.toFixed(1)} GB VRAM · ${rawTier}`
+                          : `${catalog.ram_gb.toFixed(0)} GB RAM · ${rawTier}`;
+                      })()
                     : t('Detectando hardware local…', 'Detecting local hardware…')}
                   {setup?.dual_lane_active &&
                     setup.active_local_model &&
@@ -978,7 +989,14 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                               className="st-row-sub"
                               style={{ marginTop: 2, fontVariantNumeric: 'tabular-nums' }}
                             >
-                              {m.params_label} · {m.size_gb.toFixed(1)} GB · {localizedFit(m.fit, m.fit_label, m.placement)} · {m.speed_hint}
+                              {(isEn
+                                ? m.params_label
+                                    .replace(/ativos/gi, 'active')
+                                    .replace(/ativo/gi, 'active')
+                                    .replace(/Híbrido/g, 'Hybrid')
+                                    .replace(/híbrido/g, 'hybrid')
+                                    .replace(/Efetivo/g, 'Effective')
+                                : m.params_label)} · {m.size_gb.toFixed(1)} GB · {localizedFit(m.fit, m.fit_label, m.placement)} · {m.speed_hint}
                               {m.arena_perf ? ` · Arena ${m.arena_perf.best_score.toFixed(0)}/100` : ''}
                             </div>
                           </div>
@@ -1133,7 +1151,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                           )}
 
                           {/* Honest Rationale + Caveat */}
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                          <div className="eq-grid-2-resp">
                             <div>
                               <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--eq-ink-3)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                                 Por que escolher

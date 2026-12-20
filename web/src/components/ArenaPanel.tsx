@@ -1068,8 +1068,8 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
                 >
                   <input
                     className="eq-input mono"
-                    style={{ width: 178, fontSize: 11, padding: '3px 8px' }}
-                    placeholder={tr('+ claude/sonnet ou codex/o4-mini', '+ claude/sonnet or codex/o4-mini')}
+                    style={{ width: 206, maxWidth: '100%', fontSize: 11, padding: '3px 8px' }}
+                    placeholder={tr('+ claude/sonnet, codex/o4-mini', '+ claude/sonnet, codex/o4-mini')}
                     value={customCloudInput}
                     disabled={progress.running}
                     onChange={(e) => setCustomCloudInput(e.target.value)}

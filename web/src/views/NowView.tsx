@@ -1092,7 +1092,9 @@ export function NowView({
                 ? '—'
                 : fmtMoney(savings.displayTotal, currency, 1, { decimals: 2 })}
           </span>
-          <ArrowRight size={14} color="var(--eq-ink-4)" aria-hidden="true" />
+          <span className="st-icon-btn" aria-hidden="true">
+            <ArrowRight size={14} />
+          </span>
           {econStatus === 'ready' && savings.totalSavedUsd === 0 && (
             <span className="eq-save-note">
               {t('Ative sua GPU local para começar a economizar.', 'Turn on your local GPU to start saving.')}

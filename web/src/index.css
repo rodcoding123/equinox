@@ -465,7 +465,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 10px;
   padding: 0 2px;
 }
@@ -814,6 +815,8 @@ body,
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  opacity: 1;
+  isolation: isolate;
   animation: eqScaleIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -1620,7 +1623,7 @@ body,
 }
 
 @keyframes eqScaleIn {
-  from { transform: scale(0.97) translateY(6px); opacity: 0; }
+  from { transform: scale(0.985) translateY(4px); opacity: 0.96; }
   to { transform: scale(1) translateY(0); opacity: 1; }
 }
 
@@ -1837,8 +1840,20 @@ body,
   .st-prefs-rail {
     flex-direction: row;
     overflow-x: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-overflow-scrolling: touch;
     border-right: none;
     border-bottom: 1px solid var(--eq-line);
+    padding: 8px 10px;
+  }
+  .st-prefs-rail::-webkit-scrollbar {
+    display: none;
+  }
+  .st-prefs-tab {
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
   .st-ombro-wrap {
     right: 12px;
@@ -1916,12 +1931,11 @@ body,
   width: 248px;
   padding: 6px;
   z-index: 60;
-  background: var(--eq-glass);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  background: var(--eq-card);
   border: 1px solid var(--eq-line-strong);
   border-radius: var(--eq-r-md);
   box-shadow: var(--eq-shadow-float);
+  isolation: isolate;
 }
 .st-menu-item {
   display: flex;
@@ -2300,6 +2314,26 @@ body,
 .eq-dot.amber { background: var(--eq-need); }
 .eq-dot.red { background: var(--eq-fail); }
 .eq-dot.gray { background: var(--eq-ink-4); }
+
+.eq-grid-2-resp {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 520px) {
+  .eq-grid-2-resp {
+    grid-template-columns: 1fr;
+  }
+  .eq-seg {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .eq-seg-btn {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .spin,

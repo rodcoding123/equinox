@@ -134,6 +134,26 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       .replace(/livre/gi, 'free')
       .replace(/\/mês/gi, '/mo')
       .replace(/\/ano/gi, '/yr')
+      .replace(/Com folga/gi, 'Healthy headroom')
+      .replace(/Dentro do limite/gi, 'Within budget')
+      .replace(/folga na semana/gi, 'weekly headroom')
+      .replace(/de folga/gi, 'headroom')
+      .replace(/Pronto p\/ calibrar/gi, 'Ready to calibrate')
+      .replace(/Enxuto Inteligente/gi, 'Smart Lean')
+      .replace(/Máximo por Dólar/gi, 'Max per Dollar')
+      .replace(/Melhor Custo-Benefício/gi, 'Best Value')
+      .replace(/Codex Grátis/gi, 'Free Codex')
+      .replace(/cobertura/gi, 'coverage')
+      .replace(/Micro-cirúrgico/gi, 'Micro-surgical')
+      .replace(/Padrão Seguro/gi, 'Safe Default')
+      .replace(/arquivos/gi, 'files')
+      .replace(/arquivo/gi, 'file')
+      .replace(/Recuou /g, 'Stepped down ')
+      .replace(/Subiu /g, 'Stepped up ')
+      .replace(/GPU livre em/gi, 'GPU idle')
+      .replace(/do tempo com/gi, 'of the time with')
+      .replace(/IA\(s\) ativa\(s\)/gi, 'active AI(s)')
+      .replace(/espaço pronto para absorver mais complexidade/gi, 'ready to absorb higher complexity')
       .replace(/Envelope dentro do teto/gi, 'Within resource budget')
       .replace(/Ponto ótimo/gi, 'Sweet spot')
       .replace(/Sondando/gi, 'Probing')
@@ -1155,8 +1175,9 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       {/* SECTION 3: Per-Provider Autonomy Ladder (Claude / Codex / Antigravity x Local Model) */}
       <section className="st-section">
         <div className="st-section-head">
-          <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Gauge size={13} /> {t('Autonomia por Provedor ×', 'Autonomy by Provider ×')} <span className="mono">{dash.active_local_model}</span>
+          <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <Gauge size={13} /> {t('Autonomia por Provedor ×', 'Autonomy by Provider ×')}{' '}
+            <span className="mono" title={dash.active_local_model}>{friendlyModelLabel(dash.active_local_model)}</span>
           </span>
           {historicalCount > 0 && (
             <button
@@ -1460,8 +1481,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               })()}
 
               {/* Breakdown Table per (Provider × Model × Level) */}
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+              <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch', maxWidth: '100%' }}>
+                <table style={{ width: '100%', minWidth: 560, borderCollapse: 'collapse', fontSize: 12 }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid var(--eq-line)', color: 'var(--eq-ink-3)', textAlign: 'left' }}>
                       <th style={{ padding: '6px 8px' }}>{t('Provedor × Modelo', 'Provider × Model')}</th>

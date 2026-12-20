@@ -1034,13 +1034,36 @@ fn looks_like_raw_prompt(s: &str) -> bool {
         || l.starts_with("recentemente fiz ")
         || l.starts_with("read docs/")
         || l.starts_with("continue ")
+        || l.starts_with('<')
+        || l.contains("<heartbeat")
+        || l.contains("<automation_id")
+        || l.contains("<system")
+        || l.contains("<context")
         || l.contains("```")
         || l.contains("**")
         || s.len() > 95
 }
 
+fn strip_inline_xml_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn clean_short_line(s: &str, max_chars: usize) -> String {
-    let flat: String = s
+    let stripped = strip_inline_xml_tags(s);
+    let flat: String = stripped
         .replace(['\r', '\n', '\t'], " ")
         .replace("**", "")
         .split_whitespace()
@@ -1111,6 +1134,26 @@ mod tests {
         let (headline, _) = deterministic_human_summary("GameEngine", &[ag], None, &[]);
         assert!(!headline.contains("Diretor Técnico"));
         assert!(headline.contains("GameEngine"));
+
+        let hb = AttentionAgentItem {
+            id: "s2".into(),
+            provider: "codex".into(),
+            project: "DIVISA".into(),
+            repo_path: Some("D:/Dev/games/Hearthbar".into()),
+            title: "<heartbeat> <automation_id>23554326-0abc</automation_id> </heartbeat>".into(),
+            state: "working".into(),
+            state_reason: "Ativo <heartbeat>agora</heartbeat>".into(),
+            state_reason_en: "Active now".into(),
+            billable_tokens: 1000,
+            obese: false,
+            dirty_files_count: 1,
+            last_active_at: Utc::now().to_rfc3339(),
+            idle_seconds: 5,
+        };
+        let (hb_head, hb_status) = deterministic_human_summary("DIVISA", &[hb], None, &[]);
+        assert!(!hb_head.contains("<heartbeat"));
+        assert!(hb_head.contains("DIVISA"));
+        assert!(!hb_status.contains("<heartbeat"));
         assert!(headline.contains("4 arquivos"));
     }
 }

@@ -1447,7 +1447,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                         }}
                       />
 
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
+                      <div className="eq-grid-2-resp" style={{ gap: 8 }}>
                         <div
                           role="button"
                           tabIndex={0}
@@ -1904,7 +1904,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     {' · '}
                     <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
                       {activeEcon.total_offers_sent} {t('ofertas', 'offers')} · {activeEcon.total_shadow_runs}{' '}
-                      {t('revisões Shadow', 'Shadow reviews')} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
+                      {tn(activeEcon.total_shadow_runs, ['revisão Shadow', 'revisões Shadow'], ['Shadow review', 'Shadow reviews'])} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
                       {t('tokens poupados', 'tokens saved')}
                     </span>
                   </span>

@@ -2166,10 +2166,34 @@ pub fn parse_magnitude_recommendations_json(
             .and_then(|r| r.get("performance"))
             .and_then(|p| p.get("samples"))
             .and_then(|s| s.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|s| s.get("estimatedTokensPerSecond"))
-            .and_then(|v| v.as_f64())
-            .filter(|n| *n > 0.0 && n.is_finite())
+            .and_then(|arr| {
+                // Prefer explicit decode/generation sample; otherwise take the lowest positive
+                // plausible rate so a high prefill burst (e.g. ~2000 tok/s) is never shown as decode speed.
+                let mut decode_tps: Option<f64> = None;
+                let mut min_tps: Option<f64> = None;
+                for s in arr {
+                    let Some(val) = s
+                        .get("estimatedTokensPerSecond")
+                        .and_then(|v| v.as_f64())
+                        .filter(|n| *n > 0.0 && *n <= 400.0 && n.is_finite())
+                    else {
+                        continue;
+                    };
+                    let tag = s
+                        .get("phase")
+                        .or_else(|| s.get("kind"))
+                        .or_else(|| s.get("label"))
+                        .or_else(|| s.get("_tag"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if tag.contains("decode") || tag.contains("gen") || tag.contains("output") {
+                        decode_tps = Some(decode_tps.map_or(val, |prev| prev.min(val)));
+                    }
+                    min_tps = Some(min_tps.map_or(val, |prev| prev.min(val)));
+                }
+                decode_tps.or(min_tps)
+            })
             .map(|n| n as f32);
         let storage_gb = model
             .get("storageBytes")
@@ -4296,6 +4320,9 @@ pub fn is_cryptic_or_generic_project_name(name: &str) -> bool {
     if trimmed.is_empty() || trimmed.chars().count() <= 2 {
         return true;
     }
+    if !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -6237,6 +6264,8 @@ mod tests {
             "Hearthbar"
         );
         assert_eq!(human_project_name("", None), "Sessões gerais");
+        assert_eq!(human_project_name("===", None), "Sessões gerais");
+        assert_eq!(human_project_name("---", None), "Sessões gerais");
         assert_eq!(
             human_project_name("x", Some(r"C:\Users\Alice\Projects\MyApp\x")),
             "MyApp (x)"
