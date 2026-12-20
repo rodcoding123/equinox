@@ -3179,7 +3179,10 @@ impl LocalEngineManager {
                 true
             };
             let mag_fast_ok = target_lane != ActiveGpuLane::Magnitude || recency_ok;
-            let compatible = if !needs_mutual_exclusion {
+            let compatible = if !needs_mutual_exclusion
+                && target_lane != ActiveGpuLane::Magnitude
+                && !r.magnitude_confirmed_resident
+            {
                 ollama_state_known
             } else {
                 r.active_lane == target_lane && ollama_state_known && mag_fast_ok
@@ -3187,16 +3190,26 @@ impl LocalEngineManager {
             if compatible {
                 let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
                 let ipc_lane_ok = match &ipc_shared {
-                    Some(lk) if needs_mutual_exclusion => lk.observed_lane == target_lane,
-                    _ => true,
-                };
-                // C12-M04: Any IPC state revision written by another process MUST force slow-path
-                // authoritative reconciliation so remove-then-readd never hits stale fast-path ownership!
-                let ipc_rev_synced = match &ipc_shared {
-                    Some(lk) if lk.observed_has_state_file => {
-                        lk.observed_state_revision == r.last_synced_ipc_revision
+                    Some(lk)
+                        if needs_mutual_exclusion
+                            || target_lane == ActiveGpuLane::Magnitude
+                            || r.magnitude_confirmed_resident =>
+                    {
+                        lk.observed_lane == target_lane
                     }
                     _ => true,
+                };
+                // C12-M04 + R14: Any IPC state revision written by another process OR deleted state file
+                // MUST force slow-path authoritative reconciliation so stale Magnitude/Ollama state never survives!
+                let ipc_rev_synced = match &ipc_shared {
+                    Some(lk) => {
+                        if lk.observed_has_state_file {
+                            lk.observed_state_revision == r.last_synced_ipc_revision
+                        } else {
+                            r.last_synced_ipc_revision == 0 && !r.magnitude_confirmed_resident
+                        }
+                    }
+                    None => true,
                 };
                 if ipc_lane_ok && ipc_rev_synced {
                     let preload_state = if let Some(ref ok) = ollama_origin_now {
@@ -3489,7 +3502,7 @@ impl LocalEngineManager {
             // so a cross-process eviction/return between locks always retries and clears stale Magnitude state.
             let confirmed_same_lane = match &ipc_shared {
                 Some(lk) => {
-                    let lane_ok = !needs_mutual_exclusion || lk.observed_lane == target_lane;
+                    let lane_ok = lk.observed_lane == target_lane;
                     let rev_ok = if had_ipc_excl {
                         lk.observed_has_state_file && lk.observed_state_revision == synced_rev
                     } else {
