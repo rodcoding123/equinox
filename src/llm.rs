@@ -3228,6 +3228,7 @@ impl LocalEngineManager {
         for _attempt in 0..8 {
             let mut w = self.residency_lock.write().await;
             let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
+            let prev_ipc_rev = w.last_synced_ipc_revision;
             if let Some(ref lk) = ipc_excl {
                 sync_residency_from_authoritative_ipc(&mut w, lk);
             }
@@ -3235,6 +3236,22 @@ impl LocalEngineManager {
                 .as_ref()
                 .map(|lk| lk.observed_lane)
                 .unwrap_or(w.active_lane);
+            // R12 (P1): Cross-process eviction or IPC revision advance invalidates any cached local
+            // Magnitude residency confirmation (bumping ownership_epoch only when it was previously true).
+            let ipc_rev_changed = w.last_synced_ipc_revision != prev_ipc_rev;
+            if (ipc_lane_before != ActiveGpuLane::Magnitude || ipc_rev_changed)
+                && (w.magnitude_confirmed_resident
+                    || w.last_magnitude_model.is_some()
+                    || w.last_magnitude_confirmed_at.is_some())
+            {
+                let was_confirmed = w.magnitude_confirmed_resident;
+                w.magnitude_confirmed_resident = false;
+                w.last_magnitude_model = None;
+                w.last_magnitude_confirmed_at = None;
+                if was_confirmed {
+                    w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                }
+            }
             let ipc_managed_pid_before = ipc_excl
                 .as_ref()
                 .and_then(|lk| lk.observed_managed_pid);
@@ -3392,9 +3409,12 @@ impl LocalEngineManager {
                     }
                     ActiveGpuLane::Magnitude | ActiveGpuLane::None => {}
                 }
+                let prev_lane = w.active_lane;
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
-                if target_lane != ActiveGpuLane::Magnitude {
+                // R12 (P1): Only clear Magnitude confirmation & bump ownership_epoch on Magnitude -> non-Magnitude
+                // transitions; never bump epoch on same-lane Ollama -> Ollama reconciliation!
+                if prev_lane == ActiveGpuLane::Magnitude && target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
                     w.magnitude_confirmed_resident = false;
                     w.last_magnitude_confirmed_at = None;
@@ -3410,9 +3430,10 @@ impl LocalEngineManager {
                         "manter inferência local",
                     )?;
                 }
+                let prev_lane = w.active_lane;
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
-                if target_lane != ActiveGpuLane::Magnitude {
+                if prev_lane == ActiveGpuLane::Magnitude && target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
                     w.magnitude_confirmed_resident = false;
                     w.last_magnitude_confirmed_at = None;

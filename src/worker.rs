@@ -2829,19 +2829,35 @@ Rules:
                         .ok()
                         .filter(|b| !b.is_empty());
                     let post_wt_sha = post_bytes_opt.as_ref().map(|b| sha256_bytes(b));
-                    // R11 (P0): Use authoritative NUL-delimited `git status --porcelain -z` (checking
-                    // BOTH old & new paths on renames/copies + workspace subdir prefix) AND cap preview at 32k chars!
+                    // R12 (P0/P1): Verify scope directly on the EXACT `post_bytes` buffer hashed into
+                    // `last_verified_patch_sha` (zero TOCTOU gap vs a separate `git status` call).
+                    // Use strict UTF-8 (fail closed on non-UTF-8), normalize `\` -> `/` ONLY on Windows,
+                    // reject quoted paths and rename/copy headers, and require symmetric `a/<p> b/<p>` in scope.
                     let all_paths_in_scope = {
                         let wt_path = Path::new(wt_str);
+                        let norm_path = |raw: &str| -> String {
+                            #[cfg(windows)]
+                            {
+                                raw.replace('\\', "/")
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                raw.to_string()
+                            }
+                        };
                         let rel_prefix = workspace_dir
                             .strip_prefix(wt_path)
                             .ok()
-                            .map(|p| p.to_string_lossy().replace('\\', "/").trim_matches('/').to_string())
+                            .map(|p| {
+                                norm_path(&p.to_string_lossy())
+                                    .trim_matches('/')
+                                    .to_string()
+                            })
                             .filter(|s| !s.is_empty());
                         let norm_touched: HashSet<String> = touched_files
                             .iter()
                             .map(|p| {
-                                let cleaned = p.replace('\\', "/").trim_start_matches("./").to_string();
+                                let cleaned = norm_path(p).trim_start_matches("./").to_string();
                                 match rel_prefix.as_deref() {
                                     Some(pref) if !cleaned.starts_with(&format!("{pref}/")) => {
                                         format!("{pref}/{cleaned}")
@@ -2850,41 +2866,50 @@ Rules:
                                 }
                             })
                             .collect();
-                        Command::new("git")
-                            .arg("-C")
-                            .arg(wt_path)
-                            .args(["status", "--porcelain", "-z", "-uall"])
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .is_some_and(|out| {
-                                let mut parts = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty());
-                                let mut saw_any = false;
-                                while let Some(entry) = parts.next() {
-                                    if entry.len() < 4 {
+                        post_bytes_opt.as_deref().is_some_and(|bytes| {
+                            let mut saw_any = false;
+                            for raw_line in bytes.split(|b| *b == b'\n') {
+                                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                                if line.starts_with(b"rename from ")
+                                    || line.starts_with(b"rename to ")
+                                    || line.starts_with(b"copy from ")
+                                    || line.starts_with(b"copy to ")
+                                {
+                                    return false;
+                                }
+                                if let Some(rest_b) = line.strip_prefix(b"diff --git ") {
+                                    let Ok(rest) = std::str::from_utf8(rest_b) else {
+                                        return false;
+                                    };
+                                    if rest.starts_with('"') || rest.contains('"') {
                                         return false;
                                     }
-                                    let xy = &entry[..2];
-                                    let p1 = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+                                    // Exact symmetric match: "a/<p> b/<p>" -> odd byte len with ' ' at midpoint.
+                                    let rb = rest.as_bytes();
+                                    if rb.len() < 5 || rb.len() % 2 == 0 {
+                                        return false;
+                                    }
+                                    let mid = rb.len() / 2;
+                                    if rb[mid] != b' ' {
+                                        return false;
+                                    }
+                                    let Some(p_left) = rest[..mid].strip_prefix("a/") else {
+                                        return false;
+                                    };
+                                    let Some(p_right) = rest[mid + 1..].strip_prefix("b/") else {
+                                        return false;
+                                    };
+                                    if p_left.is_empty() || p_left != p_right {
+                                        return false;
+                                    }
                                     saw_any = true;
-                                    if !norm_touched.contains(&p1) {
+                                    if !norm_touched.contains(p_left) {
                                         return false;
-                                    }
-                                    // Rename/Copy carries a second NUL-delimited source path — must also be in scope!
-                                    if xy.contains(&b'R') || xy.contains(&b'C') {
-                                        match parts.next() {
-                                            Some(src_b) => {
-                                                let p2 = String::from_utf8_lossy(src_b).replace('\\', "/");
-                                                if !norm_touched.contains(&p2) {
-                                                    return false;
-                                                }
-                                            }
-                                            None => return false,
-                                        }
                                     }
                                 }
-                                saw_any
-                            })
+                            }
+                            saw_any
+                        })
                     };
                     if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha && all_paths_in_scope {
                         if let Some(ref bytes) = post_bytes_opt {

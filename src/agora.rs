@@ -1,12 +1,11 @@
 use crate::config::EquinoxConfig;
-use crate::db::{Db, ReviewCard, SessionHandoff, SessionSummaryRow, WorkOrder};
+use crate::db::{Db, ReviewCard, SessionHandoff, WorkOrder};
 use crate::insights::{self, AttentionAgentItem, QuotaRadarItem};
 use crate::llm::LocalEngineManager;
 use crate::mcp_gateway;
 use crate::wiki;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +85,7 @@ pub struct ProjectPulse {
     pub last_active_label: String,
     pub raw_sig: String,
     /// Internal backend-only context for GPU summarization (omitted from HTTP JSON to keep /api/agora < 20 KB)
+    #[allow(dead_code)]
     #[serde(skip_serializing, default)]
     pub raw_context_for_gpu: String,
     pub pending_handoff: Option<SessionHandoff>,
@@ -799,126 +799,16 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
 }
 
-/// Runs ONE fast batch call on the free local GPU (`qwen3.5:9b`, `think=false`, ~2-4s total)
-/// to synthesize crisp 5-8 word Portuguese titles + 1-line human statuses for every uncached
-/// project card on `Agora`, then returns the refreshed snapshot.
+/// R12 (P1): Returns the deterministic, scrubbed `AgoraSnapshot` directly without issuing a
+/// non-atomic background Ollama probe/call that could race with and evict foreground Magnitude turns.
 pub async fn summarize_agora_with_gpu(
     db: &Db,
     cfg: &EquinoxConfig,
-    engine: &LocalEngineManager,
+    _engine: &LocalEngineManager,
 ) -> AgoraSnapshot {
     let db_c = db.clone();
     let cfg_c = cfg.clone();
-    let snap = tokio::task::spawn_blocking(move || build_agora_snapshot(&db_c, &cfg_c))
-        .await
-        .unwrap_or_else(|_| build_agora_snapshot(db, cfg));
-
-    let targets: Vec<&ProjectPulse> = snap
-        .projects
-        .iter()
-        .filter(|p| !p.summarized_by_gpu && !p.raw_context_for_gpu.trim().is_empty())
-        .take(6)
-        .collect();
-
-    if targets.is_empty() {
-        return snap;
-    }
-
-    let mut batch_prompt = String::from(
-        "Você é o assistente executivo do Equinox. Transforme o contexto técnico bruto de cada projeto abaixo em UM resumo humano calmo em português do Brasil (zero jargão, zero prompt copiado, zero inglês cru).\nResponda APENAS JSON válido usando EXATAMENTE a chave `key` fornecida para cada projeto:\n{\"projects\":{\"<key>\":{\"title\":\"título humano curto (5-9 palavras)\",\"status\":\"1 frase curta do estado atual (<= 95 chars)\"}}}\n\nProjetos:\n",
-    );
-    for p in &targets {
-        batch_prompt.push_str(&format!(
-            "\n### key={} (projeto: {})\n{}\n",
-            p.project_key,
-            p.project,
-            p.raw_context_for_gpu.chars().take(420).collect::<String>()
-        ));
-    }
-
-    let msgs = vec![
-        json!({"role": "system", "content": "Responda apenas JSON estrito em português do Brasil natural, conciso e humano."}),
-        json!({"role": "user", "content": batch_prompt}),
-    ];
-
-    // F-H01 + R11: Enforce strict loopback-only BEFORE any `/api/ps` residency probe,
-    // never evict warm Magnitude, AND never trigger a cold start!
-    let is_loopback = LocalEngineManager::is_loopback_endpoint(&cfg.local_engine.endpoint);
-    let defer_gpu = !is_loopback || engine.should_defer_background_ollama().await;
-    let aux_resident = if defer_gpu {
-        false
-    } else {
-        engine.is_model_resident(&cfg.local_engine).await
-    };
-    if let Ok(resp) = if !is_loopback || defer_gpu || !aux_resident {
-        Err(anyhow::anyhow!("skipped: local model not already resident on loopback"))
-    } else {
-        engine
-            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520)
-            .await
-    } {
-        if let Some(parsed) = parse_json(&resp.content) {
-            if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {
-                let now = Utc::now().to_rfc3339();
-                for p in &targets {
-                    // Match canonically by `project_key` first so identically named repos NEVER collide!
-                    let hit = map
-                        .get(&p.project_key)
-                        .or_else(|| {
-                            map.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&p.project_key))
-                                .map(|(_, v)| v)
-                        })
-                        .or_else(|| {
-                            // Only fall back to display name when it is unique in this batch
-                            let same_name_count = targets
-                                .iter()
-                                .filter(|other| other.project.eq_ignore_ascii_case(&p.project))
-                                .count();
-                            if same_name_count == 1 {
-                                map.get(&p.project).or_else(|| {
-                                    map.iter()
-                                        .find(|(k, _)| k.eq_ignore_ascii_case(&p.project))
-                                        .map(|(_, v)| v)
-                                })
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(obj) = hit {
-                        let title = obj
-                            .get("title")
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .unwrap_or("");
-                        let status = obj
-                            .get("status")
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if !title.is_empty() {
-                            let _ = db.upsert_session_summary(&SessionSummaryRow {
-                                cache_key: format!("proj:{}", p.project_key),
-                                source_sig: p.raw_sig.clone(),
-                                human_title: clean_short_line(title, 82),
-                                human_status: if status.is_empty() {
-                                    p.status_pt.clone()
-                                } else {
-                                    clean_short_line(status, 110)
-                                },
-                                model_used: resp.model.clone(),
-                                updated_at: now.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let db_c2 = db.clone();
-    let cfg_c2 = cfg.clone();
-    tokio::task::spawn_blocking(move || build_agora_snapshot(&db_c2, &cfg_c2))
+    tokio::task::spawn_blocking(move || build_agora_snapshot(&db_c, &cfg_c))
         .await
         .unwrap_or_else(|_| build_agora_snapshot(db, cfg))
 }
@@ -1155,16 +1045,6 @@ fn provider_label(p: &str) -> &'static str {
         "any" => "qualquer IA",
         _ => "IA",
     }
-}
-
-fn parse_json(raw: &str) -> Option<serde_json::Value> {
-    let t = raw.trim();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-        return Some(v);
-    }
-    let s = t.find('{')?;
-    let e = t.rfind('}')?;
-    serde_json::from_str::<serde_json::Value>(&t[s..=e]).ok()
 }
 
 #[cfg(test)]

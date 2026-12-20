@@ -9338,6 +9338,7 @@ impl Db {
         }
     }
 
+    #[allow(dead_code)]
     pub fn upsert_session_summary(&self, row: &SessionSummaryRow) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
