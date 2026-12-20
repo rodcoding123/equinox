@@ -1170,10 +1170,13 @@ impl LocalEngineManager {
                         let parsed_models = read_response_bytes_bounded(resp, 2 * 1024 * 1024)
                             .await
                             .ok()
-                            .and_then(|bytes| parse_openai_models_with_labels(&bytes));
-                        if let Some((models, labels)) = parsed_models {
+                            .and_then(|bytes| parse_openai_models_metadata(&bytes));
+                        if let Some((models, labels, efforts)) = parsed_models {
                             if !labels.is_empty() {
                                 crate::config::cache_magnitude_model_labels(&labels);
+                            }
+                            if !efforts.is_empty() {
+                                crate::config::cache_magnitude_model_efforts(&efforts);
                             }
                             DiscoveredBackend {
                                 name,
@@ -4168,10 +4171,13 @@ impl LocalEngineManager {
                     p["tool_choice"] = json!("auto");
                 }
             }
-            // Live Magnitude 0.3.40 models default to `reasoning_effort: "high"/"xhigh"`.
-            // Disable unbounded hidden reasoning during coding tool-calls so steps finish fast.
+            // Live Magnitude models default to `reasoning_effort: "high"/"xhigh"`, while some
+            // templates (e.g. Muse Glimmer) reject `"none"` and require `"low"`+.
+            // Pick the lowest supported effort per model so coding tool-calls finish fast.
             if is_coding_agent && LocalEngineConfig::is_magnitude_endpoint(endpoint) {
-                p["reasoning_effort"] = json!("none");
+                if let Some(effort) = crate::config::resolve_magnitude_coding_reasoning_effort(model) {
+                    p["reasoning_effort"] = json!(effort);
+                }
             }
             (url, p)
         };
@@ -4449,6 +4455,19 @@ pub fn parse_openai_models_response(bytes: &[u8]) -> Option<Vec<String>> {
 pub fn parse_openai_models_with_labels(
     bytes: &[u8],
 ) -> Option<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+    parse_openai_models_metadata(bytes).map(|(ids, labels, _)| (ids, labels))
+}
+
+/// Parses OpenAI `/models` JSON preserving optional human-friendly `name` labels AND
+/// the lowest supported `reasoning_effort` (`None` when `reasoning_effort` is absent from
+/// `supported_parameters`).
+pub fn parse_openai_models_metadata(
+    bytes: &[u8],
+) -> Option<(
+    Vec<String>,
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, Option<String>>,
+)> {
     let body: Value = serde_json::from_slice(bytes).ok()?;
     let arr = body.as_object()?.get("data")?.as_array()?;
     if arr.len() > 256 {
@@ -4456,6 +4475,7 @@ pub fn parse_openai_models_with_labels(
     }
     let mut models = Vec::with_capacity(arr.len());
     let mut labels = std::collections::BTreeMap::new();
+    let mut efforts = std::collections::BTreeMap::new();
     for item in arr {
         let obj = item.as_object()?;
         let id = obj.get("id")?.as_str()?.trim();
@@ -4465,9 +4485,36 @@ pub fn parse_openai_models_with_labels(
         if let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 160) {
             labels.insert(id.to_string(), name.to_string());
         }
+        let supports_reasoning_param = obj
+            .get("supported_parameters")
+            .and_then(|v| v.as_array())
+            .map(|params| {
+                params
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case("reasoning_effort")))
+            });
+        if supports_reasoning_param == Some(false) {
+            efforts.insert(id.to_string(), None);
+        } else if let Some(list) = obj
+            .get("reasoning")
+            .and_then(|v| v.get("supported_efforts"))
+            .and_then(|v| v.as_array())
+        {
+            let vals: Vec<String> = list
+                .iter()
+                .filter_map(|e| e.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !vals.is_empty() {
+                efforts.insert(
+                    id.to_string(),
+                    crate::config::select_min_coding_reasoning_effort(&vals),
+                );
+            }
+        }
         models.push(id.to_string());
     }
-    Some((models, labels))
+    Some((models, labels, efforts))
 }
 
 /// Fetches friendly model display labels from a loopback Magnitude `/models` endpoint (<= 1.5s timeout).
@@ -4495,11 +4542,14 @@ pub async fn fetch_magnitude_model_labels(
     let Ok(bytes) = resp.bytes().await else {
         return std::collections::BTreeMap::new();
     };
-    let labels = parse_openai_models_with_labels(&bytes)
-        .map(|(_, labels)| labels)
+    let (labels, efforts) = parse_openai_models_metadata(&bytes)
+        .map(|(_, labels, efforts)| (labels, efforts))
         .unwrap_or_default();
     if !labels.is_empty() {
         crate::config::cache_magnitude_model_labels(&labels);
+    }
+    if !efforts.is_empty() {
+        crate::config::cache_magnitude_model_efforts(&efforts);
     }
     labels
 }
@@ -5000,6 +5050,38 @@ mod tests {
         assert_eq!(parse_openai_models_response(b"{}"), None);
         assert_eq!(parse_openai_models_response(br#"{"data":["not-an-object"]}"#), None);
         assert_eq!(parse_openai_models_response(br#"{"data":[{"id":"   "}]}"#), None);
+    }
+
+    #[test]
+    fn parse_openai_models_metadata_extracts_min_reasoning_effort() {
+        let payload = br#"{
+            "object": "list",
+            "data": [
+                {
+                    "id": "qwen4-id",
+                    "name": "Qwen4 35B-A3B",
+                    "supported_parameters": ["max_tokens", "tools", "reasoning_effort"],
+                    "reasoning": { "supported_efforts": ["none", "low", "high", "xhigh"] }
+                },
+                {
+                    "id": "muse-glimmer-id",
+                    "name": "Muse Glimmer 1.5 30B",
+                    "supported_parameters": ["max_tokens", "tools", "reasoning_effort"],
+                    "reasoning": { "supported_efforts": ["low", "medium", "high", "xhigh"] }
+                },
+                {
+                    "id": "non-reasoning-id",
+                    "name": "Plain Coder",
+                    "supported_parameters": ["max_tokens", "tools"]
+                }
+            ]
+        }"#;
+        let (ids, labels, efforts) = parse_openai_models_metadata(payload).unwrap();
+        assert_eq!(ids, vec!["qwen4-id", "muse-glimmer-id", "non-reasoning-id"]);
+        assert_eq!(labels.get("muse-glimmer-id").map(String::as_str), Some("Muse Glimmer 1.5 30B"));
+        assert_eq!(efforts.get("qwen4-id").and_then(|v| v.as_deref()), Some("none"));
+        assert_eq!(efforts.get("muse-glimmer-id").and_then(|v| v.as_deref()), Some("low"));
+        assert_eq!(efforts.get("non-reasoning-id"), Some(&None));
     }
 
     #[tokio::test]

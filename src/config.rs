@@ -2024,6 +2024,73 @@ pub fn resolve_magnitude_model_label(model_id: &str) -> Option<String> {
     cache.read().ok().and_then(|r| r.get(key).cloned())
 }
 
+static MAGNITUDE_MODEL_MIN_EFFORT_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::BTreeMap<String, Option<String>>>,
+> = std::sync::OnceLock::new();
+
+/// Selects the lowest-cost supported `reasoning_effort` for coding tool-calls.
+pub fn select_min_coding_reasoning_effort(supported_efforts: &[String]) -> Option<String> {
+    if supported_efforts.is_empty() {
+        return None;
+    }
+    const PRIORITY: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
+    for target in PRIORITY {
+        if let Some(found) = supported_efforts
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty() && s.eq_ignore_ascii_case(target))
+        {
+            return Some(found.to_string());
+        }
+    }
+    supported_efforts
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Caches the lowest supported `reasoning_effort` (or `None` when unsupported) per Magnitude model ID.
+pub fn cache_magnitude_model_efforts(
+    efforts: &std::collections::BTreeMap<String, Option<String>>,
+) {
+    if efforts.is_empty() {
+        return;
+    }
+    let cache = MAGNITUDE_MODEL_MIN_EFFORT_CACHE
+        .get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()));
+    if let Ok(mut w) = cache.write() {
+        for (id, effort) in efforts {
+            let k = id.trim();
+            if !k.is_empty() && (w.len() < 256 || w.contains_key(k)) {
+                w.insert(k.to_string(), effort.clone());
+            }
+        }
+    }
+}
+
+/// Resolves the `reasoning_effort` to send to Magnitude for coding agents.
+/// Prefers cached `/inference/v1/models` metadata (`None` = omit field); falls back on cold start
+/// to `"low"` for Muse Glimmer (whose template rejects `"none"`) and `"none"` otherwise.
+pub fn resolve_magnitude_coding_reasoning_effort(model_id: &str) -> Option<String> {
+    let key = model_id.trim();
+    if !key.is_empty() {
+        if let Some(cache) = MAGNITUDE_MODEL_MIN_EFFORT_CACHE.get() {
+            if let Ok(r) = cache.read() {
+                if let Some(cached) = r.get(key) {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let lower = key.to_ascii_lowercase();
+    if lower.contains("muse-glimmer") || lower.contains("muse_glimmer") {
+        Some("low".to_string())
+    } else {
+        Some("none".to_string())
+    }
+}
+
 static MAGNITUDE_HW_ASYNC_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
@@ -6269,6 +6336,54 @@ mod tests {
         assert_eq!(
             human_project_name("x", Some(r"C:\Users\Alice\Projects\MyApp\x")),
             "MyApp (x)"
+        );
+    }
+
+    #[test]
+    fn test_magnitude_reasoning_effort_selection_and_cold_fallback() {
+        let qwen_efforts = vec!["none".into(), "low".into(), "high".into(), "xhigh".into()];
+        assert_eq!(
+            select_min_coding_reasoning_effort(&qwen_efforts).as_deref(),
+            Some("none")
+        );
+        let muse_efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+        assert_eq!(
+            select_min_coding_reasoning_effort(&muse_efforts).as_deref(),
+            Some("low")
+        );
+        let custom_efforts = vec!["xhigh".into()];
+        assert_eq!(
+            select_min_coding_reasoning_effort(&custom_efforts).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(select_min_coding_reasoning_effort(&[]), None);
+
+        // Cold-start fallback for uncached model IDs
+        let uncached_muse =
+            "hf:joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf";
+        assert_eq!(
+            resolve_magnitude_coding_reasoning_effort(uncached_muse).as_deref(),
+            Some("low")
+        );
+        let uncached_qwen =
+            "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf";
+        assert_eq!(
+            resolve_magnitude_coding_reasoning_effort(uncached_qwen).as_deref(),
+            Some("none")
+        );
+
+        // Cached metadata overrides fallback (including explicit None for non-reasoning models)
+        let mut efforts = std::collections::BTreeMap::new();
+        efforts.insert("test-muse-cached-id".to_string(), Some("low".to_string()));
+        efforts.insert("test-non-reasoning-id".to_string(), None);
+        cache_magnitude_model_efforts(&efforts);
+        assert_eq!(
+            resolve_magnitude_coding_reasoning_effort("test-muse-cached-id").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_magnitude_coding_reasoning_effort("test-non-reasoning-id"),
+            None
         );
     }
 }
