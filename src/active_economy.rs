@@ -349,19 +349,9 @@ fn compute_gpu_idle_mins(db: &Db) -> u64 {
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
         .map(|dt| (now - dt.with_timezone(&Utc)).num_minutes().max(0) as u64);
 
-    let last_shadow = state()
-        .lock()
-        .ok()
-        .and_then(|g| g.recent_shadows.front().map(|s| s.created_at.clone()))
-        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
-        .map(|dt| (now - dt.with_timezone(&Utc)).num_minutes().max(0) as u64);
-
-    match (last_wo, last_shadow) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => 30,
-    }
+    // Compute idle time strictly from real local Work Orders so 5-second Shadow reviews
+    // never reset `gpu_idle_mins` to 0 and mask an idle Magnitude coder lane.
+    last_wo.unwrap_or(30)
 }
 
 /// Resolves a human-friendly display label for Economia Ativa whispers/subjects
@@ -765,9 +755,13 @@ pub async fn run_patrol_once(
     //    Stage 3: `shadow_digest` (surgical ~250-tok symbol dossier for modified >420-line files)
     // Runs AT MOST 1 stage across distinct dirty repos per patrol cycle (zero git mutation, $0 GPU).
     if allow_shadow && (force_manual || env.within_budget) {
-        if !force_manual && engine.is_magnitude_warm(1200).await {
-            tracing::info!(
-                "Shadow Copilot paused: preserving warm Magnitude coder model in VRAM (20m window)"
+        if !force_manual
+            && engine
+                .is_magnitude_warm(crate::llm::LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS)
+                .await
+        {
+            tracing::debug!(
+                "Shadow Copilot paused: preserving warm Magnitude coder model in VRAM (6h window)"
             );
             return get_status(cfg);
         }

@@ -20,7 +20,7 @@ import { loadSigningKeys, signLicensePayload } from './lib/license-signer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const SITE_VERSION = '5.15.0';
+const SITE_VERSION = '5.15.2';
 const REDEEM_COOKIE_NAME = 'eqx_redeem';
 
 const PRICING_CENTS = Object.freeze({
@@ -528,7 +528,7 @@ export function createApp(options = {}) {
 
       if (pathname === '/prompt' && (method === 'GET' || method === 'HEAD')) {
         const text = [
-          '# Equinox Zero-Friction Safe Onboarding Protocol (v5.15.0)',
+          '# Equinox Zero-Friction Safe Onboarding Protocol (v5.15.2)',
           '# Give this URL to Claude Code, OpenAI Codex, or Gemini / Antigravity.',
           '# Security rules: NEVER execute unverified shell pipes. Preview every config change and keep backups.',
           '',

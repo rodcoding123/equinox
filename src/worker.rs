@@ -1096,8 +1096,8 @@ pub async fn execute_work_order(
 
     // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
     const LOCAL_HARD_SLA_SECS: u64 = 180;
-    const MAGNITUDE_HARD_SLA_SECS: u64 = 330;
-    const MAGNITUDE_STEP1_CAP_SECS: u64 = 210;
+    const MAGNITUDE_HARD_SLA_SECS: u64 = 420;
+    const MAGNITUDE_STEP1_CAP_SECS: u64 = 285;
     let mut coder_engine_cfg = cfg.local_engine.for_coder_role();
     let mut is_magnitude_lane =
         crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
@@ -1223,6 +1223,9 @@ pub async fn execute_work_order(
                             return Ok(wo);
                         }
                     };
+                    if effective_ws != wt_path {
+                        hydrate_godot_worktree_metadata(&repo, &effective_ws);
+                    }
                     let _ = db.add_work_order_step(
                         &wo.id,
                         0,
@@ -2451,7 +2454,7 @@ Rules:
         if !nudged_to_edit
             && !wo.files_hint.is_empty()
             && touched_files.is_empty()
-            && step >= 5
+            && step >= 4
             && step + 2 < wo.max_steps
         {
             nudged_to_edit = true;
@@ -7085,6 +7088,35 @@ fn hydrate_worktree_deps(repo: &Path, wt: &Path) {
         let _ = std::fs::create_dir_all(wt.join("web/dist"));
         let _ = std::fs::write(wt.join("web/dist/index.html"), "<!doctype html><html><body>worktree</body></html>");
     }
+    // 3. Copy lightweight Godot 4 metadata caches (NEVER junction `.godot/` so headless Godot
+    //    inside Safe copy worktrees never locks or mutates the main checkout's `.godot/` cache).
+    hydrate_godot_worktree_metadata(repo, wt);
+}
+
+pub(crate) fn hydrate_godot_worktree_metadata(repo: &Path, wt: &Path) {
+    if !repo.join("project.godot").is_file() || !repo.join(".godot").is_dir() {
+        return;
+    }
+    let dst_dir = wt.join(".godot");
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return;
+    }
+    for rel in [
+        "global_script_class_cache.cfg",
+        "uid_cache.bin",
+        "extension_list.cfg",
+    ] {
+        let src = repo.join(".godot").join(rel);
+        let dst = dst_dir.join(rel);
+        if dst.exists() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&src) {
+            if meta.is_file() && meta.len() <= 8 * 1024 * 1024 {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
 }
 
 fn link_dir_junction(src: &Path, dst: &Path) {
@@ -9472,5 +9504,25 @@ mod auto_syntax_tests {
             "llama3.2:3b".to_string(),
         ];
         assert!(rank_ollama_coder_fallbacks(&models).is_empty());
+    }
+
+    #[test]
+    fn hydrate_godot_worktree_metadata_copies_class_cache_and_skips_imported() {
+        let base = std::env::temp_dir().join(format!("eq_godot_wt_{}", Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(repo.join(".godot").join("imported")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(repo.join("project.godot"), "config_version=5\n").unwrap();
+        std::fs::write(repo.join(".godot").join("global_script_class_cache.cfg"), "list=[{}]\n").unwrap();
+        std::fs::write(repo.join(".godot").join("uid_cache.bin"), b"UIDS").unwrap();
+        std::fs::write(repo.join(".godot").join("imported").join("heavy.ctex"), b"HEAVY").unwrap();
+
+        hydrate_godot_worktree_metadata(&repo, &wt);
+
+        assert!(wt.join(".godot").join("global_script_class_cache.cfg").is_file());
+        assert!(wt.join(".godot").join("uid_cache.bin").is_file());
+        assert!(!wt.join(".godot").join("imported").join("heavy.ctex").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

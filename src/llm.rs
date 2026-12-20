@@ -958,12 +958,12 @@ impl LocalEngineManager {
         // 36.8 GB MoE cold-load + first prefill never hit the 210s step-1 cap prematurely.
         // Callers with tighter budgets still enforce stricter `tokio::time::timeout`.
         let client = Client::builder()
-            .timeout(Duration::from_secs(230))
+            .timeout(Duration::from_secs(310))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(230))
+            .timeout(Duration::from_secs(310))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -1034,12 +1034,17 @@ impl LocalEngineManager {
             .unwrap_or(false)
     }
 
+    /// Keep loaded Magnitude MoE weights warm for 6h so 5-second background Ollama helpers
+    /// never evict a 20.5 GB model and trigger another ~215s cold load.
+    pub const MAGNITUDE_WARM_WINDOW_SECS: u64 = 21_600;
+
     /// Returns true when a local Work Order is queued/running OR Magnitude holds a warm
-    /// coder model in VRAM (20-min window) so optional background Ollama helpers
+    /// coder model in VRAM (6h window) so optional background Ollama helpers
     /// (Agora summaries, Ombro, Kaizen distiller, LLM Wiki, Auto-Mem) NEVER trigger WDDM
     /// VRAM eviction (`magnitude models stop`) on <=16 GB GPUs!
     pub async fn should_defer_background_ollama(&self) -> bool {
-        !crate::worker::queue_is_empty() || self.is_magnitude_warm(1200).await
+        !crate::worker::queue_is_empty()
+            || self.is_magnitude_warm(Self::MAGNITUDE_WARM_WINDOW_SECS).await
     }
 
     /// Returns true ONLY when `endpoint` strictly targets a loopback host (`127.x.x.x`, `::1`, or `localhost`),
@@ -8604,6 +8609,12 @@ mod tests {
             st.last_used = Some(Instant::now() - Duration::from_secs(1205));
         }
         assert!(!mgr.is_magnitude_warm(1200).await);
+        assert!(mgr.should_defer_background_ollama().await, "6h warm window keeps Magnitude resident past 20m");
+
+        {
+            let mut st = mgr.inner.write().await;
+            st.last_used = Some(Instant::now() - Duration::from_secs(LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS + 5));
+        }
         assert!(!mgr.should_defer_background_ollama().await);
     }
 }
