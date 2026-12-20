@@ -113,6 +113,15 @@ function parseUnifiedDiff(raw: string): DiffFileSection[] {
       if (!ln.trim()) continue;
       ensureSection('changes');
     }
+    if (ln.startsWith('GIT binary patch') || ln.startsWith('Binary files ')) {
+      if (!current!.lines.some((l) => l.text.startsWith('Binary file changed'))) {
+        current!.lines.push({ kind: 'meta', text: 'Binary file changed — preview omitted' });
+      }
+      continue;
+    }
+    if (current!.lines.some((l) => l.text.startsWith('Binary file changed'))) {
+      continue;
+    }
     if (
       ln.startsWith('index ') ||
       ln.startsWith('--- ') ||
@@ -191,11 +200,14 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   >({});
   const [fullDiffLoadingId, setFullDiffLoadingId] = useState<string | null>(null);
   const [runsDiag, setRunsDiag] = useState<WorkOrdersDiagnosticsSummary | null>(null);
+  const [runBucketFilter, setRunBucketFilter] = useState<string | null>(null);
+  const [runSearch, setRunSearch] = useState('');
   const [activeEcon, setActiveEcon] = useState<ActiveEconomyStatus | null>(() => getCached('active_economy'));
   const [requestingWork, setRequestingWork] = useState(false);
   const [woDetailById, setWoDetailById] = useState<
-    Record<string, { steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics }>
+    Record<string, { steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics; error?: string }>
   >({});
+  const woDetailSeqRef = useRef<Record<string, number>>({});
   const [woDetailLoadingId, setWoDetailLoadingId] = useState<string | null>(null);
 
   // M12-07: Live-derived WorkOrder + per-work-order pending map (switching A -> B -> A never loses A's lock!)
@@ -215,17 +227,34 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     setShowAllDiff(false);
     if (!selectedWoId) return;
     let cancelled = false;
+    const seq = (woDetailSeqRef.current[selectedWoId] ?? 0) + 1;
+    woDetailSeqRef.current[selectedWoId] = seq;
     setWoDetailLoadingId(selectedWoId);
     api
       .workOrderGet(selectedWoId)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || woDetailSeqRef.current[selectedWoId] !== seq) return;
+        if (res.work_order) {
+          setWorkOrders((prev) =>
+            prev.map((w) => (w.id === res.work_order.id ? res.work_order : w))
+          );
+        }
         setWoDetailById((prev) => ({
           ...prev,
           [selectedWoId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
         }));
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (cancelled || woDetailSeqRef.current[selectedWoId] !== seq) return;
+        setWoDetailById((prev) => ({
+          ...prev,
+          [selectedWoId]: {
+            steps: prev[selectedWoId]?.steps ?? [],
+            diagnostics: prev[selectedWoId]?.diagnostics,
+            error: err instanceof Error ? err.message : 'Failed to load run details',
+          },
+        }));
+      })
       .finally(() => {
         if (!cancelled) setWoDetailLoadingId((cur) => (cur === selectedWoId ? null : cur));
       });
@@ -377,10 +406,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     if (requestingWork) return;
     setRequestingWork(true);
     try {
-      const res = await api.activeEconomyTrigger(true);
+      const res = await api.activeEconomyTrigger(false);
       onToast(
-        res?.message ||
-          t('Pedido de trabalho enviado às IAs ativas.', 'Work request sent to active AIs.')
+        res?.code === 'active_economy_shadow_triggered'
+          ? t('Economia Ativa disparada com Shadow Copilot.', 'Active Economy triggered with Shadow Copilot.')
+          : t('Pedido de trabalho enviado às IAs ativas.', 'Work request sent to active AIs.')
       );
       window.setTimeout(() => refreshWorkOrders(true, Math.max(30, workOrders.length || 30)), 1200);
     } catch (err) {
@@ -504,15 +534,21 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         if (subRef.current === 'runs' || curSelId) {
           refreshWorkOrders(true, 30);
         }
-        // M13-08: Directly refresh selected work order even if it sits on page 2+ (outside top 30)
+        // M13-08 + R8: Atomically refresh selected work order, steps, AND diagnostics with version guard
         if (curSelId) {
+          const seq = (woDetailSeqRef.current[curSelId] ?? 0) + 1;
+          woDetailSeqRef.current[curSelId] = seq;
           api
             .workOrderGet(curSelId)
             .then((res) => {
-              if (!res?.work_order) return;
+              if (!res?.work_order || woDetailSeqRef.current[curSelId] !== seq) return;
               setWorkOrders((prev) =>
                 prev.map((w) => (w.id === res.work_order.id ? res.work_order : w))
               );
+              setWoDetailById((prev) => ({
+                ...prev,
+                [curSelId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
+              }));
             })
             .catch(() => {});
         }
@@ -1885,15 +1921,65 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 )}
               </span>
               <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
-              {runsDiag.failure_buckets.slice(0, 4).map((b) => (
-                <span key={b.bucket} className="eq-pill amber" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
-                  {isEn ? b.label_en : b.label_pt} ({b.count})
-                </span>
-              ))}
+              {runsDiag.failure_buckets.slice(0, 4).map((b) => {
+                const active = runBucketFilter === b.bucket;
+                return (
+                  <button
+                    key={b.bucket}
+                    type="button"
+                    className={`eq-pill ${active ? 'red' : 'amber'}`}
+                    style={{
+                      fontSize: 11,
+                      fontVariantNumeric: 'tabular-nums',
+                      cursor: 'pointer',
+                      border: active ? '1px solid currentColor' : '1px solid transparent',
+                    }}
+                    aria-pressed={active}
+                    onClick={() => setRunBucketFilter(active ? null : b.bucket)}
+                  >
+                    {isEn ? b.label_en : b.label_pt} ({b.count})
+                  </button>
+                );
+              })}
+              {runBucketFilter && (
+                <button
+                  type="button"
+                  className="eq-btn ghost sm"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() => setRunBucketFilter(null)}
+                >
+                  {t('Limpar', 'Clear')}
+                </button>
+              )}
+              <input
+                type="search"
+                className="eq-input"
+                value={runSearch}
+                onChange={(e) => setRunSearch(e.target.value)}
+                placeholder={t('Filtrar execuções…', 'Filter runs…')}
+                aria-label={t('Filtrar execuções', 'Filter runs')}
+                style={{
+                  marginLeft: 'auto',
+                  maxWidth: 190,
+                  height: 28,
+                  fontSize: 12,
+                  padding: '2px 10px',
+                }}
+              />
             </div>
           )}
           {activeEcon && (
             <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  disabled={requestingWork}
+                  onClick={handleRequestWorkNow}
+                >
+                  {requestingWork ? t('Solicitando…', 'Requesting…') : t('Pedir trabalho', 'Request work')}
+                </button>
+              </div>
               <details
                 className="eq-more"
                 open={activeEcon.active_offers.length > 0 || activeEcon.recent_shadows.length > 0}
@@ -1923,18 +2009,6 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       {t('tokens poupados', 'tokens saved')}
                     </span>
                   </span>
-                  <button
-                    type="button"
-                    className="eq-btn soft sm"
-                    disabled={requestingWork}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleRequestWorkNow();
-                    }}
-                  >
-                    {requestingWork ? t('Solicitando…', 'Requesting…') : t('Pedir trabalho', 'Request work')}
-                  </button>
                 </summary>
                 <div className="eq-more-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {activeEcon.active_offers.length > 0 && (
@@ -1998,11 +2072,40 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               </details>
             </div>
           )}
-          {workOrders.length === 0 ? (
-            <div className="eq-empty">{t('Nenhuma execução registrada ainda.', 'No runs recorded yet.')}</div>
+          {(() => {
+            const q = runSearch.trim().toLowerCase();
+            const bucketIds = runBucketFilter
+              ? new Set(
+                  runsDiag?.failure_buckets.find((b) => b.bucket === runBucketFilter)?.sample_ids ?? []
+                )
+              : null;
+            const visibleWorkOrders = workOrders.filter((wo) => {
+              if (bucketIds && wo.status !== 'failed') return false;
+              if (runBucketFilter === 'sla_timeout') {
+                const e = (wo.error || '').toLowerCase();
+                if (!e.includes('sla') && !e.includes('tempo limite') && !e.includes('timeout')) return false;
+              } else if (runBucketFilter === 'verify_failed') {
+                if (wo.verify_passed !== false) return false;
+              } else if (runBucketFilter === 'wddm_vram_guard') {
+                const e = (wo.error || '').toLowerCase();
+                if (!e.includes('wddm') && !e.includes('vram')) return false;
+              } else if (runBucketFilter === 'no_edits') {
+                const e = (wo.error || '').toLowerCase();
+                if (!e.includes('git_diff vazio') && !e.includes('sem alterar')) return false;
+              } else if (runBucketFilter && bucketIds && bucketIds.size > 0 && !bucketIds.has(wo.id)) {
+                return false;
+              }
+              if (q) {
+                const hay = `${runDisplayTitle(wo)} ${wo.local_model_label || ''} ${wo.local_model || ''} ${wo.error || ''} ${wo.status}`.toLowerCase();
+                if (!hay.includes(q)) return false;
+              }
+              return true;
+            });
+            return visibleWorkOrders.length === 0 ? (
+            <div className="eq-empty">{t('Nenhuma execução corresponde ao filtro.', 'No runs match this filter.')}</div>
           ) : (
             <>
-              {workOrders.map((wo) => {
+              {visibleWorkOrders.map((wo) => {
                 const verdict = runVerdict(wo, locale);
                 const lane = runLaneLabel(wo, locale);
                 const failReason = summarizeRunFailure(wo, locale);
@@ -2083,7 +2186,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 </div>
               )}
             </>
-          )}
+          );
+          })()}
         </div>
       )}
 
@@ -3918,10 +4022,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           onClick={async () => {
                             setBusy('ae_trigger');
                             try {
-                              const r = await api.activeEconomyTrigger(true);
+                              const r = await api.activeEconomyTrigger(false);
                               onToast(
-                                r.message ||
-                                  t('Pedindo trabalho às IAs ativas…', 'Requesting work from active AIs…')
+                                r.code === 'active_economy_shadow_triggered'
+                                  ? t('Economia Ativa disparada com Shadow Copilot.', 'Active Economy triggered with Shadow Copilot.')
+                                  : t('Pedindo trabalho às IAs ativas…', 'Requesting work from active AIs…')
                               );
                               await loadTopology(true);
                             } catch (err) {

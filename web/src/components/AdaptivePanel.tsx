@@ -405,7 +405,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
         <div className="st-strip-cell">
           <div className="st-cell-top">
             <span className="st-cell-name">{t('Folga & GPU Ociosa', 'Headroom & Idle GPU')}</span>
-            <span className={`eq-pill ${env.within_budget ? 'green' : 'amber'}`}>
+            <span className={`eq-pill ${env.within_budget ? 'green' : 'amber'}`} style={{ whiteSpace: 'nowrap' }}>
               {env.within_budget ? t('Dentro do teto', 'Within budget') : t('Pausado', 'Paused')}
             </span>
           </div>
@@ -1036,9 +1036,13 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                 ok: env.cpu_load_pct <= dash.budget.max_cpu_pct,
               },
               {
-                label: t('GPU Externa', 'External GPU'),
+                label: env.local_queue_busy
+                  ? t('GPU Local (ativa)', 'Local GPU (working)')
+                  : t('GPU Externa', 'External GPU'),
                 val: env.gpu_util_pct != null ? `${env.gpu_util_pct}%` : '—',
-                cap: `${t('teto', 'cap')} ≤ ${dash.budget.max_gpu_util_pct}%`,
+                cap: env.local_queue_busy
+                  ? t('em uso pelo Equinox', 'used by Equinox')
+                  : `${t('teto', 'cap')} ≤ ${dash.budget.max_gpu_util_pct}%`,
                 pct: env.gpu_util_pct ?? 0,
                 ok: env.local_queue_busy || (env.gpu_util_pct ?? 0) <= dash.budget.max_gpu_util_pct,
               },

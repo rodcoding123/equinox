@@ -15,7 +15,14 @@ function detectInitialLocale(): Locale {
   return nav.startsWith('pt') ? 'pt' : 'en';
 }
 
+function syncDocumentLang(loc: Locale): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = loc === 'en' ? 'en' : 'pt-BR';
+  }
+}
+
 let currentLocale: Locale = detectInitialLocale();
+syncDocumentLang(currentLocale);
 const listeners = new Set<(l: Locale) => void>();
 
 export function getLocale(): Locale {
@@ -24,6 +31,7 @@ export function getLocale(): Locale {
 
 export function setLocale(next: Locale): void {
   currentLocale = next;
+  syncDocumentLang(next);
   try {
     localStorage.setItem(STORAGE_KEY, next);
   } catch {

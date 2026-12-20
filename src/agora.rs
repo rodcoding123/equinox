@@ -841,12 +841,21 @@ pub async fn summarize_agora_with_gpu(
         json!({"role": "user", "content": batch_prompt}),
     ];
 
-    // F-H01: Background Agora session digest MUST remain strictly loopback-only AND never evict warm Magnitude!
+    // F-H01: Background Agora session digest MUST remain strictly loopback-only, fast (<= 3.5s),
+    // AND never evict warm Magnitude!
     let defer_gpu = engine.should_defer_background_ollama().await;
     if let Ok(resp) = if defer_gpu {
         Err(anyhow::anyhow!("deferred for warm Magnitude"))
     } else {
-        engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520).await
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(3500),
+            engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("agora summarize timeout")),
+        }
     } {
         if let Some(parsed) = parse_json(&resp.content) {
             if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {

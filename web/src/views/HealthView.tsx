@@ -295,24 +295,25 @@ export function HealthView({
     const gen = ++loadGenRef.current;
     if (healthMode === 'quality') {
       const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
-      if (cachedB) setBench(cachedB);
+      setBench(cachedB ?? null);
       const [b, d, f] = await Promise.all([
         fetchCached(`benchmarks:${days}`, () => api.benchmarks(days), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
       ]);
       if (loadGenRef.current !== gen) return;
-      if (b) setBench(b);
+      setBench(b ?? cachedB ?? null);
       if (d) setDiet(d);
       if (f) setFilterStats(f);
     } else if (healthMode === 'costs') {
       const cachedE = getCached<EconomicsReport>(`economics:${days}`);
-      if (cachedE) setEconomics(cachedE);
+      setEconomics(cachedE ?? null);
       const [e, a] = await Promise.all([
         fetchCached(`economics:${days}`, () => api.economics(days), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('adaptive', () => api.adaptiveDashboard(), { maxAgeMs: 45_000, force }).catch(() => null),
       ]);
       if (loadGenRef.current !== gen) return;
+      setEconomics(e ?? cachedE ?? null);
       if (e) setEconomics(e);
       if (a) setAdaptive(a);
     } else if (healthMode === 'limits') {
@@ -621,7 +622,7 @@ export function HealthView({
           <p className="st-sub">
             {t(
               'O trabalho está bom, quanto custa e quão perto você está dos limites.',
-              'Is the work good, what does it cost, and how close are you to your limits.'
+              'Is the work good, what does it cost, and how close are you to your limits?'
             )}
           </p>
         </div>
@@ -853,8 +854,8 @@ export function HealthView({
                     <div className="st-row-sub">
                       {gateway && gateway.total_servers > 0
                         ? t(
-                            `Suas IAs carregam ${gateway.total_servers} ferramentas em cada conversa. Carregar sob demanda barateia cada mensagem.`,
-                            `Your AIs carry ${gateway.total_servers} tools into every conversation. Loading them on demand makes each message cheaper.`
+                            `Suas IAs carregam ${gateway.total_servers} ${gateway.total_servers === 1 ? 'servidor' : 'servidores'} em cada conversa. Carregar sob demanda barateia cada mensagem.`,
+                            `Your AIs carry ${gateway.total_servers} ${gateway.total_servers === 1 ? 'server' : 'servers'} into every conversation. Loading them on demand makes each message cheaper.`
                           )
                         : t(
                             'Carrega ferramentas sob demanda para deixar cada mensagem mais barata.',
@@ -871,19 +872,19 @@ export function HealthView({
                 </div>
               </div>
 
-              <div
-                className="st-row clickable"
-                role="button"
-                tabIndex={0}
-                onClick={() => setDrawer('filter')}
-                onKeyDown={(e) => {
-                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                    e.preventDefault();
-                    setDrawer('filter');
-                  }
-                }}
-              >
-                <div className="st-row-left">
+              <div className="st-row">
+                <div
+                  className="st-row-left clickable"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setDrawer('filter')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDrawer('filter');
+                    }
+                  }}
+                >
                   <div className="st-row-icon">
                     <Terminal size={15} aria-hidden="true" />
                   </div>
@@ -897,7 +898,7 @@ export function HealthView({
                     </div>
                   </div>
                 </div>
-                <div className="st-row-right" onClick={(e) => e.stopPropagation()}>
+                <div className="st-row-right">
                   <button
                     type="button"
                     role="switch"
@@ -907,7 +908,14 @@ export function HealthView({
                     onClick={() => filterStats && handleToggleFilter(!filterStats.cli_filter_enabled)}
                     aria-label={t('Alternar terminal mais enxuto', 'Toggle quieter terminal output')}
                   />
-                  <ChevronRight size={15} color="var(--eq-ink-4)" aria-hidden="true" onClick={() => setDrawer('filter')} />
+                  <button
+                    type="button"
+                    className="st-icon-btn"
+                    aria-label={t('Abrir terminal mais enxuto', 'Open quieter terminal output')}
+                    onClick={() => setDrawer('filter')}
+                  >
+                    <ChevronRight size={15} color="var(--eq-ink-4)" aria-hidden="true" />
+                  </button>
                 </div>
               </div>
             </div>

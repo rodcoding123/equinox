@@ -1097,6 +1097,12 @@ export function summarizeRunFailure(wo: WorkOrder, locale: Locale): string | nul
   if (low.includes('ram livre')) {
     return t('Proteção de RAM bloqueou o carregamento', 'RAM guard blocked cold load');
   }
+  if (low.includes('model unloaded') || low.includes('http 409')) {
+    return t('Modelo local descarregado durante a execução', 'Local model was unloaded mid-run');
+  }
+  if (low.includes('wddm vram guard') || low.includes('vram guard')) {
+    return t('Proteção de VRAM bloqueou o carregamento', 'VRAM guard blocked model load');
+  }
   if (low.includes('not found') || low.includes('não encontrado')) {
     return t('Ferramenta ou CLI ausente', 'Missing tool or CLI');
   }
@@ -1106,15 +1112,32 @@ export function summarizeRunFailure(wo: WorkOrder, locale: Locale): string | nul
   if (!err) {
     return t('Encerrou sem concluir a especificação', 'Stopped before finishing spec');
   }
-  const oneLine = err.replace(/\s+/g, ' ');
-  return oneLine.length > 88 ? `${oneLine.slice(0, 85)}…` : oneLine;
+  const stripped = err
+    .replace(/\\\\\?\\/g, '')
+    .replace(/\{[^{}]*"error"\s*:\s*\{[\s\S]*\}\s*\}/g, (m) => {
+      try {
+        const parsed = JSON.parse(m);
+        return parsed?.error?.message || m;
+      } catch {
+        return m;
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped.length > 88 ? `${stripped.slice(0, 85)}…` : stripped;
 }
 
 /**
  * Generates a readable title for Runs rows when historical/legacy entries stored "Offloaded Task".
  */
 export function runDisplayTitle(wo: Pick<WorkOrder, 'title' | 'files_hint' | 'spec'>): string {
-  const raw = (wo.title || '').trim();
+  const sanitize = (s: string) =>
+    s
+      .replace(/\\\\\?\\/g, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .trim();
+  const raw = sanitize(wo.title || '');
   if (raw && raw.toLowerCase() !== 'offloaded task') {
     return raw;
   }

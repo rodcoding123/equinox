@@ -651,11 +651,19 @@ export function NowView({
     }
   }
 
+  const askSeqRef = useRef(0);
   async function openAskModal() {
     setAskOpen(true);
+    const seq = ++askSeqRef.current;
     try {
       const r = await api.chatList();
-      setChatMsgs(r.messages);
+      if (seq !== askSeqRef.current) return;
+      setChatMsgs((prev) => {
+        const map = new Map<number, typeof prev[number]>();
+        for (const m of r.messages) map.set(m.id, m);
+        for (const m of prev) if (!map.has(m.id)) map.set(m.id, m);
+        return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+      });
     } catch {
       // ignore
     }
@@ -663,12 +671,19 @@ export function NowView({
 
   async function handleAsk(e: React.FormEvent) {
     e.preventDefault();
-    if (!askPrompt.trim()) return;
+    const submitted = askPrompt.trim();
+    if (!submitted) return;
     setAsking(true);
     try {
-      const res = await api.chatSend({ mode: askMode, prompt: askPrompt.trim() });
-      setChatMsgs((prev) => [...prev, res.user_message, res.assistant_message]);
-      setAskPrompt('');
+      const res = await api.chatSend({ mode: askMode, prompt: submitted });
+      setChatMsgs((prev) => {
+        const ids = new Set(prev.map((m) => m.id));
+        const next = [...prev];
+        if (!ids.has(res.user_message.id)) next.push(res.user_message);
+        if (!ids.has(res.assistant_message.id)) next.push(res.assistant_message);
+        return next;
+      });
+      setAskPrompt((cur) => (cur.trim() === submitted ? '' : cur));
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao enviar pedido.', 'Could not send prompt.'));
@@ -1295,9 +1310,20 @@ export function NowView({
                     {hp.connected ? (
                       <>
                         <PhaseDisc pct={pct} connected={true} estimated={isEstimated} />
-                        {pct != null && pct >= 80 && !isEstimated && (
-                          <span className="mono" style={{ fontSize: 11, color: pct >= 100 ? 'var(--eq-fail)' : 'var(--eq-need)' }}>
-                            {pct}%
+                        {pct != null && (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              color:
+                                pct >= 100
+                                  ? 'var(--eq-fail)'
+                                  : pct >= 80
+                                    ? 'var(--eq-need)'
+                                    : 'var(--eq-ink-3)',
+                            }}
+                          >
+                            {isEstimated ? `~${pct}%` : `${pct}%`}
                           </span>
                         )}
                       </>
@@ -1355,6 +1381,7 @@ export function NowView({
                   className={`eq-matrix-row ${hasUrgent ? 'is-attention' : ''} ${isLinked ? 'is-linked' : ''}`}
                   onClick={() => openProjectDrawer(p, 'summary')}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       openProjectDrawer(p, 'summary');

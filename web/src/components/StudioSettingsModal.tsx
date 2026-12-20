@@ -81,6 +81,8 @@ export function StudioSettingsModal({
   const [newRuleContent, setNewRuleContent] = useState('');
 
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
   const memSeqRef = useRef(0);
 
   // P0/P1 + M-11 + M-07 Magnitude & Dual-Lane inline settings state (supports ALL backends, inherited routing, remote opt-in & dirty-draft guard)
@@ -426,7 +428,18 @@ export function StudioSettingsModal({
     } else if (tab === 'rules') {
       api.rulesList().then((r) => setRules(r.rules)).catch(() => {});
     } else if (tab === 'remote') {
-      api.remoteStatus().then(setRemote).catch(() => {});
+      setRemoteLoading(true);
+      setRemoteError(null);
+      api
+        .remoteStatus()
+        .then((res) => {
+          setRemote(res);
+          setRemoteError(null);
+        })
+        .catch((err) => {
+          setRemoteError(err instanceof Error ? err.message : t('Falha ao carregar acesso remoto.', 'Failed to load phone access.'));
+        })
+        .finally(() => setRemoteLoading(false));
     }
   }, [tab, memQuery]);
 
@@ -567,12 +580,19 @@ equinox filter -- git status`
                     </div>
                   </div>
                   <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(setup?.enforce_hooks)}
                     className={`eq-switch ${setup?.enforce_hooks ? 'on' : ''}`}
                     aria-label={t('Roteamento automático', 'Automatic routing')}
                     onClick={async () => {
-                      const r = await api.setupHooks(!(setup?.enforce_hooks ?? true));
-                      onToast(r.message);
-                      onRefresh();
+                      try {
+                        const r = await api.setupHooks(!(setup?.enforce_hooks ?? true));
+                        onToast(r.message);
+                        onRefresh();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar roteamento.', 'Failed to update routing.'));
+                      }
                     }}
                   />
                 </div>
@@ -648,17 +668,24 @@ equinox filter -- git status`
                     </div>
                   </div>
                   <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(setup?.autostart_enabled)}
                     className={`eq-switch ${setup?.autostart_enabled ? 'on' : ''}`}
                     aria-label={t('Iniciar com o sistema', 'Start at login')}
                     onClick={async () => {
-                      const next = !(setup?.autostart_enabled ?? false);
-                      await api.setupAutostart(next);
-                      onToast(
-                        next
-                          ? t('Início automático ativado.', 'Start at login enabled.')
-                          : t('Início automático desativado.', 'Start at login disabled.')
-                      );
-                      onRefresh();
+                      try {
+                        const next = !(setup?.autostart_enabled ?? false);
+                        await api.setupAutostart(next);
+                        onToast(
+                          next
+                            ? t('Início automático ativado.', 'Start at login enabled.')
+                            : t('Início automático desativado.', 'Start at login disabled.')
+                        );
+                        onRefresh();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar início automático.', 'Failed to update login start.'));
+                      }
                     }}
                   />
                 </div>
@@ -1159,15 +1186,29 @@ equinox filter -- git status`
               </form>
 
               <div className="st-panel">
-                {rules.map((r) => (
+                {rules.length === 0 ? (
+                  <div className="eq-empty" style={{ padding: 20 }}>
+                    {t(
+                      'Nenhuma regra personalizada ainda. Use Adicionar acima para escrever uma regra sincronizada com Claude, Codex e Antigravity.',
+                      'No custom rules yet. Click Add above to write a rule synced to Claude, Codex, and Antigravity.'
+                    )}
+                  </div>
+                ) : rules.map((r) => (
                   <div key={r.id} className="st-row">
                     <div className="st-row-left">
                       <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(r.enabled)}
                         className={`eq-switch ${r.enabled ? 'on' : ''}`}
                         aria-label={r.title}
                         onClick={async () => {
-                          await api.ruleToggle(r.id, !r.enabled);
-                          api.rulesList().then((res) => setRules(res.rules)).catch(() => {});
+                          try {
+                            await api.ruleToggle(r.id, !r.enabled);
+                            api.rulesList().then((res) => setRules(res.rules)).catch(() => {});
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : t('Erro ao alternar regra.', 'Failed to toggle rule.'));
+                          }
                         }}
                       />
                       <div>
@@ -1176,11 +1217,16 @@ equinox filter -- git status`
                       </div>
                     </div>
                     <button
+                      type="button"
                       className="st-icon-btn"
                       aria-label={t('Remover regra', 'Delete rule')}
                       onClick={async () => {
-                        await api.ruleDelete(r.id);
-                        setRules((prev) => prev.filter((x) => x.id !== r.id));
+                        try {
+                          await api.ruleDelete(r.id);
+                          setRules((prev) => prev.filter((x) => x.id !== r.id));
+                        } catch (err) {
+                          onToast(err instanceof Error ? err.message : t('Erro ao remover regra.', 'Failed to delete rule.'));
+                        }
                       }}
                     >
                       <Trash2 size={13} />
@@ -1206,19 +1252,41 @@ equinox filter -- git status`
                     </div>
                   </div>
                   <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(remote?.enabled)}
+                    disabled={remoteLoading || busy === 'remote_toggle'}
                     className={`eq-switch ${remote?.enabled ? 'on' : ''}`}
                     aria-label={t('Ativar acesso pelo celular', 'Toggle phone access')}
                     onClick={async () => {
-                      const next = await api.remoteConfig({ enabled: !(remote?.enabled ?? false) });
-                      setRemote(next);
-                      onToast(
-                        next.enabled
-                          ? t('Acesso pelo celular ativado.', 'Phone access turned on.')
-                          : t('Acesso pelo celular desligado.', 'Phone access turned off.')
-                      );
+                      setBusy('remote_toggle');
+                      try {
+                        const next = await api.remoteConfig({ enabled: !(remote?.enabled ?? false) });
+                        setRemote(next);
+                        setRemoteError(null);
+                        onToast(
+                          next.enabled
+                            ? t('Acesso pelo celular ativado.', 'Phone access turned on.')
+                            : t('Acesso pelo celular desligado.', 'Phone access turned off.')
+                        );
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar acesso remoto.', 'Failed to update phone access.'));
+                      } finally {
+                        setBusy(null);
+                      }
                     }}
                   />
                 </div>
+                {remoteLoading && (
+                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                    {t('Carregando status…', 'Loading status…')}
+                  </div>
+                )}
+                {remoteError && (
+                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--eq-red)' }}>
+                    {remoteError}
+                  </div>
+                )}
                 <div className="st-row">
                   <div>
                     <div className="st-row-title">{t('Alertas no sistema', 'Desktop notifications')}</div>
@@ -1230,13 +1298,24 @@ equinox filter -- git status`
                     </div>
                   </div>
                   <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(remote?.ombro_notifications)}
+                    disabled={remoteLoading || busy === 'ombro_toggle'}
                     className={`eq-switch ${remote?.ombro_notifications ? 'on' : ''}`}
                     aria-label={t('Alertas no sistema', 'Toggle desktop alerts')}
                     onClick={async () => {
-                      const next = await api.remoteConfig({
-                        ombro_notifications: !(remote?.ombro_notifications ?? true),
-                      });
-                      setRemote(next);
+                      setBusy('ombro_toggle');
+                      try {
+                        const next = await api.remoteConfig({
+                          ombro_notifications: !(remote?.ombro_notifications ?? true),
+                        });
+                        setRemote(next);
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar alertas.', 'Failed to update alerts.'));
+                      } finally {
+                        setBusy(null);
+                      }
                     }}
                   />
                 </div>

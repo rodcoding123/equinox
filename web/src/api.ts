@@ -3096,8 +3096,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  activeEconomyTrigger: (run_shadow = true) =>
-    req<{ ok: boolean; message: string }>('/api/active-economy/trigger', {
+  activeEconomyTrigger: (run_shadow = false) =>
+    req<{ ok: boolean; code?: string; run_shadow?: boolean; message: string }>('/api/active-economy/trigger', {
       method: 'POST',
       body: JSON.stringify({ run_shadow }),
     }),

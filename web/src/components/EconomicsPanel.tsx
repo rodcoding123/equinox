@@ -242,10 +242,13 @@ export function EconomicsPanel({
         </div>
 
         <div className="st-strip-cell">
-          <div className="st-cell-top">
+          <div className="st-cell-top" style={{ gap: 8 }}>
             <span className="st-cell-name">{t('Economia Equinox', 'Equinox savings')}</span>
             {report.savings.direct_equinox_saved_usd > 0.05 && (
-              <span className="eq-pill green">{t('grátis', 'free')}</span>
+              <>
+                {' '}
+                <span className="eq-pill green">{t('grátis', 'free')}</span>
+              </>
             )}
           </div>
           <div className="st-hero-num" style={{ fontSize: 23 }}>
@@ -531,7 +534,7 @@ export function EconomicsPanel({
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <span className="st-row-title">{projLabel}</span>
                           <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                            {pr.tasks_count} {t('tarefas', 'tasks')} · {money(pr.cost_per_task_usd, 2)}{t('/tarefa', '/task')}
+                            {pr.tasks_count} {t(pr.tasks_count === 1 ? 'tarefa' : 'tarefas', pr.tasks_count === 1 ? 'task' : 'tasks')} · {money(pr.cost_per_task_usd, 2)}{t('/tarefa', '/task')}
                           </span>
                           {pr.local_savings_usd > 0.05 && (
                             <span className="eq-pill green">

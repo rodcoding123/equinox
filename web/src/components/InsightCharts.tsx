@@ -201,18 +201,23 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
             const radius = 6.5 + Math.sqrt(pt.tasks_count / maxTasks) * 9.5;
             const color = providerColor(pt.provider, pt.kind);
             const isHovered = hoverIdx === i;
-            const shortLabel = pt.label.includes('Antigravity')
-              ? 'Gemini'
-              : pt.label.length > 16
-                ? `${pt.label.slice(0, 15)}…`
-                : pt.label;
-            const lx = cx > padL + plotW * 0.78 ? cx + radius : cx;
-            let ly = cy < padT + 26 ? cy + radius + 13 : cy - radius - 5;
+            const shortLabel = pt.label.includes('Antigravity') || pt.id === 'peer:gemini'
+              ? 'Antigravity'
+              : pt.id === 'peer:codex'
+                ? 'Codex'
+                : pt.id === 'peer:claude'
+                  ? 'Claude'
+                  : pt.label.replace(/^local:[^:]+:/i, '').length > 16
+                    ? `${pt.label.replace(/^local:[^:]+:/i, '').slice(0, 15)}…`
+                    : pt.label.replace(/^local:[^:]+:/i, '');
+            const lx = cx > padL + plotW * 0.78 ? cx - radius - 4 : cx;
+            let ly = cy < padT + 28 ? cy + radius + 14 : cy - radius - 7;
             for (const prev of placed) {
-              if (Math.abs(prev.x - lx) < 68 && Math.abs(prev.y - ly) < 14) {
-                ly = ly < cy ? cy + radius + 14 : prev.y + 14;
+              if (Math.abs(prev.x - lx) < 92 && Math.abs(prev.y - ly) < 15) {
+                ly = ly < cy ? cy + radius + 15 : prev.y - 15;
               }
             }
+            ly = Math.max(padT + 10, Math.min(padT + plotH - 4, ly));
             placed.push({ x: lx, y: ly });
             return (
               <g
