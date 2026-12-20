@@ -3344,13 +3344,22 @@ impl LocalEngineManager {
             } else {
                 true
             };
-            let mag_fast_ok = target_lane != ActiveGpuLane::Magnitude || recency_ok;
+            // R23: Never take Magnitude fast path while unresolved or unpersisted retained Ollama origins remain!
+            let mag_fast_ok = target_lane != ActiveGpuLane::Magnitude
+                || (recency_ok
+                    && r.unresolved_ollama_origins.is_empty()
+                    && !r.retained_origins_unpersisted);
             // R18: Enforce symmetric lane equality unconditionally on fast path, matching reacquisition.
             let compatible = r.active_lane == target_lane && ollama_state_known && mag_fast_ok;
             if compatible {
                 let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
                 let ipc_lane_ok = match &ipc_shared {
-                    Some(lk) => lk.observed_lane == target_lane,
+                    Some(lk) => {
+                        lk.observed_lane == target_lane
+                            && (!needs_mutual_exclusion
+                                || target_lane != ActiveGpuLane::Magnitude
+                                || lk.observed_unresolved_ollama_origins.is_empty())
+                    }
                     None => true,
                 };
                 // C12-M04 + R14: Any IPC state revision written by another process OR deleted state file
