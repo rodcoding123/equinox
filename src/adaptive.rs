@@ -492,7 +492,27 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
             blocking_reasons.push(format!("VRAM em {vp}% (teto {}%)", b.max_vram_pct));
         }
     }
-    if !pure_vram_model && cpu_load_pct > b.max_cpu_pct {
+    let recent_cpu_sustained_high = if cpu_load_pct > b.max_cpu_pct {
+        if cpu_load_pct >= 96 {
+            true
+        } else if let Ok(ring) = telemetry_ring().lock() {
+            let high_prev = ring
+                .iter()
+                .rev()
+                .take(3)
+                .filter(|s| s.cpu_load_pct > b.max_cpu_pct)
+                .count();
+            high_prev >= 2
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    let discrete_gpu_free = hw.gpu.is_some()
+        && vram_used_pct.map(|vp| vp <= b.max_vram_pct).unwrap_or(true)
+        && gpu_util_pct.map(|gu| gu <= b.max_gpu_util_pct).unwrap_or(true);
+    if !pure_vram_model && cpu_load_pct > b.max_cpu_pct && (!discrete_gpu_free || recent_cpu_sustained_high) {
         blocking_reasons.push(format!("CPU em {cpu_load_pct}% (teto {}%)", b.max_cpu_pct));
     }
     if !local_queue_busy {
@@ -833,6 +853,53 @@ fn is_neutral_unverified_row(t: &AdaptiveTrajectoryRow) -> bool {
         && to_u4(t.rework_cost_usd) == 0
         && to_u4(t.energy_cost_usd) == 0
         && to_u4(t.net_roi_usd) == 0
+}
+
+/// Opens an automatic `L1` recovery probe for a provider trapped at `L0` when the local GPU
+/// has been idle while frontier AIs are actively coding (respecting manual overrides & cooldowns).
+pub fn maybe_open_idle_recovery_probe(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    provider: &str,
+    idle_mins: u64,
+) -> bool {
+    if !cfg.resource_budget.allow_probe_when_idle
+        || idle_mins < 6
+        || cfg.resource_budget.max_level_cap < 1
+    {
+        return false;
+    }
+    let prov = normalize_provider(provider);
+    let model = cfg.local_engine.coder_model_name().to_string();
+    if model.trim().is_empty() {
+        return false;
+    }
+    let mut profile = db
+        .get_adaptive_profile(prov, &model)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| default_profile(prov, &model));
+    if profile.current_level != 0
+        || profile.probe_level.is_some()
+        || profile.manual_override_level.is_some()
+    {
+        return false;
+    }
+    let now = Utc::now();
+    if let Some(ref cd) = profile.cooldown_until {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(cd) {
+            if dt.with_timezone(&Utc) > now {
+                return false;
+            }
+        }
+    }
+    profile.probe_level = Some(1);
+    profile.probe_wins = 0;
+    profile.last_transition_reason = format!(
+        "GPU livre há {idle_mins}m com IA ativa — sonda automática L1 aberta para retomar offload."
+    );
+    profile.updated_at = now.to_rfc3339();
+    db.upsert_adaptive_profile(&profile).is_ok()
 }
 
 pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
@@ -3021,6 +3088,37 @@ mod tests {
         assert_eq!(pt.unverified_runs, 1);
         assert_eq!(pt.verified_runs, 0);
         assert_eq!(pt.verdict, "calibrando");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_recovery_probe_lifts_cooled_down_l0_profile_to_l1() {
+        let dir = std::env::temp_dir().join(format!("eq_rec_probe_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.local_engine.coder_model = Some("qwen4-test".into());
+        cfg.resource_budget.allow_probe_when_idle = true;
+        cfg.resource_budget.max_level_cap = 4;
+
+        let mut p = default_profile("codex", "qwen4-test");
+        p.current_level = 0;
+        p.probe_level = None;
+        p.cooldown_until = Some((Utc::now() - ChronoDuration::minutes(5)).to_rfc3339());
+        db.upsert_adaptive_profile(&p).unwrap();
+
+        assert!(!maybe_open_idle_recovery_probe(&db, &cfg, "codex", 3), "must wait until idle >= 6m");
+        assert!(maybe_open_idle_recovery_probe(&db, &cfg, "codex", 8));
+        let updated = db.get_adaptive_profile("codex", "qwen4-test").unwrap().unwrap();
+        assert_eq!(updated.probe_level, Some(1));
+
+        // Respects manual override
+        let mut m = default_profile("claude", "qwen4-test");
+        m.current_level = 0;
+        m.manual_override_level = Some(0);
+        db.upsert_adaptive_profile(&m).unwrap();
+        assert!(!maybe_open_idle_recovery_probe(&db, &cfg, "claude", 15));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

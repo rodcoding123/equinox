@@ -854,6 +854,11 @@ export interface ActiveEconomyStatus {
   running_shadow: boolean;
   current_action_pt: string | null;
   gpu_idle_mins: number;
+  active_ai_sessions?: number;
+  gpu_busy?: boolean;
+  recruitment_status?: 'working' | 'recruiting' | 'underutilized' | 'idle';
+  recruitment_note_pt?: string;
+  recruitment_note_en?: string;
   active_offers: ActiveWorkOffer[];
   recent_shadows: ShadowReviewItem[];
   total_offers_sent: number;

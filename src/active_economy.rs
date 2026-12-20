@@ -64,6 +64,16 @@ pub struct ActiveEconomyStatus {
     pub running_shadow: bool,
     pub current_action_pt: Option<String>,
     pub gpu_idle_mins: u64,
+    #[serde(default)]
+    pub active_ai_sessions: usize,
+    #[serde(default)]
+    pub gpu_busy: bool,
+    #[serde(default)]
+    pub recruitment_status: String,
+    #[serde(default)]
+    pub recruitment_note_pt: String,
+    #[serde(default)]
+    pub recruitment_note_en: String,
     pub active_offers: Vec<ActiveWorkOffer>,
     pub recent_shadows: Vec<ShadowReviewItem>,
     pub total_offers_sent: u64,
@@ -97,6 +107,7 @@ struct ActiveEconomyInner {
     running_shadow: bool,
     current_action_pt: Option<String>,
     gpu_idle_mins: u64,
+    active_ai_sessions: usize,
     active_offers: HashMap<String, ActiveWorkOffer>,
     last_offer_sent_at: HashMap<String, Instant>,
     last_shadow_by_key: HashMap<(String, String), (String, Instant)>, // (repo, stage_kind) -> (content_hash, when)
@@ -114,6 +125,83 @@ fn state() -> &'static Mutex<ActiveEconomyInner> {
     S.get_or_init(|| Mutex::new(ActiveEconomyInner::default()))
 }
 
+fn compute_recruitment_health(
+    gpu_busy: bool,
+    active_ai_sessions: usize,
+    gpu_idle_mins: u64,
+) -> (&'static str, String, String) {
+    if gpu_busy {
+        (
+            "working",
+            "GPU ativa processando tarefa local.".to_string(),
+            "Local GPU actively executing work.".to_string(),
+        )
+    } else if active_ai_sessions > 0 && gpu_idle_mins >= 5 {
+        (
+            "underutilized",
+            format!("GPU ociosa há {gpu_idle_mins}m enquanto {active_ai_sessions} IA(s) codam — recrutando fatias."),
+            format!("GPU idle {gpu_idle_mins}m while {active_ai_sessions} AI(s) code — recruiting slices."),
+        )
+    } else if active_ai_sessions > 0 {
+        (
+            "recruiting",
+            format!("GPU pronta recrutando trabalho de {active_ai_sessions} IA(s) ativa(s)."),
+            format!("GPU ready and recruiting slices from {active_ai_sessions} active AI(s)."),
+        )
+    } else {
+        (
+            "idle",
+            "Sem IAs de código ativas no momento.".to_string(),
+            "No coding AIs active right now.".to_string(),
+        )
+    }
+}
+
+fn pick_offload_hint_files(
+    repo_path: Option<&str>,
+    dirty_preview: &[String],
+    max_lines: usize,
+) -> Vec<String> {
+    let Some(repo) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let root = Path::new(repo);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    for rel in dirty_preview.iter().take(12) {
+        let p = root.join(rel);
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 40_000 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        if text.lines().count() > max_lines {
+            continue;
+        }
+        let lower = rel.to_ascii_lowercase();
+        let score = if lower.contains("test")
+            || lower.ends_with(".json")
+            || lower.ends_with(".toml")
+            || lower.contains("i18n")
+            || lower.contains("mock")
+            || lower.contains("helper")
+        {
+            0
+        } else {
+            1
+        };
+        scored.push((score, rel.replace('\\', "/")));
+    }
+    scored.sort_by_key(|(s, _)| *s);
+    scored.into_iter().take(2).map(|(_, f)| f).collect()
+}
+
 pub fn get_status(cfg: &EquinoxConfig) -> ActiveEconomyStatus {
     let g = state().lock().unwrap();
     let now = Utc::now();
@@ -128,6 +216,10 @@ pub fn get_status(cfg: &EquinoxConfig) -> ActiveEconomyStatus {
         .cloned()
         .collect();
     offers.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let gpu_busy = !crate::worker::queue_is_empty() || g.running_shadow;
+    let active_ai_sessions = g.active_ai_sessions;
+    let (rec_status, rec_pt, rec_en) =
+        compute_recruitment_health(gpu_busy, active_ai_sessions, g.gpu_idle_mins);
 
     ActiveEconomyStatus {
         enabled: cfg.active_economy.enabled,
@@ -135,6 +227,11 @@ pub fn get_status(cfg: &EquinoxConfig) -> ActiveEconomyStatus {
         running_shadow: g.running_shadow,
         current_action_pt: g.current_action_pt.clone(),
         gpu_idle_mins: g.gpu_idle_mins,
+        active_ai_sessions,
+        gpu_busy,
+        recruitment_status: rec_status.to_string(),
+        recruitment_note_pt: rec_pt,
+        recruitment_note_en: rec_en,
         active_offers: offers,
         recent_shadows: g.recent_shadows.iter().cloned().collect(),
         total_offers_sent: g.total_offers_sent,
@@ -358,7 +455,11 @@ pub async fn run_patrol_once(
         return get_status(cfg);
     }
     let env = crate::adaptive::sample_envelope(cfg, false);
-    if !force_manual && !env.within_budget {
+    // Do NOT abort work-offer recruitment on transient CPU spikes when GPU/VRAM/RAM are healthy!
+    let gpu_ram_ready = env.ram_free_gb >= cfg.resource_budget.min_free_ram_gb
+        && env.vram_used_pct.map(|v| v <= cfg.resource_budget.max_vram_pct).unwrap_or(true)
+        && env.gpu_util_pct.map(|u| u <= cfg.resource_budget.max_gpu_util_pct).unwrap_or(true);
+    if !force_manual && !gpu_ram_ready {
         return get_status(cfg);
     }
 
@@ -421,6 +522,9 @@ pub async fn run_patrol_once(
         }
     }
 
+    if let Ok(mut g) = state().lock() {
+        g.active_ai_sessions = active_by_provider.len();
+    }
     if active_by_provider.is_empty() {
         return get_status(cfg);
     }
@@ -495,6 +599,12 @@ pub async fn run_patrol_once(
     let mut disk_offers: Vec<ActiveWorkOffer> = Vec::new();
 
     for target in active_by_provider.values() {
+        let _ = crate::adaptive::maybe_open_idle_recovery_probe(
+            db,
+            cfg,
+            &target.provider,
+            idle_mins,
+        );
         let allow = crate::adaptive::effective_allowance_for(db, cfg, &target.provider);
         let plbl = provider_label(&target.provider);
         let dirty_hint = if target.dirty_files > 0 {
@@ -507,9 +617,40 @@ pub async fn run_patrol_once(
         } else {
             format!("{idle_mins}m")
         };
+        let candidate_files = if target.dirty_files > 0 {
+            let dirty_paths = target
+                .repo_path
+                .as_deref()
+                .map(collect_dirty_code_paths)
+                .unwrap_or_default();
+            pick_offload_hint_files(
+                target.repo_path.as_deref(),
+                &dirty_paths,
+                allow.spec.max_file_lines,
+            )
+        } else {
+            Vec::new()
+        };
+        let file_hint_suffix = if candidate_files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Ex.: delegue testes/ajustes em {} via `equinox_offload_task(wait=true)`.",
+                candidate_files
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let header = if idle_mins >= 5 {
+            format!("[Equinox Economia Ativa — GPU Parada há {idle_str}!]")
+        } else {
+            "[Equinox Economia Ativa — GPU Livre]".to_string()
+        };
 
         let whisper_pt = format!(
-            "[Equinox Economia Ativa — GPU Livre] Sua GPU local (`{display_model}`, {vram_free_gb:.1} GB VRAM livre, fila 0 há {idle_str}) está pedindo trabalho enquanto você atua em `{}`{dirty_hint}. Perfil **{}** liberado (até {} arq / ≤{} linhas): delegue 1 fatia agora via `equinox_offload_task(wait=true)` (testes unitários, mocks, i18n, helpers ou refactor focado) ou use `equinox_compress_context` em arquivos grandes para poupar sua cota semanal!",
+            "{header} Sua GPU local (`{display_model}`, {vram_free_gb:.1} GB VRAM livre, fila 0 há {idle_str}) está pedindo trabalho enquanto você atua em `{}`{dirty_hint}. Perfil **{}** liberado (até {} arq / ≤{} linhas): delegue 1 fatia agora via `equinox_offload_task(wait=true)` (testes unitários, mocks, i18n, helpers ou refactor focado) ou use `equinox_compress_context` em arquivos grandes para poupar sua cota semanal!{file_hint_suffix}",
             target.project,
             allow.spec.code,
             allow.spec.max_files,
@@ -611,7 +752,7 @@ pub async fn run_patrol_once(
     //    Stage 2: `shadow_test_draft` (copy-ready unit test blueprint for untested modified source files)
     //    Stage 3: `shadow_digest` (surgical ~250-tok symbol dossier for modified >420-line files)
     // Runs AT MOST 1 stage across distinct dirty repos per patrol cycle (zero git mutation, $0 GPU).
-    if allow_shadow {
+    if allow_shadow && (force_manual || env.within_budget) {
         if !force_manual && engine.is_magnitude_warm(1200).await {
             tracing::info!(
                 "Shadow Copilot paused: preserving warm Magnitude coder model in VRAM (20m window)"
@@ -1478,5 +1619,26 @@ mod tests {
         assert!(!label.starts_with("hf:"), "expected readable label without hf: prefix, got {label}");
         assert!(label.contains("Qwen4"), "expected model family name in {label}");
         assert_eq!(format_offer_model_label("qwen3.5:9b"), "qwen3.5:9b");
+    }
+
+    #[test]
+    fn recruitment_health_and_offload_file_hints_work() {
+        assert_eq!(compute_recruitment_health(true, 2, 10).0, "working");
+        assert_eq!(compute_recruitment_health(false, 2, 5).0, "underutilized");
+        assert_eq!(compute_recruitment_health(false, 2, 2).0, "recruiting");
+        assert_eq!(compute_recruitment_health(false, 0, 15).0, "idle");
+
+        let dir = std::env::temp_dir().join(format!("eq_hints_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(dir.join("big.rs"), "let x = 1;\n".repeat(400)).unwrap();
+        std::fs::write(dir.join("config.json"), "{\"a\":1}\n").unwrap();
+        let hints = pick_offload_hint_files(
+            Some(&dir.to_string_lossy()),
+            &["big.rs".into(), "helper.rs".into(), "config.json".into()],
+            250,
+        );
+        assert_eq!(hints, vec!["helper.rs".to_string(), "config.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

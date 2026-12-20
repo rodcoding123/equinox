@@ -1899,8 +1899,23 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 open={activeEcon.active_offers.length > 0 || activeEcon.recent_shadows.length > 0}
               >
                 <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
+                    {activeEcon.recruitment_status === 'working' && (
+                      <span className="eq-pill green" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                        {t('GPU ativa', 'GPU working')}
+                      </span>
+                    )}
+                    {activeEcon.recruitment_status === 'underutilized' && (
+                      <span className="eq-pill amber" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                        {t(`GPU ociosa ${activeEcon.gpu_idle_mins}m`, `GPU idle ${activeEcon.gpu_idle_mins}m`)}
+                      </span>
+                    )}
+                    {activeEcon.recruitment_status === 'recruiting' && (
+                      <span className="eq-pill blue" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                        {t('Recrutando', 'Recruiting')}
+                      </span>
+                    )}
                     {' · '}
                     <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
                       {tn(activeEcon.total_offers_sent, ['oferta', 'ofertas'], ['offer', 'offers'])} ·{' '}
