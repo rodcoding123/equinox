@@ -167,6 +167,12 @@ struct ResidencyState {
     /// (even with matching revision or pre-upgrade None/None fields) forces `chain_reset = true`
     /// and retains `unresolved_ollama_origins` / `last_known_ollama_origin` fail-closed.
     ipc_state_lost: bool,
+    /// R22: Tracks whether this manager has ever synchronized an on-disk IPC state record, so
+    /// legacy v2 records with omitted `state_revision: 0` never repeat `was_initial_sync = true`.
+    has_synced_ipc: bool,
+    /// R22: Set when `chain_reset` or missing-file purge retains `unresolved_ollama_origins` in
+    /// memory before persisting them to disk; cleared ONLY by `commit_ipc_sync` once persisted!
+    retained_origins_unpersisted: bool,
     /// C12-M04: Per-origin incarnation numbers synchronized from IPC state so remove-then-readd
     /// transitions across skipped IPC revisions invalidate stale in-memory Ollama ownership!
     synced_origin_generations: std::collections::BTreeMap<String, u64>,
@@ -253,14 +259,20 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
     w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
     w.ipc_state_lost = false;
+    w.has_synced_ipc = true;
+    if w.unresolved_ollama_origins
+        .iter()
+        .all(|o| lk.observed_unresolved_ollama_origins.iter().any(|po| po == o))
+    {
+        w.retained_origins_unpersisted = false;
+    }
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
 }
 
-/// C11-M05 + C12-M04 + R15 + R16 + R17 + R19: Reconciles in-memory `ResidencyState` against the
-/// authoritative versioned IPC state record held under exclusive lock so authoritative removals,
-/// remove-then-readd incarnation changes, AND delete-and-recreate ABA resets purge stale local
-/// ownership without breaking unchanged pre-upgrade v2 records or cold-turn Magnitude completion!
-fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
+/// C11-M05 + C12-M04 + R15 + R16 + R17 + R19 + R22: Reconciles in-memory `ResidencyState` against
+/// the authoritative versioned IPC state record held under exclusive lock, returning `true` when IPC
+/// diverged (lane/revision/nonce/chain reset or missing state file) so callers always re-reconcile!
+fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) -> bool {
     // R17/R19: Centralize Magnitude confirmation invalidation & epoch bump BEFORE updating
     // `w.last_synced_ipc_*` so EVERY caller (including cold first Magnitude turn before
     // `magnitude_confirmed_resident` is set) enforces fail-closed invalidation on any divergence.
@@ -289,7 +301,7 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
     }
-    let was_initial_sync = w.last_synced_ipc_revision == 0;
+    let was_initial_sync = !w.has_synced_ipc;
     // R19: A valid pre-upgrade v2 IPC state record has `(state_nonce: None, state_chain_id: None)`.
     // Re-syncing that EXACT unchanged record at the same revision must NOT be mistaken for a chain reset!
     let pre_upgrade_same_rev = lk.observed_has_state_file
@@ -366,15 +378,21 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             }
         }
 
+        if chain_reset
+            && (!w.unresolved_ollama_origins.is_empty() || w.last_known_ollama_origin.is_some())
+        {
+            w.retained_origins_unpersisted = true;
+        }
         if !invalidated_origins.is_empty() {
             w.owned_ollama_models
                 .retain(|(o, _)| !invalidated_origins.contains(o));
             w.externally_owned_ollama_models
                 .retain(|(o, _)| !invalidated_origins.contains(o));
-            // R20: On a delete-and-recreate `chain_reset`, retain `last_known_ollama_origin` and
-            // `unresolved_ollama_origins` fail-closed so previously active custom endpoints still
-            // undergo mandatory-empty verification instead of escaping eviction reconciliation!
+            // R20/R22: On a delete-and-recreate `chain_reset` or while retained origins have not
+            // yet been persisted to disk, retain `last_known_ollama_origin` and
+            // `unresolved_ollama_origins` fail-closed for mandatory-empty verification!
             if !chain_reset
+                && !w.retained_origins_unpersisted
                 && w.last_known_ollama_origin
                     .as_ref()
                     .map(|o| invalidated_origins.contains(o))
@@ -384,7 +402,7 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             }
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
-        if chain_reset {
+        if chain_reset || w.retained_origins_unpersisted {
             w.unresolved_ollama_origins.extend(auth_set);
         } else {
             w.unresolved_ollama_origins = auth_set;
@@ -407,11 +425,15 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
         w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
         w.ipc_state_lost = false;
+        w.has_synced_ipc = true;
     } else if !lk.observed_has_state_file && !was_initial_sync {
-        // R16/R20/R21: State file disappeared after a prior sync — purge cached model ownership
-        // fail-closed while preserving `last_synced_ipc_revision > 0`, setting `ipc_state_lost`,
-        // and retaining `unresolved_ollama_origins` / `last_known_ollama_origin` so ANY recreated
-        // state file forces `chain_reset = true` and mandatory-empty verification!
+        // R16/R20/R21/R22: State file disappeared after a prior sync — purge cached model ownership
+        // fail-closed while preserving `last_synced_ipc_revision`, setting `ipc_state_lost`, marking
+        // retained origins unpersisted, and retaining `unresolved_ollama_origins` /
+        // `last_known_ollama_origin` so ANY recreated state file forces mandatory-empty verification!
+        if !w.unresolved_ollama_origins.is_empty() || w.last_known_ollama_origin.is_some() {
+            w.retained_origins_unpersisted = true;
+        }
         w.owned_ollama_models.clear();
         w.externally_owned_ollama_models.clear();
         w.synced_origin_generations.clear();
@@ -424,6 +446,7 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             w.unresolved_ollama_origins.insert(origin.clone());
         }
     }
+    magnitude_ipc_diverged || chain_reset || !lk.observed_has_state_file
 }
 
 fn is_os_pid_alive(pid: u32) -> bool {
@@ -1141,6 +1164,8 @@ impl LocalEngineManager {
                 last_synced_ipc_nonce: None,
                 last_synced_ipc_chain_id: None,
                 ipc_state_lost: false,
+                has_synced_ipc: false,
+                retained_origins_unpersisted: false,
                 synced_origin_generations: std::collections::BTreeMap::new(),
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -3339,7 +3364,7 @@ impl LocalEngineManager {
                                 && lk.observed_state_chain_id.is_some()
                                 && lk.observed_state_chain_id == r.last_synced_ipc_chain_id
                         } else {
-                            r.last_synced_ipc_revision == 0
+                            !r.has_synced_ipc
                                 && r.last_synced_ipc_nonce.is_none()
                                 && r.last_synced_ipc_chain_id.is_none()
                                 && !r.magnitude_confirmed_resident
@@ -3377,9 +3402,10 @@ impl LocalEngineManager {
         for _attempt in 0..8 {
             let mut w = self.residency_lock.write().await;
             let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
-            if let Some(ref lk) = ipc_excl {
-                sync_residency_from_authoritative_ipc(&mut w, lk);
-            }
+            let ipc_sync_diverged = ipc_excl
+                .as_ref()
+                .map(|lk| sync_residency_from_authoritative_ipc(&mut w, lk))
+                .unwrap_or(false);
             let ipc_lane_before = ipc_excl
                 .as_ref()
                 .map(|lk| lk.observed_lane)
@@ -3482,6 +3508,8 @@ impl LocalEngineManager {
                 && target_lane == ActiveGpuLane::Magnitude
                 && (w.active_lane != ActiveGpuLane::Magnitude
                     || cross_proc_diverged
+                    || ipc_sync_diverged
+                    || !w.unresolved_ollama_origins.is_empty()
                     || w.last_reconciled_at
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true));
