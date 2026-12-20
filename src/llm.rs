@@ -228,19 +228,58 @@ struct CrossProcessGpuLock {
     observed_has_state_file: bool,
 }
 
-/// C12-M04 + R15 + R16: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
+/// C12-M04 + R15 + R16 + R17: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
 fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
+    if lk.observed_lane != ActiveGpuLane::Magnitude
+        && (w.magnitude_confirmed_resident
+            || w.last_magnitude_model.is_some()
+            || w.last_magnitude_confirmed_at.is_some())
+    {
+        let was_confirmed = w.magnitude_confirmed_resident;
+        w.magnitude_confirmed_resident = false;
+        w.last_magnitude_model = None;
+        w.last_magnitude_confirmed_at = None;
+        if was_confirmed {
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+    }
     w.last_synced_ipc_revision = lk.observed_state_revision;
     w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
     w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
 }
 
-/// C11-M05 + C12-M04 + R15 + R16: Reconciles in-memory `ResidencyState` against the authoritative
+/// C11-M05 + C12-M04 + R15 + R16 + R17: Reconciles in-memory `ResidencyState` against the authoritative
 /// versioned IPC state record held under exclusive lock so authoritative removals, remove-then-readd
-/// incarnation changes, AND delete-and-recreate ABA resets (including restarted generation counters)
-/// purge stale local ownership!
+/// incarnation changes, AND delete-and-recreate ABA resets (including restarted generation counters
+/// and stale Magnitude residency confirmation across ALL callers) purge stale local ownership!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
+    // R17: Centralize Magnitude confirmation invalidation BEFORE updating `w.last_synced_ipc_*`
+    // so EVERY caller (`acquire_gpu_residency_guard`, `unload_managed`, `stop_managed`, etc.)
+    // enforces fail-closed invalidation on any lane/revision/nonce/chain divergence or missing file.
+    let magnitude_ipc_diverged = if lk.observed_has_state_file {
+        lk.observed_lane != ActiveGpuLane::Magnitude
+            || lk.observed_state_revision != w.last_synced_ipc_revision
+            || lk.observed_state_nonce.is_none()
+            || lk.observed_state_nonce != w.last_synced_ipc_nonce
+            || lk.observed_state_chain_id.is_none()
+            || lk.observed_state_chain_id != w.last_synced_ipc_chain_id
+    } else {
+        true
+    };
+    if magnitude_ipc_diverged
+        && (w.magnitude_confirmed_resident
+            || w.last_magnitude_model.is_some()
+            || w.last_magnitude_confirmed_at.is_some())
+    {
+        let was_confirmed = w.magnitude_confirmed_resident;
+        w.magnitude_confirmed_resident = false;
+        w.last_magnitude_model = None;
+        w.last_magnitude_confirmed_at = None;
+        if was_confirmed {
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+    }
     let was_initial_sync = w.last_synced_ipc_revision == 0;
     let nonce_diverged = !was_initial_sync
         && (lk.observed_state_nonce.is_none() || lk.observed_state_nonce != w.last_synced_ipc_nonce);
@@ -3276,9 +3315,12 @@ impl LocalEngineManager {
                             lk.observed_state_revision == r.last_synced_ipc_revision
                                 && lk.observed_state_nonce.is_some()
                                 && lk.observed_state_nonce == r.last_synced_ipc_nonce
+                                && lk.observed_state_chain_id.is_some()
+                                && lk.observed_state_chain_id == r.last_synced_ipc_chain_id
                         } else {
                             r.last_synced_ipc_revision == 0
                                 && r.last_synced_ipc_nonce.is_none()
+                                && r.last_synced_ipc_chain_id.is_none()
                                 && !r.magnitude_confirmed_resident
                         }
                     }
@@ -3572,11 +3614,12 @@ impl LocalEngineManager {
             let epoch = w.ownership_epoch;
             let synced_rev = w.last_synced_ipc_revision;
             let synced_nonce = w.last_synced_ipc_nonce.clone();
+            let synced_chain_id = w.last_synced_ipc_chain_id.clone();
             let had_ipc_excl = ipc_excl.is_some();
             drop(ipc_excl);
             let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
-            // R13/R15 (P1): Require lane, IPC revision, AND nonce continuity across excl -> shared
-            // reacquisition so delete-and-recreate ABA resets always retry and clear stale state.
+            // R13/R15/R17 (P1): Require lane, IPC revision, nonce, AND chain_id continuity across
+            // excl -> shared reacquisition so delete-and-recreate ABA resets always retry and clear stale state.
             let confirmed_same_lane = match &ipc_shared {
                 Some(lk) => {
                     let lane_ok = lk.observed_lane == target_lane;
@@ -3585,11 +3628,15 @@ impl LocalEngineManager {
                             && lk.observed_state_revision == synced_rev
                             && lk.observed_state_nonce.is_some()
                             && lk.observed_state_nonce == synced_nonce
+                            && lk.observed_state_chain_id.is_some()
+                            && lk.observed_state_chain_id == synced_chain_id
                     } else {
                         !lk.observed_has_state_file
                             || (lk.observed_state_revision == synced_rev
                                 && lk.observed_state_nonce.is_some()
-                                && lk.observed_state_nonce == synced_nonce)
+                                && lk.observed_state_nonce == synced_nonce
+                                && lk.observed_state_chain_id.is_some()
+                                && lk.observed_state_chain_id == synced_chain_id)
                     };
                     lane_ok && rev_ok
                 }
