@@ -163,6 +163,10 @@ struct ResidencyState {
     /// R16: Persistent chain UUID for the active IPC state file lineage (preserved across normal writes,
     /// freshly minted only when starting a new state file chain after absence/deletion).
     last_synced_ipc_chain_id: Option<String>,
+    /// R21: Set when the IPC state file disappeared after a prior sync so ANY recreated file
+    /// (even with matching revision or pre-upgrade None/None fields) forces `chain_reset = true`
+    /// and retains `unresolved_ollama_origins` / `last_known_ollama_origin` fail-closed.
+    ipc_state_lost: bool,
     /// C12-M04: Per-origin incarnation numbers synchronized from IPC state so remove-then-readd
     /// transitions across skipped IPC revisions invalidate stale in-memory Ollama ownership!
     synced_origin_generations: std::collections::BTreeMap<String, u64>,
@@ -248,6 +252,7 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     w.last_synced_ipc_revision = lk.observed_state_revision;
     w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
     w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
+    w.ipc_state_lost = false;
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
 }
 
@@ -289,6 +294,7 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
     // Re-syncing that EXACT unchanged record at the same revision must NOT be mistaken for a chain reset!
     let pre_upgrade_same_rev = lk.observed_has_state_file
         && !was_initial_sync
+        && !w.ipc_state_lost
         && lk.observed_state_revision == w.last_synced_ipc_revision
         && lk.observed_state_nonce.is_none()
         && w.last_synced_ipc_nonce.is_none()
@@ -297,10 +303,11 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
     let nonce_diverged = !was_initial_sync
         && !pre_upgrade_same_rev
         && (lk.observed_state_nonce.is_none() || lk.observed_state_nonce != w.last_synced_ipc_nonce);
-    let chain_reset = !was_initial_sync
-        && !pre_upgrade_same_rev
-        && (lk.observed_state_chain_id.is_none()
-            || lk.observed_state_chain_id != w.last_synced_ipc_chain_id);
+    let chain_reset = w.ipc_state_lost
+        || (!was_initial_sync
+            && !pre_upgrade_same_rev
+            && (lk.observed_state_chain_id.is_none()
+                || lk.observed_state_chain_id != w.last_synced_ipc_chain_id));
     if lk.observed_has_state_file
         && (lk.observed_state_revision > w.last_synced_ipc_revision
             || was_initial_sync
@@ -399,16 +406,18 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         w.last_synced_ipc_revision = lk.observed_state_revision;
         w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
         w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
+        w.ipc_state_lost = false;
     } else if !lk.observed_has_state_file && !was_initial_sync {
-        // R16/R20: State file disappeared after a prior sync — purge cached model ownership fail-closed
-        // while intentionally retaining `unresolved_ollama_origins` and `last_known_ollama_origin` for
-        // mandatory-empty verification!
+        // R16/R20/R21: State file disappeared after a prior sync — purge cached model ownership
+        // fail-closed while preserving `last_synced_ipc_revision > 0`, setting `ipc_state_lost`,
+        // and retaining `unresolved_ollama_origins` / `last_known_ollama_origin` so ANY recreated
+        // state file forces `chain_reset = true` and mandatory-empty verification!
         w.owned_ollama_models.clear();
         w.externally_owned_ollama_models.clear();
         w.synced_origin_generations.clear();
-        w.last_synced_ipc_revision = 0;
         w.last_synced_ipc_nonce = None;
         w.last_synced_ipc_chain_id = None;
+        w.ipc_state_lost = true;
         w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
     } else if !lk.observed_unresolved_ollama_origins.is_empty() {
         for origin in &lk.observed_unresolved_ollama_origins {
@@ -1131,6 +1140,7 @@ impl LocalEngineManager {
                 last_synced_ipc_revision: 0,
                 last_synced_ipc_nonce: None,
                 last_synced_ipc_chain_id: None,
+                ipc_state_lost: false,
                 synced_origin_generations: std::collections::BTreeMap::new(),
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),

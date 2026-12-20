@@ -2220,7 +2220,10 @@ Rules:
                 last_verified_patch_sha = None;
                 in_place_verify_digest = None;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                    #[cfg(windows)]
                     let clean = p.trim().replace('\\', "/");
+                    #[cfg(not(windows))]
+                    let clean = p.trim().to_string();
                     if !clean.is_empty() {
                         touched_files.insert(clean);
                     }
