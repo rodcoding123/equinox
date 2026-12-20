@@ -3347,11 +3347,13 @@ impl LocalEngineManager {
             } else {
                 true
             };
-            // R23: Never take Magnitude fast path while unresolved or unpersisted retained Ollama origins remain!
-            let mag_fast_ok = target_lane != ActiveGpuLane::Magnitude
-                || (recency_ok
-                    && r.unresolved_ollama_origins.is_empty()
-                    && !r.retained_origins_unpersisted);
+            // R23/R25: Never take Magnitude (or exclusive Other) fast path while unresolved or
+            // unpersisted retained Ollama origins remain!
+            let needs_exclusive_origin_clear = needs_mutual_exclusion
+                && matches!(target_lane, ActiveGpuLane::Magnitude | ActiveGpuLane::Other);
+            let mag_fast_ok = (target_lane != ActiveGpuLane::Magnitude || recency_ok)
+                && (!needs_exclusive_origin_clear
+                    || (r.unresolved_ollama_origins.is_empty() && !r.retained_origins_unpersisted));
             // R18: Enforce symmetric lane equality unconditionally on fast path, matching reacquisition.
             let compatible = r.active_lane == target_lane && ollama_state_known && mag_fast_ok;
             if compatible {
@@ -3359,8 +3361,7 @@ impl LocalEngineManager {
                 let ipc_lane_ok = match &ipc_shared {
                     Some(lk) => {
                         lk.observed_lane == target_lane
-                            && (!needs_mutual_exclusion
-                                || target_lane != ActiveGpuLane::Magnitude
+                            && (!needs_exclusive_origin_clear
                                 || lk.observed_unresolved_ollama_origins.is_empty())
                             && (!needs_mutual_exclusion
                                 || target_lane == ActiveGpuLane::ManagedLlama
@@ -3526,6 +3527,9 @@ impl LocalEngineManager {
                     || cross_proc_diverged
                     || ipc_sync_diverged
                     || !w.unresolved_ollama_origins.is_empty()
+                    || local_live_managed_pid.is_some()
+                    || foreign_managed_alive
+                    || ipc_pending_before.is_some()
                     || w.last_reconciled_at
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true));
@@ -3552,7 +3556,16 @@ impl LocalEngineManager {
                 }
                 w.active_lane = ActiveGpuLane::Magnitude;
                 w.last_reconciled_at = Some(Instant::now());
-            } else if needs_mutual_exclusion && (w.active_lane != target_lane || cross_proc_diverged) {
+            } else if needs_mutual_exclusion
+                && (w.active_lane != target_lane
+                    || cross_proc_diverged
+                    || (target_lane != ActiveGpuLane::ManagedLlama
+                        && (local_live_managed_pid.is_some()
+                            || foreign_managed_alive
+                            || ipc_pending_before.is_some()))
+                    || (target_lane == ActiveGpuLane::Other
+                        && !w.unresolved_ollama_origins.is_empty()))
+            {
                 match target_lane {
                     ActiveGpuLane::Ollama => {
                         if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
