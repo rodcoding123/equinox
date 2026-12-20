@@ -687,7 +687,7 @@ pub fn compute_benchmark_report(
     let mut proj_map: HashMap<String, (u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
         HashMap::new();
     for f in &facets {
-        let trimmed = f.project.trim();
+        let trimmed = f.project.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         let proj = if trimmed.is_empty()
             || trimmed.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
         {
@@ -712,7 +712,8 @@ pub fn compute_benchmark_report(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Geral")
-            .trim();
+            .trim()
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         let proj = if raw_proj.is_empty()
             || raw_proj.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
         {

@@ -1157,7 +1157,7 @@ pub async fn execute_work_order(
     } else {
         85
     };
-    let wo_started_at = Instant::now();
+    let mut wo_started_at = Instant::now();
     let mut hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
 
     if let Some((fb_cfg, fb_model)) = queue_fallback {
@@ -1617,7 +1617,8 @@ Rules:
                         coder_engine_cfg = fb_cfg;
                         is_magnitude_lane = false;
                         hard_sla_secs = LOCAL_HARD_SLA_SECS;
-                        hard_deadline = Instant::now() + Duration::from_secs(hard_sla_secs);
+                        wo_started_at = Instant::now();
+                        hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
                         wo.started_at = Some(Utc::now().to_rfc3339());
                         wo.local_model = fb_model.clone();
                         wo.local_model_label = None;
@@ -2828,33 +2829,75 @@ Rules:
                         .ok()
                         .filter(|b| !b.is_empty());
                     let post_wt_sha = post_bytes_opt.as_ref().map(|b| sha256_bytes(b));
-                    // R10 (P0): Only certify when EVERY changed path in the worktree diff belongs
-                    // to `touched_files` AND refresh stored preview so nothing unverified slips through.
-                    let all_paths_in_scope = post_bytes_opt.as_ref().is_some_and(|bytes| {
-                        let txt = String::from_utf8_lossy(bytes);
+                    // R11 (P0): Use authoritative NUL-delimited `git status --porcelain -z` (checking
+                    // BOTH old & new paths on renames/copies + workspace subdir prefix) AND cap preview at 32k chars!
+                    let all_paths_in_scope = {
+                        let wt_path = Path::new(wt_str);
+                        let rel_prefix = workspace_dir
+                            .strip_prefix(wt_path)
+                            .ok()
+                            .map(|p| p.to_string_lossy().replace('\\', "/").trim_matches('/').to_string())
+                            .filter(|s| !s.is_empty());
                         let norm_touched: HashSet<String> = touched_files
                             .iter()
-                            .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
+                            .map(|p| {
+                                let cleaned = p.replace('\\', "/").trim_start_matches("./").to_string();
+                                match rel_prefix.as_deref() {
+                                    Some(pref) if !cleaned.starts_with(&format!("{pref}/")) => {
+                                        format!("{pref}/{cleaned}")
+                                    }
+                                    _ => cleaned,
+                                }
+                            })
                             .collect();
-                        let mut saw_header = false;
-                        for ln in txt.lines() {
-                            if let Some(rest) = ln.strip_prefix("diff --git ") {
-                                saw_header = true;
-                                if let Some((_, b)) = rest.split_once(" b/") {
-                                    let norm_b = b.trim().trim_matches('"').replace('\\', "/");
-                                    if !norm_touched.contains(&norm_b) {
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(wt_path)
+                            .args(["status", "--porcelain", "-z", "-uall"])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .is_some_and(|out| {
+                                let mut parts = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty());
+                                let mut saw_any = false;
+                                while let Some(entry) = parts.next() {
+                                    if entry.len() < 4 {
                                         return false;
                                     }
-                                } else {
-                                    return false;
+                                    let xy = &entry[..2];
+                                    let p1 = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+                                    saw_any = true;
+                                    if !norm_touched.contains(&p1) {
+                                        return false;
+                                    }
+                                    // Rename/Copy carries a second NUL-delimited source path — must also be in scope!
+                                    if xy.contains(&b'R') || xy.contains(&b'C') {
+                                        match parts.next() {
+                                            Some(src_b) => {
+                                                let p2 = String::from_utf8_lossy(src_b).replace('\\', "/");
+                                                if !norm_touched.contains(&p2) {
+                                                    return false;
+                                                }
+                                            }
+                                            None => return false,
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        saw_header
-                    });
+                                saw_any
+                            })
+                    };
                     if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha && all_paths_in_scope {
                         if let Some(ref bytes) = post_bytes_opt {
-                            wo.git_diff = Some(String::from_utf8_lossy(bytes).to_string());
+                            let full_txt = String::from_utf8_lossy(bytes);
+                            let preview = if full_txt.chars().count() > 32_000 {
+                                format!(
+                                    "{}\n…[truncated]",
+                                    full_txt.chars().take(32_000).collect::<String>()
+                                )
+                            } else {
+                                full_txt.into_owned()
+                            };
+                            wo.git_diff = Some(preview);
                         }
                         last_verified_patch_sha = post_wt_sha;
                     }

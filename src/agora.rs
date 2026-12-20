@@ -841,16 +841,17 @@ pub async fn summarize_agora_with_gpu(
         json!({"role": "user", "content": batch_prompt}),
     ];
 
-    // F-H01 + R10: Background Agora session digest MUST remain strictly loopback-only,
-    // never evict warm Magnitude, AND never trigger a cold start or cancel managed startup!
-    let defer_gpu = engine.should_defer_background_ollama().await;
+    // F-H01 + R11: Enforce strict loopback-only BEFORE any `/api/ps` residency probe,
+    // never evict warm Magnitude, AND never trigger a cold start!
+    let is_loopback = LocalEngineManager::is_loopback_endpoint(&cfg.local_engine.endpoint);
+    let defer_gpu = !is_loopback || engine.should_defer_background_ollama().await;
     let aux_resident = if defer_gpu {
         false
     } else {
         engine.is_model_resident(&cfg.local_engine).await
     };
-    if let Ok(resp) = if defer_gpu || !aux_resident {
-        Err(anyhow::anyhow!("skipped: local model not already resident"))
+    if let Ok(resp) = if !is_loopback || defer_gpu || !aux_resident {
+        Err(anyhow::anyhow!("skipped: local model not already resident on loopback"))
     } else {
         engine
             .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520)

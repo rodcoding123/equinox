@@ -147,9 +147,10 @@ struct ResidencyState {
     /// cleanly reconciled (retained across failed evictions even after ownership is cleared!).
     unresolved_ollama_origins: std::collections::HashSet<String>,
     last_reconciled_at: Option<Instant>,
-    /// R7/R10: Last Magnitude model confirmed loaded by a succeeded turn (NEVER before inference!).
+    /// R7/R10/R11: Last Magnitude model confirmed loaded by a succeeded turn (NEVER before inference!).
     last_magnitude_model: Option<String>,
     magnitude_confirmed_resident: bool,
+    last_magnitude_confirmed_at: Option<Instant>,
     /// H-04: Monotonic generation bumped on every eviction/transition so delayed post-inference
     /// calls to `record_ollama_load_succeeded` can NEVER resurrect invalidated Ollama ownership!
     ownership_epoch: u64,
@@ -996,6 +997,7 @@ impl LocalEngineManager {
                 last_reconciled_at: None,
                 last_magnitude_model: None,
                 magnitude_confirmed_resident: false,
+                last_magnitude_confirmed_at: None,
                 ownership_epoch: 1,
                 last_synced_ipc_revision: 0,
                 synced_origin_generations: std::collections::BTreeMap::new(),
@@ -1023,8 +1025,8 @@ impl LocalEngineManager {
     }
 
     /// Lock-order-safe check using an already-acquired `ResidencyState` read guard.
-    /// R10: Requires an explicit confirmed-resident turn (`magnitude_confirmed_resident == true`) —
-    /// NEVER treats `in_flight > 0` of a cold request as proof of residency!
+    /// R11: Requires an explicit confirmed-resident turn AND checks its dedicated confirmation
+    /// timestamp (never revived by backend discovery updating `inner.last_used`!).
     async fn is_magnitude_model_resident_with_guard(
         &self,
         r: &ResidencyState,
@@ -1041,8 +1043,7 @@ impl LocalEngineManager {
         {
             return false;
         }
-        let g = self.inner.read().await;
-        g.last_used
+        r.last_magnitude_confirmed_at
             .map(|t| t.elapsed() < Duration::from_secs(Self::MAGNITUDE_WARM_WINDOW_SECS))
             .unwrap_or(false)
     }
@@ -3396,6 +3397,8 @@ impl LocalEngineManager {
                 if target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
                     w.magnitude_confirmed_resident = false;
+                    w.last_magnitude_confirmed_at = None;
+                    w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
                 }
             } else {
                 if needs_mutual_exclusion && (foreign_managed_alive || ipc_pending_before.is_some()) {
@@ -3412,6 +3415,8 @@ impl LocalEngineManager {
                 if target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
                     w.magnitude_confirmed_resident = false;
+                    w.last_magnitude_confirmed_at = None;
+                    w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
                 }
             }
 
@@ -3939,15 +3944,19 @@ impl LocalEngineManager {
             drop(residency_guard);
             drop(ipc_guard);
             let mut w = self.residency_lock.write().await;
-            if primary_succeeded {
-                w.last_magnitude_model = Some(model.trim().to_ascii_lowercase());
-                w.magnitude_confirmed_resident = true;
-            } else {
-                w.magnitude_confirmed_resident = false;
-                if let Err(ref e) = primary {
-                    let s = e.to_string().to_ascii_lowercase();
-                    if s.contains("409") || s.contains("unloaded") || s.contains("stopped") {
-                        w.last_magnitude_model = None;
+            if w.active_lane == ActiveGpuLane::Magnitude && w.ownership_epoch == ownership_epoch {
+                if primary_succeeded {
+                    w.last_magnitude_model = Some(model.trim().to_ascii_lowercase());
+                    w.magnitude_confirmed_resident = true;
+                    w.last_magnitude_confirmed_at = Some(Instant::now());
+                } else {
+                    w.magnitude_confirmed_resident = false;
+                    w.last_magnitude_confirmed_at = None;
+                    if let Err(ref e) = primary {
+                        let s = e.to_string().to_ascii_lowercase();
+                        if s.contains("409") || s.contains("unloaded") || s.contains("stopped") {
+                            w.last_magnitude_model = None;
+                        }
                     }
                 }
             }

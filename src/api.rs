@@ -907,8 +907,8 @@ fn classify_failure_bucket(wo: &crate::db::WorkOrder) -> Option<(&'static str, &
     if wo.status != "failed" {
         return None;
     }
-    let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
-    let sum = wo.summary.as_deref().unwrap_or("").to_ascii_lowercase();
+    let err = wo.error.as_deref().unwrap_or("").to_lowercase();
+    let sum = wo.summary.as_deref().unwrap_or("").to_lowercase();
     let vpass = wo.verify_passed;
     let bucket = if err.contains("failed calling local llm")
         || err.contains("http timeout")

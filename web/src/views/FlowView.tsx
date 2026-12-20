@@ -136,7 +136,13 @@ function classifyWorkOrderFailureBucket(wo: WorkOrder): string | null {
 }
 
 function stripInlineMarkdown(s: string): string {
-  return s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+  return s
+    .replace(/^```[^\n]*$/gm, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/`/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function parseUnifiedDiff(raw: string): DiffFileSection[] {
@@ -2118,9 +2124,20 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                 {stripInlineMarkdown(sh.summary_pt)}
                               </summary>
                               {sh.findings_md && (
-                                <pre className="eq-code-box" style={{ fontSize: 11, marginTop: 6, maxHeight: 160, overflow: 'auto' }}>
-                                  {sh.findings_md}
-                                </pre>
+                                <div
+                                  className="eq-code-box"
+                                  style={{
+                                    fontSize: 11.5,
+                                    marginTop: 6,
+                                    maxHeight: 200,
+                                    overflow: 'auto',
+                                    whiteSpace: 'pre-wrap',
+                                    fontFamily: 'var(--eq-sans)',
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {stripInlineMarkdown(sh.findings_md)}
+                                </div>
                               )}
                             </details>
                           )}
@@ -4157,7 +4174,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   ~{fmtTokens(sh.tokens_saved)} · {(sh.duration_ms / 1000).toFixed(1)}s
                                 </span>
                               </div>
-                              <pre
+                              <div
                                 style={{
                                   margin: '6px 0 0',
                                   fontSize: 11.5,
@@ -4167,8 +4184,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   lineHeight: 1.45,
                                 }}
                               >
-                                {sh.findings_md}
-                              </pre>
+                                {stripInlineMarkdown(sh.findings_md)}
+                              </div>
                             </div>
                           ))}
                         </div>

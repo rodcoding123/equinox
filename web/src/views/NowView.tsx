@@ -655,13 +655,15 @@ export function NowView({
   }
 
   const askSeqRef = useRef(0);
+  const askingRef = useRef(false);
   async function openAskModal() {
     setAskOpen(true);
+    if (askingRef.current) return;
     const seq = ++askSeqRef.current;
     try {
       const r = await api.chatList();
-      if (seq !== askSeqRef.current) return;
-      // R10: Authoritative server replace so deleted messages (DELETE /api/chat) never resurrect.
+      if (seq !== askSeqRef.current || askingRef.current) return;
+      // R10/R11: Authoritative server replace so deleted messages stay deleted without racing sends.
       setChatMsgs(r.messages);
     } catch {
       // ignore
@@ -673,6 +675,7 @@ export function NowView({
     const submitted = askPrompt.trim();
     if (!submitted) return;
     askSeqRef.current += 1;
+    askingRef.current = true;
     setAsking(true);
     try {
       const res = await api.chatSend({ mode: askMode, prompt: submitted });
@@ -688,6 +691,7 @@ export function NowView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao enviar pedido.', 'Could not send prompt.'));
     } finally {
+      askingRef.current = false;
       setAsking(false);
     }
   }

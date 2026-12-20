@@ -85,6 +85,7 @@ export function StudioSettingsModal({
   const [remoteMutating, setRemoteMutating] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const remoteSeqRef = useRef(0);
+  const remoteInFlightRef = useRef(0);
   const memSeqRef = useRef(0);
 
   // P0/P1 + M-11 + M-07 Magnitude & Dual-Lane inline settings state (supports ALL backends, inherited routing, remote opt-in & dirty-draft guard)
@@ -1267,6 +1268,7 @@ equinox filter -- git status`
                     aria-label={t('Ativar acesso pelo celular', 'Toggle phone access')}
                     onClick={async () => {
                       const seq = ++remoteSeqRef.current;
+                      remoteInFlightRef.current += 1;
                       setRemoteMutating(true);
                       try {
                         const next = await api.remoteConfig({ enabled: !(remote?.enabled ?? false) });
@@ -1283,7 +1285,8 @@ equinox filter -- git status`
                           onToast(err instanceof Error ? err.message : t('Erro ao atualizar acesso remoto.', 'Failed to update phone access.'));
                         }
                       } finally {
-                        if (seq === remoteSeqRef.current) setRemoteMutating(false);
+                        remoteInFlightRef.current = Math.max(0, remoteInFlightRef.current - 1);
+                        if (remoteInFlightRef.current === 0) setRemoteMutating(false);
                       }
                     }}
                   />
@@ -1317,6 +1320,7 @@ equinox filter -- git status`
                     aria-label={t('Alertas no sistema', 'Toggle desktop alerts')}
                     onClick={async () => {
                       const seq = ++remoteSeqRef.current;
+                      remoteInFlightRef.current += 1;
                       setRemoteMutating(true);
                       try {
                         const next = await api.remoteConfig({
@@ -1329,7 +1333,8 @@ equinox filter -- git status`
                           onToast(err instanceof Error ? err.message : t('Erro ao atualizar alertas.', 'Failed to update alerts.'));
                         }
                       } finally {
-                        if (seq === remoteSeqRef.current) setRemoteMutating(false);
+                        remoteInFlightRef.current = Math.max(0, remoteInFlightRef.current - 1);
+                        if (remoteInFlightRef.current === 0) setRemoteMutating(false);
                       }
                     }}
                   />

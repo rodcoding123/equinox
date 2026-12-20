@@ -98,6 +98,27 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
   const idealXEnd = padL + plotW * 0.48;
   const idealYBottom = yPos(70);
 
+  const friendlyPointName = (pt: typeof points[number]) => {
+    const idLow = pt.id.toLowerCase();
+    const lblLow = pt.label.toLowerCase();
+    if (idLow === 'peer:gemini' || lblLow.includes('antigravity') || lblLow === 'peer:gemini') {
+      return 'Antigravity';
+    }
+    if (idLow === 'peer:codex' || lblLow === 'peer:codex') {
+      return pt.kind === 'local' ? 'Codex (peer)' : 'Codex';
+    }
+    if (idLow === 'peer:claude' || lblLow === 'peer:claude') {
+      return pt.kind === 'local' ? 'Claude (peer)' : 'Claude';
+    }
+    const cleaned = pt.label
+      .replace(/^local:[^:]+:/i, '')
+      .replace(/^hf:[^/]+\//i, '')
+      .replace(/-GSQ-RCO.*$/i, '')
+      .replace(/-GGUF.*$/i, '')
+      .replace(/-/g, ' ');
+    return cleaned.length > 15 ? `${cleaned.slice(0, 14)}…` : cleaned;
+  };
+
   const hovered = hoverIdx !== null ? points[hoverIdx] : null;
   const hoverX = hovered ? (xPos(hovered.avg_tokens_per_task) / w) * 100 : 0;
   const hoverY = hovered ? (yPos(hovered.quality_score) / h) * 100 : 0;
@@ -109,7 +130,7 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
           className="eq-chart-tooltip"
           style={{ left: `${Math.min(82, Math.max(18, hoverX))}%`, top: `${Math.max(16, hoverY)}%` }}
         >
-          <div style={{ fontWeight: 600 }}>{hovered.label}</div>
+          <div style={{ fontWeight: 600 }}>{friendlyPointName(hovered)}</div>
           <div>
             {t('Qualidade:', 'Quality:')} <b>{Math.round(hovered.quality_score)}/100</b> · {t('Média:', 'Avg:')}{' '}
             <b>{fmtTokens(hovered.avg_tokens_per_task)} {t('tok/tarefa', 'tok/task')}</b>
@@ -194,27 +215,16 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
 
         {/* Points with collision-free labels */}
         {(() => {
-          const dots = points.map((pt) => {
+          const dots = points.map((pt, origIdx) => {
             const cx = xPos(pt.avg_tokens_per_task);
             const cy = yPos(pt.quality_score);
             const radius = 6.5 + Math.sqrt(pt.tasks_count / maxTasks) * 9.5;
-            return { pt, cx, cy, radius };
+            return { pt, origIdx, cx, cy, radius };
           });
-          const placedLabels: { x1: number; y1: number; x2: number; y2: number }[] = [];
-          const cleanLabel = (pt: typeof points[number]) => {
-            const idLow = pt.id.toLowerCase();
-            const lblLow = pt.label.toLowerCase();
-            if (idLow === 'peer:gemini' || lblLow.includes('antigravity') || lblLow === 'peer:gemini') return 'Antigravity';
-            if (idLow === 'peer:codex' || lblLow === 'peer:codex') return 'Codex';
-            if (idLow === 'peer:claude' || lblLow === 'peer:claude') return 'Claude';
-            const cleaned = pt.label
-              .replace(/^local:[^:]+:/i, '')
-              .replace(/^hf:[^/]+\//i, '')
-              .replace(/-GSQ-RCO.*$/i, '')
-              .replace(/-GGUF.*$/i, '')
-              .replace(/-/g, ' ');
-            return cleaned.length > 15 ? `${cleaned.slice(0, 14)}…` : cleaned;
-          };
+          // Reserve Ideal Zone caption box so no dot label ever overlaps it.
+          const placedLabels: { x1: number; y1: number; x2: number; y2: number }[] = [
+            { x1: padL + 2, y1: padT + 2, x2: padL + 220, y2: padT + 22 },
+          ];
           const overlaps = (b: { x1: number; y1: number; x2: number; y2: number }, selfIdx: number) => {
             if (b.x1 < padL || b.x2 > padL + plotW || b.y1 < padT || b.y2 > padT + plotH) return true;
             for (const p of placedLabels) {
@@ -228,30 +238,46 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
             }
             return false;
           };
-          return dots.map(({ pt, cx, cy, radius }, i) => {
-            const color = providerColor(pt.provider, pt.kind);
-            const isHovered = hoverIdx === i;
-            const shortLabel = cleanLabel(pt);
-            const w = Math.max(36, shortLabel.length * 6.1);
+          // Prioritize frontier provider dots (Antigravity, Claude, Codex) FIRST so they always keep labels.
+          const order = dots
+            .map((_, idx) => idx)
+            .sort((a, b) => {
+              const aFront = dots[a].pt.kind !== 'local' ? 0 : 1;
+              const bFront = dots[b].pt.kind !== 'local' ? 0 : 1;
+              if (aFront !== bFront) return aFront - bFront;
+              return dots[b].pt.tasks_count - dots[a].pt.tasks_count;
+            });
+          const chosenByIdx = new Map<number, { x: number; y: number; anchor: 'middle' | 'start' | 'end' }>();
+          for (const i of order) {
+            const { pt, cx, cy, radius } = dots[i];
+            const shortLabel = friendlyPointName(pt);
+            const w = Math.max(36, shortLabel.length * 6.0);
             const h = 12;
             const candidates: Array<{ x: number; y: number; anchor: 'middle' | 'start' | 'end' }> = [
               { x: cx, y: cy - radius - 6, anchor: 'middle' },
+              { x: cx - radius - 6, y: cy + 4, anchor: 'end' },
               { x: cx, y: cy + radius + 13, anchor: 'middle' },
               { x: cx + radius + 6, y: cy + 4, anchor: 'start' },
-              { x: cx - radius - 6, y: cy + 4, anchor: 'end' },
+              { x: cx - radius - 6, y: cy - 6, anchor: 'end' },
+              { x: cx - radius - 6, y: cy + 16, anchor: 'end' },
               { x: cx, y: cy - radius - 20, anchor: 'middle' },
               { x: cx, y: cy + radius + 27, anchor: 'middle' },
             ];
-            let chosen: { x: number; y: number; anchor: 'middle' | 'start' | 'end' } | null = null;
             for (const c of candidates) {
               const x1 = c.anchor === 'middle' ? c.x - w / 2 : c.anchor === 'end' ? c.x - w : c.x;
               const box = { x1, y1: c.y - h + 2, x2: x1 + w, y2: c.y + 2 };
               if (!overlaps(box, i)) {
-                chosen = c;
+                chosenByIdx.set(i, c);
                 placedLabels.push(box);
                 break;
               }
             }
+          }
+          return dots.map(({ pt, cx, cy, radius }, i) => {
+            const color = providerColor(pt.provider, pt.kind);
+            const isHovered = hoverIdx === i;
+            const shortLabel = friendlyPointName(pt);
+            const chosen = chosenByIdx.get(i) ?? null;
             return (
               <g
                 key={pt.id}
