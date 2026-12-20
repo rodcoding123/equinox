@@ -2650,4 +2650,230 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   );
 }
 
+// 23. Cycle 2 Apple-grade Chart Analytics, Labels, Dedupe & Honest Visual Encoding
+{
+  const {
+    cleanChartModelLabel,
+    dedupeQuadrantPoints,
+    summarizeDailyTrend,
+    summarizeKaizenWeekly,
+    summarizeQuadrant,
+    summarizeDailyCost,
+    summarizeRealCurve,
+  } = selectors;
+
+  // Strip raw hex digests & disambiguate Antigravity frontier vs peer offload
+  assert.equal(cleanChartModelLabel('local:source-q4_k_m:18dee0193217', 'local', 'local:source-q4_k_m:18dee0193217'), 'Local (Q4_K_M)');
+  assert.equal(cleanChartModelLabel('Antigravity / Gemini', 'frontier', 'gemini'), 'Antigravity');
+  assert.equal(cleanChartModelLabel('peer:gemini', 'local', 'local:peer:gemini'), 'Antigravity (peer)');
+  assert.equal(cleanChartModelLabel('Antigravity', 'local', 'local:peer:gemini'), 'Antigravity (peer)');
+  assert.equal(cleanChartModelLabel('hf:unsloth/Qwen3.5-9B-GGUF', 'local', 'local:hf:unsloth/Qwen3.5-9B-GGUF'), 'Qwen3.5 9B');
+
+  // Dedupe quadrant points by canonical label + kind (zero duplicate Antigravity or hash-aliased local models!)
+  const deduped = dedupeQuadrantPoints([
+    { id: 'gemini', label: 'Antigravity / Gemini', kind: 'frontier', provider: 'gemini', avg_tokens_per_task: 80000, quality_score: 82, tasks_count: 10 },
+    { id: 'local:peer:gemini', label: 'peer:gemini', kind: 'local', provider: 'local', avg_tokens_per_task: 40000, quality_score: 76, tasks_count: 4 },
+    { id: 'local:source-q4_k_m:18dee0193217', label: 'local:source-q4_k_m:18dee0193217', kind: 'local', provider: 'local', avg_tokens_per_task: 12000, quality_score: 80, tasks_count: 3 },
+    { id: 'local:source-q4_k_m:deadbeef1234', label: 'local:source-q4_k_m:deadbeef1234', kind: 'local', provider: 'local', avg_tokens_per_task: 16000, quality_score: 90, tasks_count: 3 },
+  ]);
+  assert.equal(deduped.length, 3, 'Duplicate hash-aliased local models must merge while frontier vs peer Antigravity stay distinct!');
+  assert.ok(deduped.some((p) => p.label === 'Antigravity' && p.kind === 'frontier'));
+  assert.ok(deduped.some((p) => p.label === 'Antigravity (peer)' && p.kind === 'local'));
+  const mergedLocal = deduped.find((p) => p.label === 'Local (Q4_K_M)');
+  assert.ok(mergedLocal);
+  assert.equal(mergedLocal.tasks_count, 6);
+  assert.equal(mergedLocal.quality_score, 85);
+  assert.equal(mergedLocal.avg_tokens_per_task, 14000);
+
+  // Kaizen weekly honest encoding: green ONLY on real improvement, amber on regression, steady on single week
+  const kwRegress = summarizeKaizenWeekly(
+    [
+      { week_label: 'Sem 1', avg_tokens_per_task: 50000, avg_quality: 84 },
+      { week_label: 'Esta semana', avg_tokens_per_task: 65000, avg_quality: 78 },
+    ],
+    'en'
+  );
+  assert.equal(kwRegress.latestStatus, 'regressed', 'Heavier + lower quality week MUST NOT be green!');
+  assert.equal(kwRegress.tokDeltaPct, 30);
+
+  const kwImprove = summarizeKaizenWeekly(
+    [
+      { week_label: 'Sem 1', avg_tokens_per_task: 80000, avg_quality: 80 },
+      { week_label: 'Esta semana', avg_tokens_per_task: 60000, avg_quality: 83 },
+    ],
+    'en'
+  );
+  assert.equal(kwImprove.latestStatus, 'improved');
+  assert.equal(kwImprove.tokDeltaPct, -25);
+
+  const kwSingle = summarizeKaizenWeekly([{ week_label: 'Esta semana', avg_tokens_per_task: 55000, avg_quality: 82 }], 'en');
+  assert.equal(kwSingle.latestStatus, 'steady');
+
+  // Daily cost period-over-period delta: never NaN/Infinity when first half saved $0
+  const dcZeroFirst = summarizeDailyCost(
+    [
+      { day: '2026-12-17', label: '12-17', claude_usd: 10, codex_usd: 5, gemini_usd: 2, total_usd: 17, saved_usd: 0 },
+      { day: '2026-12-18', label: '12-18', claude_usd: 12, codex_usd: 8, gemini_usd: 4, total_usd: 24, saved_usd: 0 },
+      { day: '2026-12-19', label: '12-19', claude_usd: 15, codex_usd: 10, gemini_usd: 5, total_usd: 30, saved_usd: 3.5 },
+      { day: '2026-12-20', label: '12-20', claude_usd: 8, codex_usd: 4, gemini_usd: 1, total_usd: 13, saved_usd: 2.5 },
+    ],
+    'USD',
+    5.8,
+    'en'
+  );
+  assert.equal(dcZeroFirst.savingsDeltaPct, null, 'Zero first-half baseline must return null delta, never Infinity!');
+  assert.ok(dcZeroFirst.takeaway.includes('Dec 19'));
+
+  const dcGrowth = summarizeDailyCost(
+    [
+      { day: '2026-12-17', label: '12-17', claude_usd: 10, codex_usd: 0, gemini_usd: 0, total_usd: 10, saved_usd: 2.0 },
+      { day: '2026-12-18', label: '12-18', claude_usd: 10, codex_usd: 0, gemini_usd: 0, total_usd: 10, saved_usd: 2.0 },
+      { day: '2026-12-19', label: '12-19', claude_usd: 10, codex_usd: 0, gemini_usd: 0, total_usd: 10, saved_usd: 3.0 },
+      { day: '2026-12-20', label: '12-20', claude_usd: 10, codex_usd: 0, gemini_usd: 0, total_usd: 10, saved_usd: 3.0 },
+    ],
+    'USD',
+    5.8,
+    'en'
+  );
+  assert.equal(dcGrowth.savingsDeltaPct, 50);
+
+  // Daily trend takeaway + Quadrant summary + Real Curve saturation takeaway
+  const dtMsg = summarizeDailyTrend(
+    [{ day: '2026-12-19', claude_tokens: 1_000_000, codex_tokens: 500_000, gemini_tokens: 200_000, saved_tokens: 45_000, tasks_count: 10, work_orders: 2, avg_quality: 85 }],
+    'en'
+  );
+  assert.ok(dtMsg.includes('Dec 19') && dtMsg.includes('Local GPU saved'));
+
+  const qSum = summarizeQuadrant(deduped, 'en');
+  assert.equal(qSum.points.length, 3);
+  assert.ok(qSum.takeaway.includes('Antigravity'));
+
+  const rcMsg = summarizeRealCurve(
+    [
+      { level: 1, runs: 20, verifiedRuns: 20, avgGross: 0.25, avgReview: 0.02, avgNet: 0.23, okPct: 90, optimal: true },
+      { level: 3, runs: 4, verifiedRuns: 4, avgGross: 0.0, avgReview: 0.04, avgNet: -0.04, okPct: 0, optimal: false },
+    ],
+    'USD',
+    5.8,
+    'en'
+  );
+  assert.ok(rcMsg.includes('L1 (Small)') && rcMsg.includes('L3'), 'Real curve takeaway must name L1 sweet spot and L3 negative saturation!');
+
+  // Cycle 2 Codex P1/P2 adversarial regressions:
+  // P1-1: Strict Kaizen non-deterioration (all 4 Codex counterexamples MUST NOT be 'improved'!)
+  assert.notEqual(
+    summarizeKaizenWeekly(
+      [
+        { week_label: 'W1', avg_tokens_per_task: 10000, avg_quality: 80 },
+        { week_label: 'W2', avg_tokens_per_task: 11000, avg_quality: 83 },
+      ],
+      'en'
+    ).latestStatus,
+    'improved'
+  );
+  assert.notEqual(
+    summarizeKaizenWeekly(
+      [
+        { week_label: 'W1', avg_tokens_per_task: 10000, avg_quality: 80 },
+        { week_label: 'W2', avg_tokens_per_task: 9000, avg_quality: 79 },
+      ],
+      'en'
+    ).latestStatus,
+    'improved'
+  );
+  assert.notEqual(
+    summarizeKaizenWeekly(
+      [
+        { week_label: 'W1', avg_tokens_per_task: 10000, avg_quality: 80 },
+        { week_label: 'W2', avg_tokens_per_task: 10001, avg_quality: 85 },
+      ],
+      'en'
+    ).latestStatus,
+    'improved'
+  );
+  assert.equal(
+    summarizeKaizenWeekly(
+      [
+        { week_label: 'W1', avg_tokens_per_task: 0, avg_quality: 0 },
+        { week_label: 'W2', avg_tokens_per_task: 90000, avg_quality: 70 },
+      ],
+      'en'
+    ).latestStatus,
+    'steady'
+  );
+  // Quality-only regression sets regressionReason === 'quality'
+  const kwQualOnly = summarizeKaizenWeekly(
+    [
+      { week_label: 'W1', avg_tokens_per_task: 50000, avg_quality: 88 },
+      { week_label: 'W2', avg_tokens_per_task: 45000, avg_quality: 80 },
+    ],
+    'en'
+  );
+  assert.equal(kwQualOnly.latestStatus, 'regressed');
+  assert.equal(kwQualOnly.regressionReason, 'quality');
+
+  // P1-2: Distinct long model names AND distinct quant tags after `-GSQ-RCO` MUST NOT collide!
+  const distinctLong = dedupeQuadrantPoints([
+    { id: 'local:q1', label: 'Qwen3-Coder-30B-A3B-Instruct-Q4_K_M', kind: 'local', provider: 'local', avg_tokens_per_task: 12000, quality_score: 78, tasks_count: 5 },
+    { id: 'local:q2', label: 'Qwen3-Coder-30B-A3B-Instruct-Q8_0', kind: 'local', provider: 'local', avg_tokens_per_task: 14000, quality_score: 91, tasks_count: 5 },
+    { id: 'local:g1', label: 'Qwen4-35B-GSQ-RCO-IQ2_XXS', kind: 'local', provider: 'local', avg_tokens_per_task: 9000, quality_score: 76, tasks_count: 4 },
+    { id: 'local:g2', label: 'Qwen4-35B-GSQ-RCO-Q4_K_M', kind: 'local', provider: 'local', avg_tokens_per_task: 11000, quality_score: 88, tasks_count: 4 },
+  ]);
+  assert.equal(distinctLong.length, 4, 'P1-2: Distinct long quants AND distinct -GSQ-RCO quants MUST stay separate!');
+
+  // P1-3: Equal-duration halves on 31-day rolling array with constant daily savings MUST report exact 0% delta!
+  const constant31 = Array.from({ length: 31 }, (_, idx) => ({
+    day: `2026-11-${String((idx % 28) + 1).padStart(2, '0')}`,
+    label: `11-${String((idx % 28) + 1).padStart(2, '0')}`,
+    claude_usd: 10,
+    codex_usd: 5,
+    gemini_usd: 2,
+    total_usd: 17,
+    saved_usd: 1.0,
+  }));
+  assert.equal(summarizeDailyCost(constant31, 'USD', 5.8, 'en').savingsDeltaPct, 0, 'P1-3: Constant savings across 31 buckets MUST be 0%, never +7%!');
+
+  // P2-13: 31-day window with $100 on day 0 (boundary day) and $1 on day 30 MUST NOT say "all earned in the recent half"!
+  const boundary31 = Array.from({ length: 31 }, (_, idx) => ({
+    day: `2026-11-${String((idx % 28) + 1).padStart(2, '0')}`,
+    label: `11-${String((idx % 28) + 1).padStart(2, '0')}`,
+    claude_usd: 10,
+    codex_usd: 0,
+    gemini_usd: 0,
+    total_usd: 10,
+    saved_usd: idx === 0 ? 100.0 : idx === 30 ? 1.0 : 0.0,
+  }));
+  assert.ok(
+    !summarizeDailyCost(boundary31, 'USD', 5.8, 'en').takeaway.includes('all earned in the recent half'),
+    'P2-13: Boundary-day $100 + day-30 $1 must NEVER claim all $101 was earned in the recent half!'
+  );
+
+  // P2-13: $0.33 peak must display $0.33 (not $0) and $0.04 -> $0.05 must NOT claim "all earned in the recent half"
+  const tinyCost = summarizeDailyCost(
+    [
+      { day: '2026-12-19', label: '12-19', claude_usd: 0.33, codex_usd: 0, gemini_usd: 0, total_usd: 0.33, saved_usd: 0.04 },
+      { day: '2026-12-20', label: '12-20', claude_usd: 0.10, codex_usd: 0, gemini_usd: 0, total_usd: 0.10, saved_usd: 0.05 },
+    ],
+    'USD',
+    5.8,
+    'en'
+  );
+  assert.ok(tinyCost.takeaway.includes('$0.33'), 'P2-13: Sub-$10 peak must preserve cents!');
+  assert.ok(!tinyCost.takeaway.includes('all earned in the recent half'), 'P2-13: $0.04 first half must NOT claim all earned in recent half!');
+
+  // P1-4 + P2-11: Real Curve MUST pick strictly highest aggregated net ROI (ignoring stale star on losing L0) and NEVER emit "Above L1 (L0)"!
+  const rcRecomputed = summarizeRealCurve(
+    [
+      { level: 0, runs: 10, verifiedRuns: 10, avgGross: 0.01, avgReview: 0.03, avgNet: -0.02, okPct: 40, optimal: true },
+      { level: 1, runs: 12, verifiedRuns: 12, avgGross: 0.18, avgReview: 0.02, avgNet: 0.16, okPct: 92, optimal: false },
+    ],
+    'USD',
+    5.8,
+    'en'
+  );
+  assert.ok(rcRecomputed.includes('L1 (Small)'), 'P1-4: Must recommend profitable L1 even if losing L0 had stale optimal flag!');
+  assert.ok(!rcRecomputed.includes('Above L1 (L0)'), 'P2-11: Losing L0 must NOT be described as Above L1!');
+  assert.equal(rcRecomputed.split('. ').length, 1, 'P2-11: Takeaway must be strictly ONE sentence!');
+}
+
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

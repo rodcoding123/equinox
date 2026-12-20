@@ -209,6 +209,37 @@ pub struct EconomicsReport {
     pub opportunities: Vec<SavingsOpportunity>,
 }
 
+fn normalize_economics_project(raw: &str, repo_path: Option<&str>) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.eq_ignore_ascii_case("web") {
+        return "Equinox".to_string();
+    }
+    let cleaned = crate::config::human_project_name(trimmed_raw, repo_path);
+    let t = cleaned.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("geral")
+        || t.eq_ignore_ascii_case("sessões gerais")
+        || t.eq_ignore_ascii_case("sessoes gerais")
+        || !t.chars().any(|c| c.is_alphanumeric())
+    {
+        "Sessões gerais".to_string()
+    } else if t.eq_ignore_ascii_case("web") {
+        "Equinox".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Prefer human display casing (e.g. "Equinox" over all-lowercase "equinox") when merging
+/// case-insensitive project keys across sessions and work orders!
+fn prefer_display_project_name(current: &mut String, candidate: &str) {
+    let cur_has_upper = current.chars().any(|c| c.is_uppercase());
+    let cand_has_upper = candidate.chars().any(|c| c.is_uppercase());
+    if !cur_has_upper && cand_has_upper {
+        *current = candidate.to_string();
+    }
+}
+
 /// Published 2026 API per-million-token pricing: `(input_usd, cache_read_usd, output_usd)`.
 pub fn model_pricing_per_m(provider: &str, model: Option<&str>) -> (f64, f64, f64) {
     let m = model.unwrap_or("").to_ascii_lowercase();
@@ -313,8 +344,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         cur_day += Duration::days(1);
     }
 
-    // Project & Model accumulators
+    // Project & Model accumulators (keyed case-insensitively so "Equinox" and "equinox" never split!)
     struct ProjAcc {
+        display_name: String,
         api_usd: f64,
         tasks: u64,
         sessions: u64,
@@ -351,18 +383,17 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             dp.total_usd += row_usd;
         }
 
-        let proj_name = if f.project.trim().is_empty() {
-            "Geral".to_string()
-        } else {
-            f.project.clone()
-        };
-        let pe = proj_map.entry(proj_name).or_insert(ProjAcc {
+        let proj_name = normalize_economics_project(&f.project, None);
+        let proj_key = proj_name.to_lowercase();
+        let pe = proj_map.entry(proj_key).or_insert_with(|| ProjAcc {
+            display_name: proj_name.clone(),
             api_usd: 0.0,
             tasks: 0,
             sessions: 0,
             by_provider: HashMap::new(),
             local_saved_usd: 0.0,
         });
+        prefer_display_project_name(&mut pe.display_name, &proj_name);
         pe.api_usd += row_usd;
         pe.tasks += f.real_tasks;
         pe.sessions += 1;
@@ -407,18 +438,17 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             if let Some(dp) = daily_map.get_mut(&day) {
                 dp.saved_usd += saved_u;
             }
-            let proj = std::path::Path::new(&w.repo_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Geral")
-                .to_string();
-            let pe = proj_map.entry(proj).or_insert(ProjAcc {
+            let proj = normalize_economics_project("", Some(&w.repo_path));
+            let proj_key = proj.to_lowercase();
+            let pe = proj_map.entry(proj_key).or_insert_with(|| ProjAcc {
+                display_name: proj.clone(),
                 api_usd: 0.0,
                 tasks: 0,
                 sessions: 0,
                 by_provider: HashMap::new(),
                 local_saved_usd: 0.0,
             });
+            prefer_display_project_name(&mut pe.display_name, &proj);
             pe.local_saved_usd += saved_u;
         }
     }
@@ -671,7 +701,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
 
     let mut pending: Vec<PendingRow> = raw_projects
         .into_iter()
-        .map(|(project, acc)| {
+        .map(|(_key, acc)| {
             let top_provider = acc
                 .by_provider
                 .into_iter()
@@ -679,7 +709,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
                 .map(|(p, _)| p)
                 .unwrap_or_else(|| "local".into());
             PendingRow {
-                project,
+                project: acc.display_name,
                 raw_api: acc.api_usd,
                 raw_saved: acc.local_saved_usd,
                 tasks: acc.tasks,
@@ -1038,5 +1068,27 @@ mod tests {
             "In-flight economics computation from pre-terse-mode epoch MUST NOT repopulate warm cache!"
         );
         assert!(!stale_published);
+    }
+
+    #[test]
+    fn cycle2_corrupted_project_names_collapse_to_general_sessions() {
+        assert_eq!(normalize_economics_project("===", None), "Sessões gerais");
+        assert_eq!(normalize_economics_project("---", None), "Sessões gerais");
+        assert_eq!(normalize_economics_project("   ", None), "Sessões gerais");
+        assert_eq!(normalize_economics_project("Geral", None), "Sessões gerais");
+        assert_eq!(normalize_economics_project("web", None), "Equinox");
+        assert_eq!(
+            normalize_economics_project("web", Some(r"D:\Dev\outfight\Equinox\web")),
+            "Equinox"
+        );
+        assert_eq!(
+            normalize_economics_project("Hearthbar", Some(r"D:\Dev\games\Hearthbar")),
+            "Hearthbar"
+        );
+        let mut display = "equinox".to_string();
+        prefer_display_project_name(&mut display, "Equinox");
+        assert_eq!(display, "Equinox");
+        prefer_display_project_name(&mut display, "equinox");
+        assert_eq!(display, "Equinox");
     }
 }

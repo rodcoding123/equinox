@@ -40,7 +40,13 @@ import type { ShowToastFn } from '../App';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { nextAi, providerName, resolveProviderQuotaSnapshot, savedUsd } from '../selectors';
+import {
+  nextAi,
+  providerName,
+  resolveProviderQuotaSnapshot,
+  savedUsd,
+  summarizeDailyCost,
+} from '../selectors';
 
 const DailyTrendChart = lazy(() =>
   import('../components/InsightCharts').then((m) => ({ default: m.DailyTrendChart }))
@@ -335,15 +341,19 @@ export function HealthView({
     if (healthMode === 'quality') {
       const cachedB = getCached<BenchmarkReport>(`benchmarks:${days}`);
       setBench(cachedB ?? null);
-      const [b, d, f] = await Promise.all([
+      const [b, d, f, k] = await Promise.all([
         fetchCached(`benchmarks:${days}`, () => api.benchmarks(days), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('context_diet', () => api.contextDiet(), { maxAgeMs: 45_000, force }).catch(() => null),
         fetchCached('filter_stats', () => api.filterStats(), { maxAgeMs: 45_000, force }).catch(() => null),
+        trendsOpen
+          ? fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000, force }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (loadGenRef.current !== gen) return;
       setBench(b ?? cachedB ?? null);
       if (d) setDiet(d);
       if (f) setFilterStats(f);
+      if (k) setKaizen(k);
     } else if (healthMode === 'costs') {
       const cachedE = getCached<EconomicsReport>(`economics:${days}`);
       setEconomics(cachedE ?? null);
@@ -408,6 +418,15 @@ export function HealthView({
         });
     }
   }, [drawer, days, locale]);
+
+  // Cycle 2: Revalidate Kaizen weekly series whenever Trends is opened (fetchCached serves RAM cache <45s and refreshes when stale!)
+  useEffect(() => {
+    if (healthMode === 'quality' && trendsOpen) {
+      fetchCached('kaizen', () => api.kaizenDashboard(), { maxAgeMs: 45_000 })
+        .then(setKaizen)
+        .catch(() => {});
+    }
+  }, [healthMode, trendsOpen]);
 
   const lastRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
@@ -617,6 +636,10 @@ export function HealthView({
   const cur = (economics?.currency === 'BRL' ? 'BRL' : 'USD') as 'USD' | 'BRL';
   const fx = economics?.usd_to_brl ?? 5.8;
   const reconciled = useMemo(() => savedUsd(economics, adaptive, days, cur, fx), [economics, adaptive, days, cur, fx]);
+  const costTrend = useMemo(
+    () => summarizeDailyCost(economics?.daily ?? [], cur, fx, locale),
+    [economics?.daily, cur, fx, locale]
+  );
   const nextRec = useMemo(() => nextAi(topology, setup, agora, adaptive), [topology, setup, agora, adaptive]);
 
   // Weekly quota rows for Limits tab (M17-03: unified finite-pct + bound-provenance resolver!)
@@ -1130,7 +1153,19 @@ export function HealthView({
                   {fmtMoney(reconciled.displayTotal, cur, 1, { decimals: 2 })}
                 </div>
               </div>
-              <span style={{ fontSize: 11, color: 'var(--eq-ink-4)' }}>{t('estimativa', 'estimate')}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                {costTrend.savingsDeltaPct !== null && (
+                  <span
+                    className={`eq-pill ${costTrend.savingsDeltaPct >= 0 ? 'green' : 'amber'}`}
+                    style={{ fontSize: 11 }}
+                    title={t('Economia diária da GPU local: segunda metade vs. primeira metade igual do período', 'Daily local GPU savings: recent half vs. equal earlier half of this window')}
+                  >
+                    GPU {costTrend.savingsDeltaPct >= 0 ? '+' : ''}
+                    {costTrend.savingsDeltaPct}% {t('vs início', 'vs earlier')}
+                  </span>
+                )}
+                <span style={{ fontSize: 11, color: 'var(--eq-ink-4)' }}>{t('estimativa', 'estimate')}</span>
+              </div>
             </div>
             <div className="st-row">
               <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>

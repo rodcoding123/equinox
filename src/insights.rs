@@ -683,51 +683,56 @@ pub fn compute_benchmark_report(
         })
         .collect();
 
-    // Project Hotspots
-    let mut proj_map: HashMap<String, (u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
+    // Project Hotspots (case-insensitive bucketing so "Equinox" and "equinox" never split!)
+    let norm_proj = |raw: &str, rp: Option<&str>| -> String {
+        let tr = raw.trim();
+        if tr.eq_ignore_ascii_case("web") {
+            return "Equinox".to_string();
+        }
+        let cleaned = crate::config::human_project_name(tr, rp);
+        let t = cleaned.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("geral")
+            || t.eq_ignore_ascii_case("sessões gerais")
+            || t.eq_ignore_ascii_case("sessoes gerais")
+            || !t.chars().any(|c| c.is_alphanumeric())
+        {
+            "Sessões gerais".to_string()
+        } else if t.eq_ignore_ascii_case("web") {
+            "Equinox".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let mut proj_map: HashMap<String, (String, u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
         HashMap::new();
     for f in &facets {
-        let trimmed = f.project.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        let proj = if trimmed.is_empty()
-            || trimmed.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
-        {
-            "Geral".to_string()
-        } else if trimmed.eq_ignore_ascii_case("web") {
-            "Equinox".to_string()
-        } else {
-            trimmed.to_string()
-        };
+        let proj = norm_proj(&f.project, None);
+        let key = proj.to_lowercase();
         let e = proj_map
-            .entry(proj)
-            .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
-        e.0 += 1;
-        e.1 += f.real_tasks.max(1);
-        e.2 += f.billable_tokens;
-        e.5 += f.quality_score as f64;
-        e.6 += 1;
-        *e.7.entry(f.provider.clone()).or_default() += f.real_tasks.max(1);
+            .entry(key)
+            .or_insert_with(|| (proj.clone(), 0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
+        if !e.0.chars().any(|c| c.is_uppercase()) && proj.chars().any(|c| c.is_uppercase()) {
+            e.0 = proj;
+        }
+        e.1 += 1;
+        e.2 += f.real_tasks.max(1);
+        e.3 += f.billable_tokens;
+        e.6 += f.quality_score as f64;
+        e.7 += 1;
+        *e.8.entry(f.provider.clone()).or_default() += f.real_tasks.max(1);
     }
     for w in &wos {
-        let raw_proj = Path::new(&w.repo_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Geral")
-            .trim()
-            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        let proj = if raw_proj.is_empty()
-            || raw_proj.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
-        {
-            "Geral".to_string()
-        } else if raw_proj.eq_ignore_ascii_case("web") {
-            "Equinox".to_string()
-        } else {
-            raw_proj.to_string()
-        };
+        let proj = norm_proj("", Some(&w.repo_path));
+        let key = proj.to_lowercase();
         let e = proj_map
-            .entry(proj)
-            .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
-        e.3 += 1;
-        e.4 += crate::db::realized_work_order_tokens_saved(
+            .entry(key)
+            .or_insert_with(|| (proj.clone(), 0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
+        if !e.0.chars().any(|c| c.is_uppercase()) && proj.chars().any(|c| c.is_uppercase()) {
+            e.0 = proj;
+        }
+        e.4 += 1;
+        e.5 += crate::db::realized_work_order_tokens_saved(
             &w.status,
             w.verify_passed,
             w.frontier_tokens_saved,
@@ -735,7 +740,7 @@ pub fn compute_benchmark_report(
     }
     let mut projects: Vec<ProjectBenchmark> = proj_map
         .into_iter()
-        .map(|(project, (sess, tasks, bill, wo_c, saved, q_sum, q_n, prov_c))| {
+        .map(|(_key, (project, sess, tasks, bill, wo_c, saved, q_sum, q_n, prov_c))| {
             let top_provider = prov_c
                 .into_iter()
                 .max_by_key(|(_, c)| *c)
@@ -3132,12 +3137,70 @@ fn category_label_pt(cat: &str) -> &'static str {
 }
 
 fn short_model_label(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let clean = base.trim_end_matches(".gguf");
-    if clean.to_ascii_lowercase().contains("fable-5") {
-        "Qwen4-35B Fable-5".to_string()
-    } else if clean.eq_ignore_ascii_case("equinox-deterministic") {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "peer:gemini" || lower == "local:peer:gemini" {
+        return "Antigravity (peer)".to_string();
+    }
+    if lower == "peer:codex" || lower == "local:peer:codex" {
+        return "Codex (peer)".to_string();
+    }
+    if lower == "peer:claude" || lower == "local:peer:claude" {
+        return "Claude (peer)".to_string();
+    }
+    // Strip `local:` wrapper and trailing hex fingerprint (`:<8+ hex chars>`)
+    let no_local = trimmed
+        .strip_prefix("local:")
+        .or_else(|| trimmed.strip_prefix("LOCAL:"))
+        .unwrap_or(trimmed);
+    let no_hex = match no_local.rsplit_once(':') {
+        Some((head, tail))
+            if tail.len() >= 8 && tail.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            head
+        }
+        _ => no_local,
+    };
+    let no_hf = no_hex
+        .strip_prefix("hf:")
+        .or_else(|| no_hex.strip_prefix("HF:"))
+        .unwrap_or(no_hex);
+    let base = no_hf.rsplit(['/', '\\']).next().unwrap_or(no_hf);
+    let clean = base.trim_end_matches(".gguf").trim();
+    let clean_low = clean.to_ascii_lowercase();
+    if clean_low.contains("fable-5") {
+        // Preserve distinct quant variants (e.g. IQ2_XXS vs Q4_K_M, dash or underscore delimited) so separate Fable-5 quantizations never collide!
+        let quant = clean
+            .split(|c: char| matches!(c, '-' | ' ' | '.'))
+            .flat_map(|seg| {
+                // Also handle `5_Q4_K_M` / `fable_5_IQ2_XXS` where quant follows an underscore
+                let up = seg.to_ascii_uppercase();
+                if (up.starts_with("IQ") && up.len() >= 3 && up.as_bytes()[2].is_ascii_digit())
+                    || (up.starts_with('Q') && up.len() >= 2 && up.as_bytes()[1].is_ascii_digit())
+                {
+                    vec![up]
+                } else if let Some(idx) = up.find("_IQ").or_else(|| up.find("_Q")) {
+                    let tail = &up[idx + 1..];
+                    if (tail.starts_with("IQ") && tail.len() >= 3 && tail.as_bytes()[2].is_ascii_digit())
+                        || (tail.starts_with('Q') && tail.len() >= 2 && tail.as_bytes()[1].is_ascii_digit())
+                    {
+                        vec![tail.to_string()]
+                    } else {
+                        vec![]
+                    }
+                } else {
+                    vec![]
+                }
+            })
+            .next();
+        match quant {
+            Some(q) => format!("Qwen4-35B Fable-5 ({q})"),
+            None => "Qwen4-35B Fable-5".to_string(),
+        }
+    } else if clean_low == "equinox-deterministic" {
         "Motor Determinístico".to_string()
+    } else if let Some(q) = clean_low.strip_prefix("source-").or_else(|| clean_low.strip_prefix("source_")) {
+        format!("Local ({})", q.to_ascii_uppercase())
     } else {
         clean.to_string()
     }

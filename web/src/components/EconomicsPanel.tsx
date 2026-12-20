@@ -6,7 +6,6 @@ import {
   FolderGit2,
   SlidersHorizontal,
   Sparkles,
-  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -541,11 +540,20 @@ export function EconomicsPanel({
                 {t('Nenhum projeto com sessões faturadas neste período.', 'No projects with billed sessions in this window.')}
               </div>
             ) : (
-              report.projects.slice(0, 10).map((pr) => {
+              report.projects.map((pr) => {
                 const widthPct = Math.max(4, (pr.api_equivalent_usd / maxProjectUsd) * 100);
+                const rawProj = (pr.project || '').trim();
+                const isGeneral =
+                  !rawProj ||
+                  rawProj.toLowerCase() === 'geral' ||
+                  rawProj.toLowerCase() === 'sessões gerais' ||
+                  rawProj.toLowerCase() === 'sessoes gerais' ||
+                  !/[\p{L}\p{N}]/u.test(rawProj);
                 const projLabel = pr.is_other_bucket
                   ? t(`Outros projetos (${pr.other_count ?? ''})`, `Other projects (${pr.other_count ?? ''})`)
-                  : pr.project;
+                  : isGeneral
+                    ? t('Sessões gerais', 'General sessions')
+                    : pr.project;
                 return (
                   <div key={pr.project} className="st-row" style={{ alignItems: 'center' }}>
                     <div className="st-row-left" style={{ flex: 1, minWidth: 0 }}>
@@ -599,8 +607,19 @@ export function EconomicsPanel({
               return (
                 <div key={`${m.provider}-${m.model}`} className="st-row" style={{ alignItems: 'center' }}>
                   <div className="st-row-left" style={{ flex: 1, minWidth: 0 }}>
-                    <div className="st-row-icon">
-                      <TrendingUp size={14} />
+                    <div
+                      className="st-row-icon"
+                      style={{ background: 'var(--eq-card)', border: '1px solid var(--eq-line)' }}
+                      aria-hidden="true"
+                    >
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: '50%',
+                          background: providerColor(m.provider),
+                        }}
+                      />
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

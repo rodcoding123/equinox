@@ -1,12 +1,16 @@
-import {
+import type {
   AdaptiveDashboard,
   AgoraBlocker,
   AgoraSnapshot,
+  DailyCostPoint,
+  DailyTrendPoint,
   EconomicsReport,
   InstallJobState,
+  KaizenWeekPoint,
   LiveTopologySnapshot,
   ProjectPulse,
   ProviderLanePulse,
+  QuadrantPoint,
   SetupStatus,
   WorkOrder,
 } from './api';
@@ -3819,4 +3823,530 @@ export function translateAdaptiveText(raw: string | null | undefined, isEn: bool
     .replace(/Sondando/gi, 'Probing')
     .replace(/Estável/gi, 'Stable')
     .replace(/Trabalhando/gi, 'Working');
+}
+
+// ---------- Cycle 2: Apple-grade Chart Analytics, Labels & Human Takeaways ----------
+
+function fmtTokens(n: number): string {
+  const v = Number.isFinite(n) ? n : 0;
+  if (Math.abs(v) >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
+  if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(v) >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+function fmtMoney(
+  usd: number,
+  currency = 'USD',
+  usdToBrl = 5.8,
+  opts?: { decimals?: number }
+): string {
+  const isBrl = currency === 'BRL';
+  const raw = (Number.isFinite(usd) ? usd : 0) * (isBrl ? usdToBrl : 1);
+  const abs = Math.abs(raw);
+  const dec = opts?.decimals ?? (abs >= 100 ? 0 : 2);
+  const sign = raw < 0 ? '-' : '';
+  const sym = isBrl ? 'R$ ' : '$';
+  const numStr = abs.toLocaleString(isBrl ? 'pt-BR' : 'en-US', {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  });
+  return `${sign}${sym}${numStr}`;
+}
+
+/** Full untruncated canonical model/provider identity used for exact deduplication (never truncates distinct quant/model variants!). */
+export function canonicalChartModelName(
+  raw: string | null | undefined,
+  kind?: string,
+  id?: string
+): string {
+  const idLow = (id || '').trim().toLowerCase();
+  const lbl = (raw || '').trim();
+  const lblLow = lbl.toLowerCase();
+
+  if (idLow === 'local:peer:gemini' || idLow === 'peer:gemini' || lblLow === 'peer:gemini' || lblLow === 'antigravity (peer)') {
+    return kind === 'local' ? 'Antigravity (peer)' : 'Antigravity';
+  }
+  if (idLow === 'gemini' || (lblLow.includes('antigravity') && kind !== 'local')) {
+    return 'Antigravity';
+  }
+  if (lblLow.includes('antigravity') && kind === 'local') {
+    return 'Antigravity (peer)';
+  }
+  if (idLow === 'local:peer:codex' || idLow === 'peer:codex' || lblLow === 'peer:codex' || lblLow === 'codex (peer)') {
+    return kind === 'local' ? 'Codex (peer)' : 'Codex';
+  }
+  if (idLow === 'local:peer:claude' || idLow === 'peer:claude' || lblLow === 'peer:claude' || lblLow === 'claude (peer)') {
+    return kind === 'local' ? 'Claude (peer)' : 'Claude';
+  }
+  if (idLow === 'claude' || lblLow === 'claude') return 'Claude';
+  if (idLow === 'codex' || lblLow === 'codex') return 'Codex';
+
+  let cleaned = lbl
+    .replace(/^local:/i, '')
+    .replace(/:[0-9a-f]{8,}$/i, '')
+    .replace(/^hf:[^/]+\//i, '')
+    .replace(/-\d{5}-of-\d{5}(?:\.gguf)?$/i, '')
+    .replace(/\.gguf$/i, '')
+    .replace(/[-_](?:GSQ[-_]RCO|GSQ|RCO|GGUF)(?=$|[-_\s])/gi, '')
+    .trim();
+
+  // Strip embedded hex digest suffixes like `source-q4_k_m-18dee0193217`
+  cleaned = cleaned.replace(/[-_][0-9a-f]{10,}$/i, '').trim();
+
+  const sourceQuant = cleaned.match(/^source[-_](.+)$/i);
+  if (sourceQuant) {
+    cleaned = `Local (${sourceQuant[1].toUpperCase()})`;
+  } else {
+    cleaned = cleaned.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return cleaned || 'Local GPU';
+}
+
+/** Clean, compact display label for SVG dots/tooltips (preserves trailing quant tags when truncating long names). */
+export function cleanChartModelLabel(
+  raw: string | null | undefined,
+  kind?: string,
+  id?: string
+): string {
+  const full = canonicalChartModelName(raw, kind, id);
+  if (full.length <= 22) return full;
+  const quantMatch = full.match(/\b((?:IQ|Q)\d(?:_[A-Z0-9_]+)?)$/i);
+  if (quantMatch) {
+    const q = quantMatch[1].toUpperCase();
+    const headMax = Math.max(8, 21 - q.length - 2);
+    return `${full.slice(0, headMax).trim()}… ${q}`;
+  }
+  return `${full.slice(0, 21).trim()}…`;
+}
+
+/** Deduplicate QuadrantScatterChart points by FULL untruncated canonical identity + kind so distinct quants/models NEVER collide! */
+export function dedupeQuadrantPoints(points: QuadrantPoint[]): QuadrantPoint[] {
+  if (!points.length) return [];
+  const groups = new Map<
+    string,
+    {
+      rep: QuadrantPoint;
+      fullName: string;
+      tasks: number;
+      weightedQ: number;
+      weightedTok: number;
+    }
+  >();
+
+  for (const pt of points) {
+    const fullName = canonicalChartModelName(pt.label, pt.kind, pt.id);
+    const key = `${pt.kind}:${fullName.toLowerCase()}`;
+    const w = Math.max(1, pt.tasks_count || 0);
+    const ex = groups.get(key);
+    if (!ex) {
+      groups.set(key, {
+        rep: { ...pt, label: fullName },
+        fullName,
+        tasks: pt.tasks_count || 0,
+        weightedQ: pt.quality_score * w,
+        weightedTok: pt.avg_tokens_per_task * w,
+      });
+    } else {
+      const prevW = Math.max(1, ex.tasks);
+      const nextTasks = ex.tasks + (pt.tasks_count || 0);
+      const denom = prevW + w;
+      ex.weightedQ += pt.quality_score * w;
+      ex.weightedTok += pt.avg_tokens_per_task * w;
+      ex.tasks = nextTasks;
+      ex.rep = {
+        ...ex.rep,
+        label: fullName,
+        tasks_count: nextTasks,
+        quality_score: Math.round((ex.weightedQ / denom) * 10) / 10,
+        avg_tokens_per_task: Math.round(ex.weightedTok / denom),
+      };
+    }
+  }
+  return Array.from(groups.values()).map((g) => g.rep);
+}
+
+/** Format YYYY-MM-DD cleanly into short human date (e.g. "Dec 19" / "19/12"). */
+export function formatShortChartDay(isoDay: string, locale: Locale): string {
+  const m = (isoDay || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return isoDay;
+  const monthIdx = parseInt(m[2], 10) - 1;
+  const dayNum = parseInt(m[3], 10);
+  if (monthIdx < 0 || monthIdx > 11 || !Number.isFinite(dayNum)) return isoDay.slice(5);
+  if (locale === 'en') {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[monthIdx]} ${dayNum}`;
+  }
+  return `${String(dayNum).padStart(2, '0')}/${m[2]}`;
+}
+
+export function summarizeDailyTrend(series: DailyTrendPoint[], locale: Locale): string {
+  const en = locale === 'en';
+  if (!series.length) {
+    return en
+      ? 'No daily token activity recorded in this window yet.'
+      : 'Ainda não há consumo diário registrado neste período.';
+  }
+  let peakDay = series[0];
+  let peakTotal = 0;
+  let totalSaved = 0;
+  let totalBurn = 0;
+  for (const d of series) {
+    const burn = d.claude_tokens + d.codex_tokens + d.gemini_tokens;
+    totalBurn += burn;
+    totalSaved += d.saved_tokens;
+    if (burn > peakTotal) {
+      peakTotal = burn;
+      peakDay = d;
+    }
+  }
+  if (peakTotal <= 0 && totalSaved <= 0) {
+    return en
+      ? 'Quiet period — no billed AI tokens or local GPU offloads recorded.'
+      : 'Período tranquilo — nenhum token faturado ou offload local registrado.';
+  }
+  const peakLabel = formatShortChartDay(peakDay.day, locale);
+  if (totalSaved > 0) {
+    return en
+      ? `Peak day was ${peakLabel} (${fmtTokens(peakTotal)} tokens) · Local GPU saved ${fmtTokens(totalSaved)} tokens across ${series.length} days.`
+      : `Pico em ${peakLabel} (${fmtTokens(peakTotal)} tokens) · A GPU local poupou ${fmtTokens(totalSaved)} tokens em ${series.length} dias.`;
+  }
+  return en
+    ? `Peak day was ${peakLabel} (${fmtTokens(peakTotal)} tokens) out of ${fmtTokens(totalBurn)} total in this window.`
+    : `Pico em ${peakLabel} (${fmtTokens(peakTotal)} tokens) de ${fmtTokens(totalBurn)} no período.`;
+}
+
+export interface KaizenWeeklySummary {
+  takeaway: string;
+  latestStatus: 'improved' | 'regressed' | 'steady';
+  regressionReason: 'heavier' | 'quality' | 'both' | null;
+  tokDeltaPct: number | null;
+  qualDelta: number | null;
+}
+
+export function summarizeKaizenWeekly(weeks: KaizenWeekPoint[], locale: Locale): KaizenWeeklySummary {
+  const en = locale === 'en';
+  if (!weeks.length) {
+    return {
+      takeaway: en
+        ? 'Collecting weekly history to measure whether tasks are getting leaner.'
+        : 'Coletando histórico semanal para medir se as tarefas estão ficando mais enxutas.',
+      latestStatus: 'steady',
+      regressionReason: null,
+      tokDeltaPct: null,
+      qualDelta: null,
+    };
+  }
+  const latest = weeks[weeks.length - 1];
+  const latestQ = Math.round(latest.avg_quality);
+  if (weeks.length < 2) {
+    return {
+      takeaway: en
+        ? `Current week averages ${fmtTokens(latest.avg_tokens_per_task)} tok/task at ${latestQ}/100 quality.`
+        : `Semana atual com média de ${fmtTokens(latest.avg_tokens_per_task)} tok/tarefa e qualidade ${latestQ}/100.`,
+      latestStatus: 'steady',
+      regressionReason: null,
+      tokDeltaPct: null,
+      qualDelta: null,
+    };
+  }
+  const prev = weeks[weeks.length - 2];
+  const hasValidBaseline =
+    prev.avg_tokens_per_task > 0 &&
+    latest.avg_tokens_per_task > 0 &&
+    prev.avg_quality > 0 &&
+    latest.avg_quality > 0;
+
+  if (!hasValidBaseline) {
+    return {
+      takeaway: en
+        ? `This week averaged ${fmtTokens(latest.avg_tokens_per_task)} tok/task at ${latestQ}/100 quality (waiting for prior week baseline).`
+        : `Esta semana teve média de ${fmtTokens(latest.avg_tokens_per_task)} tok/tarefa com qualidade ${latestQ}/100 (aguardando base anterior).`,
+      latestStatus: 'steady',
+      regressionReason: null,
+      tokDeltaPct: null,
+      qualDelta: null,
+    };
+  }
+
+  // Compare exact UNROUNDED metrics and enforce strict non-deterioration for `improved`!
+  const tokChangeRatio = (latest.avg_tokens_per_task - prev.avg_tokens_per_task) / prev.avg_tokens_per_task;
+  const qualDiff = latest.avg_quality - prev.avg_quality;
+  const tokDeltaPct = Math.round(tokChangeRatio * 100);
+  const qualDelta = Math.round(qualDiff);
+
+  const tokensImproved = tokChangeRatio <= -0.05;
+  const qualityImproved = qualDiff >= 3;
+  const tokensWorsened = latest.avg_tokens_per_task > prev.avg_tokens_per_task;
+  const qualityWorsened = latest.avg_quality < prev.avg_quality;
+  const tokensRegressed = tokChangeRatio >= 0.10;
+  const qualityRegressed = qualDiff <= -5;
+
+  let latestStatus: 'improved' | 'regressed' | 'steady' = 'steady';
+  let regressionReason: 'heavier' | 'quality' | 'both' | null = null;
+  if (!tokensWorsened && !qualityWorsened && (tokensImproved || qualityImproved)) {
+    latestStatus = 'improved';
+  } else if (tokensRegressed || qualityRegressed) {
+    latestStatus = 'regressed';
+    regressionReason =
+      tokensRegressed && qualityRegressed
+        ? 'both'
+        : qualityRegressed
+          ? 'quality'
+          : 'heavier';
+  }
+
+  const deltaCopy =
+    tokDeltaPct < 0
+      ? en
+        ? ` (${Math.abs(tokDeltaPct)}% leaner vs last week)`
+        : ` (${Math.abs(tokDeltaPct)}% mais enxuta que a semana anterior)`
+      : tokDeltaPct > 0
+        ? en
+          ? ` (+${tokDeltaPct}% heavier vs last week)`
+          : ` (+${tokDeltaPct}% mais pesada que a semana anterior)`
+        : en
+          ? ' (steady vs last week)'
+          : ' (estável vs semana anterior)';
+
+  const qualNote =
+    qualDelta <= -5
+      ? en
+        ? ` (${qualDelta} pts vs last week)`
+        : ` (${qualDelta} pts vs semana anterior)`
+      : qualDelta >= 3
+        ? en
+          ? ` (+${qualDelta} pts vs last week)`
+          : ` (+${qualDelta} pts vs semana anterior)`
+        : '';
+
+  const takeaway = en
+    ? `This week averaged ${fmtTokens(latest.avg_tokens_per_task)} tok/task${deltaCopy} at ${latestQ}/100 quality${qualNote}.`
+    : `Esta semana teve média de ${fmtTokens(latest.avg_tokens_per_task)} tok/tarefa${deltaCopy} com qualidade ${latestQ}/100${qualNote}.`;
+
+  return { takeaway, latestStatus, regressionReason, tokDeltaPct, qualDelta };
+}
+
+export interface QuadrantRankedEntry {
+  point: QuadrantPoint;
+  label: string;
+  isIdeal: boolean;
+}
+
+export function summarizeQuadrant(
+  rawPoints: QuadrantPoint[],
+  locale: Locale
+): { takeaway: string; points: QuadrantPoint[]; ranked: QuadrantRankedEntry[] } {
+  const en = locale === 'en';
+  const points = dedupeQuadrantPoints(rawPoints);
+  if (!points.length) {
+    return {
+      takeaway: en
+        ? 'Not enough completed tasks yet to compare AI quality against token efficiency.'
+        : 'Ainda não há tarefas suficientes para comparar qualidade × eficiência.',
+      points: [],
+      ranked: [],
+    };
+  }
+  const maxTok = Math.max(10_000, ...points.map((p) => p.avg_tokens_per_task * 1.15));
+  const idealTokCutoff = Math.pow(10, Math.log10(500) + 0.48 * Math.log10(Math.max(10_000, maxTok) / 500));
+
+  const ranked = points
+    .map((point) => {
+      const label = cleanChartModelLabel(point.label, point.kind, point.id);
+      const isIdeal = point.quality_score >= 70 && point.avg_tokens_per_task <= idealTokCutoff;
+      const effScore =
+        point.quality_score - Math.log10(Math.max(500, point.avg_tokens_per_task) / 500) * 14 + (isIdeal ? 12 : 0);
+      return { point, label, isIdeal, effScore };
+    })
+    .sort((a, b) => b.effScore - a.effScore || b.point.quality_score - a.point.quality_score)
+    .map(({ point, label, isIdeal }) => ({ point, label, isIdeal }));
+
+  const topFrontier = ranked.find((r) => r.point.kind !== 'local');
+  const topLocal = ranked.find((r) => r.point.kind === 'local');
+  let takeaway = '';
+  if (topFrontier && topLocal) {
+    takeaway = en
+      ? `${topFrontier.label} leads cloud efficiency (${Math.round(topFrontier.point.quality_score)}/100 · ${fmtTokens(topFrontier.point.avg_tokens_per_task)} tok/task), while ${topLocal.label} hits ${Math.round(topLocal.point.quality_score)}/100 at $0 API cost.`
+      : `${topFrontier.label} lidera em eficiência na nuvem (${Math.round(topFrontier.point.quality_score)}/100 · ${fmtTokens(topFrontier.point.avg_tokens_per_task)} tok/tarefa), enquanto ${topLocal.label} entrega ${Math.round(topLocal.point.quality_score)}/100 a custo zero de API.`;
+  } else {
+    const best = ranked[0];
+    takeaway = en
+      ? `${best.label} delivers the best balance at ${Math.round(best.point.quality_score)}/100 quality using ${fmtTokens(best.point.avg_tokens_per_task)} tok/task.`
+      : `${best.label} entrega o melhor equilíbrio com qualidade ${Math.round(best.point.quality_score)}/100 usando ${fmtTokens(best.point.avg_tokens_per_task)} tok/tarefa.`;
+  }
+
+  return { takeaway, points, ranked };
+}
+
+export interface DailyCostSummary {
+  takeaway: string;
+  savingsDeltaPct: number | null;
+  firstHalfSaved: number;
+  secondHalfSaved: number;
+  peakDay: DailyCostPoint | null;
+  totalSaved: number;
+  totalApi: number;
+}
+
+export function summarizeDailyCost(
+  series: DailyCostPoint[],
+  currency: string,
+  usdToBrl: number,
+  locale: Locale
+): DailyCostSummary {
+  const en = locale === 'en';
+  if (!series.length) {
+    return {
+      takeaway: en
+        ? 'No daily cost or savings data recorded in this window yet.'
+        : 'Ainda não há custos ou economias diárias registradas neste período.',
+      savingsDeltaPct: null,
+      firstHalfSaved: 0,
+      secondHalfSaved: 0,
+      peakDay: null,
+      totalSaved: 0,
+      totalApi: 0,
+    };
+  }
+
+  let peakDay = series[0];
+  let totalApi = 0;
+  let totalSaved = 0;
+  for (const d of series) {
+    totalApi += d.total_usd;
+    totalSaved += d.saved_usd;
+    if (d.total_usd > peakDay.total_usd) peakDay = d;
+  }
+
+  // Compare EQUAL-DURATION halves (e.g. 15 days vs 15 days on a 31-day rolling array) so constant daily savings = 0%!
+  const halfLen = Math.floor(series.length / 2);
+  let firstHalfSaved = 0;
+  let secondHalfSaved = 0;
+  if (halfLen > 0) {
+    const startIdx = series.length - 2 * halfLen;
+    const midIdx = series.length - halfLen;
+    for (let i = startIdx; i < midIdx; i++) firstHalfSaved += series[i].saved_usd;
+    for (let i = midIdx; i < series.length; i++) secondHalfSaved += series[i].saved_usd;
+  }
+
+  const savingsDeltaPct =
+    firstHalfSaved >= 0.05
+      ? Math.round(((secondHalfSaved - firstHalfSaved) / firstHalfSaved) * 100)
+      : null;
+
+  const peakLabel = formatShortChartDay(peakDay.day, locale);
+  const peakDisplayAbs = Math.abs(peakDay.total_usd * (currency === 'BRL' ? usdToBrl : 1));
+  const peakVal = fmtMoney(peakDay.total_usd, currency, usdToBrl, {
+    decimals: peakDisplayAbs < 10 ? 2 : 0,
+  });
+  const savedVal = fmtMoney(totalSaved, currency, usdToBrl, { decimals: 2 });
+
+  let deltaPart = '';
+  if (savingsDeltaPct !== null) {
+    const sign = savingsDeltaPct > 0 ? '+' : '';
+    deltaPart = en
+      ? ` (${sign}${savingsDeltaPct}% vs prior ${halfLen}d)`
+      : ` (${sign}${savingsDeltaPct}% vs ${halfLen}d anteriores)`;
+  } else if (secondHalfSaved >= 0.05 && Math.abs(totalSaved - secondHalfSaved) < 0.005) {
+    deltaPart = en ? ' (all earned in the recent half)' : ' (concentrada na metade recente)';
+  }
+
+  let takeaway = '';
+  if (totalApi <= 0.01 && totalSaved <= 0.01) {
+    takeaway = en
+      ? 'No billable usage or savings recorded in this window.'
+      : 'Nenhum uso faturável ou economia registrada neste período.';
+  } else if (totalSaved >= 0.01) {
+    takeaway = en
+      ? `Peak usage was ${peakLabel} (${peakVal} API equiv.) · Local GPU saved ${savedVal} in this window${deltaPart}.`
+      : `Pico em ${peakLabel} (${peakVal} equiv. API) · GPU local poupou ${savedVal} no período${deltaPart}.`;
+  } else {
+    takeaway = en
+      ? `Peak usage was ${peakLabel} (${peakVal} API equiv.) · Offload small tasks to local GPU to start building daily savings.`
+      : `Pico em ${peakLabel} (${peakVal} equiv. API) · Delegue micro-tarefas à GPU local para gerar economia diária.`;
+  }
+
+  return {
+    takeaway,
+    savingsDeltaPct,
+    firstHalfSaved,
+    secondHalfSaved,
+    peakDay,
+    totalSaved,
+    totalApi,
+  };
+}
+
+export function humanComplexityLabel(level: number, locale: Locale): string {
+  const en = locale === 'en';
+  switch (level) {
+    case 0:
+      return en ? 'Tiny' : 'Micro';
+    case 1:
+      return en ? 'Small' : 'Pequena';
+    case 2:
+      return en ? 'Medium' : 'Média';
+    case 3:
+      return en ? 'Large' : 'Grande';
+    default:
+      return en ? 'Complex' : 'Complexa';
+  }
+}
+
+export interface RealCurveLevelPoint {
+  level: number;
+  runs: number;
+  verifiedRuns: number;
+  avgGross: number;
+  avgReview: number;
+  avgNet: number;
+  okPct: number;
+  optimal: boolean;
+}
+
+export function summarizeRealCurve(
+  levels: RealCurveLevelPoint[],
+  currency: string,
+  usdToBrl: number,
+  locale: Locale
+): string {
+  const en = locale === 'en';
+  const measured = levels.filter((l) => l.verifiedRuns > 0);
+  if (!measured.length) {
+    return en
+      ? 'Waiting for verified local GPU runs to plot which task size yields the highest net return.'
+      : 'Aguardando execuções locais verificadas para medir qual tamanho de tarefa dá maior retorno líquido.';
+  }
+  // Always select the aggregated level with the strictly highest net ROI (never trust a stale negative star!)
+  const best = measured.reduce(
+    (a, b) =>
+      b.avgNet > a.avgNet || (b.avgNet === a.avgNet && b.verifiedRuns > a.verifiedRuns) ? b : a,
+    measured[0]
+  );
+  const higherSaturated = measured.filter((l) => l.level > best.level && l.avgNet < 0).map((l) => `L${l.level}`);
+  const lowerSaturated = measured.filter((l) => l.level < best.level && l.avgNet < 0).map((l) => `L${l.level}`);
+  const netFmt = `${best.avgNet > 0.0004 ? '+' : ''}${fmtMoney(best.avgNet, currency, usdToBrl, { decimals: 3 })}`;
+  const sizeName = humanComplexityLabel(best.level, locale);
+
+  if (best.avgNet <= 0) {
+    return en
+      ? `Rework currently outweighs savings across tested levels — best observed is L${best.level} (${sizeName}, ${netFmt}/task at ${best.okPct}% first-pass).`
+      : `O retrabalho ainda supera a economia nos níveis testados — melhor resultado em L${best.level} (${sizeName}, ${netFmt}/tarefa com ${best.okPct}% na 1ª passagem).`;
+  }
+  let satCopy = '';
+  if (higherSaturated.length > 0 && lowerSaturated.length === 0) {
+    satCopy = en
+      ? ` · above L${best.level} (${higherSaturated.join(', ')}), rework turns net ROI negative`
+      : ` · acima de L${best.level} (${higherSaturated.join(', ')}), o retrabalho deixa o saldo negativo`;
+  } else if (higherSaturated.length > 0 || lowerSaturated.length > 0) {
+    const allSat = [...lowerSaturated, ...higherSaturated];
+    satCopy = en
+      ? ` · ${allSat.join(', ')} currently run negative due to rework`
+      : ` · ${allSat.join(', ')} operam no negativo por retrabalho`;
+  }
+
+  return en
+    ? `Sweet spot is L${best.level} (${sizeName}) at ${netFmt} net/task (${best.okPct}% first-pass across ${best.verifiedRuns} verified runs)${satCopy}.`
+    : `Ponto ótimo em L${best.level} (${sizeName}) com ${netFmt} líquidos/tarefa (${best.okPct}% na 1ª passagem em ${best.verifiedRuns} jobs verificados)${satCopy}.`;
 }

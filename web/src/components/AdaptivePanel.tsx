@@ -26,7 +26,7 @@ import {
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
-import { translateAdaptiveText } from '../selectors';
+import { humanComplexityLabel, summarizeRealCurve, translateAdaptiveText } from '../selectors';
 import { providerColor } from './providerColor';
 
 interface Props {
@@ -109,6 +109,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   }, [slidersOpen]);
   const [curveFilter, setCurveFilter] = useState<string>('all');
   const [curveModelScope, setCurveModelScope] = useState<'all' | 'active'>('all');
+  const [hoverCurveIdx, setHoverCurveIdx] = useState<number | null>(null);
   const [showAllCurveRows, setShowAllCurveRows] = useState(false);
   const [showHistoricalModels, setShowHistoricalModels] = useState(false);
 
@@ -252,41 +253,71 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       );
   }, [dash, curveFilter, curveModelScope]);
 
-  // Aggregate curve by level (L0..L4) for clean SVG chart
+  // Aggregate curve by level (L0..L4) using verified runs for monetary averages so unverified 0-ROI rows never dilute real bars!
   const chartLevels = useMemo(() => {
     const map = new Map<
       number,
-      { level: number; runs: number; gross: number; review: number; net: number; okRate: number; optimal: boolean }
+      {
+        level: number;
+        runs: number;
+        verifiedRuns: number;
+        gross: number;
+        review: number;
+        net: number;
+        okRate: number;
+        optimal: boolean;
+      }
     >();
     for (const pt of filteredCurve) {
       const curItem = map.get(pt.level) ?? {
         level: pt.level,
         runs: 0,
+        verifiedRuns: 0,
         gross: 0,
         review: 0,
         net: 0,
         okRate: 0,
         optimal: false,
       };
-      curItem.gross += pt.avg_gross_usd * pt.runs;
-      curItem.review += pt.avg_review_usd * pt.runs;
-      curItem.net += pt.avg_net_roi_usd * pt.runs;
-      curItem.okRate += pt.first_pass_pct * pt.runs;
+      const ver = pt.verified_runs ?? pt.runs;
       curItem.runs += pt.runs;
+      if (ver > 0) {
+        curItem.gross += pt.avg_gross_usd * ver;
+        curItem.review += pt.avg_review_usd * ver;
+        curItem.net += pt.avg_net_roi_usd * ver;
+        curItem.okRate += pt.first_pass_pct * ver;
+        curItem.verifiedRuns += ver;
+      }
       if (pt.verdict === 'otimo') curItem.optimal = true;
       map.set(pt.level, curItem);
     }
-    return Array.from(map.values())
+    const aggregated = Array.from(map.values())
       .sort((a, b) => a.level - b.level)
       .map((x) => ({
         level: x.level,
         runs: x.runs,
-        avgGross: x.runs > 0 ? x.gross / x.runs : 0,
-        avgReview: x.runs > 0 ? x.review / x.runs : 0,
-        avgNet: x.runs > 0 ? x.net / x.runs : 0,
-        okPct: x.runs > 0 ? Math.round(x.okRate / x.runs) : 0,
-        optimal: x.optimal,
+        verifiedRuns: x.verifiedRuns,
+        avgGross: x.verifiedRuns > 0 ? x.gross / x.verifiedRuns : 0,
+        avgReview: x.verifiedRuns > 0 ? x.review / x.verifiedRuns : 0,
+        avgNet: x.verifiedRuns > 0 ? x.net / x.verifiedRuns : 0,
+        okPct: x.verifiedRuns > 0 ? Math.round(x.okRate / x.verifiedRuns) : 0,
+        optimal: false,
       }));
+    // P1-04: Recompute the single aggregated sweet spot AFTER weighting verified runs — never star a negative or suboptimal level!
+    let bestIdx = -1;
+    for (let i = 0; i < aggregated.length; i++) {
+      const curItem = aggregated[i];
+      if (curItem.verifiedRuns <= 0 || curItem.avgNet <= 0) continue;
+      if (
+        bestIdx === -1 ||
+        curItem.avgNet > aggregated[bestIdx].avgNet ||
+        (curItem.avgNet === aggregated[bestIdx].avgNet && curItem.verifiedRuns > aggregated[bestIdx].verifiedRuns)
+      ) {
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1) aggregated[bestIdx].optimal = true;
+    return aggregated;
   }, [filteredCurve]);
 
   if (loading && !dash) {
@@ -1338,85 +1369,233 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
             </div>
           ) : (
             <>
-              {/* Clean SVG Bar Chart: Gross Saved vs Review/Rework Cost vs Net ROI per Level */}
+              {/* Apple-grade Real Curve: 1-sentence takeaway + signed zero-baseline SVG with Y-axis + hover tooltip */}
               {(() => {
-                const maxVal = Math.max(
+                const curveTakeaway = summarizeRealCurve(chartLevels, cur, fx, locale);
+                // Single unified threshold so negative bars, negative Y-axis, and negative legend NEVER diverge!
+                const NEG_EPS = 0.0001;
+                const maxPos = Math.max(
                   0.02,
-                  ...chartLevels.map((c) => Math.max(c.avgGross, c.avgReview, Math.abs(c.avgNet)))
+                  ...chartLevels.map((c) => Math.max(c.avgGross, c.avgReview, Math.max(0, c.avgNet)))
                 );
+                const minNeg = Math.min(0, ...chartLevels.map((c) => (c.verifiedRuns > 0 ? c.avgNet : 0)));
+                const hasNeg = minNeg < -NEG_EPS;
+                const negSpan = hasNeg ? Math.max(Math.abs(minNeg), maxPos * 0.18) : 0;
+                const totalSpan = maxPos + negSpan;
+
                 const w = 680;
-                const h = 164;
-                const padL = 42;
-                const padB = 28;
-                const padT = 18;
+                const h = hasNeg ? 228 : 204;
+                const padL = 62;
+                const padR = 16;
+                const padT = 26;
+                const padB = 42;
                 const plotH = h - padT - padB;
-                const colW = (w - padL - 20) / Math.max(1, chartLevels.length);
+                const zeroY = padT + (maxPos / totalSpan) * plotH;
+                const colW = (w - padL - padR) / Math.max(1, chartLevels.length);
+                const hoveredLevel = hoverCurveIdx !== null ? chartLevels[hoverCurveIdx] : null;
+                const hoverPctX =
+                  hoverCurveIdx !== null ? ((padL + hoverCurveIdx * colW + colW * 0.5) / w) * 100 : 50;
+
+                const fmtSigned = (v: number) =>
+                  `${v > 0.0004 ? '+' : ''}${fmtMoney(v, cur, fx, { decimals: Math.abs(v) < 1 ? 3 : 2 })}`;
+
                 return (
-                  <div style={{ width: '100%', overflowX: 'auto' }}>
-                    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', maxHeight: 175, display: 'block' }}>
-                      <line x1={padL} y1={padT + plotH} x2={w - 14} y2={padT + plotH} stroke="var(--eq-line-strong)" strokeWidth="1" />
-                      <line x1={padL} y1={padT + plotH * 0.5} x2={w - 14} y2={padT + plotH * 0.5} stroke="var(--eq-line)" strokeWidth="1" strokeDasharray="4 4" />
-                      {chartLevels.map((c, idx) => {
-                        const cx = padL + idx * colW + colW * 0.5;
-                        const hGross = Math.max(2, (c.avgGross / maxVal) * plotH);
-                        const hRev = Math.max(2, (c.avgReview / maxVal) * plotH);
-                        const hNet = Math.max(2, (Math.max(0, c.avgNet) / maxVal) * plotH);
-                        return (
-                          <g key={c.level}>
-                            {/* Gross Saved */}
-                            <rect
-                              x={cx - 34}
-                              y={padT + plotH - hGross}
-                              width={20}
-                              height={hGross}
-                              rx={4}
-                              fill="rgba(21,128,61,0.28)"
-                            />
-                            {/* Review + Rework Cost */}
-                            <rect
-                              x={cx - 10}
-                              y={padT + plotH - hRev}
-                              width={20}
-                              height={hRev}
-                              rx={4}
-                              fill="rgba(217,119,6,0.65)"
-                            />
-                            {/* Net ROI */}
-                            <rect
-                              x={cx + 14}
-                              y={padT + plotH - hNet}
-                              width={20}
-                              height={hNet}
-                              rx={4}
-                              fill={c.avgNet >= 0 ? 'var(--eq-green)' : '#dc2626'}
-                            />
-                            <text
-                              x={cx}
-                              y={padT + plotH + 14}
-                              textAnchor="middle"
-                              fontSize="11"
-                              fontWeight="600"
-                              fill="var(--eq-ink-1)"
-                            >
-                              L{c.level}{c.optimal ? ' ★' : ''}
-                            </text>
-                            <text
-                              x={cx}
-                              y={padT + plotH + 25}
-                              textAnchor="middle"
-                              fontSize="9.5"
-                              fill="var(--eq-ink-3)"
-                            >
-                              {tn(c.runs, ['job', 'jobs'], ['job', 'jobs'])} · {c.okPct}% ok
-                            </text>
-                          </g>
-                        );
-                      })}
-                    </svg>
-                    <div style={{ display: 'flex', gap: 14, justifyContent: 'center', fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4 }}>
-                      <span><b style={{ color: 'rgba(21,128,61,0.55)' }}>■</b> {t('Economia Bruta / task', 'Gross Savings / task')}</span>
-                      <span><b style={{ color: '#d97706' }}>■</b> {t('Custo Revisão + Retrabalho', 'Review + Rework Cost')}</span>
-                      <span><b style={{ color: 'var(--eq-green)' }}>■</b> {t('ROI Líquido Real', 'Actual Net ROI')}</span>
+                  <div className="eq-chart-wrap" style={{ width: '100%' }}>
+                    <p className="eq-chart-takeaway">{curveTakeaway}</p>
+
+                    {/* Tooltip sits OUTSIDE overflowX:auto scroll box and inside top plot area so it NEVER clips! */}
+                    <div style={{ position: 'relative', width: '100%' }}>
+                      {hoveredLevel && (
+                        <div
+                          className="eq-chart-tooltip inside-top"
+                          style={{ left: `${Math.min(76, Math.max(24, hoverPctX))}%` }}
+                        >
+                          <div style={{ fontWeight: 600, marginBottom: 2 }}>
+                            L{hoveredLevel.level} · {humanComplexityLabel(hoveredLevel.level, locale)}
+                            {hoveredLevel.optimal ? ` ★ ${t('Ponto ótimo', 'Sweet spot')}` : ''}
+                          </div>
+                          <div>
+                            {t('ROI Líquido:', 'Net ROI:')}{' '}
+                            <b style={{ color: hoveredLevel.avgNet >= 0 ? '#6ee7b7' : '#fca5a5' }}>
+                              {fmtSigned(hoveredLevel.avgNet)}
+                            </b>
+                            /{t('tarefa', 'task')}
+                          </div>
+                          <div style={{ opacity: 0.82, fontSize: 11.5 }}>
+                            {t('Bruto', 'Gross')} {money(hoveredLevel.avgGross, 3)} · {t('Revisão', 'Review')} −{money(hoveredLevel.avgReview, 3)}
+                          </div>
+                          <div style={{ opacity: 0.72, fontSize: 11 }}>
+                            {hoveredLevel.verifiedRuns > 0
+                              ? `${hoveredLevel.verifiedRuns} ${t('verificados', 'verified')} · ${hoveredLevel.okPct}% ${t('1ª passagem', '1st-pass')}`
+                              : t('Aguardando execuções verificadas', 'Waiting for verified runs')}
+                            {hoveredLevel.runs > hoveredLevel.verifiedRuns
+                              ? ` (${hoveredLevel.runs - hoveredLevel.verifiedRuns} ${t('s/ verify', 'unverified')})`
+                              : ''}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ width: '100%', overflowX: 'auto' }}>
+                        <svg
+                          viewBox={`0 0 ${w} ${h}`}
+                          style={{ width: '100%', height: 'auto', display: 'block' }}
+                          role="img"
+                          aria-label={t('Curva Real: Complexidade por ROI Líquido por tarefa', 'Real Curve: Complexity vs Net ROI per task')}
+                        >
+                          <text x={padL - 8} y={13} textAnchor="end" fontSize="9.5" fontWeight="600" fill="var(--eq-ink-3)">
+                            {t('Valor / tarefa', 'Value / task')}
+                          </text>
+
+                          {/* Positive Y-axis ticks (Top, Mid, Zero) */}
+                          {[1, 0.5, 0].map((frac) => {
+                            const y = padT + (1 - frac) * (zeroY - padT);
+                            const val = maxPos * frac;
+                            return (
+                              <g key={`pos-${frac}`}>
+                                <line
+                                  x1={padL}
+                                  y1={y}
+                                  x2={w - padR}
+                                  y2={y}
+                                  stroke={frac === 0 ? 'var(--eq-line-strong)' : 'var(--eq-line)'}
+                                  strokeWidth="1"
+                                  strokeDasharray={frac === 0 ? undefined : '4 4'}
+                                />
+                                <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize="9.5" fill="var(--eq-ink-3)">
+                                  {frac === 0 ? fmtMoney(0, cur, fx, { decimals: 0 }) : fmtSigned(val)}
+                                </text>
+                              </g>
+                            );
+                          })}
+
+                          {/* Negative Y-axis floor when any level saturates below $0 */}
+                          {hasNeg && (
+                            <g>
+                              <line
+                                x1={padL}
+                                y1={padT + plotH}
+                                x2={w - padR}
+                                y2={padT + plotH}
+                                stroke="var(--eq-line)"
+                                strokeWidth="1"
+                                strokeDasharray="3 3"
+                              />
+                              <text x={padL - 8} y={padT + plotH + 3.5} textAnchor="end" fontSize="9.5" fill="var(--eq-chart-red)">
+                                {fmtSigned(-negSpan)}
+                              </text>
+                            </g>
+                          )}
+
+                          {chartLevels.map((c, idx) => {
+                            const cx = padL + idx * colW + colW * 0.5;
+                            const posH = zeroY - padT;
+                            const negH = padT + plotH - zeroY;
+                            const hGross = c.avgGross > NEG_EPS ? Math.max(3, (c.avgGross / maxPos) * posH) : 0;
+                            const hRev = c.avgReview > NEG_EPS ? Math.max(3, (c.avgReview / maxPos) * posH) : 0;
+                            const isNetNeg = c.verifiedRuns > 0 && c.avgNet < -NEG_EPS;
+                            const isNetPos = c.verifiedRuns > 0 && c.avgNet > NEG_EPS;
+                            const hNet = isNetPos
+                              ? Math.max(3, (c.avgNet / maxPos) * posH)
+                              : isNetNeg
+                                ? Math.max(4, (Math.abs(c.avgNet) / Math.max(0.001, negSpan)) * negH)
+                                : 0;
+                            const netY = isNetNeg ? zeroY : zeroY - hNet;
+                            const isHov = hoverCurveIdx === idx;
+
+                            return (
+                              <g
+                                key={c.level}
+                                style={{ cursor: 'pointer' }}
+                                onMouseEnter={() => setHoverCurveIdx(idx)}
+                                onMouseLeave={() => setHoverCurveIdx(null)}
+                              >
+                                <rect
+                                  x={padL + idx * colW + 4}
+                                  y={padT}
+                                  width={Math.max(12, colW - 8)}
+                                  height={plotH}
+                                  rx={6}
+                                  fill={isHov ? 'var(--eq-subtle)' : 'transparent'}
+                                />
+                                {/* Gross Saved */}
+                                {hGross > 0 && (
+                                  <rect
+                                    x={cx - 34}
+                                    y={zeroY - hGross}
+                                    width={20}
+                                    height={hGross}
+                                    rx={4}
+                                    fill="var(--eq-chart-gross)"
+                                  />
+                                )}
+                                {/* Review + Rework Cost */}
+                                {hRev > 0 && (
+                                  <rect
+                                    x={cx - 10}
+                                    y={zeroY - hRev}
+                                    width={20}
+                                    height={hRev}
+                                    rx={4}
+                                    fill="var(--eq-chart-review)"
+                                  />
+                                )}
+                                {/* Net ROI (above zero if positive, below zero if negative!) */}
+                                {hNet > 0 && (
+                                  <rect
+                                    x={cx + 14}
+                                    y={netY}
+                                    width={20}
+                                    height={hNet}
+                                    rx={4}
+                                    fill={isNetNeg ? 'var(--eq-chart-red)' : 'var(--eq-chart-green)'}
+                                  />
+                                )}
+                                <text
+                                  x={cx}
+                                  y={padT + plotH + 15}
+                                  textAnchor="middle"
+                                  fontSize="11"
+                                  fontWeight="600"
+                                  fill="var(--eq-ink-1)"
+                                >
+                                  L{c.level} · {humanComplexityLabel(c.level, locale)}
+                                  {c.optimal ? ' ★' : ''}
+                                </text>
+                                <text
+                                  x={cx}
+                                  y={padT + plotH + 29}
+                                  textAnchor="middle"
+                                  fontSize="9.5"
+                                  fill="var(--eq-ink-3)"
+                                >
+                                  {c.verifiedRuns > 0
+                                    ? `${tn(c.verifiedRuns, ['job', 'jobs'], ['job', 'jobs'])} · ${c.okPct}% ok`
+                                    : `${tn(c.runs, ['job', 'jobs'], ['job', 'jobs'])} · ${t('s/ verify', 'unverified')}`}
+                                </text>
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      </div>
+                    </div>
+                    <div className="eq-legend-row" style={{ justifyContent: 'center' }}>
+                      <span className="eq-legend-item">
+                        <span className="eq-legend-swatch" style={{ background: 'var(--eq-chart-gross)' }} /> {t('Economia bruta / tarefa', 'Gross savings / task')}
+                      </span>
+                      <span className="eq-legend-item">
+                        <span className="eq-legend-swatch" style={{ background: 'var(--eq-chart-review)' }} /> {t('Revisão + retrabalho', 'Review + rework')}
+                      </span>
+                      <span className="eq-legend-item">
+                        <span className="eq-legend-swatch" style={{ background: 'var(--eq-chart-green)' }} /> {t('ROI líquido positivo', 'Positive net ROI')}
+                      </span>
+                      {hasNeg && (
+                        <span className="eq-legend-item">
+                          <span className="eq-legend-swatch" style={{ background: 'var(--eq-chart-red)' }} /> {t('ROI líquido negativo (abaixo de zero)', 'Negative net ROI (below zero)')}
+                        </span>
+                      )}
+                      <span className="eq-legend-item">
+                        <b style={{ color: 'var(--eq-ink-1)' }}>★</b> {t('Ponto ótimo comprovado', 'Proven sweet spot')}
+                      </span>
                     </div>
                   </div>
                 );
