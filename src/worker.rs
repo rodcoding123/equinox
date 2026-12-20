@@ -1618,6 +1618,7 @@ Rules:
                         is_magnitude_lane = false;
                         hard_sla_secs = LOCAL_HARD_SLA_SECS;
                         hard_deadline = Instant::now() + Duration::from_secs(hard_sla_secs);
+                        wo.started_at = Some(Utc::now().to_rfc3339());
                         wo.local_model = fb_model.clone();
                         wo.local_model_label = None;
                         let _ = db.update_work_order(&wo);
@@ -2823,11 +2824,38 @@ Rules:
                 wo.verify_passed = Some(true);
                 wo.verify_output = Some(syn_msg);
                 if let Some(ref wt_str) = wo.worktree_path {
-                    let post_wt_sha = capture_full_worktree_diff_bytes(Path::new(wt_str))
+                    let post_bytes_opt = capture_full_worktree_diff_bytes(Path::new(wt_str))
                         .ok()
-                        .filter(|b| !b.is_empty())
-                        .map(|b| sha256_bytes(&b));
-                    if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha {
+                        .filter(|b| !b.is_empty());
+                    let post_wt_sha = post_bytes_opt.as_ref().map(|b| sha256_bytes(b));
+                    // R10 (P0): Only certify when EVERY changed path in the worktree diff belongs
+                    // to `touched_files` AND refresh stored preview so nothing unverified slips through.
+                    let all_paths_in_scope = post_bytes_opt.as_ref().is_some_and(|bytes| {
+                        let txt = String::from_utf8_lossy(bytes);
+                        let norm_touched: HashSet<String> = touched_files
+                            .iter()
+                            .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
+                            .collect();
+                        let mut saw_header = false;
+                        for ln in txt.lines() {
+                            if let Some(rest) = ln.strip_prefix("diff --git ") {
+                                saw_header = true;
+                                if let Some((_, b)) = rest.split_once(" b/") {
+                                    let norm_b = b.trim().trim_matches('"').replace('\\', "/");
+                                    if !norm_touched.contains(&norm_b) {
+                                        return false;
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            }
+                        }
+                        saw_header
+                    });
+                    if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha && all_paths_in_scope {
+                        if let Some(ref bytes) = post_bytes_opt {
+                            wo.git_diff = Some(String::from_utf8_lossy(bytes).to_string());
+                        }
                         last_verified_patch_sha = post_wt_sha;
                     }
                 } else {
@@ -7233,14 +7261,8 @@ pub(crate) fn hydrate_godot_worktree_metadata(repo: &Path, wt: &Path) {
             }
         }
     }
-    // Zero-copy read-through junction for `.godot/imported` so headless Godot tests can load
-    // textures/materials in Safe copy worktrees without duplicating GBs of imported assets.
-    // `unlink_worktree_junctions()` detaches this link before `git worktree remove --force`.
-    let imported_src = repo.join(".godot").join("imported");
-    let imported_dst = dst_dir.join("imported");
-    if imported_src.is_dir() && !imported_dst.exists() {
-        link_dir_junction(&imported_src, &imported_dst);
-    }
+    // Never junction writable `.godot/imported` into a Safe copy worktree so verification commands
+    // cannot mutate or delete imported assets in the main checkout (R10 security invariant).
 }
 
 fn link_dir_junction(src: &Path, dst: &Path) {
@@ -7259,11 +7281,7 @@ fn link_dir_junction(src: &Path, dst: &Path) {
 }
 
 fn unlink_worktree_junctions(wt: &Path) {
-    for rel in WORKTREE_JUNCTION_DIRS
-        .iter()
-        .copied()
-        .chain(std::iter::once(".godot/imported"))
-    {
+    for rel in WORKTREE_JUNCTION_DIRS {
         let dst = wt.join(rel);
         if dst.symlink_metadata().is_ok() {
             #[cfg(windows)]
@@ -9674,7 +9692,7 @@ mod auto_syntax_tests {
     }
 
     #[test]
-    fn hydrate_godot_worktree_metadata_copies_class_cache_and_links_imported() {
+    fn hydrate_godot_worktree_metadata_copies_class_cache_and_skips_imported() {
         let base = std::env::temp_dir().join(format!("eq_godot_wt_{}", Uuid::new_v4().simple()));
         let repo = base.join("repo");
         let wt = base.join("wt");
@@ -9689,12 +9707,7 @@ mod auto_syntax_tests {
 
         assert!(wt.join(".godot").join("global_script_class_cache.cfg").is_file());
         assert!(wt.join(".godot").join("uid_cache.bin").is_file());
-        assert!(wt.join(".godot").join("imported").join("heavy.ctex").is_file());
-        unlink_worktree_junctions(&wt);
-        assert!(
-            repo.join(".godot").join("imported").join("heavy.ctex").is_file(),
-            "Unlinking worktree .godot/imported junction must preserve main repo assets"
-        );
+        assert!(!wt.join(".godot").join("imported").join("heavy.ctex").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

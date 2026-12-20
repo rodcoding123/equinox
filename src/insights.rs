@@ -687,7 +687,16 @@ pub fn compute_benchmark_report(
     let mut proj_map: HashMap<String, (u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
         HashMap::new();
     for f in &facets {
-        let proj = crate::config::human_project_name(&f.project, None);
+        let trimmed = f.project.trim();
+        let proj = if trimmed.is_empty()
+            || trimmed.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
+        {
+            "Geral".to_string()
+        } else if trimmed.eq_ignore_ascii_case("web") {
+            "Equinox".to_string()
+        } else {
+            trimmed.to_string()
+        };
         let e = proj_map
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
@@ -702,8 +711,17 @@ pub fn compute_benchmark_report(
         let raw_proj = Path::new(&w.repo_path)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("Geral");
-        let proj = crate::config::human_project_name(raw_proj, Some(&w.repo_path));
+            .unwrap_or("Geral")
+            .trim();
+        let proj = if raw_proj.is_empty()
+            || raw_proj.chars().all(|c| matches!(c, '=' | '-' | '_' | ' '))
+        {
+            "Geral".to_string()
+        } else if raw_proj.eq_ignore_ascii_case("web") {
+            "Equinox".to_string()
+        } else {
+            raw_proj.to_string()
+        };
         let e = proj_map
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));

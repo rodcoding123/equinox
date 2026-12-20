@@ -1305,6 +1305,7 @@ async fn trigger_task_run(
         state.engine.clone(),
         state.tx.clone(),
         id,
+        true,
     )
     .await
     {

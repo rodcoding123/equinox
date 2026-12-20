@@ -147,8 +147,9 @@ struct ResidencyState {
     /// cleanly reconciled (retained across failed evictions even after ownership is cleared!).
     unresolved_ollama_origins: std::collections::HashSet<String>,
     last_reconciled_at: Option<Instant>,
-    /// R7: Last Magnitude model confirmed loaded by this coordinator within the warm window.
+    /// R7/R10: Last Magnitude model confirmed loaded by a succeeded turn (NEVER before inference!).
     last_magnitude_model: Option<String>,
+    magnitude_confirmed_resident: bool,
     /// H-04: Monotonic generation bumped on every eviction/transition so delayed post-inference
     /// calls to `record_ollama_load_succeeded` can NEVER resurrect invalidated Ollama ownership!
     ownership_epoch: u64,
@@ -994,6 +995,7 @@ impl LocalEngineManager {
                 unresolved_ollama_origins: std::collections::HashSet::new(),
                 last_reconciled_at: None,
                 last_magnitude_model: None,
+                magnitude_confirmed_resident: false,
                 ownership_epoch: 1,
                 last_synced_ipc_revision: 0,
                 synced_origin_generations: std::collections::BTreeMap::new(),
@@ -1021,6 +1023,8 @@ impl LocalEngineManager {
     }
 
     /// Lock-order-safe check using an already-acquired `ResidencyState` read guard.
+    /// R10: Requires an explicit confirmed-resident turn (`magnitude_confirmed_resident == true`) —
+    /// NEVER treats `in_flight > 0` of a cold request as proof of residency!
     async fn is_magnitude_model_resident_with_guard(
         &self,
         r: &ResidencyState,
@@ -1031,11 +1035,11 @@ impl LocalEngineManager {
             .as_deref()
             .map(|m| m.eq_ignore_ascii_case(want_model.trim()))
             .unwrap_or(false);
-        if r.active_lane != ActiveGpuLane::Magnitude || !same_model {
+        if r.active_lane != ActiveGpuLane::Magnitude
+            || !r.magnitude_confirmed_resident
+            || !same_model
+        {
             return false;
-        }
-        if self.in_flight.load(Ordering::SeqCst) > 0 {
-            return true;
         }
         let g = self.inner.read().await;
         g.last_used
@@ -1703,26 +1707,12 @@ impl LocalEngineManager {
         let bases = self.ollama_bases_for_eviction(cfg, residency_w);
         let mut total_evicted = 0usize;
         for ollama_base in bases {
-            let mut owned_for_origin: std::collections::HashSet<String> = residency_w
+            let owned_for_origin: std::collections::HashSet<String> = residency_w
                 .owned_ollama_models
                 .iter()
                 .filter(|(o, _)| o == &ollama_base)
                 .map(|(_, m)| m.clone())
                 .collect();
-            // R7 (P0-4): Treat Equinox's OWN configured Ollama auxiliary model (e.g. `granite4:tiny-h`)
-            // as evictable when restarting after a prior Equinox session, EXCEPT when explicitly
-            // observed as externally owned by another process.
-            let cfg_ollama_base = LocalEngineConfig::ollama_native_api_base_from_endpoint(&cfg.endpoint);
-            let cfg_aux_model = cfg.model.trim();
-            if !cfg_aux_model.is_empty()
-                && cfg_ollama_base.as_deref() == Some(ollama_base.as_str())
-                && !residency_w
-                    .externally_owned_ollama_models
-                    .iter()
-                    .any(|(o, m)| o == &ollama_base && ollama_model_matches(m, cfg_aux_model))
-            {
-                owned_for_origin.insert(cfg_aux_model.to_ascii_lowercase());
-            }
             let was_active_or_unresolved = !owned_for_origin.is_empty()
                 || residency_w.unresolved_ollama_origins.contains(&ollama_base)
                 || residency_w
@@ -3403,10 +3393,9 @@ impl LocalEngineManager {
                 }
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
-                if target_lane == ActiveGpuLane::Magnitude && !model_key.is_empty() {
-                    w.last_magnitude_model = Some(model_key.clone());
-                } else if target_lane != ActiveGpuLane::Magnitude {
+                if target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
+                    w.magnitude_confirmed_resident = false;
                 }
             } else {
                 if needs_mutual_exclusion && (foreign_managed_alive || ipc_pending_before.is_some()) {
@@ -3420,8 +3409,9 @@ impl LocalEngineManager {
                 }
                 w.active_lane = target_lane;
                 w.last_reconciled_at = Some(Instant::now());
-                if target_lane == ActiveGpuLane::Magnitude && !model_key.is_empty() {
-                    w.last_magnitude_model = Some(model_key.clone());
+                if target_lane != ActiveGpuLane::Magnitude {
+                    w.last_magnitude_model = None;
+                    w.magnitude_confirmed_resident = false;
                 }
             }
 
@@ -3945,6 +3935,25 @@ impl LocalEngineManager {
             .await;
 
         let primary_succeeded = primary.is_ok();
+        if is_local_gpu_dest && target_lane == ActiveGpuLane::Magnitude {
+            drop(residency_guard);
+            drop(ipc_guard);
+            let mut w = self.residency_lock.write().await;
+            if primary_succeeded {
+                w.last_magnitude_model = Some(model.trim().to_ascii_lowercase());
+                w.magnitude_confirmed_resident = true;
+            } else {
+                w.magnitude_confirmed_resident = false;
+                if let Err(ref e) = primary {
+                    let s = e.to_string().to_ascii_lowercase();
+                    if s.contains("409") || s.contains("unloaded") || s.contains("stopped") {
+                        w.last_magnitude_model = None;
+                    }
+                }
+            }
+            drop(w);
+            return primary;
+        }
         let needs_fallback = if pinned {
             false
         } else {

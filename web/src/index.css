@@ -784,8 +784,10 @@ body,
   flex-direction: column;
   animation: eqSlideInRight 0.19s cubic-bezier(0.22, 1, 0.36, 1);
 }
-[data-theme='dark'] .st-drawer {
-  background: #101013;
+[data-theme='dark'] .st-drawer,
+[data-theme='dark'] .st-drawer-body {
+  background-color: #101013;
+  opacity: 1;
 }
 
 .st-drawer-head {
@@ -1852,13 +1854,21 @@ body,
   }
   .st-prefs-rail {
     flex-direction: row;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -ms-overflow-style: none;
-    -webkit-overflow-scrolling: touch;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 4px;
     border-right: none;
     border-bottom: 1px solid var(--eq-line);
     padding: 8px 10px;
+  }
+  .st-prefs-content .st-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .st-prefs-content .eq-seg {
+    flex-wrap: wrap;
+    max-width: 100%;
+    overflow-x: visible;
   }
   .st-prefs-rail::-webkit-scrollbar {
     display: none;

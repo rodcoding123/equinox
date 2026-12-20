@@ -82,7 +82,9 @@ export function StudioSettingsModal({
 
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteMutating, setRemoteMutating] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  const remoteSeqRef = useRef(0);
   const memSeqRef = useRef(0);
 
   // P0/P1 + M-11 + M-07 Magnitude & Dual-Lane inline settings state (supports ALL backends, inherited routing, remote opt-in & dirty-draft guard)
@@ -428,18 +430,23 @@ export function StudioSettingsModal({
     } else if (tab === 'rules') {
       api.rulesList().then((r) => setRules(r.rules)).catch(() => {});
     } else if (tab === 'remote') {
+      const seq = ++remoteSeqRef.current;
       setRemoteLoading(true);
       setRemoteError(null);
       api
         .remoteStatus()
         .then((res) => {
+          if (seq !== remoteSeqRef.current) return;
           setRemote(res);
           setRemoteError(null);
         })
         .catch((err) => {
+          if (seq !== remoteSeqRef.current) return;
           setRemoteError(err instanceof Error ? err.message : t('Falha ao carregar acesso remoto.', 'Failed to load phone access.'));
         })
-        .finally(() => setRemoteLoading(false));
+        .finally(() => {
+          if (seq === remoteSeqRef.current) setRemoteLoading(false);
+        });
     }
   }, [tab, memQuery]);
 
@@ -1255,13 +1262,15 @@ equinox filter -- git status`
                     type="button"
                     role="switch"
                     aria-checked={Boolean(remote?.enabled)}
-                    disabled={remoteLoading || busy === 'remote_toggle'}
+                    disabled={remoteLoading || remoteMutating}
                     className={`eq-switch ${remote?.enabled ? 'on' : ''}`}
                     aria-label={t('Ativar acesso pelo celular', 'Toggle phone access')}
                     onClick={async () => {
-                      setBusy('remote_toggle');
+                      const seq = ++remoteSeqRef.current;
+                      setRemoteMutating(true);
                       try {
                         const next = await api.remoteConfig({ enabled: !(remote?.enabled ?? false) });
+                        if (seq !== remoteSeqRef.current) return;
                         setRemote(next);
                         setRemoteError(null);
                         onToast(
@@ -1270,9 +1279,11 @@ equinox filter -- git status`
                             : t('Acesso pelo celular desligado.', 'Phone access turned off.')
                         );
                       } catch (err) {
-                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar acesso remoto.', 'Failed to update phone access.'));
+                        if (seq === remoteSeqRef.current) {
+                          onToast(err instanceof Error ? err.message : t('Erro ao atualizar acesso remoto.', 'Failed to update phone access.'));
+                        }
                       } finally {
-                        setBusy(null);
+                        if (seq === remoteSeqRef.current) setRemoteMutating(false);
                       }
                     }}
                   />
@@ -1301,20 +1312,24 @@ equinox filter -- git status`
                     type="button"
                     role="switch"
                     aria-checked={Boolean(remote?.ombro_notifications)}
-                    disabled={remoteLoading || busy === 'ombro_toggle'}
+                    disabled={remoteLoading || remoteMutating}
                     className={`eq-switch ${remote?.ombro_notifications ? 'on' : ''}`}
                     aria-label={t('Alertas no sistema', 'Toggle desktop alerts')}
                     onClick={async () => {
-                      setBusy('ombro_toggle');
+                      const seq = ++remoteSeqRef.current;
+                      setRemoteMutating(true);
                       try {
                         const next = await api.remoteConfig({
                           ombro_notifications: !(remote?.ombro_notifications ?? true),
                         });
+                        if (seq !== remoteSeqRef.current) return;
                         setRemote(next);
                       } catch (err) {
-                        onToast(err instanceof Error ? err.message : t('Erro ao atualizar alertas.', 'Failed to update alerts.'));
+                        if (seq === remoteSeqRef.current) {
+                          onToast(err instanceof Error ? err.message : t('Erro ao atualizar alertas.', 'Failed to update alerts.'));
+                        }
                       } finally {
-                        setBusy(null);
+                        if (seq === remoteSeqRef.current) setRemoteMutating(false);
                       }
                     }}
                   />

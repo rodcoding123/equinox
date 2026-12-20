@@ -235,6 +235,7 @@ pub async fn run_task(
     engine: LocalEngineManager,
     tx: broadcast::Sender<String>,
     task_id: String,
+    is_manual: bool,
 ) -> Result<TaskRun> {
     let task = db
         .get_task(&task_id)?
@@ -304,7 +305,7 @@ pub async fn run_task(
             }
         }
         "t1_local" => {
-            if engine.should_defer_background_ollama().await && task.schedule != "manual" {
+            if !is_manual && engine.should_defer_background_ollama().await {
                 run.status = "skipped".to_string();
                 run.provider_used = "local".to_string();
                 run.output = "Adiado para preservar o modelo Magnitude carregado na VRAM.".to_string();
@@ -331,6 +332,12 @@ pub async fn run_task(
             }
         }
         "t2_hybrid" => {
+            if !is_manual && engine.should_defer_background_ollama().await {
+                run.status = "skipped".to_string();
+                run.provider_used = "local".to_string();
+                run.output = "Adiado para preservar o modelo Magnitude carregado na VRAM.".to_string();
+                run.silent = true;
+            } else {
             let prompt = task
                 .prompt
                 .as_deref()
@@ -338,11 +345,8 @@ pub async fn run_task(
             let wrapped = format!(
                 "Execute this routine task locally first. If you lack required tools/access or detect a critical failure requiring a frontier model, start your reply with `ESCALATE:` and summarize what you found.\n\n{prompt}"
             );
-            let local_attempt = if engine.should_defer_background_ollama().await && task.schedule != "manual" {
-                Err(anyhow!("Adiado para preservar o modelo Magnitude carregado na VRAM."))
-            } else {
-                run_provider_prompt(&db, &cfg, &engine, "local", &wrapped, task.repo_path.as_deref()).await
-            };
+            let local_attempt =
+                run_provider_prompt(&db, &cfg, &engine, "local", &wrapped, task.repo_path.as_deref()).await;
             match local_attempt {
                 Ok((out, loc_tok)) if !out.trim_start().starts_with("ESCALATE:") => {
                     run.status = "succeeded".to_string();
@@ -381,6 +385,7 @@ pub async fn run_task(
                         }
                     }
                 }
+            }
             }
         }
         _ => {
@@ -550,7 +555,7 @@ pub fn spawn_scheduler_loop(
                         let tx_c = tx.clone();
                         let tid = task.id.clone();
                         tokio::spawn(async move {
-                            let _ = run_task(db_c, cfg_c, eng_c, tx_c, tid).await;
+                            let _ = run_task(db_c, cfg_c, eng_c, tx_c, tid, false).await;
                         });
                     }
                 }

@@ -84,7 +84,59 @@ interface DiffFileSection {
   file: string;
   added: number;
   removed: number;
+  isBinary?: boolean;
   lines: Array<{ kind: 'add' | 'del' | 'hunk' | 'meta' | 'ctx'; text: string }>;
+}
+
+function classifyWorkOrderFailureBucket(wo: WorkOrder): string | null {
+  if (wo.status !== 'failed') return null;
+  const err = (wo.error || '').toLowerCase();
+  const sum = (wo.summary || '').toLowerCase();
+  if (
+    err.includes('failed calling local llm') ||
+    err.includes('http timeout') ||
+    err.includes('conexão recusada') ||
+    err.includes('http 409') ||
+    err.includes('http 5')
+  ) {
+    return 'llm_http_error';
+  }
+  if (
+    err.includes('sla local') ||
+    err.includes('tempo limite') ||
+    err.includes('timed out') ||
+    err.includes('timeout')
+  ) {
+    return 'sla_timeout';
+  }
+  if (err.includes('wddm') || err.includes('vram guard')) return 'wddm_vram_guard';
+  if (err.includes('daemon foi reiniciado')) return 'daemon_restart';
+  if (
+    err.includes('completeness gate') ||
+    err.includes('arquivos obrigatórios') ||
+    err.includes('required file')
+  ) {
+    return 'completeness_gate';
+  }
+  if (
+    err.includes('sem alterar nenhum arquivo') ||
+    err.includes('git_diff vazio') ||
+    err.includes('no file edits')
+  ) {
+    return 'no_edits';
+  }
+  if (
+    wo.verify_passed === false ||
+    err.includes('verification failed') ||
+    sum.includes('verification failed')
+  ) {
+    return 'verify_failed';
+  }
+  return 'other';
+}
+
+function stripInlineMarkdown(s: string): string {
+  return s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 }
 
 function parseUnifiedDiff(raw: string): DiffFileSection[] {
@@ -114,12 +166,13 @@ function parseUnifiedDiff(raw: string): DiffFileSection[] {
       ensureSection('changes');
     }
     if (ln.startsWith('GIT binary patch') || ln.startsWith('Binary files ')) {
-      if (!current!.lines.some((l) => l.text.startsWith('Binary file changed'))) {
+      if (!current!.isBinary) {
+        current!.isBinary = true;
         current!.lines.push({ kind: 'meta', text: 'Binary file changed — preview omitted' });
       }
       continue;
     }
-    if (current!.lines.some((l) => l.text.startsWith('Binary file changed'))) {
+    if (current!.isBinary) {
       continue;
     }
     if (
@@ -1901,7 +1954,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       {/* SUB 2: RUNS LIST (Shared runVerdict + Server-Backed Pagination L12-05 + Failure Diagnostics Strip) */}
       {sub === 'runs' && (
         <div className="st-panel">
-          {runsDiag && runsDiag.failed > 0 && (
+          {((runsDiag && runsDiag.failed > 0) || runBucketFilter || runSearch.trim()) && (
             <div
               style={{
                 padding: '10px 16px',
@@ -1914,41 +1967,48 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 background: 'var(--eq-canvas)',
               }}
             >
-              <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)', fontVariantNumeric: 'tabular-nums' }}>
-                {t(
-                  `Últimas ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% OK`,
-                  `Last ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% pass`
-                )}
-              </span>
-              <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
-              {runsDiag.failure_buckets.slice(0, 4).map((b) => {
-                const active = runBucketFilter === b.bucket;
-                return (
-                  <button
-                    key={b.bucket}
-                    type="button"
-                    className={`eq-pill ${active ? 'red' : 'amber'}`}
-                    style={{
-                      fontSize: 11,
-                      fontVariantNumeric: 'tabular-nums',
-                      cursor: 'pointer',
-                      border: active ? '1px solid currentColor' : '1px solid transparent',
-                    }}
-                    aria-pressed={active}
-                    onClick={() => setRunBucketFilter(active ? null : b.bucket)}
-                  >
-                    {isEn ? b.label_en : b.label_pt} ({b.count})
-                  </button>
-                );
-              })}
-              {runBucketFilter && (
+              {runsDiag && (
+                <>
+                  <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)', fontVariantNumeric: 'tabular-nums' }}>
+                    {t(
+                      `Últimas ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% OK`,
+                      `Last ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% pass`
+                    )}
+                  </span>
+                  <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
+                  {runsDiag.failure_buckets.slice(0, 4).map((b) => {
+                    const active = runBucketFilter === b.bucket;
+                    return (
+                      <button
+                        key={b.bucket}
+                        type="button"
+                        className={`eq-pill ${active ? 'red' : 'amber'}`}
+                        style={{
+                          fontSize: 11,
+                          fontVariantNumeric: 'tabular-nums',
+                          cursor: 'pointer',
+                          border: active ? '1px solid currentColor' : '1px solid transparent',
+                        }}
+                        aria-pressed={active}
+                        onClick={() => setRunBucketFilter(active ? null : b.bucket)}
+                      >
+                        {isEn ? b.label_en : b.label_pt} ({b.count})
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+              {(runBucketFilter || runSearch.trim()) && (
                 <button
                   type="button"
                   className="eq-btn ghost sm"
                   style={{ fontSize: 11, padding: '2px 8px' }}
-                  onClick={() => setRunBucketFilter(null)}
+                  onClick={() => {
+                    setRunBucketFilter(null);
+                    setRunSearch('');
+                  }}
                 >
-                  {t('Limpar', 'Clear')}
+                  {t('Limpar filtro', 'Clear filter')}
                 </button>
               )}
               <input
@@ -2055,7 +2115,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           {sh.summary_pt && (
                             <details style={{ marginTop: 4 }}>
                               <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                                {sh.summary_pt}
+                                {stripInlineMarkdown(sh.summary_pt)}
                               </summary>
                               {sh.findings_md && (
                                 <pre className="eq-code-box" style={{ fontSize: 11, marginTop: 6, maxHeight: 160, overflow: 'auto' }}>
@@ -2074,25 +2134,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
           )}
           {(() => {
             const q = runSearch.trim().toLowerCase();
-            const bucketIds = runBucketFilter
-              ? new Set(
-                  runsDiag?.failure_buckets.find((b) => b.bucket === runBucketFilter)?.sample_ids ?? []
-                )
-              : null;
             const visibleWorkOrders = workOrders.filter((wo) => {
-              if (bucketIds && wo.status !== 'failed') return false;
-              if (runBucketFilter === 'sla_timeout') {
-                const e = (wo.error || '').toLowerCase();
-                if (!e.includes('sla') && !e.includes('tempo limite') && !e.includes('timeout')) return false;
-              } else if (runBucketFilter === 'verify_failed') {
-                if (wo.verify_passed !== false) return false;
-              } else if (runBucketFilter === 'wddm_vram_guard') {
-                const e = (wo.error || '').toLowerCase();
-                if (!e.includes('wddm') && !e.includes('vram')) return false;
-              } else if (runBucketFilter === 'no_edits') {
-                const e = (wo.error || '').toLowerCase();
-                if (!e.includes('git_diff vazio') && !e.includes('sem alterar')) return false;
-              } else if (runBucketFilter && bucketIds && bucketIds.size > 0 && !bucketIds.has(wo.id)) {
+              if (runBucketFilter && classifyWorkOrderFailureBucket(wo) !== runBucketFilter) {
                 return false;
               }
               if (q) {
@@ -2101,92 +2144,94 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               }
               return true;
             });
-            return visibleWorkOrders.length === 0 ? (
-            <div className="eq-empty">{t('Nenhuma execução corresponde ao filtro.', 'No runs match this filter.')}</div>
-          ) : (
-            <>
-              {visibleWorkOrders.map((wo) => {
-                const verdict = runVerdict(wo, locale);
-                const lane = runLaneLabel(wo, locale);
-                const failReason = summarizeRunFailure(wo, locale);
-                return (
+            return (
+              <>
+                {visibleWorkOrders.length === 0 ? (
+                  <div className="eq-empty">{t('Nenhuma execução corresponde ao filtro.', 'No runs match this filter.')}</div>
+                ) : (
+                  visibleWorkOrders.map((wo) => {
+                    const verdict = runVerdict(wo, locale);
+                    const lane = runLaneLabel(wo, locale);
+                    const failReason = summarizeRunFailure(wo, locale);
+                    return (
+                      <div
+                        key={wo.id}
+                        className="st-row clickable"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setSelectedWoId(wo.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedWoId(wo.id);
+                          }
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="st-row-title">{runDisplayTitle(wo)}</div>
+                          <div className="st-row-sub">
+                            {providerName(wo.assigned_engine, locale)}
+                            {lane ? ` · ${lane}` : ''}
+                            {' · '}
+                            {wo.use_worktree ? t('Cópia segura', 'Safe copy') : t('Nos seus arquivos', 'In your files')}
+                            {' · '}
+                            {fmtTime(wo.created_at)}
+                            {wo.diff_lines_added + wo.diff_lines_removed > 0
+                              ? ` · +${wo.diff_lines_added} −${wo.diff_lines_removed}`
+                              : ''}
+                            {wo.frontier_tokens_saved > 0
+                              ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('poupados', 'saved')}`
+                              : ''}
+                          </div>
+                          {failReason && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: 'var(--eq-red, #c2410c)',
+                                marginTop: 2,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {failReason}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          <span className={`eq-pill ${verdictPillTone(verdict.tone)}`}>{verdict.listLabel}</span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+
+                {(runsHasMore || (runsTotal !== null && runsTotal > workOrders.length)) && (
                   <div
-                    key={wo.id}
-                    className="st-row clickable"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedWoId(wo.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedWoId(wo.id);
-                      }
+                    className="st-row"
+                    style={{
+                      justifyContent: 'space-between',
+                      background: 'var(--eq-canvas)',
                     }}
                   >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="st-row-title">{runDisplayTitle(wo)}</div>
-                      <div className="st-row-sub">
-                        {providerName(wo.assigned_engine, locale)}
-                        {lane ? ` · ${lane}` : ''}
-                        {' · '}
-                        {wo.use_worktree ? t('Cópia segura', 'Safe copy') : t('Nos seus arquivos', 'In your files')}
-                        {' · '}
-                        {fmtTime(wo.created_at)}
-                        {wo.diff_lines_added + wo.diff_lines_removed > 0
-                          ? ` · +${wo.diff_lines_added} −${wo.diff_lines_removed}`
-                          : ''}
-                        {wo.frontier_tokens_saved > 0
-                          ? ` · ~${fmtTokens(wo.frontier_tokens_saved)} ${t('poupados', 'saved')}`
-                          : ''}
-                      </div>
-                      {failReason && (
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--eq-red, #c2410c)',
-                            marginTop: 2,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {failReason}
-                        </div>
+                    <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                      {t(
+                        `Mostrando ${workOrders.length} de ${runsTotal ?? workOrders.length}`,
+                        `Showing ${workOrders.length} of ${runsTotal ?? workOrders.length}`
                       )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                      <span className={`eq-pill ${verdictPillTone(verdict.tone)}`}>{verdict.listLabel}</span>
-                    </div>
+                    </span>
+                    <button
+                      type="button"
+                      className="eq-btn soft sm"
+                      disabled={runsLoadingMore}
+                      onClick={handleLoadMoreRuns}
+                    >
+                      {runsLoadingMore ? t('Carregando…', 'Loading…') : t('Carregar mais', 'Load more')}
+                    </button>
                   </div>
-                );
-              })}
-
-              {(runsHasMore || (runsTotal !== null && runsTotal > workOrders.length)) && (
-                <div
-                  className="st-row"
-                  style={{
-                    justifyContent: 'space-between',
-                    background: 'var(--eq-canvas)',
-                  }}
-                >
-                  <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
-                    {t(
-                      `Mostrando ${workOrders.length} de ${runsTotal ?? workOrders.length}`,
-                      `Showing ${workOrders.length} of ${runsTotal ?? workOrders.length}`
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    className="eq-btn soft sm"
-                    disabled={runsLoadingMore}
-                    onClick={handleLoadMoreRuns}
-                  >
-                    {runsLoadingMore ? t('Carregando…', 'Loading…') : t('Carregar mais', 'Load more')}
-                  </button>
-                </div>
-              )}
-            </>
-          );
+                )}
+              </>
+            );
           })()}
         </div>
       )}

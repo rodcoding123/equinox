@@ -442,7 +442,7 @@ async fn dispatch_tool_call(
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing `task_id`".to_string()))?
                 .to_string();
-            let run = scheduler::run_task(db.clone(), cfg, engine.clone(), tx.clone(), task_id)
+            let run = scheduler::run_task(db.clone(), cfg, engine.clone(), tx.clone(), task_id, true)
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(tool_text_ok(&serde_json::to_string_pretty(&run).unwrap()))

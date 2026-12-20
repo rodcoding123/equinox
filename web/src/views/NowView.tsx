@@ -177,8 +177,11 @@ export function NowView({
       .then((snap) => {
         if (agoraGenRef.current !== aGen) return;
         setAgora(snap);
-        if (snap.needs_gpu_summary && !autoSummarizedRef.current) {
+        const nowMs = Date.now();
+        const lastSum = (window as unknown as { __eqxLastAgoraSumAt?: number }).__eqxLastAgoraSumAt ?? 0;
+        if (snap.needs_gpu_summary && !autoSummarizedRef.current && nowMs - lastSum > 120_000) {
           autoSummarizedRef.current = true;
+          (window as unknown as { __eqxLastAgoraSumAt?: number }).__eqxLastAgoraSumAt = nowMs;
           api
             .agoraSummarize()
             .then((s) => {
@@ -658,12 +661,8 @@ export function NowView({
     try {
       const r = await api.chatList();
       if (seq !== askSeqRef.current) return;
-      setChatMsgs((prev) => {
-        const map = new Map<number, typeof prev[number]>();
-        for (const m of r.messages) map.set(m.id, m);
-        for (const m of prev) if (!map.has(m.id)) map.set(m.id, m);
-        return Array.from(map.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
-      });
+      // R10: Authoritative server replace so deleted messages (DELETE /api/chat) never resurrect.
+      setChatMsgs(r.messages);
     } catch {
       // ignore
     }
@@ -673,6 +672,7 @@ export function NowView({
     e.preventDefault();
     const submitted = askPrompt.trim();
     if (!submitted) return;
+    askSeqRef.current += 1;
     setAsking(true);
     try {
       const res = await api.chatSend({ mode: askMode, prompt: submitted });
@@ -1389,8 +1389,8 @@ export function NowView({
                   }}
                 >
                   <div className="eq-matrix-proj" title={p.repo_path || projName}>
-                    <div className="eq-matrix-proj-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span>{projName}</span>
+                    <div className="eq-matrix-proj-name" style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{projName}</span>
                       {p.coordinated_by_equinox && !p.has_collision && (
                         <span
                           className="eq-pill green"

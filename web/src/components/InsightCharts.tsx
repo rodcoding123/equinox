@@ -194,31 +194,64 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
 
         {/* Points with collision-free labels */}
         {(() => {
-          const placed: { x: number; y: number }[] = [];
-          return points.map((pt, i) => {
+          const dots = points.map((pt) => {
             const cx = xPos(pt.avg_tokens_per_task);
             const cy = yPos(pt.quality_score);
             const radius = 6.5 + Math.sqrt(pt.tasks_count / maxTasks) * 9.5;
+            return { pt, cx, cy, radius };
+          });
+          const placedLabels: { x1: number; y1: number; x2: number; y2: number }[] = [];
+          const cleanLabel = (pt: typeof points[number]) => {
+            const idLow = pt.id.toLowerCase();
+            const lblLow = pt.label.toLowerCase();
+            if (idLow === 'peer:gemini' || lblLow.includes('antigravity') || lblLow === 'peer:gemini') return 'Antigravity';
+            if (idLow === 'peer:codex' || lblLow === 'peer:codex') return 'Codex';
+            if (idLow === 'peer:claude' || lblLow === 'peer:claude') return 'Claude';
+            const cleaned = pt.label
+              .replace(/^local:[^:]+:/i, '')
+              .replace(/^hf:[^/]+\//i, '')
+              .replace(/-GSQ-RCO.*$/i, '')
+              .replace(/-GGUF.*$/i, '')
+              .replace(/-/g, ' ');
+            return cleaned.length > 15 ? `${cleaned.slice(0, 14)}…` : cleaned;
+          };
+          const overlaps = (b: { x1: number; y1: number; x2: number; y2: number }, selfIdx: number) => {
+            if (b.x1 < padL || b.x2 > padL + plotW || b.y1 < padT || b.y2 > padT + plotH) return true;
+            for (const p of placedLabels) {
+              if (b.x1 < p.x2 + 4 && b.x2 > p.x1 - 4 && b.y1 < p.y2 + 2 && b.y2 > p.y1 - 2) return true;
+            }
+            for (let j = 0; j < dots.length; j++) {
+              if (j === selfIdx) continue;
+              const d = dots[j];
+              const pad = d.radius + 4;
+              if (b.x1 < d.cx + pad && b.x2 > d.cx - pad && b.y1 < d.cy + pad && b.y2 > d.cy - pad) return true;
+            }
+            return false;
+          };
+          return dots.map(({ pt, cx, cy, radius }, i) => {
             const color = providerColor(pt.provider, pt.kind);
             const isHovered = hoverIdx === i;
-            const shortLabel = pt.label.includes('Antigravity') || pt.id === 'peer:gemini'
-              ? 'Antigravity'
-              : pt.id === 'peer:codex'
-                ? 'Codex'
-                : pt.id === 'peer:claude'
-                  ? 'Claude'
-                  : pt.label.replace(/^local:[^:]+:/i, '').length > 16
-                    ? `${pt.label.replace(/^local:[^:]+:/i, '').slice(0, 15)}…`
-                    : pt.label.replace(/^local:[^:]+:/i, '');
-            const lx = cx > padL + plotW * 0.78 ? cx - radius - 4 : cx;
-            let ly = cy < padT + 28 ? cy + radius + 14 : cy - radius - 7;
-            for (const prev of placed) {
-              if (Math.abs(prev.x - lx) < 92 && Math.abs(prev.y - ly) < 15) {
-                ly = ly < cy ? cy + radius + 15 : prev.y - 15;
+            const shortLabel = cleanLabel(pt);
+            const w = Math.max(36, shortLabel.length * 6.1);
+            const h = 12;
+            const candidates: Array<{ x: number; y: number; anchor: 'middle' | 'start' | 'end' }> = [
+              { x: cx, y: cy - radius - 6, anchor: 'middle' },
+              { x: cx, y: cy + radius + 13, anchor: 'middle' },
+              { x: cx + radius + 6, y: cy + 4, anchor: 'start' },
+              { x: cx - radius - 6, y: cy + 4, anchor: 'end' },
+              { x: cx, y: cy - radius - 20, anchor: 'middle' },
+              { x: cx, y: cy + radius + 27, anchor: 'middle' },
+            ];
+            let chosen: { x: number; y: number; anchor: 'middle' | 'start' | 'end' } | null = null;
+            for (const c of candidates) {
+              const x1 = c.anchor === 'middle' ? c.x - w / 2 : c.anchor === 'end' ? c.x - w : c.x;
+              const box = { x1, y1: c.y - h + 2, x2: x1 + w, y2: c.y + 2 };
+              if (!overlaps(box, i)) {
+                chosen = c;
+                placedLabels.push(box);
+                break;
               }
             }
-            ly = Math.max(padT + 10, Math.min(padT + plotH - 4, ly));
-            placed.push({ x: lx, y: ly });
             return (
               <g
                 key={pt.id}
@@ -238,16 +271,21 @@ export function QuadrantScatterChart({ points }: { points: QuadrantPoint[] }) {
                   stroke="var(--eq-card)"
                   strokeWidth={2}
                 />
-                <text
-                  x={lx}
-                  y={ly}
-                  textAnchor={cx > padL + plotW * 0.78 ? 'end' : 'middle'}
-                  fontSize={10.5}
-                  fontWeight="600"
-                  fill="var(--eq-ink-1)"
-                >
-                  {shortLabel}
-                </text>
+                {(chosen || isHovered) && (
+                  <text
+                    x={chosen ? chosen.x : cx}
+                    y={chosen ? chosen.y : cy - radius - 6}
+                    textAnchor={chosen ? chosen.anchor : 'middle'}
+                    fontSize={10.5}
+                    fontWeight="600"
+                    fill="var(--eq-ink-1)"
+                    paintOrder="stroke"
+                    stroke="var(--eq-card)"
+                    strokeWidth={3}
+                  >
+                    {shortLabel}
+                  </text>
+                )}
               </g>
             );
           });
