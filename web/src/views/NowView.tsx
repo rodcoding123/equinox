@@ -41,11 +41,14 @@ import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
 import {
   buildNeeds,
+  isProviderQuotaExhausted,
   laneView,
   NeedCard,
   nextAi,
   normalizeProviderId,
+  pickBestAvailableProvider,
   providerName,
+  QUOTA_EXHAUSTED_PCT,
   resolveProviderQuotaSnapshot,
   savedUsd,
 } from '../selectors';
@@ -76,8 +79,8 @@ function PhaseDisc({
     return <span className="eq-phase" style={{ '--p': 0 } as React.CSSProperties} aria-hidden="true" />;
   }
   const p = Math.max(0, Math.min(100, Math.round(pct ?? 0)));
-  // M14-09: Display actual percentage on disc, but suppress alarm color when uncalibrated estimate!
-  const cls = estimated ? '' : p >= 100 ? 'out' : p >= 80 ? 'low' : '';
+  // M14-09 + P1-01/02: Unified 98% exhaustion threshold across PhaseDisc & all quota guards!
+  const cls = estimated ? '' : p >= QUOTA_EXHAUSTED_PCT ? 'out' : p >= 80 ? 'low' : '';
   return <span className={`eq-phase ${cls}`} style={{ '--p': p } as React.CSSProperties} aria-hidden="true" />;
 }
 
@@ -118,6 +121,7 @@ export function NowView({
   }, [selectedProjKey]);
 
   const [drawerTab, setDrawerTab] = useState<'summary' | 'review' | 'wiki' | 'codemap'>('summary');
+  const [activeBlocker, setActiveBlocker] = useState<AgoraBlocker | null>(null);
   const [wikiPages, setWikiPages] = useState<WikiPage[]>([]);
   const [activeWikiPage, setActiveWikiPage] = useState<string>('index.md');
   const [codeMap, setCodeMap] = useState<CodeMapSummary | null>(null);
@@ -136,10 +140,38 @@ export function NowView({
   const guardStatusGenRef = useRef(0);
   const guardScanGenRef = useRef(0);
 
-  // Linked card -> row hover + filters + quiet projects
+  // Linked card -> row hover + filters + quiet projects (persisted across tab switches via sessionStorage — P1-09)
   const [hoveredNeedProjKey, setHoveredNeedProjKey] = useState<string | null>(null);
-  const [projFilter, setProjFilter] = useState('');
-  const [showIdleProjects, setShowIdleProjects] = useState(false);
+  const [projFilter, setProjFilter] = useState(() => {
+    try {
+      return sessionStorage.getItem('eqx:now:filter') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [showIdleProjects, setShowIdleProjects] = useState(() => {
+    try {
+      return sessionStorage.getItem('eqx:now:idle') === '1';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (projFilter) sessionStorage.setItem('eqx:now:filter', projFilter);
+      else sessionStorage.removeItem('eqx:now:filter');
+    } catch {
+      /* ignore */
+    }
+  }, [projFilter]);
+  useEffect(() => {
+    try {
+      if (showIdleProjects) sessionStorage.setItem('eqx:now:idle', '1');
+      else sessionStorage.removeItem('eqx:now:idle');
+    } catch {
+      /* ignore */
+    }
+  }, [showIdleProjects]);
 
   // In-place Overlays (Savings Drawer, More Needs Drawer, Ask Modal, Prefilled Handoff Form)
   const [savingsDrawerOpen, setSavingsDrawerOpen] = useState(false);
@@ -252,6 +284,7 @@ export function NowView({
     guardScanGenRef.current += 1;
     activeProjKeyRef.current = null;
     setSelectedProjKey(null);
+    setActiveBlocker(null);
   }
 
   function fetchGuardStatusForRepo(reqKey: string, repoPath: string) {
@@ -273,7 +306,8 @@ export function NowView({
 
   function openProjectDrawer(
     proj: ProjectPulse,
-    initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary'
+    initialTab: 'summary' | 'review' | 'wiki' | 'codemap' = 'summary',
+    blocker: AgoraBlocker | null = null
   ) {
     const reqKey = projKey(proj);
     const wGen = ++wikiReqGenRef.current;
@@ -281,6 +315,7 @@ export function NowView({
     activeProjKeyRef.current = reqKey;
     setSelectedProjKey(reqKey);
     setDrawerTab(initialTab);
+    setActiveBlocker(blocker);
     setLiveReview(proj.latest_review);
     setCouncilResult(null);
     setCodeMap(null);
@@ -670,10 +705,32 @@ export function NowView({
     }
   }
 
+  const askModeExhausted = useMemo(() => {
+    if (askMode !== 'claude' && askMode !== 'codex' && askMode !== 'gemini') return false;
+    return isProviderQuotaExhausted(resolveProviderQuotaSnapshot(askMode, adaptive, topology));
+  }, [askMode, adaptive, topology]);
+
+  // P0-02: Auto-fallback Ask mode if currently selected provider hits >=98% during a live refresh!
+  useEffect(() => {
+    if (askModeExhausted) {
+      setAskMode('auto');
+    }
+  }, [askModeExhausted]);
+
   async function handleAsk(e: React.FormEvent) {
     e.preventDefault();
     const submitted = askPrompt.trim();
     if (!submitted) return;
+    if (askModeExhausted) {
+      onToast(
+        t(
+          `${providerName(askMode, locale)} atingiu o limite semanal — escolha outra IA ou GPU local.`,
+          `${providerName(askMode, locale)} reached its weekly limit — pick another AI or local GPU.`
+        )
+      );
+      setAskMode('auto');
+      return;
+    }
     askSeqRef.current += 1;
     askingRef.current = true;
     setAsking(true);
@@ -725,30 +782,61 @@ export function NowView({
   }, [setup.claude_connected, setup.codex_connected, setup.gemini_connected]);
 
   function pickConnectedTarget(src: 'claude' | 'codex' | 'gemini'): 'claude' | 'codex' | 'gemini' | 'any' {
-    if (!nextRec.unavailable && nextRec.provider !== src && connectedProviders.includes(nextRec.provider)) {
-      return nextRec.provider;
-    }
-    const alt = connectedProviders.find((p) => p !== src);
-    if (alt) return alt;
-    if (connectedProviders.includes(src)) return src;
-    return 'any';
+    return pickBestAvailableProvider(src, setup, topology, adaptive, nextRec.unavailable ? null : nextRec.provider)
+      .provider;
+  }
+
+  function localizeSessionReason(raw: string | undefined): string {
+    if (!raw || locale !== 'en') return raw || '';
+    return raw
+      .replace(/^Ativo agora$/i, 'Active now')
+      .replace(/^Aguardando você$/i, 'Waiting on you')
+      .replace(/^Aguardando resposta$/i, 'Waiting for your answer')
+      .replace(/^Em pausa$/i, 'Idle')
+      .replace(/^Livre$/i, 'Idle')
+      .replace(/^Passagem de bastão:/i, 'Handoff:')
+      .replace(/^Última atividade há\s*/i, 'Last active ')
+      .replace(/^Sessão longa$/i, 'Long session');
+  }
+
+  function localizeProjectHeadline(p: ProjectPulse): string {
+    if (locale !== 'en') return p.headline_pt;
+    const raw = (p.headline_en || p.headline_pt || '').trim();
+    return raw
+      .replace(/^Passagem de bastão:\s*/i, 'Handoff: ')
+      .replace(/^Sessões gerais\b/i, 'General sessions')
+      .replace(/\bAtivo agora\b/gi, 'Active now')
+      .replace(/\bÚltima atividade há\s*/gi, 'Last active ')
+      .replace(/\bSem sessão ativa\b/gi, 'No active session');
   }
 
   // Critic §2.3: Open form prefilled with focus on REQUIRED Next step (never silently invent default text!)
   function openHandoffForm(
     p?: ProjectPulse,
     fromOverride?: 'claude' | 'codex' | 'gemini',
-    toOverride?: 'claude' | 'codex' | 'gemini' | 'any'
+    toOverride?: 'claude' | 'codex' | 'gemini' | 'any',
+    sessionIdOverride?: string
   ) {
     setHfDone('');
     setHfNext('');
+    const isEligibleTarget = (prov: 'claude' | 'codex' | 'gemini') =>
+      connectedProviders.includes(prov) &&
+      !isProviderQuotaExhausted(resolveProviderQuotaSnapshot(prov, adaptive, topology));
     if (p) {
       setHfProj(p.project);
       setHfRepo(p.repo_path || '');
-      const heaviest = p.sessions.reduce(
-        (best, cur) => (!best || cur.billable_tokens > best.billable_tokens ? cur : best),
-        p.sessions[0]
-      );
+      const exactSession = sessionIdOverride ? p.sessions.find((s) => s.id === sessionIdOverride) : undefined;
+      // P1-07: When fromOverride is supplied without an explicit sessionId, restrict to that provider's sessions
+      // so a Claude -> Codex handoff NEVER attaches Codex's session ID!
+      const candidateSessions = fromOverride
+        ? p.sessions.filter((s) => normalizeProviderId(s.provider) === fromOverride)
+        : p.sessions;
+      const heaviest =
+        exactSession ??
+        candidateSessions.reduce<typeof candidateSessions[number] | undefined>(
+          (best, cur) => (!best || cur.billable_tokens > best.billable_tokens ? cur : best),
+          candidateSessions[0]
+        );
       setHfSessionId(heaviest?.id);
       const src =
         fromOverride ??
@@ -756,7 +844,7 @@ export function NowView({
       const safeSrc = src === ('local' as string) ? 'claude' : src;
       setHfFrom(safeSrc);
       const target =
-        toOverride && (toOverride === 'any' || connectedProviders.includes(toOverride))
+        toOverride && (toOverride === 'any' || isEligibleTarget(toOverride))
           ? toOverride
           : pickConnectedTarget(safeSrc);
       setHfTo(target);
@@ -767,7 +855,7 @@ export function NowView({
       const safeSrc = fromOverride ?? connectedProviders[0] ?? 'claude';
       setHfFrom(safeSrc);
       const target =
-        toOverride && (toOverride === 'any' || connectedProviders.includes(toOverride))
+        toOverride && (toOverride === 'any' || isEligibleTarget(toOverride))
           ? toOverride
           : pickConnectedTarget(safeSrc);
       setHfTo(target);
@@ -778,6 +866,18 @@ export function NowView({
   async function handleSaveHandoff(e: React.FormEvent) {
     e.preventDefault();
     if (!hfProj.trim() || !hfRepo.trim() || !hfNext.trim()) return;
+    if (
+      hfTo !== 'any' &&
+      isProviderQuotaExhausted(resolveProviderQuotaSnapshot(hfTo, adaptive, topology))
+    ) {
+      onToast(
+        t(
+          `${providerName(hfTo, locale)} atingiu o limite semanal — escolha outra IA de destino.`,
+          `${providerName(hfTo, locale)} is at its weekly limit — choose another target AI.`
+        )
+      );
+      return;
+    }
     setSavingHf(true);
     try {
       await api.handoffCapture({
@@ -888,11 +988,15 @@ export function NowView({
       return;
     }
     if (card.actionKind === 'handoff') {
-      openHandoffForm(card.project, card.sourceProvider, card.targetProvider);
+      openHandoffForm(card.project, card.sourceProvider, card.targetProvider, card.sourceSessionId);
       return;
     }
     if (card.project) {
-      openProjectDrawer(card.project, card.actionKind === 'review' ? 'review' : 'summary');
+      openProjectDrawer(
+        card.project,
+        card.actionKind === 'review' ? 'review' : 'summary',
+        card.actionKind === 'summary' ? (card.blocker ?? null) : null
+      );
     }
   }
 
@@ -933,23 +1037,32 @@ export function NowView({
   const topOpportunity = econ?.opportunities?.[0] ?? null;
   const potentialMoreUsd = econ?.potential_monthly_savings_usd ?? topOpportunity?.est_monthly_usd ?? 0;
 
-  // Projects list (56px rows; search field only when >= 9 projects)
+  // Projects list (56px rows; NEVER classify a project with any working/attention/review session as "quiet"!)
   const allProjects = agora?.projects ?? [];
+  const isProjectActive = (p: ProjectPulse) =>
+    p.state !== 'calm' ||
+    (p.provider_lanes ?? []).some(
+      (l) => l.state === 'working' || l.state === 'attention' || l.state === 'review'
+    ) ||
+    p.sessions.some((s) => s.state === 'working' || s.state === 'needs_attention');
   const queryNorm = projFilter.trim().toLowerCase();
   const filteredProjects = queryNorm
     ? allProjects.filter(
         (p) =>
           p.project.toLowerCase().includes(queryNorm) ||
           p.headline_pt.toLowerCase().includes(queryNorm) ||
+          (p.headline_en || '').toLowerCase().includes(queryNorm) ||
           p.providers.some((pr) => pr.toLowerCase().includes(queryNorm))
       )
     : allProjects;
-  const activeProjects = filteredProjects.filter((p) => p.state !== 'calm');
-  const idleProjects = filteredProjects.filter((p) => p.state === 'calm');
+  const activeProjects = filteredProjects.filter(isProjectActive);
+  const idleProjects = filteredProjects.filter((p) => !isProjectActive(p));
   const visibleProjects =
     queryNorm || showIdleProjects || activeProjects.length === 0 ? filteredProjects : activeProjects;
 
-  const activeWorkingProjects = allProjects.filter((p) => p.state === 'working').length;
+  const activeWorkingProjects = allProjects.filter(
+    (p) => p.state === 'working' || (p.provider_lanes ?? []).some((l) => l.state === 'working')
+  ).length;
   const workingAiCount = (topology?.providers ?? []).filter((p) => p.active_count > 0).length;
 
   // Calm Hero Headline (Blueprint §3.1)
@@ -1090,134 +1203,39 @@ export function NowView({
         </section>
       )}
 
-      {/* 2. TWO SAVINGS CARDS (84px constant band, reconciled to the cent) */}
-      <section className="eq-save-strip" aria-label={t('Resumo de economia', 'Savings summary')}>
-        <button
-          type="button"
-          className="eq-save-card"
-          onClick={() => setSavingsDrawerOpen(true)}
-        >
-          <span className="eq-save-label">
-            {t('Economizado nos últimos 30 dias', 'Saved in the last 30 days')}
-          </span>
-          <span className="eq-save-tag">{t('estimativa', 'estimate')}</span>
-          <span
-            className={`eq-save-num ${savings.totalSavedUsd > 0 ? 'is-saved' : ''}`}
-            style={savings.totalSavedUsd < 0 ? { color: 'var(--eq-fail)' } : undefined}
-          >
-            {econStatus === 'loading'
-              ? '…'
-              : econStatus === 'error'
-                ? '—'
-                : fmtMoney(savings.displayTotal, currency, 1, { decimals: 2 })}
-          </span>
-          <span className="st-icon-btn" aria-hidden="true">
-            <ArrowRight size={14} />
-          </span>
-          {econStatus === 'ready' && savings.totalSavedUsd === 0 && (
-            <span className="eq-save-note">
-              {t('Ative sua GPU local para começar a economizar.', 'Turn on your local GPU to start saving.')}
-            </span>
-          )}
-          {econStatus === 'ready' && savings.totalSavedUsd < 0 && (
-            <span className="eq-save-note" style={{ color: 'var(--eq-fail)' }}>
-              {t(
-                'Retrabalho e energia superaram a economia local neste período.',
-                'Rework and energy exceeded local savings in this period.'
-              )}
-            </span>
-          )}
-        </button>
-
-        <div className="eq-save-card-wrap">
-          <button
-            type="button"
-            className="eq-save-card-trigger"
-            onClick={() => setSavingsDrawerOpen(true)}
-          >
-            <span className="eq-save-label">{t('Dá para economizar', 'You could save')}</span>
-            {econStatus === 'ready' && potentialMoreUsd > 0 && topOpportunity ? (
-              <>
-                <span className="eq-save-num">
-                  +{fmtMoney(potentialMoreUsd, currency, usdToBrl)}
-                  <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--eq-ink-3)' }}>
-                    {t('/mês', '/mo')}
-                  </span>
-                </span>
-                <span className="eq-save-note">
-                  {t(topOpportunity.title_pt, topOpportunity.title_en || topOpportunity.title_pt)}
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="eq-save-num is-words">
-                  {econStatus === 'loading'
-                    ? t('Analisando…', 'Checking…')
-                    : t('Nada a mais por agora', 'Nothing more right now')}
-                </span>
-                <span className="eq-save-note">
-                  {t(
-                    'Olhamos seus planos, ferramentas, tamanho das respostas e uso da GPU.',
-                    'We check your plans, tools, reply length, and GPU use.'
-                  )}
-                </span>
-              </>
-            )}
-          </button>
-
-          {econStatus === 'ready' && topOpportunity && potentialMoreUsd > 0 ? (
-            <button
-              type="button"
-              className="eq-btn soft sm"
-              style={{ flexShrink: 0 }}
-              onClick={() => handleOpportunityAction(topOpportunity)}
-            >
-              {opportunityButtonLabel(topOpportunity.action_kind)}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="st-icon-btn"
-              aria-label={t('Ver detalhes de economia', 'See savings details')}
-              onClick={() => setSavingsDrawerOpen(true)}
-            >
-              <ArrowRight size={14} aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      </section>
-
-      {/* 3. NEEDS STACK — At most 3 ranked plain-language cards + "N more" drawer */}
-      {needs.top.length > 0 && (
-        <section aria-label={t('O que precisa de você', 'What needs you')} style={{ marginBottom: 16 }}>
-          <div className="eq-need-stack">
-            {needs.top.map((card) => (
-              <div
-                key={card.id}
-                className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
-                onMouseEnter={() => setHoveredNeedProjKey(card.projectKey)}
-                onMouseLeave={() => setHoveredNeedProjKey(null)}
-              >
-                <div className="eq-need-kicker">
-                  <span
-                    className={`eq-dot ${card.tone === 'fail' ? 'red' : card.tone === 'need' ? 'amber' : 'gray'}`}
-                    aria-hidden="true"
-                  />
-                  <span>{card.kicker}</span>
+      {/* 2. URGENT NEEDS STACK — Strictly matches hero urgentCount + quiet suggestions disclosure */}
+      {(needs.top.length > 0 || needs.suggestions.length > 0) && (
+        <section aria-label={t('O que precisa de você', 'What needs you')} style={{ marginBottom: 14 }}>
+          {needs.top.length > 0 && (
+            <div className="eq-need-stack">
+              {needs.top.map((card) => (
+                <div
+                  key={card.id}
+                  className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
+                  onMouseEnter={() => setHoveredNeedProjKey(card.projectKey)}
+                  onMouseLeave={() => setHoveredNeedProjKey(null)}
+                >
+                  <div className="eq-need-kicker">
+                    <span
+                      className={`eq-dot ${card.tone === 'fail' ? 'red' : card.tone === 'need' ? 'amber' : 'gray'}`}
+                      aria-hidden="true"
+                    />
+                    <span>{card.kicker}</span>
+                  </div>
+                  <div className="eq-need-title">{card.title}</div>
+                  <div className="eq-need-actions">
+                    <button
+                      type="button"
+                      className={`eq-btn sm ${card.urgent ? 'primary' : 'soft'}`}
+                      onClick={() => handleNeedAction(card)}
+                    >
+                      {card.actionLabel}
+                    </button>
+                  </div>
                 </div>
-                <div className="eq-need-title">{card.title}</div>
-                <div className="eq-need-actions">
-                  <button
-                    type="button"
-                    className={`eq-btn sm ${card.urgent ? 'primary' : 'soft'}`}
-                    onClick={() => handleNeedAction(card)}
-                  >
-                    {card.actionLabel}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
           {needs.overflowCount > 0 && (
             <div className="eq-need-more-row">
               <button
@@ -1225,20 +1243,40 @@ export function NowView({
                 className="eq-btn ghost sm"
                 onClick={() => setMoreNeedsOpen(true)}
               >
-                {t(`mais ${needs.overflowCount}`, `${needs.overflowCount} more`)}
+                {needs.top.length === 0
+                  ? tn(
+                      needs.suggestions.length,
+                      ['sugestão opcional', 'sugestões opcionais'],
+                      ['optional suggestion', 'optional suggestions']
+                    )
+                  : needs.urgent.length > needs.top.length
+                    ? t(
+                        `Ver mais ${needs.overflowCount} (avisos e sugestões)`,
+                        `View ${needs.overflowCount} more items & suggestions`
+                      )
+                    : tn(
+                        needs.suggestions.length,
+                        ['sugestão opcional', 'sugestões opcionais'],
+                        ['optional suggestion', 'optional suggestions']
+                      )}
+                <ArrowRight size={12} aria-hidden="true" />
               </button>
             </div>
           )}
         </section>
       )}
 
-      {/* 4. CALM 56PX PARALLEL BOARD (Projects × 4 AIs with 12px Phase Discs) */}
+      {/* 3. CALM 56PX PARALLEL BOARD — Dominant center of Now (Projects × 4 AIs + dedicated trailing actions column) */}
       <section className="st-section" aria-label={t('Projetos e IAs', 'Projects and AIs')}>
-        {allProjects.length >= 9 && (
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
+        {allProjects.length >= 4 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+            <span className="st-section-label">
+              {t('Projetos em andamento', 'Projects')}
+            </span>
             <input
+              type="search"
               className="eq-input"
-              style={{ width: 220, padding: '6px 10px', fontSize: 13 }}
+              style={{ width: 210, padding: '5px 10px', fontSize: 12.5, height: 30 }}
               placeholder={t('Filtrar projetos…', 'Filter projects…')}
               value={projFilter}
               onChange={(e) => setProjFilter(e.target.value)}
@@ -1320,9 +1358,9 @@ export function NowView({
                             style={{
                               fontSize: 11,
                               color:
-                                pct >= 100
+                                !isEstimated && pct >= QUOTA_EXHAUSTED_PCT
                                   ? 'var(--eq-fail)'
-                                  : pct >= 80
+                                  : !isEstimated && pct >= 80
                                     ? 'var(--eq-need)'
                                     : 'var(--eq-ink-3)',
                             }}
@@ -1350,6 +1388,7 @@ export function NowView({
                 <span>{t('GPU local', 'Local GPU')}</span>
                 <span className={`eq-dot ${localReady ? 'green' : 'gray'}`} aria-hidden="true" />
               </button>
+              <span className="eq-matrix-head-actions" aria-hidden="true" />
             </div>
 
             {visibleProjects.map((p) => {
@@ -1370,7 +1409,7 @@ export function NowView({
               };
               const subLine = hasUrgent
                 ? localizeTitle(p.sessions[0]?.title) || t(p.status_pt, `${tn(p.sessions.length, ['sessão', 'sessões'], ['session', 'sessions'])}`)
-                : t(p.headline_pt, p.headline_en || p.headline_pt);
+                : localizeProjectHeadline(p);
               const targetNext = (() => {
                 const rawSrc = normalizeProviderId(p.sessions[0]?.provider);
                 const src = rawSrc === 'local' ? 'claude' : rawSrc;
@@ -1380,19 +1419,18 @@ export function NowView({
               return (
                 <div
                   key={key}
-                  role="button"
-                  tabIndex={0}
                   className={`eq-matrix-row ${hasUrgent ? 'is-attention' : ''} ${isLinked ? 'is-linked' : ''}`}
                   onClick={() => openProjectDrawer(p, 'summary')}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      openProjectDrawer(p, 'summary');
-                    }
-                  }}
                 >
-                  <div className="eq-matrix-proj" title={p.repo_path || projName}>
+                  <button
+                    type="button"
+                    className="eq-matrix-proj eq-matrix-proj-btn"
+                    title={p.repo_path || projName}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openProjectDrawer(p, 'summary');
+                    }}
+                  >
                     <div className="eq-matrix-proj-name" style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                       <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{projName}</span>
                       {p.coordinated_by_equinox && !p.has_collision && (
@@ -1411,7 +1449,7 @@ export function NowView({
                     <div className="eq-matrix-proj-sub" title={subLine}>
                       {subLine}
                     </div>
-                  </div>
+                  </button>
 
                   {(['claude', 'codex', 'gemini', 'local'] as const).map((prov) => {
                     const lane = findLane(p, prov);
@@ -1438,24 +1476,29 @@ export function NowView({
                           <button
                             type="button"
                             className="eq-btn soft sm"
+                            style={{ padding: '4px 8px', fontSize: 11.5 }}
+                            title={
+                              targetNext === 'any'
+                                ? t('Passar bastão…', 'Hand off…')
+                                : t(`Passar para ${providerName(targetNext, 'pt')}…`, `Hand off to ${providerName(targetNext, 'en')}…`)
+                            }
                             onClick={() => openHandoffForm(p, undefined, targetNext)}
                           >
-                            {targetNext === 'any'
-                              ? t('Passar bastão…', 'Hand off…')
-                              : t(`Passar para ${providerName(targetNext, 'pt')}…`, `Hand off to ${providerName(targetNext, 'en')}…`)}
+                            {t('Bastão', 'Hand off')}
                           </button>
                         )}
                         {p.repo_path && (
                           <button
                             type="button"
                             className="eq-btn soft sm"
+                            style={{ padding: '4px 8px', fontSize: 11.5 }}
                             title={t(
                               'Duas outras IAs revisam este trabalho de forma independente. Somente leitura.',
                               'Two other AIs check this work independently. Read-only.'
                             )}
                             onClick={() => handleRunCouncil(p, true)}
                           >
-                            {t('Segunda opinião', 'Second opinion')}
+                            {t('Revisar', 'Review')}
                           </button>
                         )}
                       </>
@@ -1483,6 +1526,52 @@ export function NowView({
             )}
           </div>
         )}
+      </section>
+
+      {/* 4. CALM 1-LINE SAVINGS FOOTER BAR (reconciled to the cent; opportunity chip ONLY when > 0) */}
+      <section className="eq-save-footer" aria-label={t('Resumo de economia', 'Savings summary')}>
+        <button
+          type="button"
+          className="eq-save-footer-main"
+          onClick={() => setSavingsDrawerOpen(true)}
+        >
+          <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>
+            {t('Economizado em 30 dias:', 'Saved in 30 days:')}
+          </span>
+          <span
+            className={`eq-save-footer-val ${savings.totalSavedUsd < 0 ? 'is-neg' : savings.totalSavedUsd === 0 ? 'is-zero' : ''}`}
+          >
+            {econStatus === 'loading'
+              ? '…'
+              : econStatus === 'error'
+                ? '—'
+                : fmtMoney(savings.displayTotal, currency, 1, { decimals: 2 })}
+          </span>
+          <span style={{ fontSize: 11.5, color: 'var(--eq-ink-4)' }}>
+            {t('(estimativa líquida)', '(net estimate)')}
+          </span>
+        </button>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {econStatus === 'ready' && topOpportunity && potentialMoreUsd > 0 && (
+            <button
+              type="button"
+              className="eq-btn soft sm"
+              onClick={() => handleOpportunityAction(topOpportunity)}
+              title={t(topOpportunity.title_pt, topOpportunity.title_en || topOpportunity.title_pt)}
+            >
+              +{fmtMoney(potentialMoreUsd, currency, usdToBrl)}
+              {t('/mês', '/mo')} · {opportunityButtonLabel(topOpportunity.action_kind)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="eq-btn ghost sm"
+            onClick={() => setSavingsDrawerOpen(true)}
+          >
+            {t('Ver custos', 'View breakdown')} <ArrowRight size={12} aria-hidden="true" />
+          </button>
+        </div>
       </section>
 
       {/* =========================================================
@@ -1611,33 +1700,71 @@ export function NowView({
             <X size={14} />
           </button>
         </div>
-        <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {needs.all.map((card) => (
-            <div
-              key={card.id}
-              className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
-            >
-              <div className="eq-need-kicker">
-                <span className={`eq-dot ${card.tone === 'fail' ? 'red' : card.tone === 'need' ? 'amber' : 'gray'}`} />
-                <span>{card.kicker}</span>
+        <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {needs.urgent.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="st-section-label">
+                {t('Precisa da sua decisão', 'Needs your decision')} ({needs.urgent.length})
               </div>
-              <div className="eq-need-title">{card.title}</div>
-              {card.detailPaths && (
-                <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', wordBreak: 'break-word' }}>
-                  {card.detailPaths}
-                </div>
-              )}
-              <div className="eq-need-actions">
-                <button
-                  type="button"
-                  className={`eq-btn sm ${card.urgent ? 'primary' : 'soft'}`}
-                  onClick={() => handleNeedAction(card)}
+              {needs.urgent.map((card) => (
+                <div
+                  key={card.id}
+                  className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
                 >
-                  {card.actionLabel}
-                </button>
-              </div>
+                  <div className="eq-need-kicker">
+                    <span className={`eq-dot ${card.tone === 'fail' ? 'red' : card.tone === 'need' ? 'amber' : 'gray'}`} />
+                    <span>{card.kicker}</span>
+                  </div>
+                  <div className="eq-need-title">{card.title}</div>
+                  {card.detailPaths && (
+                    <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', wordBreak: 'break-word' }}>
+                      {card.detailPaths}
+                    </div>
+                  )}
+                  <div className="eq-need-actions">
+                    <button
+                      type="button"
+                      className="eq-btn sm primary"
+                      onClick={() => handleNeedAction(card)}
+                    >
+                      {card.actionLabel}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
+
+          {needs.suggestions.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="st-section-label">
+                {t('Sugestões opcionais', 'Optional suggestions')} ({needs.suggestions.length})
+              </div>
+              {needs.suggestions.map((card) => (
+                <div key={card.id} className="eq-need">
+                  <div className="eq-need-kicker">
+                    <span className="eq-dot gray" />
+                    <span>{card.kicker}</span>
+                  </div>
+                  <div className="eq-need-title">{card.title}</div>
+                  {card.detailPaths && (
+                    <div style={{ fontSize: 12, color: 'var(--eq-ink-3)', wordBreak: 'break-word' }}>
+                      {card.detailPaths}
+                    </div>
+                  )}
+                  <div className="eq-need-actions">
+                    <button
+                      type="button"
+                      className="eq-btn sm soft"
+                      onClick={() => handleNeedAction(card)}
+                    >
+                      {card.actionLabel}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </Overlay>
 
@@ -1715,9 +1842,72 @@ export function NowView({
               {/* TAB A: SUMMARY */}
               {drawerTab === 'summary' && (
                 <>
+                  {activeBlocker && activeBlocker.kind === 'needs_you' && (() => {
+                    const attnSess =
+                      selectedProject.sessions.find((s) => s.state === 'needs_attention') ??
+                      selectedProject.sessions[0];
+                    const detailLine = t(
+                      activeBlocker.detail_pt,
+                      activeBlocker.detail_en || activeBlocker.detail_pt
+                    );
+                    return (
+                      <div
+                        className="st-panel-pad"
+                        style={{
+                          background: 'var(--eq-need-bg)',
+                          borderColor: 'var(--eq-need-line)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: 'var(--eq-need)' }}>
+                          <span className="eq-dot amber" aria-hidden="true" />
+                          <span>
+                            {attnSess
+                              ? t(
+                                  `${providerName(attnSess.provider, locale)} precisa de atenção`,
+                                  `${providerName(attnSess.provider, locale)} needs attention`
+                                )
+                              : t('Atenção necessária', 'Attention needed')}
+                          </span>
+                        </div>
+                        {attnSess?.title && (
+                          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--eq-ink-1)', lineHeight: 1.4 }}>
+                            {attnSess.title}
+                          </div>
+                        )}
+                        <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', lineHeight: 1.4 }}>
+                          {detailLine || localizeSessionReason(attnSess?.state_reason) || localizeProjectHeadline(selectedProject)}
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                          <button
+                            type="button"
+                            className="eq-btn primary sm"
+                            onClick={() => {
+                              closeProjectDrawer();
+                              onNavigate('flow');
+                            }}
+                          >
+                            {t('Abrir no Fluxo', 'Open in Flow')} <ArrowRight size={12} aria-hidden="true" />
+                          </button>
+                          {selectedProject.repo_path && (
+                            <button
+                              type="button"
+                              className="eq-btn soft sm"
+                              onClick={() => openHandoffForm(selectedProject, undefined, undefined, attnSess?.id)}
+                            >
+                              <Send size={12} aria-hidden="true" /> {t('Passar bastão…', 'Hand off…')}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   <div className="st-panel-pad">
                     <div style={{ fontSize: 15, fontWeight: 600 }}>
-                      {t(selectedProject.headline_pt, selectedProject.headline_en || selectedProject.headline_pt)}
+                      {localizeProjectHeadline(selectedProject)}
                     </div>
                     <div style={{ fontSize: 13, color: 'var(--eq-ink-2)', marginTop: 4 }}>
                       {tn(selectedProject.sessions.length, ['sessão ativa', 'sessões ativas'], ['active session', 'active sessions'])} ·{' '}
@@ -1755,7 +1945,7 @@ export function NowView({
                         <div key={s.id} className="st-row">
                           <div style={{ minWidth: 0 }}>
                             <div className="st-row-title">
-                              {providerName(s.provider, locale)} · {s.state_reason}
+                              {providerName(s.provider, locale)} · {localizeSessionReason(s.state_reason)}
                             </div>
                             <div className="st-row-sub st-clamp-2">{s.title}</div>
                           </div>
@@ -2174,17 +2364,35 @@ export function NowView({
           </button>
         </div>
         <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto' }}>
-          <div className="eq-seg" style={{ alignSelf: 'flex-start' }}>
-            {(['auto', 'local', 'claude', 'codex', 'gemini'] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                className={`eq-seg-btn ${askMode === m ? 'active' : ''}`}
-                onClick={() => setAskMode(m)}
-              >
-                {m === 'auto' ? t('Automático', 'Auto') : providerName(m, locale)}
-              </button>
-            ))}
+          <div className="eq-seg" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+            {(['auto', 'local', 'claude', 'codex', 'gemini'] as const).map((m) => {
+              const qSnap =
+                m === 'claude' || m === 'codex' || m === 'gemini'
+                  ? resolveProviderQuotaSnapshot(m, adaptive, topology)
+                  : null;
+              const isOut = isProviderQuotaExhausted(qSnap);
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={isOut}
+                  className={`eq-seg-btn ${askMode === m ? 'active' : ''}`}
+                  style={isOut ? { opacity: 0.48, cursor: 'not-allowed' } : undefined}
+                  title={
+                    isOut
+                      ? t(
+                          `${providerName(m, locale)} atingiu o limite semanal (${qSnap?.usedPct ?? 100}%)`,
+                          `${providerName(m, locale)} reached its weekly limit (${qSnap?.usedPct ?? 100}%)`
+                        )
+                      : undefined
+                  }
+                  onClick={() => setAskMode(m)}
+                >
+                  {m === 'auto' ? t('Automático', 'Auto') : providerName(m, locale)}
+                  {isOut ? ` (${qSnap?.usedPct ?? 100}%)` : ''}
+                </button>
+              );
+            })}
           </div>
           {chatMsgs.length > 0 && (
             <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -2224,7 +2432,7 @@ export function NowView({
               onChange={(e) => setAskPrompt(e.target.value)}
               data-autofocus
             />
-            <button className="eq-btn primary" type="submit" disabled={asking}>
+            <button className="eq-btn primary" type="submit" disabled={asking || askModeExhausted}>
               <Send size={13} /> {asking ? '…' : t('Enviar', 'Send')}
             </button>
           </form>
@@ -2294,18 +2502,25 @@ export function NowView({
               value={hfTo}
               onChange={(e) => setHfTo(e.target.value as 'claude' | 'codex' | 'gemini' | 'any')}
             >
-              <option value="codex" disabled={!setup.codex_connected}>
-                {t('Continuar em: Codex', 'Continue on: Codex')}
-                {!setup.codex_connected ? t(' (desconectado)', ' (disconnected)') : ''}
-              </option>
-              <option value="claude" disabled={!setup.claude_connected}>
-                {t('Continuar em: Claude', 'Continue on: Claude')}
-                {!setup.claude_connected ? t(' (desconectado)', ' (disconnected)') : ''}
-              </option>
-              <option value="gemini" disabled={!setup.gemini_connected}>
-                {t('Continuar em: Antigravity', 'Continue on: Antigravity')}
-                {!setup.gemini_connected ? t(' (desconectado)', ' (disconnected)') : ''}
-              </option>
+              {(
+                [
+                  ['codex', 'Codex', setup.codex_connected],
+                  ['claude', 'Claude', setup.claude_connected],
+                  ['gemini', 'Antigravity', setup.gemini_connected],
+                ] as const
+              ).map(([provId, lbl, conn]) => {
+                const qOut = conn && isProviderQuotaExhausted(resolveProviderQuotaSnapshot(provId, adaptive, topology));
+                return (
+                  <option key={provId} value={provId} disabled={!conn || qOut}>
+                    {t(`Continuar em: ${lbl}`, `Continue on: ${lbl}`)}
+                    {!conn
+                      ? t(' (desconectado)', ' (disconnected)')
+                      : qOut
+                        ? t(' (limite semanal)', ' (at weekly limit)')
+                        : ''}
+                  </option>
+                );
+              })}
               <option value="any">{t('Qualquer IA conectada', 'Any connected AI')}</option>
             </select>
           </div>

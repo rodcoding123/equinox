@@ -1648,6 +1648,9 @@ pub struct TopologySessionBrief {
     pub dirty_files_count: usize,
     /// "working" | "needs_attention" | "idle"
     pub state: String,
+    /// P1-06: True ONLY when `needs_attention` is genuinely waiting for user reply/approval (NOT heavy/obese context).
+    #[serde(default)]
+    pub waiting_for_user: bool,
     pub activity_pt: String,
     pub last_active_label: String,
     pub billable_tokens: u64,
@@ -2113,6 +2116,14 @@ pub async fn build_live_topology_snapshot_with_epoch(
                 _ => "idle",
             }
             .to_string();
+            let reason_low = s.state_reason.to_ascii_lowercase();
+            let is_heavy = s.obese
+                || reason_low.contains("obesa")
+                || reason_low.contains("longa")
+                || reason_low.contains("contexto")
+                || reason_low.contains("pesada")
+                || reason_low.contains("heavy");
+            let waiting_for_user = state == "needs_attention" && !is_heavy;
             sessions_by_provider.entry(pkey).or_default().push((
                 s.idle_seconds.max(0),
                 TopologySessionBrief {
@@ -2123,6 +2134,7 @@ pub async fn build_live_topology_snapshot_with_epoch(
                     git_branch: proj.pending_handoff.as_ref().and_then(|h| h.git_branch.clone()),
                     dirty_files_count: s.dirty_files_count,
                     state,
+                    waiting_for_user,
                     activity_pt: activity,
                     last_active_label: short_rel_age(&s.last_active_at),
                     billable_tokens: s.billable_tokens,
@@ -2291,7 +2303,7 @@ pub async fn build_live_topology_snapshot_with_epoch(
         .map(|v| v.len())
         .unwrap_or(0);
     let pending_handoffs = db
-        .list_session_handoffs(None, None, 20)
+        .list_session_handoffs(None, None, 50)
         .map(|v| v.into_iter().filter(|h| h.status != "completed").count())
         .unwrap_or(0);
     let notes_count = list_project_notes(None).map(|v| v.len()).unwrap_or(0);

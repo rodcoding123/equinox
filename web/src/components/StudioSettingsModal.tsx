@@ -15,9 +15,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, MemoryItem, RemoteStatus, SetupStatus, SsotRule } from '../api';
+import { AdaptiveDashboard, api, LiveTopologySnapshot, MemoryItem, RemoteStatus, SetupStatus, SsotRule } from '../api';
 import type { ShowToastFn } from '../App';
-import { invalidateCachedPrefix } from '../cache';
+import { getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
   beginDualLaneRequest,
@@ -28,8 +28,10 @@ import {
   formatInstallJobFeedback,
   hasEndpointControlChars,
   isLoopbackEndpointUrl,
+  isProviderQuotaExhausted,
   qrSvgToDataUri,
   reconcileDualLaneResponse,
+  resolveProviderQuotaSnapshot,
   shouldResetRemoteConsent,
 } from '../selectors';
 import { Overlay } from './Overlay';
@@ -97,6 +99,17 @@ export function StudioSettingsModal({
   const [allowRemoteEndpoint, setAllowRemoteEndpoint] = useState(false);
   const [dualDirty, setDualDirty] = useState(false);
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const dualPanelRef = useRef<HTMLDivElement | null>(null);
+  const cachedAdaptive = getCached<AdaptiveDashboard>('adaptive');
+  const cachedTopology = getCached<LiveTopologySnapshot>('topology');
+
+  useEffect(() => {
+    if (dualOpen) {
+      requestAnimationFrame(() => {
+        dualPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  }, [dualOpen]);
 
   const installRunning = setup?.install_job?.state === 'running';
   const dualMutating = busy === 'dual_lane' || installRunning;
@@ -551,27 +564,55 @@ equinox filter -- git status`
                     ['codex', 'Codex', setup?.codex_connected],
                     ['gemini', 'Antigravity', setup?.gemini_connected],
                   ] as const
-                ).map(([id, label, connected]) => (
-                  <div key={id} className="st-row">
-                    <div className="st-row-left">
-                      <span className={`eq-dot ${connected ? 'green' : 'gray'}`} />
-                      <div className="st-row-title">{label}</div>
+                ).map(([id, label, connected]) => {
+                  const qSnap = connected ? resolveProviderQuotaSnapshot(id, cachedAdaptive, cachedTopology) : null;
+                  const pct = qSnap?.usedPct ?? null;
+                  const isOut = isProviderQuotaExhausted(qSnap);
+                  const isHot = Boolean(qSnap && !qSnap.isEstimate && pct !== null && pct >= 80 && !isOut);
+                  const resetLabel = qSnap?.resetCountdown || qSnap?.resetDayPt;
+                  return (
+                    <div key={id} className="st-row">
+                      <div className="st-row-left">
+                        <span className={`eq-dot ${!connected ? 'gray' : isOut ? 'red' : isHot ? 'amber' : 'green'}`} />
+                        <div>
+                          <div className="st-row-title">{label}</div>
+                          {connected && pct !== null && (
+                            <div
+                              className="st-row-sub"
+                              style={{
+                                color: isOut ? 'var(--eq-fail)' : isHot ? 'var(--eq-need)' : 'var(--eq-ink-3)',
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {isOut
+                                ? t(
+                                    `${pct}% da cota semanal usada${resetLabel ? ` · renova ${resetLabel}` : ''}`,
+                                    `${pct}% weekly quota used${resetLabel ? ` · resets ${resetLabel}` : ''}`
+                                  )
+                                : t(
+                                    `${qSnap?.isEstimate ? '~' : ''}${pct}% usado (${Math.max(0, 100 - pct)}% livre)${resetLabel ? ` · renova ${resetLabel}` : ''}`,
+                                    `${qSnap?.isEstimate ? '~' : ''}${pct}% used (${Math.max(0, 100 - pct)}% left)${resetLabel ? ` · resets ${resetLabel}` : ''}`
+                                  )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        className={`eq-btn sm ${connected ? 'soft' : 'primary'}`}
+                        disabled={busy === id}
+                        onClick={() => handleConnect(id)}
+                      >
+                        {connected ? (
+                          <>
+                            <Check size={12} /> {t('Conectado', 'Connected')}
+                          </>
+                        ) : (
+                          t('Conectar', 'Connect')
+                        )}
+                      </button>
                     </div>
-                    <button
-                      className={`eq-btn sm ${connected ? 'soft' : 'primary'}`}
-                      disabled={busy === id}
-                      onClick={() => handleConnect(id)}
-                    >
-                      {connected ? (
-                        <>
-                          <Check size={12} /> {t('Conectado', 'Connected')}
-                        </>
-                      ) : (
-                        t('Conectar', 'Connect')
-                      )}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               <div className="st-panel">
@@ -784,6 +825,7 @@ equinox filter -- git status`
 
                 {dualOpen && (
                   <div
+                    ref={dualPanelRef}
                     id="equinox-dual-lane-panel"
                     style={{
                       padding: '12px 14px',

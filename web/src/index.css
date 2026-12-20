@@ -6,12 +6,19 @@
   --eq-hover: #ececee;
   --eq-invert-bg: #111113;
   --eq-invert-ink: #ffffff;
-  --eq-glass: rgba(255, 255, 255, 0.86);
-  --eq-top-fade: rgba(248, 248, 247, 0.94);
+  --eq-hub-bg: #16171a;
+  --eq-hub-ink: #f8f8fa;
+  --eq-hub-sub: rgba(248, 248, 250, 0.76);
+  --eq-hub-border: rgba(15, 23, 42, 0.22);
+  --eq-glass: rgba(255, 255, 255, 0.88);
+  --eq-top-fade: rgba(248, 248, 247, 0.98);
   --eq-input-bg: #f4f4f5;
   --eq-btn-primary-bg: #111113;
   --eq-btn-primary-ink: #ffffff;
   --eq-btn-primary-hover: #27272a;
+  --eq-btn-danger-bg: #b91c1c;
+  --eq-btn-danger-ink: #ffffff;
+  --eq-btn-danger-hover: #991b1b;
   --eq-canvas-dot: rgba(15, 23, 42, 0.11);
   --eq-cable-muted: rgba(17, 17, 19, 0.18);
   --eq-switch-off: #8b8b96;
@@ -93,15 +100,22 @@
   --eq-hover: #222228;
   --eq-invert-bg: #f4f4f5;
   --eq-invert-ink: #0c0c0e;
+  --eq-hub-bg: #1b1e26;
+  --eq-hub-ink: #f4f4f6;
+  --eq-hub-sub: rgba(244, 244, 246, 0.72);
+  --eq-hub-border: rgba(96, 165, 250, 0.34);
   --eq-need-line: rgba(251, 191, 36, 0.32);
   --eq-fail-line: rgba(248, 113, 113, 0.32);
   --eq-ok-line: rgba(52, 211, 153, 0.28);
-  --eq-glass: rgba(20, 20, 23, 0.84);
-  --eq-top-fade: rgba(12, 12, 14, 0.94);
+  --eq-glass: rgba(20, 20, 23, 0.88);
+  --eq-top-fade: rgba(12, 12, 14, 0.98);
   --eq-input-bg: #101013;
   --eq-btn-primary-bg: #f4f4f5;
   --eq-btn-primary-ink: #0c0c0e;
   --eq-btn-primary-hover: #ffffff;
+  --eq-btn-danger-bg: #b91c1c;
+  --eq-btn-danger-ink: #ffffff;
+  --eq-btn-danger-hover: #dc2626;
   --eq-canvas-dot: rgba(255, 255, 255, 0.09);
   --eq-cable-muted: rgba(255, 255, 255, 0.16);
   --eq-switch-off: #727282;
@@ -175,8 +189,8 @@ body,
   position: sticky;
   top: 0;
   z-index: 40;
-  padding: 14px 20px 10px;
-  background: linear-gradient(180deg, var(--eq-top-fade) 60%, rgba(0, 0, 0, 0) 100%);
+  padding: 14px 20px 14px;
+  background: linear-gradient(180deg, var(--eq-top-fade) 0%, var(--eq-top-fade) 72%, rgba(0, 0, 0, 0) 100%);
   pointer-events: none;
 }
 
@@ -644,6 +658,35 @@ body,
   border-color: rgba(185, 28, 28, 0.38);
 }
 
+.st-node-card.st-hub-node {
+  background: var(--eq-hub-bg);
+  color: var(--eq-hub-ink);
+  border-color: var(--eq-hub-border);
+  box-shadow: var(--eq-shadow-float);
+}
+
+.st-node-card.st-hub-node:hover {
+  border-color: var(--eq-blue);
+  box-shadow: var(--eq-shadow-float);
+}
+
+.st-hub-sub {
+  color: var(--eq-hub-sub);
+}
+
+.eq-matrix-proj-btn {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
 @keyframes stDashFlow {
   to {
     stroke-dashoffset: -24;
@@ -958,8 +1001,15 @@ body,
 }
 
 .eq-btn.danger {
-  background: var(--eq-red-bg);
-  color: var(--eq-red);
+  background: var(--eq-btn-danger-bg);
+  color: var(--eq-btn-danger-ink);
+  border-color: var(--eq-btn-danger-bg);
+}
+
+.eq-btn.danger:hover:not(:disabled) {
+  background: var(--eq-btn-danger-hover);
+  border-color: var(--eq-btn-danger-hover);
+  color: var(--eq-btn-danger-ink);
 }
 
 .eq-btn.sm {
@@ -2086,13 +2136,51 @@ body,
 .eq-need-actions { display: flex; gap: 6px; margin-top: auto; padding-top: 2px; }
 .eq-need-more-row { display: flex; justify-content: flex-end; margin-bottom: var(--eq-s-2); }
 
-/* Calm 56px Parallel Board + Phase Discs */
+/* Calm 1-line Savings Footer Strip (replaces dead half-width card on Now) */
+.eq-save-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--eq-s-3);
+  flex-wrap: wrap;
+  margin-top: var(--eq-s-4);
+  padding: 12px 18px;
+  background: var(--eq-card);
+  border: 1px solid var(--eq-line);
+  border-radius: var(--eq-r-lg);
+  transition: border-color 0.14s ease;
+}
+.eq-save-footer:hover { border-color: var(--eq-line-strong); }
+.eq-save-footer-main {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.eq-save-footer-val {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--eq-ok);
+}
+.eq-save-footer-val.is-neg { color: var(--eq-fail); }
+.eq-save-footer-val.is-zero { color: var(--eq-ink-1); }
+
+/* Calm 56px Parallel Board + Phase Discs (dedicated trailing action column — ZERO overlap with Local GPU!) */
 .eq-matrix.is-calm { box-shadow: none; margin-top: var(--eq-s-3); }
 .eq-matrix.is-calm .eq-matrix-head,
 .eq-matrix.is-calm .eq-matrix-row {
-  grid-template-columns: minmax(200px, 1.6fr) repeat(4, minmax(104px, 1fr));
-  gap: var(--eq-s-3);
-  padding: 0 20px;
+  grid-template-columns: minmax(184px, 1.45fr) repeat(4, minmax(86px, 0.92fr)) 164px;
+  gap: var(--eq-s-2);
+  padding: 0 18px;
 }
 .eq-matrix.is-calm .eq-matrix-head {
   height: 40px;
@@ -2106,6 +2194,7 @@ body,
   position: relative;
   min-height: 56px;
   padding-block: 9px;
+  align-items: center;
 }
 .eq-matrix.is-calm .eq-matrix-row.is-attention {
   background: transparent;
@@ -2189,20 +2278,33 @@ body,
 }
 
 .eq-row-actions {
-  position: absolute;
-  right: 12px;
-  top: 50%;
-  transform: translateY(-50%);
   display: flex;
-  gap: 6px;
-  padding-left: 28px;
-  background: linear-gradient(90deg, transparent, var(--eq-hover) 28px);
+  justify-content: flex-end;
+  align-items: center;
+  gap: 5px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.12s ease;
+  transition: opacity 0.14s ease;
 }
 .eq-matrix-row:hover .eq-row-actions,
 .eq-matrix-row:focus-within .eq-row-actions { opacity: 1; pointer-events: auto; }
+@media (max-width: 860px) {
+  .eq-matrix.is-calm .eq-matrix-head,
+  .eq-matrix.is-calm .eq-matrix-row {
+    grid-template-columns: minmax(160px, 1.4fr) repeat(4, minmax(76px, 1fr));
+  }
+  .eq-matrix.is-calm .eq-matrix-head-actions {
+    display: none;
+  }
+  .eq-row-actions {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+    margin-top: 6px;
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+}
 @media (hover: none) {
   .eq-row-actions {
     position: static;
@@ -2270,7 +2372,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 12px 20px;
   background: var(--eq-glass);
   backdrop-filter: saturate(180%) blur(16px);

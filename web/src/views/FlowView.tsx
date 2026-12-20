@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Check,
+  Copy,
   Cpu,
   FileText,
   Layers,
@@ -28,6 +29,8 @@ import {
   OrchestratorOverview,
   ProjectNote,
   ScheduledTask,
+  SessionHandoff,
+  SetupStatus,
   TopologyProviderNode,
   WorkOrder,
   WorkOrderDiagnostics,
@@ -39,10 +42,19 @@ import { fetchCached, getCached } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
-import { providerName, resolveProviderQuotaSnapshot, runDisplayTitle, runLaneLabel, runVerdict, summarizeRunFailure } from '../selectors';
+import {
+  isProviderQuotaExhausted,
+  providerName,
+  resolveProviderQuotaSnapshot,
+  runDisplayTitle,
+  runLaneLabel,
+  runVerdict,
+  summarizeRunFailure,
+} from '../selectors';
 
 interface Props {
   refreshTick: number;
+  setup?: SetupStatus | null;
   coordIntent?: CoordinateIntent | null;
   onClearCoordIntent?: () => void;
   onRefresh: () => void;
@@ -214,11 +226,82 @@ function verdictPillTone(tone: 'ok' | 'live' | 'need' | 'fail' | 'quiet'): strin
   return 'gray';
 }
 
-export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefresh, onToast }: Props) {
+function readFlowSession(key: string, fallback: string): string {
+  try {
+    const v = sessionStorage.getItem(key);
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeFlowSession(key: string, val: string) {
+  try {
+    if (!val) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, val);
+  } catch {
+    /* ignore */
+  }
+}
+
+function repoBaseName(path: string | null | undefined): string {
+  if (!path) return '';
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function localizeBuiltinTemplate(tpl: MissionTemplate, isEn: boolean): { name: string; description: string } {
+  if (!isEn) return { name: tpl.name, description: tpl.description };
+  switch (tpl.id) {
+    case 'tpl_squad_feature':
+      return {
+        name: 'Full Feature Squad',
+        description:
+          'Claude designs the architecture, your local GPU writes isolated unit tests at $0, and Codex polishes the final diff.',
+      };
+    case 'tpl_bug_hunt':
+      return {
+        name: 'Surgical Bug Hunt',
+        description:
+          'Local GPU compresses logs and isolates the bug, Claude fixes the root cause, and your local GPU adds a regression test.',
+      };
+    case 'tpl_pr_audit':
+      return {
+        name: 'PR & Security Audit',
+        description:
+          'Cross-review between Codex and Antigravity, with a concise prioritized checklist synthesized on your local GPU.',
+      };
+    case 'tpl_safe_refactor':
+      return {
+        name: 'Safe Refactor',
+        description:
+          'First locks down current behavior with characterization tests on your local GPU, then Codex refactors cleanly.',
+      };
+    default:
+      return { name: tpl.name, description: tpl.description };
+  }
+}
+
+export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCoordIntent, onRefresh, onToast }: Props) {
   const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
+  const setup = setupProp ?? getCached<SetupStatus>('setup:status');
   const [expandedMsgs, setExpandedMsgs] = useState<Record<string, boolean>>({});
-  const [sub, setSub] = useState<'map' | 'runs' | 'automations'>('map');
+  const [sub, setSub] = useState<'map' | 'runs' | 'automations'>(() => {
+    const saved = readFlowSession('eqx:flow:sub', 'map');
+    return saved === 'runs' || saved === 'automations' ? saved : 'map';
+  });
+  const [hubHandoffs, setHubHandoffs] = useState<SessionHandoff[]>([]);
+  const [showAllHandoffs, setShowAllHandoffs] = useState(false);
+  const [showAllHubMsgs, setShowAllHubMsgs] = useState(false);
+  const [confirmDeleteMissionId, setConfirmDeleteMissionId] = useState<string | null>(null);
+  const [deletingMissionId, setDeletingMissionId] = useState<string | null>(null);
+  const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const [runsStatus, setRunsStatus] = useState<'loading' | 'ready' | 'error'>(() =>
+    getCached('work_orders') ? 'ready' : 'loading'
+  );
   const [orch, setOrch] = useState<OrchestratorOverview | null>(() => getCached('orch'));
   const [templates, setTemplates] = useState<MissionTemplate[]>(
     () => getCached<{ items: MissionTemplate[] }>('templates')?.items ?? []
@@ -259,8 +342,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   >({});
   const [fullDiffLoadingId, setFullDiffLoadingId] = useState<string | null>(null);
   const [runsDiag, setRunsDiag] = useState<WorkOrdersDiagnosticsSummary | null>(null);
-  const [runBucketFilter, setRunBucketFilter] = useState<string | null>(null);
-  const [runSearch, setRunSearch] = useState('');
+  const [runBucketFilter, setRunBucketFilter] = useState<string | null>(() => {
+    const saved = readFlowSession('eqx:flow:bucket', '');
+    return saved || null;
+  });
+  const [runSearch, setRunSearch] = useState(() => readFlowSession('eqx:flow:search', ''));
   const [activeEcon, setActiveEcon] = useState<ActiveEconomyStatus | null>(() => getCached('active_economy'));
   const [requestingWork, setRequestingWork] = useState(false);
   const [woDetailById, setWoDetailById] = useState<
@@ -280,7 +366,37 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
   const subRef = useRef(sub);
   useEffect(() => {
     subRef.current = sub;
+    writeFlowSession('eqx:flow:sub', sub);
   }, [sub]);
+  useEffect(() => {
+    writeFlowSession('eqx:flow:bucket', runBucketFilter ?? '');
+  }, [runBucketFilter]);
+  useEffect(() => {
+    writeFlowSession('eqx:flow:search', runSearch);
+  }, [runSearch]);
+  useEffect(() => {
+    if (!hubDrawerOpen) return;
+    let cancelled = false;
+    api
+      .handoffsList()
+      .then((res) => {
+        if (!cancelled) {
+          setHubHandoffs((res.items ?? []).filter((h) => h.status !== 'completed'));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [hubDrawerOpen, refreshTick]);
+  useEffect(() => {
+    setConfirmDeleteMissionId(null);
+  }, [activeMissionId]);
+  useEffect(() => {
+    if (confirmDeleteMissionId) {
+      requestAnimationFrame(() => cancelDeleteBtnRef.current?.focus());
+    }
+  }, [confirmDeleteMissionId]);
   useEffect(() => {
     selectedWoIdRef.current = selectedWoId;
     setShowAllDiff(false);
@@ -426,11 +542,21 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
   async function refreshWorkOrders(force = false, limit = 30) {
     const seq = ++woSeqRef.current;
-    const wos = await fetchCached('work_orders', () => api.workOrdersList(limit, 0), {
-      maxAgeMs: 20_000,
-      force,
-    }).catch(() => null);
+    setRunsStatus((cur) => (cur === 'ready' && workOrders.length > 0 ? 'ready' : 'loading'));
+    let wos: { items: WorkOrder[]; total?: number; has_more?: boolean } | null = null;
+    try {
+      wos = await fetchCached('work_orders', () => api.workOrdersList(limit, 0), {
+        maxAgeMs: 20_000,
+        force,
+      });
+    } catch {
+      if (seq === woSeqRef.current) {
+        setRunsStatus((cur) => (cur === 'ready' && workOrders.length > 0 ? 'ready' : 'error'));
+      }
+      return;
+    }
     if (!wos || seq !== woSeqRef.current) return;
+    setRunsStatus('ready');
     setWorkOrders((prev) => {
       if (prev.length <= wos.items.length || limit > 30) return wos.items;
       const freshById = new Map(wos.items.map((w) => [w.id, w]));
@@ -681,6 +807,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         objective: mObj.trim(),
       });
       setActiveMissionId(created.mission.id);
+      setSub('map');
       setNewMissionOpen(false);
       setMTitle('');
       setMObj('');
@@ -707,14 +834,16 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         repo_path: tplRepo.trim(),
         goal: tplGoal.trim(),
       });
+      const locTpl = localizeBuiltinTemplate(selectedTpl, isEn);
       setActiveMissionId(created.mission.id);
+      setSub('map');
       setPartiturasOpen(false);
       setSelectedTpl(null);
       setTplGoal('');
       onToast(
         t(
-          `Missão "${selectedTpl.name}" aberta no mapa.`,
-          `Mission "${selectedTpl.name}" opened on the map.`
+          `Missão "${locTpl.name}" aberta no mapa.`,
+          `Mission "${locTpl.name}" opened on the map.`
         )
       );
       await loadAll();
@@ -889,12 +1018,20 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
     }
   }
 
-  async function handleSendWorkOrder(wo: WorkOrder) {
+  async function handleSendWorkOrder(wo: WorkOrder, targetOverride?: 'claude' | 'codex' | 'gemini' | null) {
     if (woPendingById[wo.id]) return;
+    const verdict = runVerdict(wo, locale, { topology, setup });
+    const target = targetOverride ?? verdict.actionTargetId;
+    if (!target) {
+      onToast(
+        verdict.sendDisabledReason ||
+          t('Nenhuma IA disponível com cota livre para receber este envio.', 'No connected AI with available quota to receive this run.')
+      );
+      return;
+    }
     const _opId = ++woOpRef.current;
     void _opId;
     const targetId = wo.id;
-    const target = wo.escalate_to || wo.requested_by || 'codex';
     const targetLabel = providerName(target, locale);
     setWoPendingById((prev) => ({ ...prev, [targetId]: 'send' }));
     try {
@@ -1122,20 +1259,57 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                 >
                   <Play size={12} aria-hidden="true" /> {t('Executar onda', 'Run wave')}
                 </button>
-                <button
-                  type="button"
-                  className="st-icon-btn"
-                  title={t('Remover missão', 'Delete mission')}
-                  aria-label={t('Remover missão', 'Delete mission')}
-                  onClick={async () => {
-                    await api.orchestratorMissionDelete(activeMission.mission.id);
-                    setActiveMissionId(null);
-                    onToast(t('Missão removida.', 'Mission deleted.'));
-                    await loadAll(true);
-                  }}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                </button>
+                {confirmDeleteMissionId === activeMission.mission.id ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="eq-btn danger sm"
+                      disabled={deletingMissionId === activeMission.mission.id}
+                      onClick={async () => {
+                        const targetMissionId = activeMission.mission.id;
+                        setDeletingMissionId(targetMissionId);
+                        try {
+                          await api.orchestratorMissionDelete(targetMissionId);
+                          setConfirmDeleteMissionId((cur) => (cur === targetMissionId ? null : cur));
+                          setActiveMissionId((cur) => (cur === targetMissionId ? null : cur));
+                          onToast(t('Missão removida.', 'Mission deleted.'));
+                          await loadAll(true);
+                        } catch (err) {
+                          onToast(
+                            err instanceof Error
+                              ? err.message
+                              : t('Erro ao remover missão.', 'Failed to delete mission.')
+                          );
+                        } finally {
+                          setDeletingMissionId((cur) => (cur === targetMissionId ? null : cur));
+                        }
+                      }}
+                    >
+                      {deletingMissionId === activeMission.mission.id
+                        ? t('Removendo…', 'Deleting…')
+                        : t('Confirmar', 'Delete')}
+                    </button>
+                    <button
+                      ref={cancelDeleteBtnRef}
+                      type="button"
+                      className="eq-btn ghost sm"
+                      disabled={deletingMissionId === activeMission.mission.id}
+                      onClick={() => setConfirmDeleteMissionId(null)}
+                    >
+                      {t('Cancelar', 'Cancel')}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="st-icon-btn"
+                    title={t('Remover missão', 'Delete mission')}
+                    aria-label={t('Remover missão', 'Delete mission')}
+                    onClick={() => setConfirmDeleteMissionId(activeMission.mission.id)}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </button>
+                )}
               </div>
             ) : hasMissions ? (
               <span
@@ -1318,8 +1492,20 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   if (!raw) return isEn ? fallbackEn : '';
                   if (!isEn) return raw;
                   return raw
+                    .replace(/Livre · pronto p\/ arquitetura & revisão/gi, 'Idle · ready for architecture & review')
+                    .replace(/Livre · pronto p\/ edições pesadas/gi, 'Idle · ready for heavy edits')
+                    .replace(/Livre · pronto p\/ pesquisa & visual/gi, 'Idle · ready for research & visual')
                     .replace(/ativo agora · clique para inspecionar\.?/gi, 'Active now')
+                    .replace(/\bAtivo agora\b/gi, 'Active now')
                     .replace(/Sem sessões ativas/gi, 'No active sessions')
+                    .replace(/Sem sessão ativa/gi, 'No active session')
+                    .replace(/(\d+)\s+sessões ativas/gi, '$1 active sessions')
+                    .replace(/(\d+)\s+arq\./gi, '$1 files')
+                    .replace(/Última atividade há\s*/gi, 'Last active ')
+                    .replace(/Trabalhando em\s*/gi, 'Working on ')
+                    .replace(/\bhá (\d+[smhd])\b/gi, '$1 ago')
+                    .replace(/Sessões gerais/gi, 'General sessions')
+                    .replace(/Passagem de bastão:\s*/gi, 'Handoff: ')
                     .replace(/Carregando sessões…/gi, 'Loading sessions…')
                     .replace(/Pesquisa & visual/gi, 'Research & visual')
                     .replace(/Edições & testes/gi, 'Edits & tests')
@@ -1431,7 +1617,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           );
                           const pct = qSnap.usedPct ?? 0;
                           const isEst = qSnap.isEstimate;
-                          const phaseCls = isEst || qSnap.usedPct === null ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                          const isOut = isProviderQuotaExhausted(qSnap);
+                          const phaseCls = isEst || qSnap.usedPct === null ? '' : isOut ? 'out' : pct >= 80 ? 'low' : '';
+                          const mobPillClass = isOut && pn.state === 'idle' ? 'red' : pillClass;
+                          const mobPillText = isOut && pn.state === 'idle' ? t('No limite', 'At limit') : pillText;
                           return (
                             <div
                               key={`mob-${pn.provider}`}
@@ -1456,13 +1645,13 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   />
                                   {providerName(pn.provider, locale)}
                                   {pct >= 80 && !isEst && (
-                                    <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--eq-ink-3)' }}>
+                                    <span style={{ fontSize: 11, fontWeight: 500, color: isOut ? 'var(--eq-fail)' : 'var(--eq-ink-3)' }}>
                                       {pct}%
                                     </span>
                                   )}
                                 </span>
-                                <span className={`eq-pill ${pillClass}`} style={{ fontSize: 11 }}>
-                                  {pillText}
+                                <span className={`eq-pill ${mobPillClass}`} style={{ fontSize: 11 }}>
+                                  {mobPillText}
                                 </span>
                               </div>
                               <div
@@ -1478,7 +1667,12 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   ? pn.current_project === 'Sessões gerais'
                                     ? t('Sessões gerais', 'General sessions')
                                     : pn.current_project
-                                  : translateNodeActivity(pn.meta_pt, 'Synced')}
+                                  : isOut
+                                    ? t(
+                                        `Cota semanal esgotada${qSnap.resetCountdown ? ` · renova em ${qSnap.resetCountdown}` : ''}`,
+                                        `Weekly limit reached${qSnap.resetCountdown ? ` · resets in ${qSnap.resetCountdown}` : ''}`
+                                      )
+                                    : translateNodeActivity(pn.meta_pt, 'Synced')}
                               </div>
                             </div>
                           );
@@ -1500,11 +1694,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       <div
                         role="button"
                         tabIndex={0}
-                        className="st-node-card"
+                        className="st-node-card st-hub-node"
                         style={{
-                          background: 'var(--eq-invert-bg)',
-                          color: 'var(--eq-invert-ink)',
-                          borderColor: 'var(--eq-line-strong)',
                           padding: '12px 14px',
                           display: 'flex',
                           justifyContent: 'space-between',
@@ -1521,7 +1712,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                       >
                         <div>
                           <div style={{ fontSize: 13.5, fontWeight: 600 }}>Equinox Hub</div>
-                          <div style={{ fontSize: 11.5, opacity: 0.78 }}>{hubLine}</div>
+                          <div className="st-hub-sub" style={{ fontSize: 11.5 }}>{hubLine}</div>
                         </div>
                         {hub && hub.tokens_saved_total > 0 && (
                           <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.9 }}>
@@ -1696,8 +1887,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                         const qSnap = provId ? resolveProviderQuotaSnapshot(provId, null, topology) : null;
                         const pct = qSnap?.usedPct ?? 0;
                         const isEst = qSnap ? qSnap.isEstimate : true;
+                        const isOut = isProviderQuotaExhausted(qSnap);
                         const phaseCls =
-                          isEst || qSnap?.usedPct == null ? '' : pct >= 100 ? 'out' : pct >= 80 ? 'low' : '';
+                          isEst || qSnap?.usedPct == null ? '' : isOut ? 'out' : pct >= 80 ? 'low' : '';
+                        const deskPillClass = isOut && pn.state === 'idle' ? 'red' : pillClass;
+                        const deskPillText = isOut && pn.state === 'idle' ? t('No limite', 'At limit') : pillText;
                         const aiDisplay = providerName(pn.provider, locale);
                         const srcWord = qSnap
                           ? locale === 'en'
@@ -1731,9 +1925,11 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                               borderColor:
                                 pn.state === 'attention'
                                   ? 'var(--eq-need-line)'
-                                  : pn.owns_local_job
-                                    ? 'var(--eq-ok-line)'
-                                    : undefined,
+                                  : isOut
+                                    ? 'var(--eq-fail-line)'
+                                    : pn.owns_local_job
+                                      ? 'var(--eq-ok-line)'
+                                      : undefined,
                             }}
                             onClick={() => setInspectedProvider(pn.provider)}
                             onKeyDown={(e) => {
@@ -1753,13 +1949,13 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                 />
                                 {aiDisplay}
                                 {!isEst && pct >= 80 && (
-                                  <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--eq-ink-3)' }}>
+                                  <span style={{ fontSize: 11, fontWeight: 500, color: isOut ? 'var(--eq-fail)' : 'var(--eq-ink-3)' }}>
                                     {pct}%
                                   </span>
                                 )}
                               </span>
-                              <span className={`eq-pill ${pillClass}`} style={{ fontSize: 11, padding: '1px 7px' }}>
-                                {pillText}
+                              <span className={`eq-pill ${deskPillClass}`} style={{ fontSize: 11, padding: '1px 7px' }}>
+                                {deskPillText}
                               </span>
                             </div>
 
@@ -1778,40 +1974,41 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                                   ? pn.current_project === 'Sessões gerais'
                                     ? t('Sessões gerais', 'General sessions')
                                     : pn.current_project
-                                  : translateNodeActivity(pn.meta_pt, 'Synced')}
+                                  : translateNodeActivity(pn.meta_pt, 'No active session')}
                               </div>
                               <div
                                 style={{
                                   fontSize: 11.5,
-                                  color: 'var(--eq-ink-3)',
+                                  color: isOut && pn.state === 'idle' ? 'var(--eq-fail)' : 'var(--eq-ink-3)',
                                   overflow: 'hidden',
                                   textOverflow: 'ellipsis',
                                   whiteSpace: 'nowrap',
                                   marginTop: 1,
                                 }}
                               >
-                                {translateNodeActivity(pn.current_activity_pt, 'Ready')}
+                                {isOut && pn.state === 'idle'
+                                  ? t(
+                                      `Cota semanal esgotada${qSnap?.resetCountdown ? ` · renova em ${qSnap.resetCountdown}` : ''}`,
+                                      `Weekly limit reached${qSnap?.resetCountdown ? ` · resets in ${qSnap.resetCountdown}` : ''}`
+                                    )
+                                  : translateNodeActivity(pn.current_activity_pt, 'Ready')}
                               </div>
                             </div>
                           </div>
                         );
                       })}
 
-                      {/* CENTER COLUMN: Inverted Equinox Hub (opens "Shared between your AIs" drawer) */}
+                      {/* CENTER COLUMN: Theme-aware Equinox Hub (opens "Shared between your AIs" drawer) */}
                       <div
                         role="button"
                         tabIndex={0}
-                        className="st-node-card"
+                        className="st-node-card st-hub-node"
                         style={{
                           position: 'absolute',
                           left: 338,
                           top: 120,
                           width: 176,
                           height: 104,
-                          background: 'var(--eq-invert-bg)',
-                          color: 'var(--eq-invert-ink)',
-                          borderColor: 'var(--eq-line-strong)',
-                          boxShadow: 'var(--eq-shadow-float)',
                           padding: '13px 14px',
                           display: 'flex',
                           flexDirection: 'column',
@@ -1831,9 +2028,9 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           <span className={`eq-dot ${gpuBusy || (hub?.active_ais ?? 0) > 0 ? 'green' : 'gray'}`} />
                         </div>
                         <div
+                          className="st-hub-sub"
                           style={{
                             fontSize: 11.5,
-                            opacity: 0.82,
                             lineHeight: 1.35,
                             fontVariantNumeric: 'tabular-nums',
                           }}
@@ -1845,7 +2042,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                             {t(`~${fmtTokens(hub.tokens_saved_total)} poupados`, `~${fmtTokens(hub.tokens_saved_total)} saved`)}
                           </div>
                         ) : (
-                          <div style={{ fontSize: 11, opacity: 0.7 }}>{t('Travas & recados', 'Locks & notes')}</div>
+                          <div className="st-hub-sub" style={{ fontSize: 11 }}>{t('Travas & recados', 'Locks & notes')}</div>
                         )}
                       </div>
 
@@ -1957,196 +2154,208 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
         </div>
       )}
 
-      {/* SUB 2: RUNS LIST (Shared runVerdict + Server-Backed Pagination L12-05 + Failure Diagnostics Strip) */}
+      {/* SUB 2: RUNS LIST (Always-visible search strip + compact collapsed Active Economy bar so Runs appear above the fold!) */}
       {sub === 'runs' && (
         <div className="st-panel">
-          {((runsDiag && runsDiag.failed > 0) || runBucketFilter || runSearch.trim()) && (
-            <div
-              style={{
-                padding: '10px 16px',
-                borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
-                fontSize: 12,
-                background: 'var(--eq-canvas)',
-              }}
-            >
-              {runsDiag && (
-                <>
-                  <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)', fontVariantNumeric: 'tabular-nums' }}>
-                    {t(
-                      `Últimas ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% OK`,
-                      `Last ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% pass`
-                    )}
-                  </span>
-                  <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
-                  {runsDiag.failure_buckets.slice(0, 4).map((b) => {
-                    const active = runBucketFilter === b.bucket;
-                    return (
-                      <button
-                        key={b.bucket}
-                        type="button"
-                        className={`eq-pill ${active ? 'red' : 'amber'}`}
-                        style={{
-                          fontSize: 11,
-                          fontVariantNumeric: 'tabular-nums',
-                          cursor: 'pointer',
-                          border: active ? '1px solid currentColor' : '1px solid transparent',
-                        }}
-                        aria-pressed={active}
-                        onClick={() => setRunBucketFilter(active ? null : b.bucket)}
-                      >
-                        {isEn ? b.label_en : b.label_pt} ({b.count})
-                      </button>
-                    );
-                  })}
-                </>
-              )}
-              {(runBucketFilter || runSearch.trim()) && (
-                <button
-                  type="button"
-                  className="eq-btn ghost sm"
-                  style={{ fontSize: 11, padding: '2px 8px' }}
-                  onClick={() => {
-                    setRunBucketFilter(null);
-                    setRunSearch('');
-                  }}
-                >
-                  {t('Limpar filtro', 'Clear filter')}
-                </button>
-              )}
-              <input
-                type="search"
-                className="eq-input"
-                value={runSearch}
-                onChange={(e) => setRunSearch(e.target.value)}
-                placeholder={t('Filtrar execuções…', 'Filter runs…')}
-                aria-label={t('Filtrar execuções', 'Filter runs')}
-                style={{
-                  marginLeft: 'auto',
-                  maxWidth: 190,
-                  height: 28,
-                  fontSize: 12,
-                  padding: '2px 10px',
+          <div
+            style={{
+              padding: '10px 16px',
+              borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              fontSize: 12,
+              background: 'var(--eq-canvas)',
+            }}
+          >
+            {runsDiag && runsDiag.total > 0 ? (
+              <>
+                <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)', fontVariantNumeric: 'tabular-nums' }}>
+                  {t(
+                    `Últimas ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% OK`,
+                    `Last ${runsDiag.total}: ${runsDiag.success_rate_pct.toFixed(0)}% pass`
+                  )}
+                </span>
+                {runsDiag.failure_buckets.length > 0 && (
+                  <>
+                    <span style={{ color: 'var(--eq-ink-3)' }}>·</span>
+                    {runsDiag.failure_buckets.slice(0, 4).map((b) => {
+                      const active = runBucketFilter === b.bucket;
+                      return (
+                        <button
+                          key={b.bucket}
+                          type="button"
+                          className={`eq-pill ${active ? 'red' : 'amber'}`}
+                          style={{
+                            fontSize: 11,
+                            fontVariantNumeric: 'tabular-nums',
+                            cursor: 'pointer',
+                            border: active ? '1px solid currentColor' : '1px solid transparent',
+                          }}
+                          aria-pressed={active}
+                          onClick={() => setRunBucketFilter(active ? null : b.bucket)}
+                        >
+                          {isEn ? b.label_en : b.label_pt} ({b.count})
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </>
+            ) : (
+              <span style={{ fontWeight: 600, color: 'var(--eq-ink-2)' }}>
+                {runsStatus === 'loading'
+                  ? t('Carregando execuções…', 'Loading runs…')
+                  : t('Execuções recentes', 'Recent runs')}
+              </span>
+            )}
+            {(runBucketFilter || runSearch.trim()) && (
+              <button
+                type="button"
+                className="eq-btn ghost sm"
+                style={{ fontSize: 11, padding: '2px 8px' }}
+                onClick={() => {
+                  setRunBucketFilter(null);
+                  setRunSearch('');
                 }}
-              />
-            </div>
-          )}
+              >
+                {t('Limpar filtro', 'Clear filter')}
+              </button>
+            )}
+            <input
+              type="search"
+              className="eq-input"
+              value={runSearch}
+              onChange={(e) => setRunSearch(e.target.value)}
+              placeholder={t('Filtrar execuções…', 'Filter runs…')}
+              aria-label={t('Filtrar execuções', 'Filter runs')}
+              style={{
+                marginLeft: 'auto',
+                maxWidth: 190,
+                height: 28,
+                fontSize: 12,
+                padding: '2px 10px',
+              }}
+            />
+          </div>
           {activeEcon && (
-            <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))' }}>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+            <div style={{ padding: '8px 16px', borderBottom: '1px solid var(--eq-line, rgba(128,128,128,0.16))' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, justifyContent: 'space-between' }}>
+                <details className="eq-more" style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent' }}>
+                  <summary style={{ padding: '4px 0', fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 600 }}>
+                        {t('GPU local em segundo plano', 'Background local GPU')}
+                      </span>
+                      {activeEcon.recruitment_status === 'working' && (
+                        <span className="eq-pill green" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                          {t('GPU ativa', 'GPU working')}
+                        </span>
+                      )}
+                      {activeEcon.recruitment_status === 'underutilized' && (
+                        <span className="eq-pill amber" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                          {t(`GPU ociosa ${activeEcon.gpu_idle_mins}m`, `GPU idle ${activeEcon.gpu_idle_mins}m`)}
+                        </span>
+                      )}
+                      {activeEcon.recruitment_status === 'recruiting' && (
+                        <span className="eq-pill blue" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
+                          {t('Recrutando', 'Recruiting')}
+                        </span>
+                      )}
+                      <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                        · {tn(activeEcon.total_offers_sent, ['oferta', 'ofertas'], ['offer', 'offers'])} ·{' '}
+                        {tn(activeEcon.total_shadow_runs, ['revisão auto', 'revisões auto'], ['auto review', 'auto reviews'])} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
+                        {t('poupados', 'saved')}
+                      </span>
+                    </span>
+                  </summary>
+                  <div className="eq-more-body" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '8px 0 4px' }}>
+                    {activeEcon.active_offers.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {activeEcon.active_offers.map((o) => (
+                            <span key={o.provider} className="eq-pill gray" style={{ fontSize: 11 }}>
+                              {o.provider_label} · {o.project} · {o.level_code} ·{' '}
+                              {t('aguardando IA aceitar', 'waiting for AI')}
+                            </span>
+                          ))}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                          {t(
+                            'Ofertas são enviadas via hook/inbox e só viram uma execução abaixo quando a IA delega uma edição via equinox_offload_task.',
+                            'Offers are delivered via hook/inbox and appear in Runs below once the AI delegates an edit via equinox_offload_task.'
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {activeEcon.recent_shadows.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {activeEcon.recent_shadows.slice(0, 6).map((sh) => (
+                          <div
+                            key={sh.id}
+                            style={{
+                              padding: '7px 10px',
+                              borderRadius: 6,
+                              background: 'var(--eq-canvas)',
+                              border: '1px solid var(--eq-line, rgba(128,128,128,0.14))',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
+                                {isEn
+                                  ? (sh.kind_label_pt || sh.kind || 'Auto review')
+                                      .replace(/Revisão Shadow/gi, 'Auto review')
+                                      .replace(/Pré-revisão/gi, 'Pre-review')
+                                      .replace(/Dossiê/gi, 'Brief')
+                                  : sh.kind_label_pt || sh.kind || 'Shadow'}
+                              </span>
+                              <strong>{sh.project}</strong>
+                              {sh.target_file && <span className="mono" style={{ color: 'var(--eq-ink-2)', fontSize: 11 }}>{sh.target_file}</span>}
+                              <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                                {sh.model} · {(sh.duration_ms / 1000).toFixed(1)}s · ~{fmtTokens(sh.tokens_saved)} · {fmtTime(sh.created_at)}
+                              </span>
+                            </div>
+                            {sh.summary_pt && (
+                              <details style={{ marginTop: 4 }}>
+                                <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                                  {stripInlineMarkdown(sh.summary_pt)}
+                                </summary>
+                                {sh.findings_md && (
+                                  <div
+                                    className="eq-code-box"
+                                    style={{
+                                      fontSize: 11.5,
+                                      marginTop: 6,
+                                      maxHeight: 200,
+                                      overflow: 'auto',
+                                      whiteSpace: 'pre-wrap',
+                                      fontFamily: 'var(--eq-sans)',
+                                      lineHeight: 1.5,
+                                    }}
+                                  >
+                                    {stripInlineMarkdown(sh.findings_md)}
+                                  </div>
+                                )}
+                              </details>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
                 <button
                   type="button"
                   className="eq-btn soft sm"
+                  style={{ flexShrink: 0 }}
                   disabled={requestingWork}
                   onClick={handleRequestWorkNow}
                 >
                   {requestingWork ? t('Solicitando…', 'Requesting…') : t('Pedir trabalho', 'Request work')}
                 </button>
               </div>
-              <details
-                className="eq-more"
-                open={activeEcon.active_offers.length > 0 || activeEcon.recent_shadows.length > 0}
-              >
-                <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
-                    {activeEcon.recruitment_status === 'working' && (
-                      <span className="eq-pill green" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
-                        {t('GPU ativa', 'GPU working')}
-                      </span>
-                    )}
-                    {activeEcon.recruitment_status === 'underutilized' && (
-                      <span className="eq-pill amber" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
-                        {t(`GPU ociosa ${activeEcon.gpu_idle_mins}m`, `GPU idle ${activeEcon.gpu_idle_mins}m`)}
-                      </span>
-                    )}
-                    {activeEcon.recruitment_status === 'recruiting' && (
-                      <span className="eq-pill blue" style={{ fontSize: 10.5 }} title={t(activeEcon.recruitment_note_pt || '', activeEcon.recruitment_note_en || '')}>
-                        {t('Recrutando', 'Recruiting')}
-                      </span>
-                    )}
-                    {' · '}
-                    <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
-                      {tn(activeEcon.total_offers_sent, ['oferta', 'ofertas'], ['offer', 'offers'])} ·{' '}
-                      {tn(activeEcon.total_shadow_runs, ['revisão Shadow', 'revisões Shadow'], ['Shadow review', 'Shadow reviews'])} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
-                      {t('tokens poupados', 'tokens saved')}
-                    </span>
-                  </span>
-                </summary>
-                <div className="eq-more-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {activeEcon.active_offers.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {activeEcon.active_offers.map((o) => (
-                          <span key={o.provider} className="eq-pill gray" style={{ fontSize: 11 }}>
-                            {o.provider_label} · {o.project} · {o.level_code} ·{' '}
-                            {t('aguardando IA aceitar', 'waiting for AI')}
-                          </span>
-                        ))}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
-                        {t(
-                          'Ofertas são enviadas via hook/inbox e só viram uma execução abaixo quando a IA delega uma edição via equinox_offload_task.',
-                          'Offers are delivered via hook/inbox and appear in Runs below once the AI delegates an edit via equinox_offload_task.'
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {activeEcon.recent_shadows.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      {activeEcon.recent_shadows.slice(0, 6).map((sh) => (
-                        <div
-                          key={sh.id}
-                          style={{
-                            padding: '7px 10px',
-                            borderRadius: 6,
-                            background: 'var(--eq-canvas)',
-                            border: '1px solid var(--eq-line, rgba(128,128,128,0.14))',
-                            fontSize: 12,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
-                              {sh.kind_label_pt || sh.kind || 'Shadow'}
-                            </span>
-                            <strong>{sh.project}</strong>
-                            {sh.target_file && <span className="mono" style={{ color: 'var(--eq-ink-2)', fontSize: 11 }}>{sh.target_file}</span>}
-                            <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
-                              {sh.model} · {(sh.duration_ms / 1000).toFixed(1)}s · ~{fmtTokens(sh.tokens_saved)} · {fmtTime(sh.created_at)}
-                            </span>
-                          </div>
-                          {sh.summary_pt && (
-                            <details style={{ marginTop: 4 }}>
-                              <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
-                                {stripInlineMarkdown(sh.summary_pt)}
-                              </summary>
-                              {sh.findings_md && (
-                                <div
-                                  className="eq-code-box"
-                                  style={{
-                                    fontSize: 11.5,
-                                    marginTop: 6,
-                                    maxHeight: 200,
-                                    overflow: 'auto',
-                                    whiteSpace: 'pre-wrap',
-                                    fontFamily: 'var(--eq-sans)',
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {stripInlineMarkdown(sh.findings_md)}
-                                </div>
-                              )}
-                            </details>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </details>
             </div>
           )}
           {(() => {
@@ -2163,11 +2372,24 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
             });
             return (
               <>
-                {visibleWorkOrders.length === 0 ? (
-                  <div className="eq-empty">{t('Nenhuma execução corresponde ao filtro.', 'No runs match this filter.')}</div>
+                {runsStatus === 'loading' && workOrders.length === 0 ? (
+                  <div className="eq-empty">{t('Carregando execuções…', 'Loading runs…')}</div>
+                ) : runsStatus === 'error' && workOrders.length === 0 ? (
+                  <div className="eq-empty" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                    <span>{t('Não foi possível carregar as execuções.', 'Could not load runs.')}</span>
+                    <button type="button" className="eq-btn soft sm" onClick={() => refreshWorkOrders(true, 30)}>
+                      {t('Tentar de novo', 'Retry')}
+                    </button>
+                  </div>
+                ) : visibleWorkOrders.length === 0 ? (
+                  <div className="eq-empty">
+                    {workOrders.length === 0
+                      ? t('Nenhuma execução registrada ainda.', 'No runs yet.')
+                      : t('Nenhuma execução corresponde ao filtro.', 'No runs match this filter.')}
+                  </div>
                 ) : (
                   visibleWorkOrders.map((wo) => {
-                    const verdict = runVerdict(wo, locale);
+                    const verdict = runVerdict(wo, locale, { topology, setup });
                     const lane = runLaneLabel(wo, locale);
                     const failReason = summarizeRunFailure(wo, locale);
                     return (
@@ -2428,11 +2650,129 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
             <div className="st-row">
               <div className="st-row-left">
                 <div className="st-row-icon">
+                  <Sparkles size={14} aria-hidden="true" />
+                </div>
+                <div>
+                  <div className="st-row-title">
+                    {t('Bastões aguardando', 'Waiting handoffs')} ({hubHandoffs.length})
+                  </div>
+                  <div className="st-row-sub">
+                    {t(
+                      'Passagens de contexto prontas para continuar em outra IA.',
+                      'Context handoffs ready to resume in another AI.'
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+            {hubHandoffs.length === 0 ? (
+              <div className="eq-empty" style={{ padding: 14 }}>
+                {t('Nenhum bastão aguardando agora.', 'No handoffs waiting right now.')}
+              </div>
+            ) : (
+              <>
+                {(showAllHandoffs ? hubHandoffs : hubHandoffs.slice(0, 12)).map((h) => (
+                  <div key={h.id} className="st-row">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: 13, fontWeight: 500 }}>
+                        {h.project}{' '}
+                        <span style={{ color: 'var(--eq-ink-3)', fontSize: 11.5 }}>
+                          ({providerName(h.source_provider, locale)} → {providerName(h.target_provider, locale)})
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--eq-ink-3)',
+                          marginTop: 2,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {h.pending_next_steps || h.title}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="eq-btn soft sm"
+                        onClick={async () => {
+                          // P0-04: Read-only copy — NEVER mutate handoff ownership via handoffClaim on Copy!
+                          const text = (h.resume_prompt || h.pending_next_steps || h.title || '').trim();
+                          if (!text) {
+                            onToast(t('Bastão sem texto de retomada.', 'Handoff has no resume prompt text.'));
+                            return;
+                          }
+                          try {
+                            if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
+                            await navigator.clipboard.writeText(text);
+                            onToast(t('Prompt de retomada copiado.', 'Resume prompt copied.'));
+                          } catch {
+                            onToast(
+                              t(
+                                'O navegador bloqueou a cópia automática.',
+                                'Browser blocked automatic clipboard copy.'
+                              )
+                            );
+                          }
+                        }}
+                      >
+                        <Copy size={11} aria-hidden="true" /> {t('Copiar', 'Copy')}
+                      </button>
+                      <button
+                        type="button"
+                        className="eq-btn ghost sm"
+                        onClick={async () => {
+                          try {
+                            await api.handoffComplete(h.id);
+                            setHubHandoffs((prev) => prev.filter((x) => x.id !== h.id));
+                            await loadAll(true);
+                          } catch (err) {
+                            onToast(
+                              err instanceof Error
+                                ? err.message
+                                : t('Erro ao concluir bastão.', 'Could not complete handoff.')
+                            );
+                          }
+                        }}
+                      >
+                        {t('Concluir', 'Done')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {hubHandoffs.length > 12 && (
+                  <div className="st-row" style={{ justifyContent: 'center', background: 'var(--eq-canvas)' }}>
+                    <button
+                      type="button"
+                      className="eq-btn ghost sm"
+                      onClick={() => setShowAllHandoffs((v) => !v)}
+                    >
+                      {showAllHandoffs
+                        ? t('Mostrar menos', 'Show less')
+                        : t(`Mostrar todos os ${hubHandoffs.length}`, `Show all ${hubHandoffs.length}`)}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="st-panel">
+            <div className="st-row">
+              <div className="st-row-left">
+                <div className="st-row-icon">
                   <Mail size={14} aria-hidden="true" />
                 </div>
                 <div>
                   <div className="st-row-title">
-                    {t('Recados entre IAs', 'Cross-AI messages')} ({orch?.messages.length ?? 0})
+                    {t('Recados entre IAs', 'Cross-AI messages')} (
+                    {t(
+                      `${topology?.hub.unread_messages ?? (orch?.messages ?? []).filter((m) => m.status === 'unread').length} não lidos · ${orch?.messages.length ?? 0} recentes`,
+                      `${topology?.hub.unread_messages ?? (orch?.messages ?? []).filter((m) => m.status === 'unread').length} unread · ${orch?.messages.length ?? 0} recent`
+                    )}
+                    )
                   </div>
                   <div className="st-row-sub">
                     {t(
@@ -2442,23 +2782,80 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                className="eq-btn soft sm"
-                onClick={() => {
-                  setHubDrawerOpen(false);
-                  setMsgModal(true);
-                }}
-              >
-                {t('+ Recado', '+ Note')}
-              </button>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {(orch?.messages ?? []).some((m) => m.status === 'unread') && (
+                  <button
+                    type="button"
+                    className="eq-btn ghost sm"
+                    disabled={markingAllRead}
+                    onClick={async () => {
+                      const unread = (orch?.messages ?? []).filter((m) => m.status === 'unread');
+                      if (unread.length === 0) return;
+                      setMarkingAllRead(true);
+                      try {
+                        // P1-03: Count ONLY confirmed acknowledgements and report partial/full failures honestly!
+                        const results = await Promise.allSettled(
+                          unread.map((m) => api.orchestratorMessageAck(m.id, m.delivery_generation))
+                        );
+                        let confirmed = 0;
+                        let failed = 0;
+                        for (const r of results) {
+                          if (r.status === 'fulfilled' && r.value && r.value.ok !== false) {
+                            confirmed += 1;
+                          } else {
+                            failed += 1;
+                          }
+                        }
+                        if (failed === 0 && confirmed > 0) {
+                          onToast(
+                            t(
+                              `${tn(confirmed, ['recado marcado como lido', 'recados marcados como lidos'], ['note marked read', 'notes marked read'])}.`,
+                              `${tn(confirmed, ['recado marcado como lido', 'recados marcados como lidos'], ['note marked read', 'notes marked read'])}.`
+                            )
+                          );
+                        } else if (confirmed > 0) {
+                          onToast(
+                            t(
+                              `${confirmed} de ${unread.length} recados marcados como lidos (${failed} falharam).`,
+                              `Marked ${confirmed} of ${unread.length} notes read (${failed} failed).`
+                            )
+                          );
+                        } else {
+                          onToast(
+                            t(
+                              'Não foi possível marcar os recados como lidos — atualizando lista.',
+                              'Could not mark notes as read — refreshing list.'
+                            )
+                          );
+                        }
+                        await loadAll(true);
+                      } finally {
+                        setMarkingAllRead(false);
+                      }
+                    }}
+                  >
+                    {markingAllRead ? '…' : t('Marcar lidos', 'Mark read')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    setHubDrawerOpen(false);
+                    setMsgModal(true);
+                  }}
+                >
+                  {t('+ Recado', '+ Note')}
+                </button>
+              </div>
             </div>
             {(orch?.messages.length ?? 0) === 0 ? (
               <div className="eq-empty" style={{ padding: 14 }}>
                 {t('Nenhum recado pendente.', 'No pending notes.')}
               </div>
             ) : (
-              orch!.messages.slice(0, 12).map((m) => {
+              <>
+                {(showAllHubMsgs ? orch!.messages : orch!.messages.slice(0, 12)).map((m) => {
                 const isLong = m.body.length > 140;
                 const isExpanded = Boolean(expandedMsgs[m.id]);
                 return (
@@ -2515,7 +2912,21 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     )}
                   </div>
                 );
-              })
+              })}
+                {orch!.messages.length > 12 && (
+                  <div className="st-row" style={{ justifyContent: 'center', background: 'var(--eq-canvas)' }}>
+                    <button
+                      type="button"
+                      className="eq-btn ghost sm"
+                      onClick={() => setShowAllHubMsgs((v) => !v)}
+                    >
+                      {showAllHubMsgs
+                        ? t('Mostrar menos', 'Show less')
+                        : t(`Mostrar todos os ${orch!.messages.length}`, `Show all ${orch!.messages.length}`)}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2531,12 +2942,17 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
       >
         {selectedWo &&
           (() => {
-            const verdict = runVerdict(selectedWo, locale);
+            const verdict = runVerdict(selectedWo, locale, { topology, setup });
+            const repoName = repoBaseName(selectedWo.repo_path);
+            const shortRepoName = repoName.length > 22 ? `${repoName.slice(0, 20)}…` : repoName;
             const pendingKind = woPendingById[selectedWo.id] ?? null;
             const isPendingThis = pendingKind !== null;
             const isApplied = selectedWo.status === 'applied';
             const canSend =
-              !isApplied && selectedWo.status !== 'running' && selectedWo.status !== 'queued';
+              !isApplied &&
+              selectedWo.status !== 'running' &&
+              selectedWo.status !== 'queued' &&
+              Boolean(verdict.actionTargetId);
             const woDiffKey = fullDiffKey(selectedWo);
             const loadedFull = fullDiffByWoId[woDiffKey] ?? null;
             const hashDiverged = loadedFull?.hash_matches === false;
@@ -2645,9 +3061,16 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     <div>
                       <dt>{t('Onde trabalhou', 'Where it worked')}</dt>
                       <dd>
-                        {selectedWo.use_worktree
-                          ? t('Em uma cópia segura', 'On a safe copy')
-                          : t('Direto nos seus arquivos', 'Directly in your files')}
+                        <div>
+                          {selectedWo.use_worktree
+                            ? t('Em uma cópia segura', 'On a safe copy')
+                            : t('Direto nos seus arquivos', 'Directly in your files')}
+                        </div>
+                        {repoName && (
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 2, fontWeight: 400 }}>
+                            {repoName}
+                          </div>
+                        )}
                       </dd>
                     </div>
                   </dl>
@@ -3048,23 +3471,25 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                   })()}
                 </div>
 
-                {/* 6. Sticky Footer AFTER proof & diff (Joint lock disables both Apply & Send) */}
-                {(verdict.action === 'apply' || canSend) && (
+                {/* 6. Sticky Footer AFTER proof & diff (Joint lock disables both Apply & Send; disables Send if all AIs exhausted!) */}
+                {(verdict.action === 'apply' || canSend || Boolean(verdict.sendDisabledReason)) && (
                   <div className="eq-drawer-footer">
                     <span style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
                       {isPendingThis
                         ? pendingKind === 'apply'
                           ? t('Aplicando mudanças…', 'Applying changes…')
                           : t(`Enviando para ${verdict.actionTarget}…`, `Sending to ${verdict.actionTarget}…`)
-                        : verdict.listLabel}
+                        : !canSend && verdict.sendDisabledReason
+                          ? verdict.sendDisabledReason
+                          : verdict.listLabel}
                     </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       {canSend && (
                         <button
                           type="button"
                           className={`eq-btn ${verdict.action === 'send' ? 'primary' : 'soft'} sm`}
                           disabled={isPendingThis}
-                          onClick={() => handleSendWorkOrder(selectedWo)}
+                          onClick={() => handleSendWorkOrder(selectedWo, verdict.actionTargetId)}
                         >
                           <Sparkles size={12} aria-hidden="true" />
                           {isPendingThis && pendingKind === 'send'
@@ -3087,13 +3512,20 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                           type="button"
                           className="eq-btn primary sm"
                           disabled={!canApply}
+                          aria-label={
+                            repoName
+                              ? t(`Aplicar mudanças em ${repoName}`, `Apply changes to ${repoName}`)
+                              : t('Aplicar mudanças', 'Apply changes')
+                          }
                           title={
                             hashDiverged
                               ? t(
                                   'O patch atual no worktree diverge do SHA-256 verificado.',
                                   'Current worktree patch differs from the verified SHA-256.'
                                 )
-                              : undefined
+                              : repoName
+                                ? t(`Aplicar em ${repoName}`, `Apply to ${repoName}`)
+                                : undefined
                           }
                           onClick={() => handleApplyWorkOrder(selectedWo)}
                         >
@@ -3102,7 +3534,9 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                             ? t('Aplicando…', 'Applying…')
                             : hashDiverged
                               ? t('Patch alterado — rever', 'Patch drifted — recheck')
-                              : t('Aplicar mudanças (⌘↵)', 'Apply changes (⌘↵)')}
+                              : shortRepoName
+                                ? t(`Aplicar em ${shortRepoName}`, `Apply to ${shortRepoName}`)
+                                : t('Aplicar mudanças', 'Apply changes')}
                         </button>
                       )}
                     </div>
@@ -3179,6 +3613,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
 
             {templates.map((tpl) => {
               const chosen = selectedTpl?.id === tpl.id;
+              const loc = localizeBuiltinTemplate(tpl, isEn);
               return (
                 <div
                   key={tpl.id}
@@ -3197,8 +3632,8 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     }
                   }}
                 >
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>{tpl.name}</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginTop: 4 }}>{tpl.description}</div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{loc.name}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginTop: 4 }}>{loc.description}</div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
                     {tpl.steps.map((st, idx) => (
                       <span key={idx} className="eq-pill gray" style={{ fontSize: 11 }}>
@@ -3223,7 +3658,10 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
               }}
             >
               <div style={{ fontSize: 13, fontWeight: 600 }}>
-                {t(`Iniciar "${selectedTpl.name}"`, `Launch "${selectedTpl.name}"`)}
+                {t(
+                  `Iniciar "${localizeBuiltinTemplate(selectedTpl, false).name}"`,
+                  `Launch "${localizeBuiltinTemplate(selectedTpl, true).name}"`
+                )}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 8 }}>
                 <input
@@ -3884,7 +4322,9 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                             {s.state === 'working'
                               ? t('Trabalhando', 'Working')
                               : s.state === 'needs_attention'
-                                ? t('Aguardando você', 'Waiting on you')
+                                ? s.waiting_for_user
+                                  ? t('Aguardando você', 'Waiting on you')
+                                  : t('Precisa de atenção', 'Needs attention')
                                 : t('Em pausa', 'Idle')}
                           </span>
                           {s.dirty_files_count > 0 && (

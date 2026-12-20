@@ -21,9 +21,90 @@ pub struct HubChatResponse {
 /// - `auto`: tries free Local LLM first for everyday/simple/coding queries and seamlessly escalates
 ///   to the configured subscription provider (`claude`/`codex`/`gemini`) when complexity or local unavailability demands it.
 /// - explicit `local` | `claude` | `codex` | `gemini`: sends directly with Shared Brain + recent thread history attached.
+fn is_frontier_exhausted(p: &crate::adaptive::ProviderWeeklyQuota) -> bool {
+    p.data_source != "estimated_api" && p.weekly_used_pct >= 98
+}
+
+/// P0-02: Read fresh warm cache when live and epoch matches the paired config snapshot;
+/// otherwise run full telemetry (`compute_weekly_coordinator_with_epoch`) using the exact
+/// `quota_epoch` captured alongside `cfg` so concurrent invalidation can NEVER republish stale quota data.
+fn latest_weekly_coordinator(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    quota_epoch: u64,
+) -> crate::adaptive::WeeklyCoordinatorSummary {
+    if !cfg!(test) && EquinoxConfig::quota_cache_epoch() == quota_epoch {
+        if let Some(hit) = crate::warm_cache::get("weekly_coordinator") {
+            if !hit.stale {
+                if let Ok(parsed) = serde_json::from_value::<crate::adaptive::WeeklyCoordinatorSummary>(hit.value) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    crate::adaptive::compute_weekly_coordinator_with_epoch(db, cfg, quota_epoch)
+}
+
+/// P0-02: Enforce weekly quota eligibility at backend dispatch for Auto routing, escalation & direct mode!
+fn resolve_eligible_frontier_provider_with_epoch(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    quota_epoch: u64,
+) -> Option<String> {
+    let preferred = cfg.routing.default_escalate_provider.trim().to_lowercase();
+    let wq = latest_weekly_coordinator(db, cfg, quota_epoch);
+    let is_ok = |prov: &str| {
+        wq.providers
+            .iter()
+            .find(|p| p.provider.eq_ignore_ascii_case(prov))
+            .map(|p| !is_frontier_exhausted(p))
+            .unwrap_or(true)
+    };
+    if matches!(preferred.as_str(), "claude" | "codex" | "gemini") && is_ok(&preferred) {
+        return Some(preferred);
+    }
+    if !wq.priority_provider.is_empty() && is_ok(&wq.priority_provider) {
+        return Some(wq.priority_provider);
+    }
+    wq.providers
+        .iter()
+        .filter(|p| !is_frontier_exhausted(p))
+        .min_by_key(|p| p.weekly_used_pct)
+        .map(|p| p.provider.clone())
+}
+
+#[cfg(test)]
+fn resolve_eligible_frontier_provider(db: &Db, cfg: &EquinoxConfig) -> Option<String> {
+    resolve_eligible_frontier_provider_with_epoch(db, cfg, EquinoxConfig::quota_cache_epoch())
+}
+
+#[cfg(test)]
 pub async fn hub_chat(
     db: &Db,
     cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+    tx: &broadcast::Sender<String>,
+    mode: &str,
+    prompt: &str,
+    scope: Option<&str>,
+) -> Result<HubChatResponse> {
+    hub_chat_with_epoch(
+        db,
+        cfg,
+        EquinoxConfig::quota_cache_epoch(),
+        engine,
+        tx,
+        mode,
+        prompt,
+        scope,
+    )
+    .await
+}
+
+pub async fn hub_chat_with_epoch(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    quota_epoch: u64,
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
     mode: &str,
@@ -88,7 +169,7 @@ pub async fn hub_chat(
     let local_history_block = build_history_block(true);
     let frontier_history_block = build_history_block(false);
 
-    let frontier_fallback = cfg.routing.default_escalate_provider.clone();
+    let frontier_fallback = resolve_eligible_frontier_provider_with_epoch(db, cfg, quota_epoch);
 
     let (provider_used, route_reason, reply, local_tok, saved_tok) = match mode_norm {
         "local" => {
@@ -103,6 +184,16 @@ pub async fn hub_chat(
             )
         }
         "claude" | "codex" | "gemini" => {
+            let wq = latest_weekly_coordinator(db, cfg, quota_epoch);
+            if let Some(st) = wq.providers.iter().find(|p| p.provider.eq_ignore_ascii_case(mode_norm)) {
+                if is_frontier_exhausted(st) {
+                    return Err(anyhow!(
+                        "{} atingiu o limite semanal ({}%). Escolha outra IA ou GPU local.",
+                        st.label,
+                        st.weekly_used_pct
+                    ));
+                }
+            }
             let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
             let text = providers::run_subscription_cli(cfg, mode_norm, &full, None).await?;
             (
@@ -114,30 +205,41 @@ pub async fn hub_chat(
             )
         }
         _ => {
-            // "auto" smart router — strictly uses frontier-safe digest & history so auto-triage
-            // and automatic escalation NEVER carry private local-only conversation material!
+            // "auto" smart router — strictly uses frontier-safe digest & history AND honors weekly quota caps!
             if should_prefer_frontier_upfront(trimmed) {
-                let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
-                match providers::run_subscription_cli(cfg, &frontier_fallback, &full, None).await {
-                    Ok(text) => (
-                        frontier_fallback.clone(),
-                        format!("Pedido profundo — enviado direto para {frontier_fallback}"),
-                        text,
-                        0,
-                        0,
-                    ),
-                    Err(_) => {
-                        // Fallback to local if subscription CLI failed
-                        let (text, ltok) =
-                            call_local_chat(cfg, engine, &digest, &frontier_history_block, trimmed, false).await?;
-                        (
-                            "local".to_string(),
-                            "Assinatura indisponível — respondido grátis no PC".to_string(),
+                if let Some(ref fb) = frontier_fallback {
+                    let full = format!("{digest}{frontier_history_block}\n---\nPedido do usuário:\n{trimmed}");
+                    match providers::run_subscription_cli(cfg, fb, &full, None).await {
+                        Ok(text) => (
+                            fb.clone(),
+                            format!("Pedido profundo — enviado direto para {fb}"),
                             text,
-                            ltok,
-                            ltok + 2500,
-                        )
+                            0,
+                            0,
+                        ),
+                        Err(_) => {
+                            // Fallback to local if subscription CLI failed
+                            let (text, ltok) =
+                                call_local_chat(cfg, engine, &digest, &frontier_history_block, trimmed, false).await?;
+                            (
+                                "local".to_string(),
+                                "Assinatura indisponível — respondido grátis no PC".to_string(),
+                                text,
+                                ltok,
+                                ltok + 2500,
+                            )
+                        }
                     }
+                } else {
+                    let (text, ltok) =
+                        call_local_chat(cfg, engine, &digest, &frontier_history_block, trimmed, false).await?;
+                    (
+                        "local".to_string(),
+                        "Todas as IAs na nuvem no limite semanal — respondido grátis na GPU local".to_string(),
+                        text,
+                        ltok,
+                        ltok + 2500,
+                    )
                 }
             } else {
                 // Try free local silicon first with frontier-safe history ONLY (`C10-H01`)!
@@ -159,22 +261,27 @@ pub async fn hub_chat(
                             Ok(_) => "triagem local solicitou escalonamento".to_string(),
                             Err(e) => format!("IA local indisponível: {e}"),
                         };
+                        let Some(ref fb) = frontier_fallback else {
+                            return Err(anyhow!(
+                                "IA local não conseguiu responder ({local_err_detail}) e todas as IAs na nuvem atingiram o limite semanal (≥98%)."
+                            ));
+                        };
                         let fixed_external_note =
                             "Triagem local solicitou reforço de provedor principal.";
                         let full = format!(
                             "{digest}{frontier_history_block}\n---\nNota da triagem local: {fixed_external_note}\n\nPedido do usuário:\n{trimmed}"
                         );
                         let text =
-                            providers::run_subscription_cli(cfg, &frontier_fallback, &full, None)
+                            providers::run_subscription_cli(cfg, fb, &full, None)
                                 .await
                                 .map_err(|e| {
                                     anyhow!(
-                                        "IA local não conseguiu responder ({local_err_detail}) e o fallback para {frontier_fallback} falhou: {e}"
+                                        "IA local não conseguiu responder ({local_err_detail}) e o fallback para {fb} falhou: {e}"
                                     )
                                 })?;
                         (
-                            frontier_fallback.clone(),
-                            format!("IA local pediu reforço — concluído via {frontier_fallback}"),
+                            fb.clone(),
+                            format!("IA local pediu reforço — concluído via {fb}"),
                             text,
                             0,
                             0,
@@ -723,6 +830,38 @@ mod tests {
         );
 
         server.abort();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_02_router_skips_exhausted_default_provider_and_returns_none_when_all_exhausted() {
+        let dir = std::env::temp_dir().join(format!("equinox_router_quota_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let mut cfg = EquinoxConfig::default();
+        cfg.routing.default_escalate_provider = "claude".into();
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let make_rep = |pct: f32| crate::config::ReportedQuotaSnapshot {
+            used_pct: pct,
+            reported_at: now_iso.clone(),
+            source: "user_calibrated".into(),
+            ..Default::default()
+        };
+
+        // Mark claude at 98% calibrated, codex at 35% calibrated, gemini at 100% calibrated
+        cfg.weekly_quota.reported.insert("claude".into(), make_rep(98.0));
+        cfg.weekly_quota.reported.insert("codex".into(), make_rep(35.0));
+        cfg.weekly_quota.reported.insert("gemini".into(), make_rep(100.0));
+
+        let picked = resolve_eligible_frontier_provider(&db, &cfg);
+        assert_eq!(picked.as_deref(), Some("codex"), "Must skip exhausted default claude (98%) and pick codex (35%)");
+
+        // Mark all 3 exhausted (>=98%) -> MUST return None
+        cfg.weekly_quota.reported.insert("codex".into(), make_rep(99.0));
+        let picked_none = resolve_eligible_frontier_provider(&db, &cfg);
+        assert_eq!(picked_none, None, "Must return None when all frontier providers are >=98%");
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

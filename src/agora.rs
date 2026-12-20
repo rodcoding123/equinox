@@ -475,12 +475,17 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                     }
                 } else {
                     let has_att = matching.iter().any(|s| s.state == "needs_attention");
+                    let has_reply_wait = matching
+                        .iter()
+                        .any(|s| s.state == "needs_attention" && !s.obese && !s.state_reason.to_lowercase().contains("obesa") && !s.state_reason.to_lowercase().contains("longa"));
                     let has_work = matching.iter().any(|s| s.state == "working");
                     let suffix = if count > 1 { format!(" +{count}") } else { String::new() };
                     let (lane_state, status_pt) = if b.has_collision && (has_work || has_att) {
                         ("attention", format!("Conflito{suffix}"))
-                    } else if has_att {
+                    } else if has_reply_wait {
                         ("attention", format!("Aguardando{suffix}"))
+                    } else if has_att {
+                        ("attention", format!("Atenção{suffix}"))
                     } else if has_work {
                         ("working", format!("Trabalhando{suffix}"))
                     } else {
@@ -521,7 +526,17 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
             } else if has_unresolved_review {
                 "Pending adversarial review".to_string()
             } else if b.sessions.iter().any(|s| s.state == "needs_attention") {
-                "Waiting for your input".to_string()
+                let is_reply_wait = b.sessions.iter().any(|s| {
+                    s.state == "needs_attention"
+                        && !s.obese
+                        && !s.state_reason.to_lowercase().contains("obesa")
+                        && !s.state_reason.to_lowercase().contains("longa")
+                });
+                if is_reply_wait {
+                    "Waiting for your input".to_string()
+                } else {
+                    "Needs attention".to_string()
+                }
             } else if is_working {
                 let working_sessions: Vec<&AttentionAgentItem> =
                     b.sessions.iter().filter(|s| s.state == "working").collect();
@@ -696,13 +711,31 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
                 },
                 110,
             );
+            let reason_low = s.state_reason.to_ascii_lowercase();
+            let is_heavy = s.obese
+                || reason_low.contains("obesa")
+                || reason_low.contains("longa")
+                || reason_low.contains("contexto")
+                || reason_low.contains("pesada")
+                || reason_low.contains("heavy");
+            let (title_pt, title_en) = if is_heavy {
+                (
+                    format!("{} precisa de atenção em {}", provider_label(&s.provider), p.project),
+                    format!("{} needs attention in {}", provider_label(&s.provider), p.project),
+                )
+            } else {
+                (
+                    format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
+                    format!("{} is waiting for your input in {}", provider_label(&s.provider), p.project),
+                )
+            };
             blockers.push(AgoraBlocker {
                 id: format!("att:{}", s.id),
                 kind: "needs_you".to_string(),
                 project: p.project.clone(),
                 project_key: Some(p.project_key.clone()),
-                title_pt: format!("{} aguarda sua resposta em {}", provider_label(&s.provider), p.project),
-                title_en: format!("{} is waiting for your input in {}", provider_label(&s.provider), p.project),
+                title_pt,
+                title_en,
                 detail_pt: reason_clean,
                 detail_en: reason_en_clean,
                 action_label: "Inspecionar".to_string(),

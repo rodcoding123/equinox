@@ -173,6 +173,23 @@ function parseResetInput(
   return { ok: true, reset_weekday: wd };
 }
 
+function readHealthSession(key: string, fallback: string): string {
+  try {
+    const v = sessionStorage.getItem(key);
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeHealthSession(key: string, val: string) {
+  try {
+    sessionStorage.setItem(key, val);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function HealthView({
   refreshTick,
   setup: setupProp,
@@ -184,24 +201,46 @@ export function HealthView({
   const isEn = locale === 'en';
   const numLocale = isEn ? 'en-US' : 'pt-BR';
 
-  const [days, setDays] = useState<7 | 30>(30);
-  const [healthMode, setHealthMode] = useState<'quality' | 'costs' | 'limits'>('quality');
-  const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>('weekly');
-  const userPickedChartRef = useRef(false);
+  const restoredDays: 7 | 30 = readHealthSession('eqx:health:days', '30') === '7' ? 7 : 30;
+  const restoredChartRaw = readHealthSession('eqx:health:chart', '');
+  const [days, setDays] = useState<7 | 30>(restoredDays);
+  const [healthMode, setHealthMode] = useState<'quality' | 'costs' | 'limits'>(() => {
+    const saved = readHealthSession('eqx:health:mode', 'quality');
+    return saved === 'costs' || saved === 'limits' ? saved : 'quality';
+  });
+  const [chartTab, setChartTab] = useState<'weekly' | 'quadrant' | 'daily'>(() =>
+    restoredChartRaw === 'quadrant' || restoredChartRaw === 'daily' || restoredChartRaw === 'weekly'
+      ? restoredChartRaw
+      : 'weekly'
+  );
+  // P1-09: Honor restored explicit chartTab so auto-fallback never overwrites user's session preference!
+  const userPickedChartRef = useRef(
+    restoredChartRaw === 'quadrant' || restoredChartRaw === 'daily' || restoredChartRaw === 'weekly'
+  );
   const [drawer, setDrawer] = useState<HealthDrawer>(null);
+
+  useEffect(() => {
+    writeHealthSession('eqx:health:days', String(days));
+  }, [days]);
+  useEffect(() => {
+    writeHealthSession('eqx:health:mode', healthMode);
+  }, [healthMode]);
+  useEffect(() => {
+    writeHealthSession('eqx:health:chart', chartTab);
+  }, [chartTab]);
 
   // Persisted disclosure preferences (closed by default so every tab fits ~1 calm screen!)
   const [trendsOpen, setTrendsOpen] = useState<boolean>(() => readDisclosurePref('eqx:disc:trends', false));
   const [costsFullOpen, setCostsFullOpen] = useState<boolean>(() => readDisclosurePref('eqx:disc:costs', false));
-  const [limitsAdvOpen, setLimitsAdvOpen] = useState<boolean>(() => readDisclosurePref('eqx:disc:limits', false));
+  const [limitsAdvOpen, setLimitsAdvOpen] = useState<boolean>(() => readDisclosurePref('eqx:disc:limits:v2', false));
 
-  const [bench, setBench] = useState<BenchmarkReport | null>(() => getCached(`benchmarks:${30}`));
+  const [bench, setBench] = useState<BenchmarkReport | null>(() => getCached(`benchmarks:${restoredDays}`));
   const [diet, setDiet] = useState<ContextDietAudit | null>(() => getCached('context_diet'));
   const [gateway, setGateway] = useState<GatewayOverview | null>(() => getCached('gateway'));
   const [filterStats, setFilterStats] = useState<FilterStats | null>(() => getCached('filter_stats'));
   const [kaizen, setKaizen] = useState<KaizenDashboard | null>(() => getCached('kaizen'));
   const [insights, setInsights] = useState<InsightsOverviewPayload | null>(() => getCached('insights'));
-  const [economics, setEconomics] = useState<EconomicsReport | null>(() => getCached(`economics:${30}`));
+  const [economics, setEconomics] = useState<EconomicsReport | null>(() => getCached(`economics:${restoredDays}`));
   const [adaptive, setAdaptive] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
   const [topology, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
   const [setupCached] = useState<SetupStatus | null>(() => getCached('setup:status'));
@@ -209,7 +248,7 @@ export function HealthView({
   const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
 
   // Granular usage breakdown state (MCP tools, all tools, work types, models — L14-03 generation-guarded!)
-  const [granular, setGranular] = useState<GranularUsageReport | null>(() => getCached(`granular:${30}`));
+  const [granular, setGranular] = useState<GranularUsageReport | null>(() => getCached(`granular:${restoredDays}`));
   const [granularTab, setGranularTab] = useState<'mcp' | 'tools' | 'work' | 'models'>('mcp');
   const [loadingGranular, setLoadingGranular] = useState(false);
   const [granularErr, setGranularErr] = useState<string | null>(null);
@@ -1156,6 +1195,10 @@ export function HealthView({
                 <EconomicsPanel
                   days={days}
                   refreshTick={refreshTick}
+                  adaptive={adaptive}
+                  onCurrencyChange={(nextCur) => {
+                    setEconomics((prev) => (prev ? { ...prev, currency: nextCur } : prev));
+                  }}
                   onOpenGateway={() => setDrawer('gateway')}
                   onOpenAdaptive={() => setHealthMode('limits')}
                   onToast={onToast}
@@ -1369,7 +1412,7 @@ export function HealthView({
             onToggle={(e) => {
               const next = (e.currentTarget as HTMLDetailsElement).open;
               setLimitsAdvOpen(next);
-              writeDisclosurePref('eqx:disc:limits', next);
+              writeDisclosurePref('eqx:disc:limits:v2', next);
             }}
           >
             <summary>{t('Avançado', 'Advanced')}</summary>

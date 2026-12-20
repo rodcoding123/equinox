@@ -891,6 +891,7 @@ export default function App() {
             >
               <FlowView
                 refreshTick={refreshTick}
+                setup={setup}
                 coordIntent={coordIntent}
                 onClearCoordIntent={clearCoordIntent}
                 onRefresh={() => setRefreshTick((n) => n + 1)}

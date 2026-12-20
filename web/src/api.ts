@@ -753,6 +753,7 @@ export interface TopologySessionBrief {
   git_branch: string | null;
   dirty_files_count: number;
   state: 'working' | 'needs_attention' | 'idle' | string;
+  waiting_for_user?: boolean;
   activity_pt: string;
   last_active_label: string;
   billable_tokens: number;

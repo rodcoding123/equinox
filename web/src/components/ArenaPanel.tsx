@@ -188,6 +188,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
   const pickEn = (pt: string | null | undefined, en: string | null | undefined, useEn = isEn) =>
     useEn && en && en.trim().length > 0 ? en : pt || '';
   const [data, setData] = useState<ArenaOverview | null>(() => getCached('arena'));
+  const [loadError, setLoadError] = useState<string | null>(null);
   const arenaLoadSeqRef = useRef(0);
   const [selectedSuite, setSelectedSuite] = useState<string>('harness_pro');
   // C10-H03 + C11-M07: Endpoint-bound Arena selection state separating local vs cloud targets,
@@ -276,6 +277,7 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
 
   async function loadArena(force = false) {
     const reqSeq = ++arenaLoadSeqRef.current;
+    setLoadError(null);
     try {
       const ov = await fetchCached('arena', () => api.arenaOverview(), {
         maxAgeMs: 25_000,
@@ -323,7 +325,9 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       }
     } catch (err) {
       if (isStaleError(err)) return;
-      onToast(err instanceof Error ? err.message : tr('Erro ao carregar Arena local.', 'Failed to load local Arena.'));
+      const msg = err instanceof Error ? err.message : tr('Erro ao carregar Arena local.', 'Failed to load local Arena.');
+      setLoadError(msg);
+      onToast(msg);
     }
   }
 
@@ -792,6 +796,30 @@ export function ArenaPanel({ onRefresh, onToast }: Props) {
       setBlindReveal(false);
     }
   }, [canBlindDuel, blindMode]);
+
+  // P1-10: Complete pre-hydration loading & error states so Benchmark NEVER flashes 0 tasks / No custom tasks yet!
+  if (!data) {
+    if (loadError) {
+      return (
+        <div className="st-panel" style={{ padding: 24, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+            {tr('Não foi possível carregar o Benchmark local.', 'Could not load Local Benchmark.')}
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>{loadError}</div>
+          <button type="button" className="eq-btn soft sm" onClick={() => loadArena(true)}>
+            {tr('Tentar de novo', 'Retry')}
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className="st-panel" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }} aria-busy="true">
+        <div className="eq-skeleton" style={{ height: 22, width: '44%' }} />
+        <div className="eq-skeleton" style={{ height: 48, width: '100%' }} />
+        <div className="eq-skeleton" style={{ height: 110, width: '100%' }} />
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

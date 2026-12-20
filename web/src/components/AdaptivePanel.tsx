@@ -26,6 +26,7 @@ import {
 } from '../api';
 import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
+import { translateAdaptiveText } from '../selectors';
 import { providerColor } from './providerColor';
 
 interface Props {
@@ -92,86 +93,7 @@ function verdictLabel(verdict: string, en: boolean): string {
 export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
-  const trAdaptive = (raw: string | null | undefined): string => {
-    if (!raw) return '';
-    const cleaned = raw.replace(/\+-(\d+)/g, '-$1');
-    if (!isEn) return cleaned;
-    return cleaned
-      .replace(/Telemetria real/gi, 'Live telemetry')
-      .replace(/Calibrado/gi, 'Calibrated')
-      .replace(/Estimado/gi, 'Estimated')
-      .replace(/Reportado MCP/gi, 'MCP reported')
-      .replace(/Cota crítica/gi, 'Critical quota')
-      .replace(/Poupe cota/gi, 'Save quota')
-      .replace(/Ritmo ok/gi, 'On track')
-      .replace(/Use ou perca/gi, 'Use or lose')
-      .replace(/Folga semanal/gi, 'Weekly surplus')
-      .replace(/Consumo alinhado ao calendário/gi, 'Usage aligned with weekly schedule')
-      .replace(/Recomendado/gi, 'Recommended')
-      .replace(/Mais enxuto/gi, 'Leanest')
-      .replace(/Máx\. por dólar/gi, 'Max per dollar')
-      .replace(/Estratégia/gi, 'Strategy')
-      .replace(/Priorize/gi, 'Prioritize')
-      .replace(/Poupe/gi, 'Save')
-      .replace(/com GPU local \+ passagem de bastão/gi, 'with local GPU + handoffs')
-      .replace(/livre, reset em/gi, 'free, resets in')
-      .replace(/Limite semanal próximo/gi, 'Approaching weekly limit')
-      .replace(/faltando ([^p]+) p\/ reset/gi, 'with $1 until reset')
-      .replace(/delegue à GPU local ou passe bastão para/gi, 'offload to local GPU or hand off to')
-      .replace(/Queimando ([+-]?\d+) pts acima do ritmo da semana/gi, 'Burning $1 pts above weekly pace')
-      .replace(/Ritmo em ([+-]?\d+) pts acima do esperado na semana/gi, 'Pacing $1 pts above weekly target')
-      .replace(/Ritmo em (\d+) pts abaixo do esperado na semana/gi, 'Pacing $1 pts below weekly target')
-      .replace(/sub[a-z]* offload local e desvie tarefas pesadas para/gi, 'increase local offload and route heavy tasks to')
-      .replace(/Reseta em/gi, 'Resets in')
-      .replace(/com (\d+%) da cota semanal livre — PRIORIZE agora para não desperdiçar cota paga!/gi, 'with $1 weekly quota free — PRIORITIZE now to avoid unused quota!')
-      .replace(/\bSeg\b/g, 'Mon')
-      .replace(/\bTer\b/g, 'Tue')
-      .replace(/\bQua\b/g, 'Wed')
-      .replace(/\bQui\b/g, 'Thu')
-      .replace(/\bSex\b/g, 'Fri')
-      .replace(/\bSáb\b/g, 'Sat')
-      .replace(/\bDom\b/g, 'Sun')
-      .replace(/livre/gi, 'free')
-      .replace(/\/mês/gi, '/mo')
-      .replace(/\/ano/gi, '/yr')
-      .replace(/Escalada pausada — GPU ocupada externamente em/gi, 'Scaling paused — GPU externally busy at')
-      .replace(/Envelope pausou/gi, 'Envelope paused')
-      .replace(/\(teto /gi, '(cap ')
-      .replace(/pronto para calibrar com uso real/gi, 'ready to calibrate with live usage')
-      .replace(/custo de revisão\/falhas reduziu ROI líquido/gi, 'review/failure cost reduced net ROI')
-      .replace(/ótimo destino para receber tarefas de outros provedores quentes/gi, 'ideal target for overflow tasks from busy providers')
-      .replace(/Com seu volume real de/gi, 'With your real volume of')
-      .replace(/da demanda real atual/gi, 'of current real demand')
-      .replace(/Cobre /g, 'Covers ')
-      .replace(/ajustado/gi, 'adjusted')
-      .replace(/Com folga/gi, 'Healthy headroom')
-      .replace(/Dentro do limite/gi, 'Within budget')
-      .replace(/de folga na semana/gi, 'weekly headroom')
-      .replace(/folga na semana/gi, 'weekly headroom')
-      .replace(/de folga/gi, 'headroom')
-      .replace(/GPU livre em/gi, 'GPU idle')
-      .replace(/Pronto p\/ calibrar/gi, 'Ready to calibrate')
-      .replace(/Enxuto Inteligente/gi, 'Smart Lean')
-      .replace(/Máximo por Dólar/gi, 'Max per Dollar')
-      .replace(/Melhor Custo-Benefício/gi, 'Best Value')
-      .replace(/Codex Grátis/gi, 'Free Codex')
-      .replace(/cobertura/gi, 'coverage')
-      .replace(/Micro-cirúrgico/gi, 'Micro-surgical')
-      .replace(/Padrão Seguro/gi, 'Safe Default')
-      .replace(/arquivos/gi, 'files')
-      .replace(/arquivo/gi, 'file')
-      .replace(/Recuou /g, 'Stepped down ')
-      .replace(/Subiu /g, 'Stepped up ')
-      .replace(/do tempo com/gi, 'of the time with')
-      .replace(/IA\(s\) ativa\(s\)/gi, 'active AI(s)')
-      .replace(/espaço pronto para absorver mais complexidade/gi, 'ready to absorb higher complexity')
-      .replace(/folga/gi, 'headroom')
-      .replace(/Envelope dentro do teto/gi, 'Within resource budget')
-      .replace(/Ponto ótimo/gi, 'Sweet spot')
-      .replace(/Sondando/gi, 'Probing')
-      .replace(/Estável/gi, 'Stable')
-      .replace(/Trabalhando/gi, 'Working');
-  };
+  const trAdaptive = (raw: string | null | undefined): string => translateAdaptiveText(raw, isEn);
   const [dash, setDash] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
   const [loading, setLoading] = useState(() => !getCached('adaptive'));
   const [busy, setBusy] = useState<string | null>(null);
@@ -386,7 +308,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <div className="st-strip">
         <div className="st-strip-cell">
           <div className="st-cell-top">
-            <span className="st-cell-name">{t('ROI Líquido Local', 'Local Net ROI')}</span>
+            <span className="st-cell-name">{t('ROI Líquido GPU (histórico)', 'Local GPU Net ROI (all-time)')}</span>
             <span className={`eq-pill ${tot.total_net_roi_usd >= 0 ? 'green' : 'red'}`}>
               {tot.total_trajectories} jobs
             </span>
@@ -397,7 +319,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              {t('Bruto', 'Gross')} {money(tot.total_gross_usd, 2)} · {t('Revisão', 'Review')} -{money(tot.total_review_rework_usd, 2)}
+              {t('Só GPU · sem filtro CLI · Bruto', 'GPU only · excl. CLI filter · Gross')} {money(tot.total_gross_usd, 2)} ·{' '}
+              {t('Rev.', 'Rework')} −{money(tot.total_review_rework_usd, 2)}
             </span>
           </div>
         </div>
@@ -769,7 +692,10 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               codex_tier: combo.codex_tier,
               gemini_tier: combo.gemini_tier,
             },
-            `Combo aplicado: ${combo.label_pt} (${money(combo.monthly_cost_usd, 0)}/mês)!`
+            t(
+              `Combo aplicado: ${combo.label_pt} (${money(combo.monthly_cost_usd, 0)}/mês)!`,
+              `Bundle applied: ${trAdaptive(combo.label_pt)} (${money(combo.monthly_cost_usd, 0)}/mo)!`
+            )
           );
 
         const topCards = [opt.best_value, opt.leanest_viable, opt.max_per_dollar].filter(
@@ -1646,7 +1572,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                     )}
                   </div>
                   <div className="st-row-sub">
-                    {row.task_category} · {row.files_count} {t('arq', 'files')} · {(row.duration_ms / 1000).toFixed(1)}s · PC {row.system_load_level} (RAM {row.ram_used_pct}% · CPU {row.cpu_load_pct}%) · {fmtTime(row.created_at)}
+                    {row.task_category} · {tn(row.files_count, ['arq', 'arqs'], ['file', 'files'])} · {(row.duration_ms / 1000).toFixed(1)}s · PC {row.system_load_level} (RAM {row.ram_used_pct}% · CPU {row.cpu_load_pct}%) · {fmtTime(row.created_at)}
                   </div>
                   {row.rework_reason && (
                     <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 2 }}>{trAdaptive(row.rework_reason)}</div>

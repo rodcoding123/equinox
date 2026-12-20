@@ -166,6 +166,12 @@ export function resolveProviderQuotaSnapshot(
   };
 }
 
+export const QUOTA_EXHAUSTED_PCT = 98;
+
+export function isProviderQuotaExhausted(snap: ResolvedProviderQuota | null | undefined): boolean {
+  return Boolean(snap && !snap.isEstimate && snap.usedPct !== null && snap.usedPct >= QUOTA_EXHAUSTED_PCT);
+}
+
 export function nextAi(
   topology: LiveTopologySnapshot | null | undefined,
   setup: SetupStatus | null | undefined,
@@ -194,36 +200,81 @@ export function nextAi(
     };
   }
 
-  // M14-09 + M17-03: Resolve EVERY connected provider through the single finite-pct + bound-provenance
-  // resolver! Never coerce `null` usage to `0` or borrow trusted provenance from a different snapshot.
-  const validSnaps = connectedIds
-    .map((id) => resolveProviderQuotaSnapshot(id, adaptive, topology))
-    .filter((snap): snap is ResolvedProviderQuota & { usedPct: number; remainingPct: number } => snap.usedPct !== null);
+  // M14-09 + M17-03 + UX-C1: Resolve EVERY connected provider through the single finite-pct + bound-provenance
+  // resolver! Never recommend an exhausted (>= 98% measured/synced) provider!
+  const allSnaps = connectedIds.map((id) => resolveProviderQuotaSnapshot(id, adaptive, topology));
+  const validSnaps = allSnaps.filter(
+    (snap): snap is ResolvedProviderQuota & { usedPct: number; remainingPct: number } => snap.usedPct !== null
+  );
 
   if (validSnaps.length > 0) {
-    // M18-03: Honor backend `priority_provider` ONLY when its originating adaptive percentage is
-    // finite (`origin === 'adaptive'`) AND the provider still has remaining headroom (`usedPct < 100`).
-    // Otherwise rank all valid snapshots and strongly deprioritize exhausted (`>= 100%`) providers!
+    const eligibleSnaps = validSnaps.filter((s) => !isProviderQuotaExhausted(s));
+    const unknownConnected = connectedIds.filter(
+      (id) => !validSnaps.some((s) => s.provider === id)
+    );
+    if (eligibleSnaps.length === 0) {
+      // P0-02: If another connected provider lacks telemetry (unknown), NEVER fall back to an exhausted (>=98%) provider!
+      if (unknownConnected.length > 0) {
+        const rawFallback = normalizeProviderId(agora?.coolest_provider_id || agora?.coolest_provider || 'codex');
+        const cand = rawFallback === 'local' ? 'codex' : rawFallback;
+        const chosenProv = unknownConnected.includes(cand) ? cand : unknownConnected[0];
+        const name = providerName(chosenProv);
+        return {
+          provider: chosenProv,
+          name,
+          unavailable: false,
+          weeklyUsedPct: null,
+          resetLabel: null,
+          source: 'fallback',
+          isEstimate: true,
+          sourceWordPt: 'estimativa',
+          sourceWordEn: 'estimate',
+          headlinePt: `${name} é a melhor opção disponível agora. Use em seguida.`,
+          headlineEn: `${name} is the best available AI right now. Use it next.`,
+        };
+      }
+      const soonestReset = validSnaps.find((s) => s.resetCountdown || s.resetDayPt);
+      const resetTxt = soonestReset?.resetCountdown || soonestReset?.resetDayPt || null;
+      return {
+        provider: validSnaps[0].provider,
+        name: '',
+        unavailable: true,
+        weeklyUsedPct: 100,
+        resetLabel: resetTxt,
+        source: 'weekly',
+        isEstimate: false,
+        sourceWordPt: validSnaps[0].sourceWordPt,
+        sourceWordEn: validSnaps[0].sourceWordEn,
+        headlinePt: resetTxt
+          ? `Todas as IAs conectadas atingiram o limite semanal. Use sua GPU local ($0) até a renovação (${resetTxt}).`
+          : 'Todas as IAs conectadas atingiram o limite semanal. Use sua GPU local ($0) até o próximo reset.',
+        headlineEn: resetTxt
+          ? `All connected AIs are at their weekly limit. Use your local GPU ($0) until reset (${resetTxt}).`
+          : 'All connected AIs are at their weekly limit. Use your local GPU ($0) until reset.',
+      };
+    }
+
+    const pool = eligibleSnaps;
     const backendPrio = adaptive?.weekly_coordinator?.priority_provider;
     const prioSnap =
       typeof backendPrio === 'string'
-        ? validSnaps.find(
-            (s) => s.provider === backendPrio && s.origin === 'adaptive' && s.usedPct < 100
+        ? pool.find(
+            (s) => s.provider === backendPrio && s.origin === 'adaptive' && !isProviderQuotaExhausted(s) && s.usedPct < QUOTA_EXHAUSTED_PCT
           )
         : undefined;
     const scoreOf = (s: ResolvedProviderQuota & { usedPct: number; remainingPct: number }) => {
-      if (s.usedPct >= 100) {
-        return -1000 + (s.isEstimate ? 0 : 10);
+      if (isProviderQuotaExhausted(s)) {
+        return -1000;
       }
       const urgency = s.status === 'use_or_lose' && !s.isEstimate ? 200 : 0;
       return s.remainingPct + urgency + (s.isEstimate ? 0 : 35);
     };
     const chosen =
-      prioSnap ?? validSnaps.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
+      prioSnap ?? pool.reduce((a, b) => (scoreOf(a) >= scoreOf(b) ? a : b));
     const name = providerName(chosen.provider);
     const resetTxt = chosen.resetCountdown || chosen.resetDayPt || null;
     const isUseOrLose =
-      chosen.status === 'use_or_lose' && !chosen.isEstimate && chosen.usedPct < 100 && resetTxt;
+      chosen.status === 'use_or_lose' && !chosen.isEstimate && !isProviderQuotaExhausted(chosen) && resetTxt;
     return {
       provider: chosen.provider,
       name,
@@ -397,6 +448,7 @@ export interface NeedCard {
   blocker?: AgoraBlocker;
   targetProvider?: 'claude' | 'codex' | 'gemini';
   sourceProvider?: 'claude' | 'codex' | 'gemini';
+  sourceSessionId?: string;
   detailPaths?: string;
   filesPreview?: string[];
   gitStatusUnavailable?: boolean;
@@ -408,6 +460,66 @@ export interface NeedCard {
  * Builds ranked, plain-language Needs cards with ZERO file paths, ZERO lowercase provider IDs,
  * and ZERO `(s)` pseudo-plurals (Blueprint §3.3 + Critic §2.3).
  */
+/**
+ * Quota-aware target provider picker: ranks connected providers by remaining weekly headroom,
+ * never preferring an exhausted (>= 98% measured/synced) provider when another connected AI has room.
+ */
+export function pickBestAvailableProvider(
+  exclude: 'claude' | 'codex' | 'gemini' | null,
+  setup: SetupStatus | null | undefined,
+  topology: LiveTopologySnapshot | null | undefined,
+  adaptive: AdaptiveDashboard | null | undefined,
+  preferred?: 'claude' | 'codex' | 'gemini' | null
+): {
+  provider: 'claude' | 'codex' | 'gemini' | 'any';
+  isFreshSameProvider: boolean;
+  allExhausted: boolean;
+} {
+  const connected: Array<'claude' | 'codex' | 'gemini'> = (
+    ['claude', 'codex', 'gemini'] as const
+  ).filter((prov) =>
+    !setup
+      ? true
+      : prov === 'claude'
+        ? setup.claude_connected
+        : prov === 'codex'
+          ? setup.codex_connected
+          : setup.gemini_connected
+  );
+  if (connected.length === 0) {
+    return { provider: 'any', isFreshSameProvider: false, allExhausted: false };
+  }
+
+  const scored = connected.map((prov) => {
+    const snap = resolveProviderQuotaSnapshot(prov, adaptive, topology);
+    const exhausted = isProviderQuotaExhausted(snap);
+    const room = snap.usedPct !== null ? Math.max(0, 100 - snap.usedPct) : 50;
+    return { prov, exhausted, room, isPreferred: preferred === prov };
+  });
+
+  const othersAvailable = scored
+    .filter((s) => s.prov !== exclude && !s.exhausted)
+    .sort((a, b) => Number(b.isPreferred) - Number(a.isPreferred) || b.room - a.room);
+  if (othersAvailable.length > 0) {
+    return { provider: othersAvailable[0].prov, isFreshSameProvider: false, allExhausted: false };
+  }
+
+  // If all OTHER connected AIs are exhausted, check whether `exclude` itself still has room (start a fresh session!)
+  if (exclude) {
+    const selfEntry = scored.find((s) => s.prov === exclude && !s.exhausted);
+    if (selfEntry) {
+      return { provider: selfEntry.prov, isFreshSameProvider: true, allExhausted: false };
+    }
+  }
+
+  // UX-C1 P0-02: Every connected provider is exhausted (>= 98%) — NEVER return an exhausted provider!
+  return {
+    provider: 'any',
+    isFreshSameProvider: false,
+    allExhausted: true,
+  };
+}
+
 export function buildNeeds(
   agora: AgoraSnapshot | null | undefined,
   topology: LiveTopologySnapshot | null | undefined,
@@ -415,8 +527,17 @@ export function buildNeeds(
   locale: Locale,
   adaptive?: AdaptiveDashboard | null,
   setup?: SetupStatus | null
-): { all: NeedCard[]; top: NeedCard[]; overflowCount: number; urgentCount: number } {
-  if (!agora) return { all: [], top: [], overflowCount: 0, urgentCount: 0 };
+): {
+  all: NeedCard[];
+  urgent: NeedCard[];
+  suggestions: NeedCard[];
+  top: NeedCard[];
+  overflowCount: number;
+  urgentCount: number;
+} {
+  if (!agora) {
+    return { all: [], urgent: [], suggestions: [], top: [], overflowCount: 0, urgentCount: 0 };
+  }
   const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
   const byKey = new Map<string, ProjectPulse>();
   const byName = new Map<string, ProjectPulse>();
@@ -433,16 +554,35 @@ export function buildNeeds(
   for (const b of agora.blockers) {
     const p = findProj(b);
     const pKey = p?.project_key ?? b.project_key ?? null;
-    const pName = p?.project ?? b.project;
+    const rawProjName = p?.project ?? b.project;
+    const pName = rawProjName === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : rawProjName;
 
     if (b.kind === 'needs_you') {
       const waitLane = p?.provider_lanes?.find(
         (l) => l.provider !== 'local' && l.state === 'attention' && l.status_pt.startsWith('Aguardando')
       );
-      const aiLabel = waitLane ? providerName(waitLane.provider, locale) : t('Uma IA', 'An AI');
+      const waitSession = p?.sessions.find((s) => s.state === 'needs_attention') ?? p?.sessions[0];
+      const aiLabel = waitLane
+        ? providerName(waitLane.provider, locale)
+        : waitSession
+          ? providerName(waitSession.provider, locale)
+          : t('Uma IA', 'An AI');
       const id = `needs_you:${pKey || pName}`;
       if (seen.has(id)) continue;
       seen.add(id);
+      // P1-06: Only claim "waiting for your reply" when the blocker detail explicitly describes a pending answer/prompt
+      // and NOT an obese/heavy-context session that merely shares the backend's attention bucket!
+      const rawDetail = `${b.detail_pt || ''} ${b.detail_en || ''}`.trim();
+      const isHeavyContextReason =
+        Boolean(waitSession?.obese) ||
+        /obesa|longa|contexto|tokens|heavy|bloat|stuck|erro|error|loop/i.test(
+          `${rawDetail} ${waitSession?.state_reason || ''}`
+        );
+      const isReplyWait =
+        !isHeavyContextReason &&
+        /pergunta|question|esperando sua resposta|waiting for your (?:reply|answer|input)|aguardando sua resposta/i.test(
+          rawDetail
+        );
       cards.push({
         id,
         rank: 1,
@@ -450,11 +590,16 @@ export function buildNeeds(
         urgent: true,
         projectKey: pKey,
         kicker: pName,
-        title: t(
-          `${aiLabel} está esperando sua resposta em ${pName}.`,
-          `${aiLabel} is waiting for your answer in ${pName}.`
-        ),
-        actionLabel: t('Ver a pergunta', 'See the question'),
+        title: isReplyWait
+          ? t(
+              `${aiLabel} está esperando sua resposta em ${pName}.`,
+              `${aiLabel} is waiting for your reply in ${pName}.`
+            )
+          : t(
+              `${aiLabel} precisa de atenção em ${pName}.`,
+              `${aiLabel} needs your attention in ${pName}.`
+            ),
+        actionLabel: t('Ver sessão', 'Inspect session'),
         actionKind: 'summary',
         project: p,
         blocker: b,
@@ -596,7 +741,49 @@ export function buildNeeds(
         seen.add(id);
         const resetTxt = snap.resetCountdown || snap.resetDayPt || t('esta semana', 'this week');
         const srcWord = locale === 'en' ? snap.sourceWordEn : snap.sourceWordPt;
-        const matchedProj = pn.current_project ? byName.get(pn.current_project.toLowerCase()) : undefined;
+        // P1-07: Match exact topology session ID or canonical repo_path BEFORE falling back to display name.
+        // Preserve POSIX case sensitivity (only fold Windows paths) and NEVER cross-bind ambiguous duplicate display names!
+        const leadTopoSess = pn.sessions?.[0];
+        const normRepo = (r: string | null | undefined) => {
+          const rawPath = (r || '').trim();
+          if (!rawPath) return '';
+          // Only fold drive-letter (`C:\` / `C:/`), UNC (`\\server\share`), or Win32 extended (`//?/`) paths.
+          // POSIX paths preserve exact case AND literal backslashes (e.g. `/srv/Alpha\Repo` !== `/srv/alpha/repo`).
+          const isWindowsPath =
+            /^[A-Za-z]:[\\/]/.test(rawPath) ||
+            /^\\\\/.test(rawPath) ||
+            /^\/\/\?\//.test(rawPath);
+          if (isWindowsPath) {
+            return rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+          }
+          return rawPath.replace(/\/+$/, '');
+        };
+        const leadRepo = normRepo(leadTopoSess?.repo_path);
+        const targetName = (pn.current_project || '').toLowerCase();
+        const nameMatches = targetName
+          ? agora.projects.filter((p) => p.project.toLowerCase() === targetName)
+          : [];
+        const uniqueByName = nameMatches.length === 1 ? nameMatches[0] : undefined;
+        const matchedProj =
+          (leadTopoSess?.id
+            ? agora.projects.find((p) => p.sessions.some((s) => s.id === leadTopoSess.id))
+            : undefined) ??
+          (leadRepo
+            ? agora.projects.find((p) => normRepo(p.repo_path) === leadRepo)
+            : undefined) ??
+          uniqueByName;
+        const matchedProvSessions = (matchedProj?.sessions ?? []).filter(
+          (s) => normalizeProviderId(s.provider) === pn.provider
+        );
+        const exactTopoMatch = leadTopoSess?.id
+          ? matchedProvSessions.find((s) => s.id === leadTopoSess.id)
+          : undefined;
+        const matchedProvHeaviest =
+          exactTopoMatch ??
+          matchedProvSessions.reduce<typeof matchedProvSessions[number] | undefined>(
+            (best, cur) => (!best || (cur.billable_tokens ?? 0) > (best.billable_tokens ?? 0) ? cur : best),
+            undefined
+          );
         cards.push({
           id,
           rank: 4,
@@ -613,65 +800,80 @@ export function buildNeeds(
           project: matchedProj,
           sourceProvider: pn.provider,
           targetProvider: nextRec.provider,
+          sourceSessionId: matchedProvHeaviest?.id ?? leadTopoSess?.id,
         });
       }
     }
   }
 
-  // Rank 5: Long conversation (obese session or >= 200k tokens)
+  // Rank 5: Long conversation (obese session or >= 200k tokens) — quota-aware AND bound to the actual heaviest session!
   if (!nextRec.unavailable) {
-    const connectedList: Array<'claude' | 'codex' | 'gemini'> = (
-      ['claude', 'codex', 'gemini'] as const
-    ).filter((prov) =>
-      !setup
-        ? true
-        : prov === 'claude'
-          ? setup.claude_connected
-          : prov === 'codex'
-            ? setup.codex_connected
-            : setup.gemini_connected
-    );
     for (const p of agora.projects) {
       if (p.has_obese_session || (p.peak_session_tokens ?? 0) >= 200_000) {
         const id = `long:${p.project_key ?? p.project}`;
         if (seen.has(id)) continue;
         seen.add(id);
-        const lane = p.provider_lanes?.find((l) => l.provider !== 'local' && l.session_count > 0);
-        const aiLabel = providerName(lane?.provider ?? 'claude', locale);
-        const rawSrc = normalizeProviderId(lane?.provider ?? 'claude');
+        // P1-07: Derive source provider & session ID from the ACTUAL heaviest/obese session!
+        const nonLocalSessions = (p.sessions ?? []).filter((s) => normalizeProviderId(s.provider) !== 'local');
+        const heaviest = nonLocalSessions.reduce<typeof nonLocalSessions[number] | undefined>(
+          (best, cur) => {
+            if (!best) return cur;
+            if (Boolean(cur.obese) !== Boolean(best.obese)) return cur.obese ? cur : best;
+            return (cur.billable_tokens ?? 0) > (best.billable_tokens ?? 0) ? cur : best;
+          },
+          undefined
+        );
+        const fallbackLane = p.provider_lanes?.find((l) => l.provider !== 'local' && l.session_count > 0);
+        const rawSrc = normalizeProviderId(heaviest?.provider ?? fallbackLane?.provider ?? 'claude');
         const srcProv: 'claude' | 'codex' | 'gemini' = rawSrc === 'local' ? 'claude' : rawSrc;
-        // M13-10: Never advertise a disconnected provider as handoff target!
-        const targetProv: 'claude' | 'codex' | 'gemini' =
-          nextRec.provider !== srcProv && connectedList.includes(nextRec.provider)
-            ? nextRec.provider
-            : connectedList.find((c) => c !== srcProv) ?? connectedList[0] ?? nextRec.provider;
+        const aiLabel = providerName(srcProv, locale);
+        const pDisplay = p.project === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : p.project;
+        const pick = pickBestAvailableProvider(srcProv, setup, topology, adaptive, nextRec.provider);
+        // Never advertise an exhausted provider when all providers are exhausted
+        if (pick.allExhausted || pick.provider === 'any') continue;
+        const targetProv: 'claude' | 'codex' | 'gemini' = pick.provider;
+        const actionLabel = pick.isFreshSameProvider
+          ? t(
+              `Nova sessão em ${providerName(targetProv, locale)}…`,
+              `Start fresh on ${providerName(targetProv, locale)}…`
+            )
+          : t(
+              `Passar para ${providerName(targetProv, locale)}…`,
+              `Hand off to ${providerName(targetProv, locale)}…`
+            );
         cards.push({
           id,
           rank: 5,
           tone: 'plain',
           urgent: false,
           projectKey: p.project_key ?? null,
-          kicker: p.project,
+          kicker: pDisplay,
           title: t(
-            `A conversa de ${aiLabel} em ${p.project} está ficando longa.`,
-            `${aiLabel}'s conversation in ${p.project} is getting long.`
+            `A conversa de ${aiLabel} em ${pDisplay} está ficando longa.`,
+            `${aiLabel}'s conversation in ${pDisplay} is getting long.`
           ),
-          actionLabel: t(`Passar para ${providerName(targetProv, locale)}…`, `Hand off to ${providerName(targetProv, locale)}…`),
+          actionLabel,
           actionKind: 'handoff',
           project: p,
           sourceProvider: srcProv,
           targetProvider: targetProv,
+          sourceSessionId: heaviest?.id,
         });
       }
     }
   }
 
   cards.sort((a, b) => a.rank - b.rank || a.kicker.localeCompare(b.kicker));
-  const urgentCount = cards.filter((c) => c.urgent).length;
+  const urgent = cards.filter((c) => c.urgent);
+  const suggestions = cards.filter((c) => !c.urgent);
+  const urgentCount = urgent.length;
+  const top = urgent.length > 0 ? urgent.slice(0, 3) : [];
   return {
     all: cards,
-    top: cards.slice(0, 3),
-    overflowCount: Math.max(0, cards.length - 3),
+    urgent,
+    suggestions,
+    top,
+    overflowCount: Math.max(0, urgent.length - top.length) + suggestions.length,
     urgentCount,
   };
 }
@@ -693,8 +895,16 @@ export function laneView(
     return { tone: 'need', label: t('Revisão pronta', 'Review ready') };
   }
   if (lane.state === 'attention') {
-    if (lane.status_pt.startsWith('Aguardando')) {
+    const provSessions = (p.sessions ?? []).filter((s) => normalizeProviderId(s.provider) === lane.provider);
+    const hasHeavyOnly =
+      provSessions.length > 0 &&
+      provSessions.some((s) => s.state === 'needs_attention') &&
+      provSessions.filter((s) => s.state === 'needs_attention').every((s) => Boolean(s.obese));
+    if (lane.status_pt.startsWith('Aguardando') && !hasHeavyOnly) {
       return { tone: 'need', label: t('Esperando você', 'Waiting on you') };
+    }
+    if (lane.status_pt.startsWith('Atenção') || hasHeavyOnly) {
+      return { tone: 'need', label: t('Atenção', 'Needs attention') };
     }
     const aisHere = (p.provider_lanes ?? []).filter(
       (l) => l.provider !== 'local' && l.state !== 'none' && l.state !== 'review'
@@ -915,6 +1125,8 @@ export interface RunVerdictInfo {
   tone: 'ok' | 'live' | 'need' | 'fail' | 'quiet';
   action: 'apply' | 'send' | 'none';
   actionTarget: string;
+  actionTargetId: 'claude' | 'codex' | 'gemini' | null;
+  sendDisabledReason: string | null;
   strength: VerifyStrengthKind;
 }
 
@@ -935,10 +1147,49 @@ function mapKnownReason(raw: string | null | undefined, locale: Locale): string 
  * Shared verdict selector for BOTH Runs list AND Run Drawer (Blueprint §4.3 + Critic §2.2 + Codex M11-05).
  * Green tone ONLY when Tests or Build passed; in-place runs never show fingerprint language.
  */
-export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
+export function runVerdict(
+  wo: WorkOrder,
+  locale: Locale,
+  quotaCtx?: {
+    topology?: LiveTopologySnapshot | null;
+    adaptive?: AdaptiveDashboard | null;
+    setup?: SetupStatus | null;
+  }
+): RunVerdictInfo {
   const t = (pt: string, en: string) => (locale === 'en' ? en : pt);
   const strength = verifyStrength(wo.verify_cmd);
-  const sendTarget = providerName(wo.escalate_to || wo.requested_by || 'codex', locale);
+  const rawTarget = normalizeProviderId(wo.escalate_to || wo.requested_by || 'codex');
+  const preferredTarget: 'claude' | 'codex' | 'gemini' = rawTarget === 'local' ? 'codex' : rawTarget;
+  let targetId: 'claude' | 'codex' | 'gemini' | null = preferredTarget;
+  let sendDisabledReason: string | null = null;
+  if (quotaCtx?.setup || quotaCtx?.topology || quotaCtx?.adaptive) {
+    const isConnected = (p: 'claude' | 'codex' | 'gemini') =>
+      !quotaCtx.setup
+        ? true
+        : p === 'claude'
+          ? quotaCtx.setup.claude_connected
+          : p === 'codex'
+            ? quotaCtx.setup.codex_connected
+            : quotaCtx.setup.gemini_connected;
+    const prefSnap = resolveProviderQuotaSnapshot(preferredTarget, quotaCtx.adaptive, quotaCtx.topology);
+    const prefEligible = isConnected(preferredTarget) && !isProviderQuotaExhausted(prefSnap);
+    if (!prefEligible) {
+      const pick = pickBestAvailableProvider(null, quotaCtx.setup, quotaCtx.topology, quotaCtx.adaptive, preferredTarget);
+      if (pick.provider !== 'any' && !pick.allExhausted) {
+        targetId = pick.provider;
+      } else {
+        targetId = null;
+        sendDisabledReason = pick.allExhausted
+          ? t(
+              'Todas as IAs conectadas atingiram o limite semanal.',
+              'All connected AIs are at their weekly limit.'
+            )
+          : t('Nenhuma IA conectada para receber este envio.', 'No connected AI available to send this run.');
+      }
+    }
+  }
+  const sendTarget = targetId ? providerName(targetId, locale) : '';
+  const sendAction: 'send' | 'none' = targetId ? 'send' : 'none';
   const mappedSub = mapKnownReason(wo.error, locale);
 
   if (wo.status === 'queued') {
@@ -949,6 +1200,8 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
       tone: 'quiet',
       action: 'none',
       actionTarget: sendTarget,
+      actionTargetId: targetId,
+      sendDisabledReason,
       strength,
     };
   }
@@ -963,6 +1216,8 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
       tone: 'live',
       action: 'none',
       actionTarget: sendTarget,
+      actionTargetId: targetId,
+      sendDisabledReason,
       strength,
     };
   }
@@ -974,6 +1229,8 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
       tone: 'ok',
       action: 'none',
       actionTarget: sendTarget,
+      actionTargetId: targetId,
+      sendDisabledReason,
       strength,
     };
   }
@@ -984,8 +1241,10 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
         listLabel: t('Conferência falhou', 'Check failed'),
         sub: mappedSub,
         tone: 'fail',
-        action: 'send',
+        action: sendAction,
         actionTarget: sendTarget,
+        actionTargetId: targetId,
+        sendDisabledReason,
         strength,
       };
     }
@@ -995,8 +1254,10 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
         listLabel: t('Sem conferência', 'Unverified'),
         sub: mappedSub,
         tone: 'need',
-        action: 'send',
+        action: sendAction,
         actionTarget: sendTarget,
+        actionTargetId: targetId,
+        sendDisabledReason,
         strength,
       };
     }
@@ -1022,6 +1283,8 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
         tone: strongOk ? 'ok' : 'quiet',
         action: 'none',
         actionTarget: sendTarget,
+        actionTargetId: targetId,
+        sendDisabledReason,
         strength,
       };
     }
@@ -1041,6 +1304,8 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
         tone: strongOk ? 'ok' : 'need',
         action: 'apply',
         actionTarget: sendTarget,
+        actionTargetId: targetId,
+        sendDisabledReason,
         strength,
       };
     }
@@ -1053,8 +1318,10 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
       listLabel: t('Rever antes de aplicar', 'Recheck before apply'),
       sub: null,
       tone: 'need',
-      action: 'send',
+      action: sendAction,
       actionTarget: sendTarget,
+      actionTargetId: targetId,
+      sendDisabledReason,
       strength,
     };
   }
@@ -1064,8 +1331,10 @@ export function runVerdict(wo: WorkOrder, locale: Locale): RunVerdictInfo {
     listLabel: t('Não terminou', 'Did not finish'),
     sub: mappedSub,
     tone: 'fail',
-    action: 'send',
+    action: sendAction,
     actionTarget: sendTarget,
+    actionTargetId: targetId,
+    sendDisabledReason,
     strength,
   };
 }
@@ -3334,4 +3603,220 @@ export function reconcilePendingUninstallAfterCatalogRefresh(
     (m) => Boolean(m.already_installed) && matchesPendingUninstallConfirmation(pending, m)
   );
   return stillPresent ? pending : null;
+}
+
+/**
+ * P1-05: Translate backend PT adaptive / resource-envelope / subscription-portfolio copy cleanly to EN.
+ * Uses callback replacers for monetary templates so `$` + capture group never collides with JS `$$` escaping.
+ */
+export function translateAdaptiveText(raw: string | null | undefined, isEn: boolean): string {
+  if (!raw) return '';
+  const cleaned = raw.replace(/\+-(\d+)/g, '-$1');
+  if (!isEn) return cleaned;
+  // Run full-sentence backend templates FIRST so small token rules never fragment them!
+  return cleaned
+    .replace(
+      /Envelope de recursos ativo protegeu seu PC:\s*(.+?)\.\s*Escalada de complexidade pausada automaticamente até liberar folga\.?/gi,
+      'Active host resource envelope protected your PC: $1. Complexity scaling paused automatically until headroom recovers.'
+    )
+    .replace(/Escalada pausada\s*—\s*/gi, 'Scaling paused — ')
+    .replace(/Dentro do envelope\s*\(/gi, 'Within resource budget (')
+    .replace(/([\d.,]+)\s*GB RAM livre/gi, '$1 GB free RAM')
+    .replace(
+      /RAM livre \(([^)]+)\) abaixo do piso \(([^)]+)\)/gi,
+      'Free RAM ($1) below floor ($2)'
+    )
+    .replace(
+      /RAM livre abaixo do piso \(([^)]+)\)/gi,
+      'Free RAM below floor ($1)'
+    )
+    .replace(
+      /GPU ocupada externamente em (\d+%)\s*\(teto (\d+%)\)/gi,
+      'GPU busy externally at $1 (cap $2)'
+    )
+    .replace(
+      /VRAM (?:ocupada )?em (\d+%)\s*\(teto (\d+%)\)/gi,
+      'VRAM at $1 (cap $2)'
+    )
+    .replace(
+      /CPU (?:ocupada )?em (\d+%)\s*\(teto (\d+%)\)/gi,
+      'CPU at $1 (cap $2)'
+    )
+    .replace(
+      /Cobre (\d+%) do seu volume real \(com GPU local \+ relay\) e economiza US\$\s*([\d.,]+)\/mês \(US\$\s*([\d.,]+)\/ano\) frente ao plano atual\.?/gi,
+      (_, pct, mo, yr) =>
+        `Covers ${pct} of your actual volume (with local GPU + relay) and saves $${mo}/mo ($${yr}/yr) vs. your current plan.`
+    )
+    .replace(
+      /Trio escalonado \((\d+) resets\/sem\):\s*cobre (\d+%) do uso com força máxima por dólar \(([^)]+)\)\.?/gi,
+      'Staggered trio ($1 resets/wk): covers $2 of usage with maximum value per dollar ($3).'
+    )
+    .replace(
+      /Cobertura total \((\d+%)\) para picos pesados paralelos nos 3 provedores \(([^)]+)\)\.?/gi,
+      'Full coverage ($1) for heavy parallel peaks across all 3 providers ($2).'
+    )
+    .replace(
+      /Cobre (\d+%) da demanda real atual \(([^)]+)\)\s*—\s*ideal se intensificar offload na GPU local\.?/gi,
+      'Covers $1 of current real demand ($2) — ideal if you increase local GPU offload.'
+    )
+    .replace(
+      /Seu volume real \(US\$\s*([\d.,]+)\/30d em API\) justifica planos altos\s*—\s*mesmo assim, o slider abaixo mostra o combo ótimo para qualquer teto mensal entre US\$ 20 e US\$ 600\.?/gi,
+      (_, vol) =>
+        `Your actual volume ($${vol}/30d in API equivalent) justifies higher tiers — use the slider below to find the optimal bundle for any monthly cap between $20 and $600.`
+    )
+    .replace(
+      /Janela Use-ou-Perca:\s*(.+?) reseta em ([^(]+)\(([^)]+)\) com (\d+%) livre\s*—\s*concentre o trabalho pesado nele antes de virar!?/gi,
+      'Use-or-Lose window: $1 resets in $2($3) with $4 free — focus heavy work there before reset!'
+    )
+    .replace(
+      /Semana equilibrada nos (\d+) provedores \((\d+) dias de reset escalonados\)\s*·\s*Maior folga agora:\s*(.+?)\s*\((\d+%) livre\)\.?/gi,
+      'Balanced week across $1 providers ($2 staggered reset days) · Most headroom now: $3 ($4 free).'
+    )
+    .replace(
+      /Estimativa local \(([^)]+)\)\s*—\s*clique em Sincronizar para informar a % real do seu painel e calibrar este plano\.?/gi,
+      'Local estimate ($1) — click Sync to enter your real plan % and calibrate.'
+    )
+    .replace(
+      /Sonda manual em (L\d+) iniciada\s*—\s*próxima tarefa do ([^p]+?) pode testar esse degrau\.?/gi,
+      'Manual probe at $1 started — the next $2 task can test this level.'
+    )
+    .replace(
+      /GPU livre há (\S+) com IA ativa\s*—\s*sonda automática (L\d+) aberta para retomar offload\.?/gi,
+      'GPU idle for $1 with an active AI — automatic $2 probe opened to resume offload.'
+    )
+    .replace(
+      /Sua GPU local ficou livre (\d+%) do tempo enquanto (\d+) IA\(s\) trabalhava\(m\) em paralelo\s*—\s*o Auto-Dialer está liberando sondas graduais \(\+1 degrau\) dentro do seu teto\.?/gi,
+      'Your local GPU stayed idle $1 of the time while $2 AI(s) were working in parallel — Auto-Dialer is releasing gradual probes (+1 level) within your cap.'
+    )
+    .replace(
+      /Melhor ponto econômico comprovado até agora:\s*(.+?) em (L\d+) \(\+US\$\s*([\d.,]+) líquidos\/task · (\d+%) 1ª passagem em (\d+) jobs\)\.?/gi,
+      (_, label, lvl, net, fp, jobs) =>
+        `Best proven economic sweet spot so far: ${label} at ${lvl} (+$${net} net/task · ${fp} 1st-pass across ${jobs} jobs).`
+    )
+    .replace(
+      /Fronteira atingida em (.+?):\s*custo de revisão\/falhas superou a economia \(ROI US\$\s*([-\d.,]+)\/task\)\s*—\s*mantenha este par um degrau abaixo\.?/gi,
+      (_, pair, roi) =>
+        `Frontier reached at ${pair}: review/failure cost exceeded savings (ROI $${roi}/task) — keep this pair one level lower.`
+    )
+    .replace(
+      /Detector automático de retrabalho interceptou (\d+) correção\(ões\) direta\(s\) pós-worker e descontou o custo real de revisão do ROI líquido\.?/gi,
+      'Automatic rework detector caught $1 direct post-worker fix(es) and deducted actual review cost from net ROI.'
+    )
+    .replace(
+      /(\d+) provedor\(es\) com sonda de complexidade aberta\s*—\s*próximos jobs calibrarão automaticamente a fronteira real\.?/gi,
+      '$1 provider(s) with an active complexity probe — upcoming jobs will calibrate the real frontier automatically.'
+    )
+    .replace(
+      /Conforme Claude, Codex e Antigravity delegam tarefas locais, o Equinox traça a curva real Complexidade × ROI Líquido e calibra cada provedor individualmente\.?/gi,
+      'As Claude, Codex, and Antigravity offload local tasks, Equinox plots the real Complexity × Net ROI curve and calibrates each provider individually.'
+    )
+    // Token & phrase rules (run AFTER full-sentence templates!)
+    .replace(/Telemetria real/gi, 'Live telemetry')
+    .replace(/Calibrado/gi, 'Calibrated')
+    .replace(/Estimado/gi, 'Estimated')
+    .replace(/Reportado MCP/gi, 'MCP reported')
+    .replace(/Cota crítica/gi, 'Critical quota')
+    .replace(/Poupe cota/gi, 'Save quota')
+    .replace(/Ritmo ok/gi, 'On track')
+    .replace(/No ritmo/gi, 'On pace')
+    .replace(/Use ou perca/gi, 'Use or lose')
+    .replace(/Folga semanal/gi, 'Weekly surplus')
+    .replace(/Consumo alinhado ao calendário/gi, 'Usage aligned with weekly schedule')
+    .replace(/(\d+%)\s+usado\s*·\s*(\d+%)\s+da semana/gi, '$1 used · $2 of week')
+    .replace(/da semana/gi, 'of week')
+    .replace(/\busado\b/gi, 'used')
+    .replace(/Seu combo atual já está no ponto ótimo/gi, 'Your current bundle is already optimal')
+    .replace(/economia potencial de/gi, 'potential savings of')
+    .replace(/economizando/gi, 'saving')
+    .replace(/absorvidos pela GPU local, o combo ótimo sai por/gi, 'absorbed by local GPU, the optimal bundle is')
+    .replace(/o combo ótimo sai por/gi, 'the optimal bundle is')
+    .replace(/absorvidos pela GPU local/gi, 'absorbed by local GPU')
+    .replace(/cobre\s+(\d+%)\s+da demanda real atual/gi, 'covers $1 of current real demand')
+    .replace(/cobre\s+(\d+%)\s+da demanda e poupa/gi, 'covers $1 of demand and saves')
+    .replace(/cobre\s+(\d+%)\s+da demanda/gi, 'covers $1 of demand')
+    .replace(/\breal atual\b/gi, 'current actual')
+    .replace(/e poupa/gi, 'and saves')
+    .replace(/ideal se intensificar offload na GPU local/gi, 'ideal if you increase local GPU offload')
+    .replace(/GPU (?:livre|free) em (\d+%)/gi, 'GPU idle $1')
+    .replace(/do tempo com/gi, 'of the time with')
+    .replace(/do tempo/gi, 'of the time')
+    .replace(/US\$\s*/g, '$')
+    .replace(/Abaixo do teto/gi, 'Under budget')
+    .replace(/Dentro do teto/gi, 'Within budget')
+    .replace(/Acima do teto/gi, 'Above cap')
+    .replace(/Manteve nível/gi, 'Kept level')
+    .replace(/Subiu para/gi, 'Stepped up to')
+    .replace(/Recuou para/gi, 'Stepped down to')
+    .replace(/Estabilizou em/gi, 'Stabilized at')
+    .replace(/sem retrabalho/gi, 'with zero rework')
+    .replace(/retrabalho detectado/gi, 'rework detected')
+    .replace(/próxima tarefa/gi, 'next task')
+    .replace(/retomar offload/gi, 'resume offload')
+    .replace(/esse degrau/gi, 'this level')
+    .replace(/\bdegrau\b/gi, 'level')
+    .replace(/\bcom (\d+%)\s+de acerto/gi, 'with $1 accuracy')
+    .replace(/por tarefa/gi, 'per task')
+    .replace(/Recomendado/gi, 'Recommended')
+    .replace(/Mais enxuto/gi, 'Leanest')
+    .replace(/Máx\. por dólar/gi, 'Max per dollar')
+    .replace(/Estratégia/gi, 'Strategy')
+    .replace(/Priorize/gi, 'Prioritize')
+    .replace(/Poupe/gi, 'Save')
+    .replace(/com GPU local \+ passagem de bastão/gi, 'with local GPU + handoffs')
+    .replace(/livre, reset em/gi, 'free, resets in')
+    .replace(/Limite semanal próximo/gi, 'Approaching weekly limit')
+    .replace(/faltando ([^p]+) p\/ reset/gi, 'with $1 until reset')
+    .replace(/delegue à GPU local ou passe bastão para/gi, 'offload to local GPU or hand off to')
+    .replace(/Queimando ([+-]?\d+) pts acima do ritmo da semana/gi, 'Burning $1 pts above weekly pace')
+    .replace(/Ritmo em ([+-]?\d+) pts acima do esperado na semana/gi, 'Pacing $1 pts above weekly target')
+    .replace(/Ritmo em (\d+) pts abaixo do esperado na semana/gi, 'Pacing $1 pts below weekly target')
+    .replace(/sub[a-z]* offload local e desvie tarefas pesadas para/gi, 'increase local offload and route heavy tasks to')
+    .replace(/Reseta em/gi, 'Resets in')
+    .replace(/com (\d+%) da cota semanal livre — PRIORIZE agora para não desperdiçar cota paga!/gi, 'with $1 weekly quota free — PRIORITIZE now to avoid unused quota!')
+    .replace(/\bSeg\b/g, 'Mon')
+    .replace(/\bTer\b/g, 'Tue')
+    .replace(/\bQua\b/g, 'Wed')
+    .replace(/\bQui\b/g, 'Thu')
+    .replace(/\bSex\b/g, 'Fri')
+    .replace(/\bSáb\b/g, 'Sat')
+    .replace(/\bDom\b/g, 'Sun')
+    .replace(/livre/gi, 'free')
+    .replace(/\/mês/gi, '/mo')
+    .replace(/\/ano/gi, '/yr')
+    .replace(/Escalada pausada — GPU ocupada externamente em/gi, 'Scaling paused — GPU externally busy at')
+    .replace(/Envelope pausou/gi, 'Envelope paused')
+    .replace(/\(teto /gi, '(cap ')
+    .replace(/pronto para calibrar com uso real/gi, 'ready to calibrate with live usage')
+    .replace(/custo de revisão\/falhas reduziu ROI líquido/gi, 'review/failure cost reduced net ROI')
+    .replace(/ótimo destino para receber tarefas de outros provedores quentes/gi, 'ideal target for overflow tasks from busy providers')
+    .replace(/Com seu volume real de/gi, 'With your real volume of')
+    .replace(/da demanda real atual/gi, 'of current real demand')
+    .replace(/Cobre /g, 'Covers ')
+    .replace(/ajustado/gi, 'adjusted')
+    .replace(/Com folga/gi, 'Healthy headroom')
+    .replace(/Dentro do limite/gi, 'Within budget')
+    .replace(/de folga na semana/gi, 'weekly headroom')
+    .replace(/folga na semana/gi, 'weekly headroom')
+    .replace(/de folga/gi, 'headroom')
+    .replace(/GPU livre em/gi, 'GPU idle')
+    .replace(/Pronto p\/ calibrar/gi, 'Ready to calibrate')
+    .replace(/Enxuto Inteligente/gi, 'Smart Lean')
+    .replace(/Máximo por Dólar/gi, 'Max per Dollar')
+    .replace(/Melhor Custo-Benefício/gi, 'Best Value')
+    .replace(/Codex Grátis/gi, 'Free Codex')
+    .replace(/cobertura/gi, 'coverage')
+    .replace(/Micro-cirúrgico/gi, 'Micro-surgical')
+    .replace(/Padrão Seguro/gi, 'Safe Default')
+    .replace(/arquivos/gi, 'files')
+    .replace(/arquivo/gi, 'file')
+    .replace(/Recuou /g, 'Stepped down ')
+    .replace(/Subiu /g, 'Stepped up ')
+    .replace(/IA\(s\) ativa\(s\)/gi, 'active AI(s)')
+    .replace(/espaço pronto para absorver mais complexidade/gi, 'ready to absorb higher complexity')
+    .replace(/folga/gi, 'headroom')
+    .replace(/Envelope dentro do teto/gi, 'Within resource budget')
+    .replace(/Ponto ótimo/gi, 'Sweet spot')
+    .replace(/Sondando/gi, 'Probing')
+    .replace(/Estável/gi, 'Stable')
+    .replace(/Trabalhando/gi, 'Working');
 }

@@ -2299,4 +2299,355 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   );
 }
 
+// 22. UX Kaizen Cycle 1: Quota-aware provider picker, buildNeeds urgent vs suggestions, runVerdict escalation & boundaries
+{
+  const { pickBestAvailableProvider, buildNeeds, runVerdict, nextAi, savedUsd, isProviderQuotaExhausted } = selectors;
+  const setupAll = { claude_connected: true, codex_connected: true, gemini_connected: true };
+  const topoClaudeOut = {
+    providers: [
+      { provider: 'claude', active_count: 0, weekly_used_pct: 100, weekly_data_source: 'user_calibrated', reset_day_label_pt: 'Sex' },
+      { provider: 'codex', active_count: 1, weekly_used_pct: 48, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter' },
+      { provider: 'gemini', active_count: 0, weekly_used_pct: 98, weekly_data_source: 'user_calibrated', reset_day_label_pt: 'Sex' },
+    ],
+  };
+
+  // Exact 98% / 99% boundary enforcement
+  assert.equal(isProviderQuotaExhausted({ isEstimate: false, usedPct: 97 }), false);
+  assert.equal(isProviderQuotaExhausted({ isEstimate: false, usedPct: 98 }), true);
+  assert.equal(isProviderQuotaExhausted({ isEstimate: false, usedPct: 99 }), true);
+  assert.equal(isProviderQuotaExhausted({ isEstimate: true, usedPct: 100 }), false);
+
+  // Never suggest Claude (100%) or Gemini (98%) when Codex (48%) is excluded — pick fresh Codex session instead!
+  const pickWhenCodexLong = pickBestAvailableProvider('codex', setupAll, topoClaudeOut, null, 'codex');
+  assert.equal(pickWhenCodexLong.provider, 'codex');
+  assert.equal(pickWhenCodexLong.isFreshSameProvider, true);
+  assert.equal(pickWhenCodexLong.allExhausted, false);
+
+  // When Claude is excluded, pick Codex (52% room) over Antigravity (98% exhausted)
+  const pickWhenClaudeLong = pickBestAvailableProvider('claude', setupAll, topoClaudeOut, null, 'codex');
+  assert.equal(pickWhenClaudeLong.provider, 'codex');
+  assert.equal(pickWhenClaudeLong.isFreshSameProvider, false);
+
+  // Disconnected provider with free quota MUST NOT be selected over connected provider
+  const setupNoGemini = { claude_connected: true, codex_connected: true, gemini_connected: false };
+  const topoGeminiFree = {
+    providers: [
+      { provider: 'claude', active_count: 0, weekly_used_pct: 100, weekly_data_source: 'user_calibrated' },
+      { provider: 'codex', active_count: 0, weekly_used_pct: 60, weekly_data_source: 'live_telemetry' },
+      { provider: 'gemini', active_count: 0, weekly_used_pct: 5, weekly_data_source: 'live_telemetry' },
+    ],
+  };
+  const pickConnOnly = pickBestAvailableProvider('claude', setupNoGemini, topoGeminiFree, null, 'gemini');
+  assert.equal(pickConnOnly.provider, 'codex', 'P1-01: Disconnected Antigravity MUST NOT be chosen over connected Codex!');
+
+  // ALL connected providers exhausted (>= 98%) -> nextAi unavailable, picker returns 'any' + allExhausted, runVerdict disables Send!
+  const topoAllOut = {
+    providers: [
+      { provider: 'claude', active_count: 0, weekly_used_pct: 100, weekly_data_source: 'user_calibrated', reset_day_label_pt: 'Sex' },
+      { provider: 'codex', active_count: 0, weekly_used_pct: 99, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter' },
+      { provider: 'gemini', active_count: 0, weekly_used_pct: 98, weekly_data_source: 'user_calibrated', reset_day_label_pt: 'Sex' },
+    ],
+  };
+  const nextAllOut = nextAi(topoAllOut, setupAll, null, null);
+  assert.equal(nextAllOut.unavailable, true, 'P0-02: nextAi MUST be unavailable when all connected providers are >= 98%!');
+  const pickAllOut = pickBestAvailableProvider('claude', setupAll, topoAllOut, null, 'codex');
+  assert.equal(pickAllOut.allExhausted, true);
+  assert.equal(pickAllOut.provider, 'any', 'P0-02: Picker MUST NEVER return an exhausted provider when all are exhausted!');
+
+  const failedClaudeWo = {
+    id: 'wo_1',
+    status: 'failed',
+    assigned_engine: 'local',
+    requested_by: 'claude',
+    escalate_to: 'claude',
+    verify_cmd: 'npm test',
+    verify_passed: false,
+    use_worktree: true,
+    error: 'Timeout',
+  };
+  const vAllOut = runVerdict(failedClaudeWo, 'en', { topology: topoAllOut, setup: setupAll });
+  assert.equal(vAllOut.action, 'none', 'P0-02: runVerdict MUST NOT offer Send when all connected providers are exhausted!');
+  assert.equal(vAllOut.actionTargetId, null);
+  assert.ok(vAllOut.sendDisabledReason);
+
+  // P1-07: Multi-session project attributes long-conversation card to the ACTUAL heaviest session (Codex 250k), NOT first lane (Claude 20k)!
+  const agoraMulti = {
+    blockers: [
+      { kind: 'needs_you', project: 'Sessões gerais', project_key: 'gen', detail_pt: 'Aguardando resposta', detail_en: 'Waiting for your reply' },
+    ],
+    projects: [
+      {
+        project: 'Equinox',
+        project_key: 'eq',
+        has_obese_session: true,
+        peak_session_tokens: 250000,
+        provider_lanes: [
+          { provider: 'claude', state: 'idle', session_count: 1, status_pt: 'Livre' },
+          { provider: 'codex', state: 'working', session_count: 1, status_pt: 'Trabalhando' },
+        ],
+        sessions: [
+          { id: 's_claude', provider: 'claude', state: 'idle', billable_tokens: 20000, obese: false, title: 'Small' },
+          { id: 's_codex', provider: 'codex', state: 'working', billable_tokens: 250000, obese: true, title: 'Heavy' },
+        ],
+      },
+    ],
+  };
+  const nextCodex = nextAi(topoClaudeOut, setupAll, null, null);
+  const built = buildNeeds(agoraMulti, topoClaudeOut, nextCodex, 'en', null, setupAll);
+  assert.equal(built.urgentCount, 1);
+  assert.equal(built.urgent[0].kicker, 'General sessions', 'Kicker MUST localize Sessões gerais -> General sessions');
+  assert.equal(built.top.length, 1, 'Top stack MUST contain only urgent cards matching hero urgentCount');
+  assert.equal(built.suggestions.length, 1);
+  assert.equal(built.suggestions[0].sourceProvider, 'codex', 'P1-07: Heaviest session is Codex, NOT first lane Claude!');
+  assert.equal(built.suggestions[0].sourceSessionId, 's_codex');
+  assert.equal(built.suggestions[0].actionLabel, 'Start fresh on Codex…');
+
+  // runVerdict reroutes failed run originally requested by Claude (100% used) to Codex (48% used)
+  const v = runVerdict(failedClaudeWo, 'en', { topology: topoClaudeOut, setup: setupAll });
+  assert.equal(v.action, 'send');
+  assert.equal(v.actionTargetId, 'codex', 'Failed run MUST NOT escalate to exhausted 100% Claude when Codex has room');
+  assert.equal(v.actionTarget, 'Codex');
+
+  // P0-01: USD -> BRL currency switch scales reconciled savings accurately without stale FX=1!
+  const mockEcon = {
+    window_days: 30,
+    currency: 'USD',
+    usd_to_brl: 5.8,
+    savings: {
+      local_gpu_savings_usd: 8.0,
+      cli_and_context_savings_usd: 2.0,
+      local_gpu_power_usd: 0.0,
+      direct_equinox_saved_usd: 10.0,
+    },
+  };
+  const usdRec = savedUsd(mockEcon, null, 30, 'USD', 5.8);
+  const brlRec = savedUsd({ ...mockEcon, currency: 'BRL' }, null, 30, 'BRL', 5.8);
+  assert.equal(usdRec.displayTotal, 10.0);
+  assert.equal(brlRec.displayTotal, 58.0, 'P0-01: Switching USD ($10) -> BRL (5.8) MUST compute R$58.00, NEVER R$10.00!');
+
+  // P0-02 partial-telemetry regression: Claude at 98% (measured), Codex connected with MISSING telemetry -> MUST pick Codex, NEVER Claude!
+  const topoPartial = {
+    providers: [
+      { provider: 'claude', active_count: 0, weekly_used_pct: 98, weekly_data_source: 'user_calibrated' },
+    ],
+  };
+  const nextPartial = nextAi(topoPartial, { claude_connected: true, codex_connected: true, gemini_connected: false }, null, null);
+  assert.equal(nextPartial.unavailable, false);
+  assert.equal(nextPartial.provider, 'codex', 'P0-02: Partial telemetry MUST pick connected provider with unknown quota over exhausted Claude!');
+
+  // P1-06 + P1-07: Heavy obese session does NOT falsely claim "waiting for your reply", and Rank 4 quota handoff binds sourceSessionId to Claude's session!
+  const agoraQuotaSess = {
+    blockers: [
+      { kind: 'needs_you', project: 'Alpha', project_key: 'a', detail_pt: 'Sessão obesa (260k tokens)', detail_en: 'Heavy session (260k tokens)' },
+    ],
+    projects: [
+      {
+        project: 'Alpha',
+        project_key: 'a',
+        has_obese_session: false,
+        peak_session_tokens: 260000,
+        provider_lanes: [
+          { provider: 'claude', state: 'attention', session_count: 1, status_pt: 'Aguardando você' },
+          { provider: 'codex', state: 'working', session_count: 1, status_pt: 'Trabalhando' },
+        ],
+        sessions: [
+          { id: 's_claude_q', provider: 'claude', state: 'needs_attention', billable_tokens: 90000, obese: true, state_reason: 'Sessão longa', title: 'Claude heavy' },
+          { id: 's_codex_big', provider: 'codex', state: 'working', billable_tokens: 260000, obese: false, title: 'Codex active' },
+        ],
+      },
+    ],
+  };
+  const topoClaudeHot = {
+    providers: [
+      { provider: 'claude', active_count: 1, current_project: 'Alpha', weekly_used_pct: 95, weekly_data_source: 'user_calibrated', reset_day_label_pt: 'Sex' },
+      { provider: 'codex', active_count: 1, current_project: 'Alpha', weekly_used_pct: 30, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter' },
+    ],
+  };
+  const builtQ = buildNeeds(agoraQuotaSess, topoClaudeHot, nextCodex, 'en', null, { claude_connected: true, codex_connected: true, gemini_connected: false });
+  assert.equal(builtQ.urgent[0].title, 'Claude needs your attention in Alpha.', 'P1-06: Heavy obese session MUST NOT falsely claim waiting for reply!');
+  const rank4Card = builtQ.suggestions.find((c) => c.rank === 4);
+  assert.ok(rank4Card, 'Rank 4 quota card should be emitted for Claude 95%');
+  assert.equal(rank4Card.sourceSessionId, 's_claude_q', 'P1-07: Rank 4 Claude->Codex handoff MUST bind Claude session ID, NOT Codex!');
+
+  // P1-06 laneView: heavy obese attention session MUST show "Needs attention", NEVER "Waiting on you"
+  const { laneView } = selectors;
+  const lvHeavy = laneView(
+    agoraQuotaSess.projects[0].provider_lanes[0],
+    agoraQuotaSess.projects[0],
+    'en'
+  );
+  assert.equal(lvHeavy.label, 'Needs attention', 'P1-06: Obese attention lane MUST NOT claim Waiting on you!');
+
+  // P1-07 duplicate project names across distinct checkouts MUST bind exact repo/session, NOT overwrite by display name!
+  const agoraDup = {
+    blockers: [],
+    projects: [
+      {
+        project: 'Alpha',
+        project_key: 'p_one',
+        repo_path: 'D:/one/Alpha',
+        provider_lanes: [{ provider: 'claude', state: 'working', session_count: 1, status_pt: 'Trabalhando' }],
+        sessions: [{ id: 'sess_live_one', provider: 'claude', state: 'working', billable_tokens: 50000 }],
+      },
+      {
+        project: 'Alpha',
+        project_key: 'p_two',
+        repo_path: 'D:/two/Alpha',
+        provider_lanes: [{ provider: 'claude', state: 'idle', session_count: 1, status_pt: 'Livre' }],
+        sessions: [{ id: 'sess_other_two', provider: 'claude', state: 'idle', billable_tokens: 80000 }],
+      },
+    ],
+  };
+  const topoDup = {
+    providers: [
+      {
+        provider: 'claude',
+        active_count: 1,
+        current_project: 'Alpha',
+        weekly_used_pct: 95,
+        weekly_data_source: 'user_calibrated',
+        reset_day_label_pt: 'Sex',
+        sessions: [{ id: 'sess_live_one', project: 'Alpha', repo_path: 'D:/one/Alpha' }],
+      },
+      {
+        provider: 'codex',
+        active_count: 0,
+        weekly_used_pct: 30,
+        weekly_data_source: 'live_telemetry',
+        reset_day_label_pt: 'Ter',
+        sessions: [],
+      },
+    ],
+  };
+  const builtDup = buildNeeds(agoraDup, topoDup, nextCodex, 'en', null, { claude_connected: true, codex_connected: true, gemini_connected: false });
+  const dupR4 = builtDup.suggestions.find((c) => c.rank === 4);
+  assert.equal(dupR4.projectKey, 'p_one', 'P1-07: Duplicate project name MUST bind exact checkout D:/one/Alpha!');
+  assert.equal(dupR4.sourceSessionId, 'sess_live_one');
+
+  // P1-07 POSIX case-sensitive repo matching + ambiguous duplicate display-name guard
+  const agoraPosix = {
+    blockers: [],
+    projects: [
+      {
+        project: 'Alpha',
+        project_key: 'p_lower',
+        repo_path: '/srv/alpha',
+        provider_lanes: [{ provider: 'claude', state: 'idle', session_count: 1, status_pt: 'Livre' }],
+        sessions: [{ id: 's_lower', provider: 'claude', state: 'idle', billable_tokens: 10000 }],
+      },
+      {
+        project: 'Alpha',
+        project_key: 'p_upper',
+        repo_path: '/srv/Alpha',
+        provider_lanes: [{ provider: 'claude', state: 'working', session_count: 1, status_pt: 'Trabalhando' }],
+        sessions: [{ id: 's_upper', provider: 'claude', state: 'working', billable_tokens: 20000 }],
+      },
+    ],
+  };
+  const topoPosix = {
+    providers: [
+      {
+        provider: 'claude',
+        active_count: 1,
+        current_project: 'Alpha',
+        weekly_used_pct: 95,
+        weekly_data_source: 'user_calibrated',
+        reset_day_label_pt: 'Sex',
+        sessions: [{ id: 's_unmatched_id', project: 'Alpha', repo_path: '/srv/Alpha' }],
+      },
+      { provider: 'codex', active_count: 0, weekly_used_pct: 30, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter', sessions: [] },
+    ],
+  };
+  const builtPosix = buildNeeds(agoraPosix, topoPosix, nextCodex, 'en', null, { claude_connected: true, codex_connected: true, gemini_connected: false });
+  const posixR4 = builtPosix.suggestions.find((c) => c.rank === 4);
+  assert.equal(posixR4.projectKey, 'p_upper', 'P1-07: POSIX repo_path matching MUST preserve exact case (/srv/Alpha != /srv/alpha)!');
+
+  const topoAmbiguous = {
+    providers: [
+      {
+        provider: 'claude',
+        active_count: 1,
+        current_project: 'Alpha',
+        weekly_used_pct: 95,
+        weekly_data_source: 'user_calibrated',
+        reset_day_label_pt: 'Sex',
+        sessions: [],
+      },
+      { provider: 'codex', active_count: 0, weekly_used_pct: 30, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter', sessions: [] },
+    ],
+  };
+  const builtAmbig = buildNeeds(agoraPosix, topoAmbiguous, nextCodex, 'en', null, { claude_connected: true, codex_connected: true, gemini_connected: false });
+  const ambigR4 = builtAmbig.suggestions.find((c) => c.rank === 4);
+  assert.equal(ambigR4.projectKey, null, 'P1-07: Ambiguous duplicate display name with no session/repo match MUST NOT guess an arbitrary checkout!');
+
+  // P1-07 POSIX literal backslash path MUST NOT collapse into lowercase slash path!
+  const agoraPosixBackslash = {
+    blockers: [],
+    projects: [
+      {
+        project: 'Repo',
+        project_key: 'p_slash',
+        repo_path: '/srv/alpha/repo',
+        provider_lanes: [{ provider: 'claude', state: 'idle', session_count: 1, status_pt: 'Livre' }],
+        sessions: [{ id: 's_slash', provider: 'claude', state: 'idle', billable_tokens: 10000 }],
+      },
+      {
+        project: 'Repo',
+        project_key: 'p_bslash',
+        repo_path: '/srv/Alpha\\Repo',
+        provider_lanes: [{ provider: 'claude', state: 'working', session_count: 1, status_pt: 'Trabalhando' }],
+        sessions: [{ id: 's_bslash', provider: 'claude', state: 'working', billable_tokens: 20000 }],
+      },
+    ],
+  };
+  const topoPosixBackslash = {
+    providers: [
+      {
+        provider: 'claude',
+        active_count: 1,
+        current_project: 'Repo',
+        weekly_used_pct: 95,
+        weekly_data_source: 'user_calibrated',
+        reset_day_label_pt: 'Sex',
+        sessions: [{ id: 's_unmatched_bs', project: 'Repo', repo_path: '/srv/Alpha\\Repo' }],
+      },
+      { provider: 'codex', active_count: 0, weekly_used_pct: 30, weekly_data_source: 'live_telemetry', reset_day_label_pt: 'Ter', sessions: [] },
+    ],
+  };
+  const builtBs = buildNeeds(agoraPosixBackslash, topoPosixBackslash, nextCodex, 'en', null, { claude_connected: true, codex_connected: true, gemini_connected: false });
+  const bsR4 = builtBs.suggestions.find((c) => c.rank === 4);
+  assert.equal(bsR4.projectKey, 'p_bslash', 'P1-07: POSIX path with literal backslash MUST NOT match /srv/alpha/repo!');
+
+  // P1-05: translateAdaptiveText monetary callback replacers & exact host resource envelope templates
+  const { translateAdaptiveText } = selectors;
+  assert.equal(
+    translateAdaptiveText('Cobre 92% do seu volume real (com GPU local + relay) e economiza US$ 49/mês (US$ 588/ano) frente ao plano atual.', true),
+    'Covers 92% of your actual volume (with local GPU + relay) and saves $49/mo ($588/yr) vs. your current plan.'
+  );
+  assert.equal(
+    translateAdaptiveText('Seu volume real (US$ 142.50/30d em API) justifica planos altos — mesmo assim, o slider abaixo mostra o combo ótimo para qualquer teto mensal entre US$ 20 e US$ 600.', true),
+    'Your actual volume ($142.50/30d in API equivalent) justifies higher tiers — use the slider below to find the optimal bundle for any monthly cap between $20 and $600.'
+  );
+  assert.equal(
+    translateAdaptiveText('Melhor ponto econômico comprovado até agora: Codex · qwen3.5 em L1 (+US$ 0.12 líquidos/task · 87% 1ª passagem em 12 jobs).', true),
+    'Best proven economic sweet spot so far: Codex · qwen3.5 at L1 (+$0.12 net/task · 87% 1st-pass across 12 jobs).'
+  );
+  assert.equal(
+    translateAdaptiveText('Fronteira atingida em Codex · qwen3.5 L3: custo de revisão/falhas superou a economia (ROI US$ -0.04/task) — mantenha este par um degrau abaixo.', true),
+    'Frontier reached at Codex · qwen3.5 L3: review/failure cost exceeded savings (ROI $-0.04/task) — keep this pair one level lower.'
+  );
+  assert.equal(
+    translateAdaptiveText('Envelope de recursos ativo protegeu seu PC: RAM livre (0.9 GB) abaixo do piso (1.5 GB) · VRAM em 92% (teto 85%) · CPU em 88% (teto 80%) · GPU ocupada externamente em 74% (teto 60%). Escalada de complexidade pausada automaticamente até liberar folga.', true),
+    'Active host resource envelope protected your PC: Free RAM (0.9 GB) below floor (1.5 GB) · VRAM at 92% (cap 85%) · CPU at 88% (cap 80%) · GPU busy externally at 74% (cap 60%). Complexity scaling paused automatically until headroom recovers.'
+  );
+  assert.equal(
+    translateAdaptiveText('Escalada pausada — GPU ocupada externamente em 74% (teto 60%).', true),
+    'Scaling paused — GPU busy externally at 74% (cap 60%).'
+  );
+  assert.equal(
+    translateAdaptiveText('Dentro do envelope (78% folga · 14.2 GB RAM livre · CPU 22%).', true),
+    'Within resource budget (78% headroom · 14.2 GB free RAM · CPU 22%).'
+  );
+}
+
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

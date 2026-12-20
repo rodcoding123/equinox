@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Coins,
@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdaptiveDashboard,
   api,
   EconomicsReport,
   fmtMoney,
@@ -18,6 +19,7 @@ import {
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
+import { savedUsd } from '../selectors';
 import { providerColor } from './providerColor';
 
 const DailyCostChart = lazy(() =>
@@ -27,6 +29,8 @@ const DailyCostChart = lazy(() =>
 interface Props {
   days: 7 | 30;
   refreshTick: number;
+  adaptive?: AdaptiveDashboard | null;
+  onCurrencyChange?: (next: 'USD' | 'BRL') => void;
   onOpenGateway: () => void;
   onOpenAdaptive?: () => void;
   onToast: (msg: string) => void;
@@ -37,6 +41,8 @@ const PLAN_PRESETS = [0, 20, 100, 200, 250];
 export function EconomicsPanel({
   days,
   refreshTick,
+  adaptive,
+  onCurrencyChange,
   onOpenGateway,
   onOpenAdaptive,
   onToast,
@@ -90,6 +96,7 @@ export function EconomicsPanel({
     const optimistic = { ...report, currency: next };
     setReport(optimistic);
     setCached(`economics:${days}`, optimistic);
+    onCurrencyChange?.(next);
     try {
       await api.economicsConfig({ currency: next });
       invalidateCachedPrefix('economics:');
@@ -142,6 +149,14 @@ export function EconomicsPanel({
     onToast(t('GPU local já economiza em cada micro-fatia enviada.', 'Local GPU is already saving tokens on every micro-slice offloaded.'));
   }
 
+  const cur = report?.currency || 'USD';
+  const fx = report?.usd_to_brl || 5.8;
+  // P0-01: Hoist useMemo ABOVE early returns so React 19 hook order is 100% invariant on cold load!
+  const effectiveReconciled = useMemo(
+    () => savedUsd(report, adaptive ?? getCached<AdaptiveDashboard>('adaptive'), days, cur, fx),
+    [report, adaptive, days, cur, fx]
+  );
+
   if (loading && !report) {
     return <div className="eq-empty">{t('Calculando valor equivalente de API e ROI das assinaturas…', 'Calculating API-equivalent value and subscription ROI…')}</div>;
   }
@@ -150,8 +165,6 @@ export function EconomicsPanel({
     return <div className="eq-empty">{t('Sem dados de custos disponíveis ainda.', 'No cost data available yet.')}</div>;
   }
 
-  const cur = report.currency || 'USD';
-  const fx = report.usd_to_brl || 5.8;
   const money = (usd: number, decimals?: number) =>
     fmtMoney(usd, cur, fx, { decimals });
 
@@ -243,21 +256,30 @@ export function EconomicsPanel({
 
         <div className="st-strip-cell">
           <div className="st-cell-top" style={{ gap: 8 }}>
-            <span className="st-cell-name">{t('Economia Equinox', 'Equinox savings')}</span>
-            {report.savings.direct_equinox_saved_usd > 0.05 && (
-              <>
-                {' '}
-                <span className="eq-pill green">{t('grátis', 'free')}</span>
-              </>
-            )}
+            <span className="st-cell-name">{t('Economia líquida Equinox', 'Net Equinox savings')}</span>
           </div>
-          <div className="st-hero-num" style={{ fontSize: 23 }}>
-            {money(report.savings.direct_equinox_saved_usd)}
+          <div
+            className="st-hero-num"
+            style={{
+              fontSize: 23,
+              color:
+                effectiveReconciled.totalSavedUsd > 0
+                  ? 'var(--eq-ok)'
+                  : effectiveReconciled.totalSavedUsd < 0
+                    ? 'var(--eq-fail)'
+                    : 'var(--eq-ink-1)',
+            }}
+          >
+            {fmtMoney(effectiveReconciled.displayTotal, cur, 1, { decimals: 2 })}
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              GPU {money(report.savings.local_gpu_savings_usd)} · {t('Filtro', 'Filter')}{' '}
-              {money(report.savings.cli_and_context_savings_usd)} · {t('Luz', 'Power')} -{money(report.savings.local_gpu_power_usd)}
+              GPU {fmtMoney(effectiveReconciled.displayLocalGross, cur, 1, { decimals: 2 })} · {t('Filtro', 'Filter')}{' '}
+              {fmtMoney(effectiveReconciled.displayCliFilter, cur, 1, { decimals: 2 })}
+              {effectiveReconciled.displayReviewRework > 0
+                ? ` · ${t('Rev.', 'Rework')} −${fmtMoney(effectiveReconciled.displayReviewRework, cur, 1, { decimals: 2 })}`
+                : ''}{' '}
+              · {t('Luz', 'Power')} −{fmtMoney(effectiveReconciled.displayPower, cur, 1, { decimals: 2 })}
             </span>
           </div>
         </div>

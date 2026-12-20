@@ -402,11 +402,16 @@ async fn send_chat(
     State(state): State<AppState>,
     Json(body): Json<ChatSendBody>,
 ) -> impl IntoResponse {
-    let cfg = state.cfg.read().await.clone();
+    // P0-02: Capture config snapshot and quota cache epoch together under the same read lock!
+    let (cfg, quota_epoch) = {
+        let g = state.cfg.read().await;
+        (g.clone(), EquinoxConfig::quota_cache_epoch())
+    };
     let mode = body.mode.as_deref().unwrap_or("auto");
-    match router::hub_chat(
+    match router::hub_chat_with_epoch(
         &state.db,
         &cfg,
+        quota_epoch,
         &state.engine,
         &state.tx,
         mode,
@@ -626,7 +631,7 @@ async fn list_handoffs(
 ) -> impl IntoResponse {
     match state
         .db
-        .list_session_handoffs(q.project.as_deref(), q.status.as_deref(), 25)
+        .list_session_handoffs(q.project.as_deref(), q.status.as_deref(), 50)
     {
         Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2555,10 +2560,27 @@ async fn run_autoresearch_now(State(state): State<AppState>) -> impl IntoRespons
 
 async fn get_orchestrator_overview(State(state): State<AppState>) -> impl IntoResponse {
     let leases = state.db.list_active_leases(None).unwrap_or_default();
-    let messages = state
+    // P1-04: Always include up to 50 unread messages FIRST (matching Hub badge) then backfill recent read messages up to 50!
+    let mut messages = state
         .db
-        .list_agent_messages_with_generation(None, false, 30)
+        .list_agent_messages_with_generation(None, true, 50)
         .unwrap_or_default();
+    if messages.len() < 50 {
+        let mut seen: std::collections::HashSet<String> =
+            messages.iter().map(|m| m.message.id.clone()).collect();
+        for m in state
+            .db
+            .list_agent_messages_with_generation(None, false, 50)
+            .unwrap_or_default()
+        {
+            if messages.len() >= 50 {
+                break;
+            }
+            if seen.insert(m.message.id.clone()) {
+                messages.push(m);
+            }
+        }
+    }
     let missions = orchestrator::list_missions_with_nodes(&state.db, 15).unwrap_or_default();
     Json(json!({
         "leases": leases,
