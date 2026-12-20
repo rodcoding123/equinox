@@ -364,16 +364,24 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
                 .retain(|(o, _)| !invalidated_origins.contains(o));
             w.externally_owned_ollama_models
                 .retain(|(o, _)| !invalidated_origins.contains(o));
-            if w.last_known_ollama_origin
-                .as_ref()
-                .map(|o| invalidated_origins.contains(o))
-                .unwrap_or(false)
+            // R20: On a delete-and-recreate `chain_reset`, retain `last_known_ollama_origin` and
+            // `unresolved_ollama_origins` fail-closed so previously active custom endpoints still
+            // undergo mandatory-empty verification instead of escaping eviction reconciliation!
+            if !chain_reset
+                && w.last_known_ollama_origin
+                    .as_ref()
+                    .map(|o| invalidated_origins.contains(o))
+                    .unwrap_or(false)
             {
                 w.last_known_ollama_origin = None;
             }
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
-        w.unresolved_ollama_origins = auth_set;
+        if chain_reset {
+            w.unresolved_ollama_origins.extend(auth_set);
+        } else {
+            w.unresolved_ollama_origins = auth_set;
+        }
         // R2-WDDM: Hydrate Equinox-owned Ollama models persisted by a prior daemon run (or sibling
         // process) for active, non-invalidated origins without resurrecting externally replaced models!
         for (o, m) in &lk.observed_owned_ollama_models {
@@ -392,11 +400,11 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
         w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
     } else if !lk.observed_has_state_file && !was_initial_sync {
-        // R16: State file disappeared after a prior sync — purge all cached ownership fail-closed!
+        // R16/R20: State file disappeared after a prior sync — purge cached model ownership fail-closed
+        // while intentionally retaining `unresolved_ollama_origins` and `last_known_ollama_origin` for
+        // mandatory-empty verification!
         w.owned_ollama_models.clear();
         w.externally_owned_ollama_models.clear();
-        w.unresolved_ollama_origins.clear();
-        w.last_known_ollama_origin = None;
         w.synced_origin_generations.clear();
         w.last_synced_ipc_revision = 0;
         w.last_synced_ipc_nonce = None;
