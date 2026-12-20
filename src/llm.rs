@@ -228,18 +228,20 @@ struct CrossProcessGpuLock {
     observed_has_state_file: bool,
 }
 
-/// C12-M04 + R15 + R16 + R17: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
+/// C12-M04 + R15 + R16 + R17 + R19: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
 fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     if lk.observed_lane != ActiveGpuLane::Magnitude
-        && (w.magnitude_confirmed_resident
+        && (w.active_lane == ActiveGpuLane::Magnitude
+            || w.magnitude_confirmed_resident
             || w.last_magnitude_model.is_some()
             || w.last_magnitude_confirmed_at.is_some())
     {
-        let was_confirmed = w.magnitude_confirmed_resident;
+        let should_bump_epoch =
+            w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
         w.magnitude_confirmed_resident = false;
         w.last_magnitude_model = None;
         w.last_magnitude_confirmed_at = None;
-        if was_confirmed {
+        if should_bump_epoch {
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
     }
@@ -249,14 +251,14 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
 }
 
-/// C11-M05 + C12-M04 + R15 + R16 + R17: Reconciles in-memory `ResidencyState` against the authoritative
-/// versioned IPC state record held under exclusive lock so authoritative removals, remove-then-readd
-/// incarnation changes, AND delete-and-recreate ABA resets (including restarted generation counters
-/// and stale Magnitude residency confirmation across ALL callers) purge stale local ownership!
+/// C11-M05 + C12-M04 + R15 + R16 + R17 + R19: Reconciles in-memory `ResidencyState` against the
+/// authoritative versioned IPC state record held under exclusive lock so authoritative removals,
+/// remove-then-readd incarnation changes, AND delete-and-recreate ABA resets purge stale local
+/// ownership without breaking unchanged pre-upgrade v2 records or cold-turn Magnitude completion!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
-    // R17: Centralize Magnitude confirmation invalidation BEFORE updating `w.last_synced_ipc_*`
-    // so EVERY caller (`acquire_gpu_residency_guard`, `unload_managed`, `stop_managed`, etc.)
-    // enforces fail-closed invalidation on any lane/revision/nonce/chain divergence or missing file.
+    // R17/R19: Centralize Magnitude confirmation invalidation & epoch bump BEFORE updating
+    // `w.last_synced_ipc_*` so EVERY caller (including cold first Magnitude turn before
+    // `magnitude_confirmed_resident` is set) enforces fail-closed invalidation on any divergence.
     let magnitude_ipc_diverged = if lk.observed_has_state_file {
         lk.observed_lane != ActiveGpuLane::Magnitude
             || lk.observed_state_revision != w.last_synced_ipc_revision
@@ -268,22 +270,35 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         true
     };
     if magnitude_ipc_diverged
-        && (w.magnitude_confirmed_resident
+        && (w.active_lane == ActiveGpuLane::Magnitude
+            || w.magnitude_confirmed_resident
             || w.last_magnitude_model.is_some()
             || w.last_magnitude_confirmed_at.is_some())
     {
-        let was_confirmed = w.magnitude_confirmed_resident;
+        let should_bump_epoch =
+            w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
         w.magnitude_confirmed_resident = false;
         w.last_magnitude_model = None;
         w.last_magnitude_confirmed_at = None;
-        if was_confirmed {
+        if should_bump_epoch {
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
     }
     let was_initial_sync = w.last_synced_ipc_revision == 0;
+    // R19: A valid pre-upgrade v2 IPC state record has `(state_nonce: None, state_chain_id: None)`.
+    // Re-syncing that EXACT unchanged record at the same revision must NOT be mistaken for a chain reset!
+    let pre_upgrade_same_rev = lk.observed_has_state_file
+        && !was_initial_sync
+        && lk.observed_state_revision == w.last_synced_ipc_revision
+        && lk.observed_state_nonce.is_none()
+        && w.last_synced_ipc_nonce.is_none()
+        && lk.observed_state_chain_id.is_none()
+        && w.last_synced_ipc_chain_id.is_none();
     let nonce_diverged = !was_initial_sync
+        && !pre_upgrade_same_rev
         && (lk.observed_state_nonce.is_none() || lk.observed_state_nonce != w.last_synced_ipc_nonce);
     let chain_reset = !was_initial_sync
+        && !pre_upgrade_same_rev
         && (lk.observed_state_chain_id.is_none()
             || lk.observed_state_chain_id != w.last_synced_ipc_chain_id);
     if lk.observed_has_state_file
@@ -3344,8 +3359,6 @@ impl LocalEngineManager {
         for _attempt in 0..8 {
             let mut w = self.residency_lock.write().await;
             let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
-            let prev_ipc_rev = w.last_synced_ipc_revision;
-            let prev_ipc_nonce = w.last_synced_ipc_nonce.clone();
             if let Some(ref lk) = ipc_excl {
                 sync_residency_from_authoritative_ipc(&mut w, lk);
             }
@@ -3353,30 +3366,21 @@ impl LocalEngineManager {
                 .as_ref()
                 .map(|lk| lk.observed_lane)
                 .unwrap_or(w.active_lane);
-            // R12/R15 (P1): Cross-process eviction, IPC revision advance, state deletion, or nonce
-            // mismatch (delete-and-recreate ABA) invalidates cached Magnitude residency confirmation.
-            let ipc_rev_changed = ipc_excl
-                .as_ref()
-                .map(|lk| {
-                    if lk.observed_has_state_file {
-                        lk.observed_state_revision != prev_ipc_rev
-                            || lk.observed_state_nonce.is_none()
-                            || lk.observed_state_nonce != prev_ipc_nonce
-                    } else {
-                        prev_ipc_rev > 0 || prev_ipc_nonce.is_some()
-                    }
-                })
-                .unwrap_or(false);
-            if (ipc_lane_before != ActiveGpuLane::Magnitude || ipc_rev_changed)
-                && (w.magnitude_confirmed_resident
+            // R19: IPC divergence invalidation is centralized in `sync_residency_from_authoritative_ipc`;
+            // keep only the in-process fallback when no IPC lockfile is configured (`ipc_excl.is_none()`).
+            if ipc_excl.is_none()
+                && ipc_lane_before != ActiveGpuLane::Magnitude
+                && (w.active_lane == ActiveGpuLane::Magnitude
+                    || w.magnitude_confirmed_resident
                     || w.last_magnitude_model.is_some()
                     || w.last_magnitude_confirmed_at.is_some())
             {
-                let was_confirmed = w.magnitude_confirmed_resident;
+                let should_bump_epoch =
+                    w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
                 w.magnitude_confirmed_resident = false;
                 w.last_magnitude_model = None;
                 w.last_magnitude_confirmed_at = None;
-                if was_confirmed {
+                if should_bump_epoch {
                     w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
                 }
             }
